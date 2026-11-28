@@ -1,5 +1,6 @@
-// The C behind ggml_cpu.goose's own bindings: what needs the CPU backend
-// and the backend registry.
+// The C behind llama/backend.goose: the weights placed and read as
+// llama.cpp's loader does, the CPU backend's threads, what --fit measures,
+// and the scheduler and devices of llama_context. ggml's own C is unchanged.
 #include "ggml.h"
 #include "ggml-cpu.h"
 #include "ggml-backend.h"

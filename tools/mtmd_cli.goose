@@ -14,6 +14,7 @@ import ggml_shim from "../ggml/shim";
 import llama from "../llama";
 import llama.vocab;
 import llama.model;
+import llama.backend;
 import llama.context;
 import llama.sampler;
 import common from "../common";
@@ -61,7 +62,7 @@ fn main() {
     let system_prompt = p.system_prompt;
     let n_predict = p.n_predict;
     let n_ctx = p.n_ctx;     // 0: the model's, fitted to the memory (common_fit_params)
-    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { ggml::default_threads() };   // postprocess_cpu_params
+    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var sp = p.sampling;
 
     var m = model::Model { .. };

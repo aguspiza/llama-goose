@@ -1,0 +1,10 @@
+// The C of libllama in Goose: the weights placed and read as llama.cpp's
+// loader does (shim.c) and the operating system's side of it (load.c), on
+// ggml's public headers.
+c_sources = ["shim.c", "load.c"];
+c_include = ["../ggml/include"];
+c_defines = ["NDEBUG", "_CRT_SECURE_NO_WARNINGS", "_XOPEN_SOURCE=600"];
+c_defines_linux = ["_GNU_SOURCE"];
+c_defines_macos = ["_DARWIN_C_SOURCE"];
+c_flags_cc = ["-O3"];
+c_flags_msvc = ["/O2", "/utf-8"];

@@ -11,6 +11,7 @@ import std;
 import os;
 import llama from "../llama";
 import llama.model;
+import llama.backend;
 import ggml from "../ggml";
 import llama.context;
 
@@ -39,7 +40,7 @@ fn n_ctx(c: context::Context&, m: model::Model&, n_ctx: i64) -> i64 {
     var cur = if auto { n_ctx_max } else { n_ctx };
     let margin = target_mib * 1024 * 1024;
     // offloaded, the GPU's free memory (common_fit_params with a device)
-    var total = ggml::host_memory_total();
+    var total = llama::host_memory_total();
     if m.gpu >= 0 {
         var free = 0;
         var dev_total = 0;

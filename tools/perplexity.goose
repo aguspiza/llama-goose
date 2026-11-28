@@ -15,6 +15,7 @@ import ggml_shim from "../ggml/shim";
 import llama from "../llama";
 import llama.vocab;
 import llama.model;
+import llama.backend;
 import llama.context;
 import common from "../common";
 import common.download;
@@ -59,7 +60,7 @@ fn main() {
     let n_ctx = p.n_ctx;
     if n_ctx <= 0 { fail("perplexity tool requires '--ctx-size' > 0"); }
     let n_batch = min(p.n_batch, n_ctx);
-    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { ggml::default_threads() };   // postprocess_cpu_params
+    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     let n_chunks = p.n_chunks;
 
     var m = model::Model { .. };

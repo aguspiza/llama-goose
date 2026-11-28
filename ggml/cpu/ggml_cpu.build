@@ -28,8 +28,6 @@ c_sources = [
     "../vulkan/vulkan_shaders.cpp",
     "../vulkan/vulkan_loader.cpp",
     "../src/ggml-backend-dl.cpp",
-    "cpu_shim.c",
-    "load.c",
 ];
 c_include = ["../include", "../src", "../src/ggml-cpu", "../units",
              "../vulkan/gen/shaders", "../vulkan/gen/include"];

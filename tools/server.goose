@@ -33,6 +33,7 @@ import ggml.gguf;
 import llama from "../llama";
 import llama.vocab;
 import llama.model;
+import llama.backend;
 import llama.context;
 import llama.sampler;
 import llama.grammar;
@@ -3051,7 +3052,7 @@ fn ftype_of(ft: i64) -> const u8[:] {
 fn setup() {
     let p = arg::params;
     var n_ctx = p.n_ctx;
-    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { ggml::default_threads() };   // postprocess_cpu_params
+    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var alias: u8[>..] = [];            // the first of the aliases
     for ch0 in p.model_alias { if ch0 == 0 { break; } alias.push(ch0); }
     let chat_template = p.chat_template;

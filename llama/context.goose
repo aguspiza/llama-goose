@@ -25,6 +25,7 @@ import math;
 import os;
 import ggml from "../ggml";
 import .model;
+import .backend;
 namespace context;
 
 let MAX_NODES = 8192;
@@ -32,7 +33,7 @@ let MAX_NODES = 8192;
 struct Context {
     n_ctx: i64,                  // the cells of all the streams (llama_n_ctx)
     n_ctx_seq: i64,              // those of one stream: the context of a sequence (llama_n_ctx_seq)
-    n_threads: i32 = 0,          // 0: ggml::default_threads()
+    n_threads: i32 = 0,          // 0: llama::default_threads()
     kv_ctx: ggml::Ctx,
     kv_buf: ggml::Buffer,
     k: ggml::Tensor[..512],      // per attention layer: [n_embd_k_gqa, n_ctx], f16, stream after stream
@@ -107,8 +108,8 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
 
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     make_cache(c, m, n_ctx);
-    if c.n_threads <= 0 { c.n_threads = ggml::default_threads(); }
-    ggml::use_threadpool(m.backend, c.n_threads);
+    if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
+    llama::use_threadpool(m.backend, c.n_threads);
     drop_graph();
     if m.gpu >= 0 {
         // the cache of the offloaded layers on the GPU (offload_kqv); the
@@ -116,10 +117,10 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         guard m.n_gpu_layers > m.hp.n_layer as i64 else { abort("context: the layers are offloaded to the GPU all or none (-ngl)"); }
         c.kv_buf = ggml::backend_alloc_ctx_tensors_from_buft(c.kv_ctx, m.gpu_buft);
         let cpu_buft = if m.host_buft.p != 0 { m.host_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
-        c.sched = ggml::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, MAX_NODES);
+        c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, MAX_NODES);
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
-        c.fused_kv_rows = ggml::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
+        c.fused_kv_rows = llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
         c.galloc = ggml::gallocr_new(m.backend);
@@ -160,7 +161,7 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
     var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max, .. };
     make_cache(t, m, n_ctx);
     var kv_bytes = 0;
-    let dummy = ggml::dummy_alloc(t.kv_ctx, kv_bytes);
+    let dummy = llama::dummy_alloc(t.kv_ctx, kv_bytes);
     t.galloc = ggml::gallocr_new(m.backend);
     let n_seqs = t.n_seq_max;
     let use_rows = t.unified && m.hp.arch != model::Arch.T5;
@@ -4164,7 +4165,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     ggml::set_output(out);
     ggml::build_forward_expand(b.gf, out);
     if measure {
-        let size = ggml::gallocr_measure(c.galloc, b.gf);
+        let size = llama::gallocr_measure(c.galloc, b.gf);
         kept = Kept { b: b, out: out, shape: sh, live: false };
         return size;
     }
@@ -4267,7 +4268,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if sh.embd { ggml::backend_set_f32(b.inp.embd, embd); }
     else {
         // the rows of a lazy per-layer embedding these tokens read, read ahead
-        if m.lazy_ple { ggml::prefetch_rows(m.per_layer_tok_embd, tokens); }
+        if m.lazy_ple { llama::prefetch_rows(m.per_layer_tok_embd, tokens); }
         ggml::backend_set_i32(b.inp.tokens, tokens);
     }
     if b.inp.scale_rows.p != 0 {

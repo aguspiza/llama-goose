@@ -304,7 +304,7 @@ projects the same and picks 24064. Through the servers' `/props`
 ## Loading the weights
 
 `common/arg` reads the flags in every program but `simple` and
-`simple_chat`, and `ggml/cpu/load.c` holds the OS's part
+`simple_chat`, and `llama/load.c` holds the OS's part
 (mapping, prefetch, mlock, unbuffered reads). As llama.cpp does:
 
 - `-lm auto` (the default) and `mmap` map the file: the tensors of the

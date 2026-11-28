@@ -23,6 +23,7 @@ import math;
 import ggml from "../ggml";
 import ggml.gguf;
 import .vocab;
+import .backend;
 import .unicode;
 import .ecma_regex;
 namespace model;
@@ -2705,7 +2706,7 @@ fn load(m: Model&, path: const u8[:]) {
     }
 
     m.backend = ggml::backend_cpu_init();
-    ggml::set_quiet(if llama::quiet { 1 } else { 0 });
+    llama::set_quiet(if llama::quiet { 1 } else { 0 });
     let overridden = cpu_overrides.len > 0 && any_tensor_matches(m);
     let tied = if m.output.p != 0 && m.output.p == m.tok_embd.p { m.tok_embd } else { ggml::NONE };
     var output = m.output;
@@ -2718,8 +2719,8 @@ fn load(m: Model&, path: const u8[:]) {
     let output_gpu = offload(m, gpu_tensors);
     var mode = load_mode;
     // a device that cannot load from a mapping (an iGPU's Vulkan): read, as llama.cpp does
-    if m.gpu >= 0 && mode == LoadMode.Auto && !ggml::dev_mmap_support(m.gpu) { mode = LoadMode.None; }
-    guard ggml::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
+    if m.gpu >= 0 && mode == LoadMode.Auto && !llama::dev_mmap_support(m.gpu) { mode = LoadMode.None; }
+    guard llama::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
                              repack, overridden, tied, lazy, unused_tensors(m), m.gpu, gpu_tensors, output_gpu,
                              m.bufs, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
     if m.gpu >= 0 {

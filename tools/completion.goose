@@ -14,6 +14,7 @@ import ggml_shim from "../ggml/shim";
 import llama from "../llama";
 import llama.vocab;
 import llama.model;
+import llama.backend;
 import llama.context;
 import llama.sampler;
 import llama.chat;
@@ -86,7 +87,7 @@ fn main() {
     var ctx_shift = p.ctx_shift;
     let ga_n = p.grp_attn_n;     // self-extend: the group-attention factor
     let ga_w = p.grp_attn_w;     // and width
-    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { ggml::default_threads() };   // postprocess_cpu_params
+    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var conversation = match p.conversation_mode { Auto => Conversation.Auto, Disabled => Conversation.Off, Enabled => Conversation.On };
     let single_turn = p.single_turn;
     var interactive = p.interactive;
