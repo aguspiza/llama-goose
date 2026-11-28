@@ -177,6 +177,12 @@ jobs:
           "$GOOSE" --version
           scripts/build.sh tools/server.goose tools/cli.goose tools/completion.goose             tools/simple.goose tools/simple_chat.goose tools/perplexity.goose             tools/batched.goose tools/parallel.goose tools/mtmd_cli.goose
 
+      # the port-of check lists llama.cpp's sources at UPSTREAM: its trees only
+      - name: Fetch llama.cpp's tree
+        run: |
+          git init -q ../llama.cpp
+          git -C ../llama.cpp fetch -q --depth 1 --filter=blob:none https://github.com/ggml-org/llama.cpp "$(cat UPSTREAM)"
+
       - name: Test
         run: GOOSE="$GOOSE" scripts/test.sh
 
