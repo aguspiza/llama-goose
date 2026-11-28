@@ -63,6 +63,7 @@ fn main() {
     let n_chunks = p.n_chunks;
 
     var m = model::Model { .. };
+    model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, model_path);
     let add_bos = vocab::add_bos;
     assert(!vocab::add_eos);

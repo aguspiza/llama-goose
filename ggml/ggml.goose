@@ -9,6 +9,8 @@ struct Backend { p: i64 }
 struct Buffer { p: i64 }
 struct Gallocr { p: i64 }
 struct Dev { p: i64 }       // ggml_backend_dev_t
+struct Buft { p: i64 }      // ggml_backend_buffer_type_t
+struct Sched { p: i64 }     // ggml_backend_sched_t
 
 let NONE = Tensor { p: 0 };
 
@@ -151,15 +153,30 @@ extern fn graph_n_nodes(g: Graph) -> i32 = "ggml_graph_n_nodes";
 // a device of the registry: its type (ggml_backend_dev_type), its name and
 // description (C strings, ffi::cstr) and its memory, free and total
 let DEV_TYPE_CPU: i32 = 0;
+let DEV_TYPE_GPU: i32 = 1;
+let DEV_TYPE_IGPU: i32 = 2;
 extern fn dev_type(d: Dev) -> i32 = "ggml_backend_dev_type";
 extern fn dev_name(d: Dev) -> u64 = "ggml_backend_dev_name";
 extern fn dev_description(d: Dev) -> u64 = "ggml_backend_dev_description";
 extern fn dev_memory(d: Dev, free: i64&, total: i64&) = "ggml_backend_dev_memory";
+extern fn dev_init(d: Dev, params: u64) -> Backend = "ggml_backend_dev_init";
+extern fn backend_get_default_buffer_type(b: Backend) -> Buft = "ggml_backend_get_default_buffer_type";
+extern fn dev_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_buffer_type";
+extern fn dev_host_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_host_buffer_type";
+extern fn backend_alloc_ctx_tensors_from_buft(ctx: Ctx, buft: Buft) -> Buffer = "ggml_backend_alloc_ctx_tensors_from_buft";
+
+// a scheduler of graphs over several backends (ggml_backend_sched_*)
+extern fn sched_reset(s: Sched) = "ggml_backend_sched_reset";
+extern fn sched_alloc_graph(s: Sched, g: Graph) -> bool = "ggml_backend_sched_alloc_graph";
+extern fn sched_graph_compute(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute";
+extern fn sched_free(s: Sched) = "ggml_backend_sched_free";
 
 extern fn backend_free(b: Backend) = "ggml_backend_free";
 extern fn backend_alloc_ctx_tensors(ctx: Ctx, b: Backend) -> Buffer = "ggml_backend_alloc_ctx_tensors";
 extern fn backend_buffer_clear(buf: Buffer, value: u8) = "ggml_backend_buffer_clear";
 extern fn backend_buffer_free(buf: Buffer) = "ggml_backend_buffer_free";
+extern fn backend_buffer_get_size(buf: Buffer) -> i64 = "ggml_backend_buffer_get_size";
+extern fn backend_buffer_is_host(buf: Buffer) -> bool = "ggml_backend_buffer_is_host";
 extern fn backend_graph_compute(b: Backend, g: Graph) -> i32 = "ggml_backend_graph_compute";
 extern fn gallocr_free(g: Gallocr) = "ggml_gallocr_free";
 extern fn gallocr_alloc_graph(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_alloc_graph";

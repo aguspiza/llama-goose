@@ -40,8 +40,9 @@ struct Context {
     r: ggml::Tensor[..512],      // per recurrent layer: its convolution's state, [n_embd_r, 1], f32
     s: ggml::Tensor[..512],      // and a gated delta net's, [n_embd_s, 1], f32
     n_past: i64,                 // sequence 0's next position: its last + 1
-    unified: bool = false,       // several sequences: each attends to its own cells' rows (kv_unified, fused_kv_rows);
-                                 // else each has a stream of its own
+    unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
+                                 // cells' rows when fused_kv_rows; else each has a stream of its own
+    fused_kv_rows: bool = true,  // resolved by init: the cache's device runs attention over rows
     n_seq_max: i64 = 1,          // the sequences, and the tokens of a ubatch, that size
     n_outputs_max: i64 = 0,      // the most outputs of a ubatch (cparams.n_outputs_max), 0 for its every
                                  // token: only for projected_bytes' worst case
@@ -49,6 +50,7 @@ struct Context {
     n_swa_cells: i64,            // that cache's cells in a stream, 0 without one
     n_enc: i64,
     galloc: ggml::Gallocr,
+    sched: ggml::Sched,          // with the model offloaded: the GPU's and the CPU's backends, instead of galloc
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
 }
 
@@ -107,10 +109,22 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     make_cache(c, m, n_ctx);
     if c.n_threads <= 0 { c.n_threads = ggml::default_threads(); }
     ggml::use_threadpool(m.backend, c.n_threads);
-    c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
-    ggml::backend_buffer_clear(c.kv_buf, 0);
     drop_graph();
-    c.galloc = ggml::gallocr_new(m.backend);
+    if m.gpu >= 0 {
+        // the cache of the offloaded layers on the GPU (offload_kqv); the
+        // graphs scheduled over the GPU and the CPU, as llama_context does
+        guard m.n_gpu_layers > m.hp.n_layer as i64 else { abort("context: the layers are offloaded to the GPU all or none (-ngl)"); }
+        c.kv_buf = ggml::backend_alloc_ctx_tensors_from_buft(c.kv_ctx, m.gpu_buft);
+        let cpu_buft = if m.host_buft.p != 0 { m.host_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
+        c.sched = ggml::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, MAX_NODES);
+        // resolve_fused_ops: a device without attention over rows attends to the
+        // whole unified cache with a dense mask
+        c.fused_kv_rows = ggml::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
+    } else {
+        c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
+        c.galloc = ggml::gallocr_new(m.backend);
+    }
+    ggml::backend_buffer_clear(c.kv_buf, 0);
     c.n_past = 0;
     cell_pos.clear();
     let n_cells = c.n_ctx + n_stream * c.n_swa_cells;
@@ -136,7 +150,8 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
 // The host memory a context like `like` (its sequences, whether unified,
 // its ubatch and outputs) of n_ctx cells would take with the model, as
 // llama.cpp's --fit projects it (common_get_device_memory_data): the weights
-// in host buffers, the cache, and the compute buffer of the worst-case
+// in host buffers (with the model offloaded, the GPU's memory: its weights;
+// the compute buffer as the CPU's), the cache, and the compute buffer of the worst-case
 // graphs (graph_reserve: a ubatch of n_ubatch tokens over every sequence,
 // and one of a token per sequence, over the whole cache; a unified cache's
 // rows are all its cells). Nothing is allocated. Before init: it makes the streams.
@@ -177,7 +192,7 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
     ggml::gallocr_free(t.galloc);
     ggml::backend_buffer_free(dummy);
     ggml::free(t.kv_ctx);
-    return m.host_weight_bytes + kv_bytes + compute;
+    return (if m.gpu >= 0 { m.gpu_weight_bytes } else { m.host_weight_bytes }) + kv_bytes + compute;
 }
 
 // The cache's cells (llama_kv_cells), for the one context of a program: the
@@ -727,7 +742,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) {
     let out = build_t5_enc(b, m);
     ggml::set_output(out);
     ggml::build_forward_expand(b.gf, out);
-    guard ggml::gallocr_alloc_graph(c.galloc, b.gf) else { abort("encode: failed to allocate the graph"); }
+    guard alloc_graph(c, b.gf) else { abort("encode: failed to allocate the graph"); }
 
     ggml::backend_set_i32(b.inp.tokens, tokens);
     var ids: i32[>..] = [];
@@ -740,8 +755,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) {
     for j in n_tokens { for i in n_tokens { buckets.push(relative_position_bucket(i, j, m.hp.n_rel_attn_bkts, true)); } }
     ggml::backend_set_i32(b.inp.pos_bucket, buckets);
 
-    ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
-    guard ggml::backend_graph_compute(m.backend, b.gf) == 0 else { abort("encode: graph compute failed"); }
+    guard compute_graph(c, m, b.gf) else { abort("encode: graph compute failed"); }
     c.embd_enc.clear();
     c.embd_enc.resize(ggml::nelements(out), 0.0);
     ggml::backend_get_f32(out, c.embd_enc, 0);
@@ -3589,7 +3603,7 @@ fn apply_shift(c: Context&, m: model::Model&) {
             any = true;
         }
         if any {
-            guard ggml::gallocr_alloc_graph(c.galloc, gf) else { abort("decode: failed to allocate the K-shift graph"); }
+            guard alloc_graph(c, gf) else { abort("decode: failed to allocate the K-shift graph"); }
             var lo = 0;
             for t in shifts {
                 let n = ggml::ne(t, 0);
@@ -3600,8 +3614,7 @@ fn apply_shift(c: Context&, m: model::Model&) {
                 }
                 lo += n;
             }
-            ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
-            guard ggml::backend_graph_compute(m.backend, gf) == 0 else { abort("decode: K-shift compute failed"); }
+            guard compute_graph(c, m, gf) else { abort("decode: K-shift compute failed"); }
         }
         ggml::free(gctx);
     }
@@ -3992,6 +4005,23 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
 struct Kept { b: Build, out: ggml::Tensor, shape: Shape, live: bool }
 var kept = Kept { .. };
 
+// Allocates graph g: through the scheduler, over the GPU's and the CPU's
+// buffers, when the model is offloaded; else in the CPU's.
+fn alloc_graph(c: Context&, g: ggml::Graph) -> bool {
+    if c.sched.p != 0 {
+        ggml::sched_reset(c.sched);
+        return ggml::sched_alloc_graph(c.sched, g);
+    }
+    return ggml::gallocr_alloc_graph(c.galloc, g);
+}
+
+// Runs graph g (allocated by alloc_graph), the CPU's part on c.n_threads.
+fn compute_graph(c: Context&, m: model::Model&, g: ggml::Graph) -> bool {
+    ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
+    if c.sched.p != 0 { return ggml::sched_graph_compute(c.sched, g) == 0; }
+    return ggml::backend_graph_compute(m.backend, g) == 0;
+}
+
 fn drop_graph() {
     if kept.b.ctx.p != 0 { ggml::free(kept.b.ctx); }
     kept = Kept { .. };
@@ -4138,7 +4168,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         kept = Kept { b: b, out: out, shape: sh, live: false };
         return size;
     }
-    guard ggml::gallocr_alloc_graph(c.galloc, b.gf) else { abort("decode: failed to allocate the graph"); }
+    guard alloc_graph(c, b.gf) else { abort("decode: failed to allocate the graph"); }
     kept = Kept { b: b, out: out, shape: sh, live: !tracing };   // a traced graph's sums are of its one run
     return 0;
 }
@@ -4194,7 +4224,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     let has_swa = m.hp.swa_type != model::Swa.None;
     // unified: each slice of tokens attends to the rows of its sequences' cells
-    let use_rows = c.unified && m.hp.arch != model::Arch.T5;
+    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5;
     let n_slices = if use_rows { n_slices_of(seqs) } else { n_ub_streams };
     var rows: i32[>..] = [];
     var rows_swa: i32[>..] = [];
@@ -4330,8 +4360,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
     }
 
-    ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
-    guard ggml::backend_graph_compute(m.backend, b.gf) == 0 else { abort("decode: graph compute failed"); }
+    guard compute_graph(c, m, b.gf) else { abort("decode: graph compute failed"); }
 
     print_traced(b);
     logits.clear();

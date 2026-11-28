@@ -33,7 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
-| Vulkan (`ggml/vulkan`): the backend built in, its devices | built and listed; the models do not run on it yet | [below](#vulkan) |
+| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it | all the layers on one GPU; not a part of them, several GPUs, the image encoder | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
 ## The argument parser
@@ -92,7 +92,42 @@ programs link no Vulkan library. `--list-devices` prints the same devices as
 the workflow's llama-completion on the Radeon iGPU here
 (`Vulkan0: AMD Radeon(TM) Graphics (16335 MiB, 15518 MiB free)`); the
 backend's two `ggml_vulkan:` lines on stderr, which llama.cpp's log keeps
-quiet, are the difference. The models do not run on it yet.
+quiet, are the difference.
+
+With a GPU in the registry, the model's layers go to it as llama.cpp's
+`load_tensors` places them: the repeating layers and the output layer in
+the device's buffer type (`Vulkan0`), the input layer in its host buffer
+type (`Vulkan_Host`, pinned memory, first in llama.cpp's CPU list when
+there is a GPU), a tied output as a copy on the GPU. A device that cannot
+load from a mapping (the iGPU here) reads the weights (`--load-mode none`),
+as llama.cpp resolves `auto`. The cache goes on the GPU, and the graphs run
+through `ggml_backend_sched` over the GPU's backend and the CPU's, with the
+host buffer type for the CPU's part: llama_context's scheduler. Qwen3
+0.6B's buffers are llama.cpp's (`Vulkan0` 372.65 MiB, `Vulkan_Host` 121.71
+MiB), and its text is the same as the workflow's llama-completion's with
+`-ngl 99` (greedy with a short prompt and a 570-token one, and sampling with
+a seed), in the same time (4.2 s against 5.0 s, loading included, for 128
+tokens after the 570). Greedy, with a short and a 3000-byte prompt, the
+first 10 models of the regression list write the same text as on the CPU
+and as llama-completion's on the GPU; `--context-shift` (`-c 256`, 300
+tokens) too. The server's 29 requests are the same as llama-server's with
+`-ngl 99`, on Qwen3 and gemma-3 270M, and on the CPU with `-ngl 0`; so are
+llama-parallel's clients (one cache, and a stream each), llama-batched's
+sequences and llama-perplexity's.
+
+As llama.cpp resolves its fused ops, attention over a unified cache's rows
+(`ggml_flash_attn_ext_rows`) is used when the cache's device runs it:
+Vulkan does not, so its several sequences attend to the whole cache with a
+dense mask, as llama-server does there. `--fit` fits the context to the
+GPU's free memory when the model is offloaded, counting its weights there,
+the cache and the compute buffer as the CPU's graph would take it (llama.cpp
+measures the GPU's): the context it picks can differ from llama.cpp's
+(125952 cells for llama-parallel's 4 streams of Qwen3 here).
+
+Not ported: offloading only some of the layers (the cache and the
+scheduler then split by layer; the port stops), several GPUs, and the image
+encoder (`--mmproj`) on the GPU: it runs on the CPU, where llama.cpp runs it
+on the GPU (`--mmproj-offload`).
 
 ## tools/simple
 

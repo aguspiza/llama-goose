@@ -59,7 +59,7 @@ in part.
 
 | Area | Missing |
 |---|---|
-| 🟡 GPU | Vulkan's backend builds in (see [Building](#building)) and `--list-devices` lists its devices, but the models do not run on it yet. Not the other backends: CUDA, Metal, SYCL, OpenCL, ... |
+| 🟡 GPU | Vulkan's backend builds in (see [Building](#building)), and the models run on it with all their layers offloaded (`-ngl`, by default all of them, as llama.cpp's), on one device. Not a part of the layers (llama.cpp splits them between the GPU and the CPU), several GPUs, the image encoder on the GPU, nor the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
 | 🟡 Architectures | 65 are ported. Not the ones with no model of 4 GB or less in Q4 (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4, nemotron_h and k2-horizon. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |

@@ -213,12 +213,17 @@ void lg_prefetch_rows(const struct ggml_tensor * t, lg_i32s rows) {
 // another buffer type than get_rows. lazy: a tensor read from the mapping
 // as it is used (or NULL), mapped whatever the mode, neither read ahead
 // nor locked. unused: tensors no one reads, neither placed nor read, with
-// llama.cpp's warning. out gets the allocated
+// llama.cpp's warning. gpu_index: the registry's device the layers in gpu
+// are offloaded to (or -1): those tensors in its buffer type, the others
+// (the input layer's) in its host buffer type, as llama.cpp's CPU buffer
+// list then starts with it; output_gpu: the output layer is offloaded, so a
+// tied output is a copy there. out gets the allocated
 // buffers, null-ended; host_bytes what the CPU buffer type would allocate
 // (llama.cpp's host memory whatever the mode, for --fit).
 bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx, lg_bytes path_b,
                      lg_tensors matmul, lg_tensors matmul_id, int64_t n_ids, int32_t mode, bool repack,
                      bool warn_overrides, struct ggml_tensor * tied, struct ggml_tensor * lazy, lg_tensors unused,
+                     int64_t gpu_index, lg_tensors gpu, bool output_gpu,
                      lg_buffers out, int64_t * host_bytes, struct ggml_tensor ** output) {
     ggml_backend_buffer_t * bufs = out.data;
     const int64_t n_bufs = out.len;
@@ -229,12 +234,25 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     ggml_backend_buffer_type_t bufts[LG_MAX_BUFTS];
     int n = 0;
     if (get_extra && repack) {
-        for (ggml_backend_buffer_type_t * e = get_extra(dev); e && *e && n < LG_MAX_BUFTS - 1; e++) {
+        for (ggml_backend_buffer_type_t * e = get_extra(dev); e && *e && n < LG_MAX_BUFTS - 3; e++) {
             bufts[n++] = *e;
         }
     }
     const int cpu = n;
     bufts[n++] = ggml_backend_dev_buffer_type(dev);
+    // the GPU's buffer type, and its host one (pinned memory)
+    int gpu_b = -1;
+    int host_b = -1;
+    if (gpu_index >= 0) {
+        ggml_backend_dev_t gdev = ggml_backend_dev_get((size_t) gpu_index);
+        gpu_b = n;
+        bufts[n++] = ggml_backend_dev_buffer_type(gdev);
+        ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(gdev);
+        if (host) {
+            host_b = n;
+            bufts[n++] = host;
+        }
+    }
     if (n_bufs < n + 1) {
         return false;
     }
@@ -266,7 +284,16 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
             pick[i] = LG_UNUSED;
             continue;
         }
-        for (int64_t k = 0; k < matmul.len; k++) {
+        bool on_gpu = false;
+        for (int64_t k = 0; k < gpu.len; k++) {
+            on_gpu = on_gpu || gpu.data[k] == t;
+        }
+        if (on_gpu) {
+            pick[i] = gpu_b;
+        } else if (host_b >= 0) {
+            pick[i] = host_b;
+        }
+        for (int64_t k = 0; k < matmul.len && pick[i] == cpu; k++) {
             if (matmul.data[k] != t) {
                 continue;
             }
@@ -278,7 +305,7 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
             }
             break;
         }
-        for (int64_t k = 0; k < matmul_id.len; k++) {
+        for (int64_t k = 0; k < matmul_id.len && pick[i] == cpu; k++) {
             if (matmul_id.data[k] != t) {
                 continue;
             }
@@ -307,11 +334,14 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     int dup_pick = cpu;
     size_t dup_offs = 0;
     if (tied) {
-        for (int b = 0; b < cpu; b++) {
+        for (int b = 0; b < cpu && !output_gpu; b++) {
             if (lg_mul_mat_supported(tied, bufts[b], dev)) {
                 dup_pick = b;
                 break;
             }
+        }
+        if (output_gpu) {
+            dup_pick = gpu_b;
         }
         int tied_pick = cpu;
         i = 0;
@@ -599,4 +629,39 @@ int64_t lg_gallocr_measure(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     size_t size = 0;
     ggml_gallocr_reserve_n_size(galloc, graph, NULL, NULL, &size);
     return (int64_t) size;
+}
+
+// A scheduler over a GPU's backend and the CPU's (ggml_backend_sched_new),
+// with their buffer types for the compute buffers: the GPU's, and its host
+// one for the CPU's part, as llama.cpp's context makes it; ops are offloaded
+// to the GPU (op_offload), with no pipeline parallelism.
+ggml_backend_sched_t lg_sched_new(ggml_backend_t gpu, ggml_backend_t cpu, ggml_backend_buffer_type_t gpu_buft,
+                                  ggml_backend_buffer_type_t cpu_buft, int64_t graph_size) {
+    ggml_backend_t backends[2] = { gpu, cpu };
+    ggml_backend_buffer_type_t bufts[2] = { gpu_buft, cpu_buft };
+    return ggml_backend_sched_new(backends, bufts, 2, (size_t) graph_size, false, true);
+}
+
+// Whether the i-th device of the registry can load weights from a mapping.
+bool lg_dev_mmap_support(int64_t i) {
+    struct ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(ggml_backend_dev_get((size_t) i), &props);
+    return props.caps.mmap_support;
+}
+
+// Whether backend b runs flash attention over the rows of a shared K/V
+// (ggml_flash_attn_ext_rows) with heads of hs_k and hs_v: llama_context's
+// resolve of LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, on a probe of one token.
+bool lg_supports_fa_rows(ggml_backend_t b, int64_t hs_k, int64_t hs_v) {
+    struct ggml_init_params p = { 16 * ggml_tensor_overhead(), NULL, true };
+    struct ggml_context * ctx = ggml_init(p);
+    struct ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs_k, 1, 1, 1);
+    struct ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs_k, 256, 1, 1);
+    struct ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs_v, 256, 1, 1);
+    struct ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 1, 1, 1);
+    struct ggml_tensor * rows = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 256, 1, 1, 1);
+    struct ggml_tensor * t = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, 1.0f, 0.0f, 0.0f);
+    const bool ok = ggml_backend_supports_op(b, t);
+    ggml_free(ctx);
+    return ok;
 }

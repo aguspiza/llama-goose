@@ -3087,6 +3087,7 @@ fn setup() {
         media_marker.append(str("<__media_", random_string(), "__>"));
     }
 
+    model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, model_path);
     c.n_threads = n_threads;
     c.n_ubatch = min(n_batch, p.n_ubatch);

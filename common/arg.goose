@@ -656,9 +656,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             if v == "auto" { params.n_gpu_layers = -1; }
             else if v == "all" { params.n_gpu_layers = -2; }
             else { params.n_gpu_layers = stoi(v); }
-            write_stderr("warning: no usable GPU found, --gpu-layers option will be ignored\n");
-            write_stderr("warning: one possible reason is that llama.cpp was compiled without GPU support\n");
-            write_stderr("warning: consult docs/build.md for compilation instructions\n");
+            if !supports_gpu_offload() {
+                write_stderr("warning: no usable GPU found, --gpu-layers option will be ignored\n");
+                write_stderr("warning: one possible reason is that llama.cpp was compiled without GPU support\n");
+                write_stderr("warning: consult docs/build.md for compilation instructions\n");
+            }
         },
         Fit => {
             if is_truthy(v) { fit::enabled = true; }
@@ -937,6 +939,15 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
         runtime(str("error: the supplied chat template is not supported: ", params.chat_template,
                     if params.use_jinja { "" } else { "\nnote: llama.cpp was started without --jinja, we only support commonly used templates" }, "\n"));
     }
+}
+
+// llama_supports_gpu_offload: a GPU or an integrated one in the registry.
+fn supports_gpu_offload() -> bool {
+    for i in ggml::dev_count() {
+        let t = ggml::dev_type(ggml::dev_get(i));
+        if t == ggml::DEV_TYPE_GPU || t == ggml::DEV_TYPE_IGPU { return true; }
+    }
+    return false;
 }
 
 // common_print_available_devices: the devices but the CPU.

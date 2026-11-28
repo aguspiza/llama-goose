@@ -44,6 +44,7 @@ fn main() {
     guard n_parallel >= 1 && n_parallel <= 64 else { abort("n_parallel: 1 to 64"); }
 
     var m = model::Model { .. };
+    model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, model_path);
 
     var tokens: i32[>..] = [];

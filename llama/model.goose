@@ -311,8 +311,14 @@ struct Model {
     ctx: ggml::Ctx,          // the weights' tensors
     bufs: ggml::Buffer[8],   // and the buffers allocated for their data, ending with p == 0
     host_weight_bytes: i64 = 0,   // the weights' host memory, as --fit counts it
+    gpu_weight_bytes: i64 = 0,    // and the GPU's
     lazy_ple: bool = false,       // per_layer_tok_embd read as it is used (--lazy-mode)
     backend: ggml::Backend,
+    gpu: i64 = -1,                // the registry's device the layers are offloaded to, or -1
+    gpu_backend: ggml::Backend,
+    gpu_buft: ggml::Buft,         // its buffer type, and its host one (pinned memory)
+    host_buft: ggml::Buft,
+    n_gpu_layers: i64 = 0,        // the layers offloaded, the output one counted
     tok_embd: ggml::Tensor,
     pos_embd: ggml::Tensor,  // gpt2, starcoder: learned positions
     tok_norm: ggml::Tensor,  // bloom: a LayerNorm of the embeddings
@@ -2546,15 +2552,65 @@ enum LoadMode { Auto, None, Mmap, Mlock, MmapMlock, Dio }
 // read ahead for each batch; Auto only for those above 4 GiB.
 enum LazyMode { Off, Auto, On }
 
-// What llama_model_params says of loading the weights (common/load sets
+// What llama_model_params says of loading the weights (common/arg sets
 // them from the flags): the mode, whether they may go in the CPU's repack
 // buffers (use_extra_bufts), and the patterns, comma-separated, of the
 // tensors overridden to the CPU buffer type (tensor_buft_overrides, which
-// on the CPU alone place nothing elsewhere).
+// on the CPU alone place nothing elsewhere). n_gpu_layers: the layers
+// offloaded to a GPU (-ngl), the output layer counted; below 0, all of them.
 var load_mode = LoadMode.Auto;
+var n_gpu_layers = -1;
 var lazy_mode = LazyMode.Auto;
 var repack = true;
 var cpu_overrides: u8[>..] = [];
+
+// The GPU the layers go to, as llama_model_load_from_file picks devices: the
+// first GPU, or with none, the first integrated one; -1 when there is
+// neither. Only one device: the layers are not split among several.
+fn gpu_device() -> i64 {
+    var igpu = -1;
+    for i in ggml::dev_count() {
+        let t = ggml::dev_type(ggml::dev_get(i));
+        if t == ggml::DEV_TYPE_GPU { return i; }
+        if t == ggml::DEV_TYPE_IGPU && igpu < 0 { igpu = i; }
+    }
+    return igpu;
+}
+
+// llama_model::load_tensors' devices: the input layer on the CPU, the last
+// n_gpu_layers of the repeating layers and the output layer on the GPU (in
+// m.gpu, with m.n_gpu_layers). The tensors offloaded into gpu, by their
+// names' layer (blk.N.; output and output_norm are the output layer's).
+// Whether the output layer is offloaded.
+fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
+    let dev = gpu_device();
+    guard dev >= 0 && n_gpu_layers != 0 else { return false; }
+    let n_layer = m.hp.n_layer as i64;
+    let ngl = if n_gpu_layers < 0 { n_layer + 1 } else { n_gpu_layers };
+    let i_gpu_start = max(n_layer + 1 - ngl, 0);
+    let act = min(ngl, n_layer + 1);
+    fn offloaded(il: i64) -> bool { il >= i_gpu_start && il - i_gpu_start < act }
+    guard act > 0 else { return false; }
+    m.gpu = dev;
+    m.n_gpu_layers = act;
+    var name: u8[>..] = [];
+    for id in gguf::get_n_tensors(m.meta) {
+        name.clear();
+        gguf::get_tensor_name(m.meta, id, name);
+        var il = -1;
+        if starts_with(name, "blk.") {
+            var k = 4;
+            il = 0;
+            while k < name.len && name[k] >= '0' && name[k] <= '9' { il = il * 10 + (name[k] - '0') as i64; k++; }
+        } else if starts_with(name, "output.") || starts_with(name, "output_norm.") {
+            il = n_layer;
+        }
+        guard il >= 0 && offloaded(il) else { continue; }
+        let t = ggml::get_tensor(m.ctx, name);
+        if t.p != 0 { gpu.push(t); }
+    }
+    return offloaded(n_layer);
+}
 
 // llama_load_mode's number, as the loader's C takes it; Auto resolved.
 fn mode_number(mode: LoadMode) -> i32 {
@@ -2658,8 +2714,24 @@ fn load(m: Model&, path: const u8[:]) {
     m.lazy_ple = m.hp.arch == Arch.Gemma4 && ple.p != 0 &&
                  (lazy_mode == LazyMode.On || (lazy_mode == LazyMode.Auto && ggml::nbytes(ple) > 4 * 1024 * 1024 * 1024));
     let lazy = if m.lazy_ple { ple } else { ggml::NONE };
-    guard ggml::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(load_mode),
-                             repack, overridden, tied, lazy, unused_tensors(m), m.bufs, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
+    var gpu_tensors: ggml::Tensor[>..] = [];
+    let output_gpu = offload(m, gpu_tensors);
+    var mode = load_mode;
+    // a device that cannot load from a mapping (an iGPU's Vulkan): read, as llama.cpp does
+    if m.gpu >= 0 && mode == LoadMode.Auto && !ggml::dev_mmap_support(m.gpu) { mode = LoadMode.None; }
+    guard ggml::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
+                             repack, overridden, tied, lazy, unused_tensors(m), m.gpu, gpu_tensors, output_gpu,
+                             m.bufs, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
+    if m.gpu >= 0 {
+        let dev = ggml::dev_get(m.gpu);
+        m.gpu_backend = ggml::dev_init(dev, 0);
+        m.gpu_buft = ggml::dev_buffer_type(dev);
+        m.host_buft = ggml::dev_host_buffer_type(dev);
+        for buf in m.bufs {
+            guard buf.p != 0 else { break; }
+            if !ggml::backend_buffer_is_host(buf) { m.gpu_weight_bytes += ggml::backend_buffer_get_size(buf); }
+        }
+    }
     if tied.p != 0 { m.output = output; }
     print_info(m);
 }

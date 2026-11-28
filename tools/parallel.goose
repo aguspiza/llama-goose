@@ -169,6 +169,7 @@ fn main() {
     sampler::mt_seed(rng, 1234);
 
     var m = model::Model { .. };
+    model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, model_path);
     let n_ubatch = min(p.n_ubatch, n_batch);
     var c = context::Context { .. };

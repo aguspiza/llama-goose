@@ -26,7 +26,8 @@ extern fn backend_cpu_set_n_threads(b: Backend, n: i32) = "ggml_backend_cpu_set_
 // host_bytes the CPU buffer type's share, as --fit counts it.
 extern fn load_weights(meta: gguf::Ctx, ctx: Ctx, path: const u8[:], matmul: const Tensor[:], matmul_id: const Tensor[:],
                        n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: Tensor, lazy: Tensor,
-                       unused: const Tensor[:], bufs: Buffer[:], host_bytes: i64&, output: Tensor&) -> bool = "lg_load_weights";
+                       unused: const Tensor[:], gpu_index: i64, gpu: const Tensor[:], output_gpu: bool,
+                       bufs: Buffer[:], host_bytes: i64&, output: Tensor&) -> bool = "lg_load_weights";
 // llama_prefetch_rows: the pages of these rows of t read ahead (a lazy tensor's).
 extern fn prefetch_rows(t: Tensor, rows: const i32[:]) = "lg_prefetch_rows";
 extern fn default_threads() -> i32 = "lg_default_threads";
@@ -44,3 +45,9 @@ extern fn gallocr_measure(g: Gallocr, graph: Graph) -> i64 = "lg_gallocr_measure
 // ggml's registry of devices (ggml-backend-reg.cpp): how many, and the i-th
 extern fn dev_count() -> i64 = "ggml_backend_dev_count";
 extern fn dev_get(i: i64) -> Dev = "ggml_backend_dev_get";
+// whether the i-th device can load weights from a mapping (caps.mmap_support)
+extern fn dev_mmap_support(i: i64) -> bool = "lg_dev_mmap_support";
+// a scheduler over a GPU's backend and the CPU's, with their compute buffer types
+extern fn sched_new(gpu: Backend, cpu: Backend, gpu_buft: Buft, cpu_buft: Buft, graph_size: i64) -> Sched = "lg_sched_new";
+// whether a backend runs flash attention over a shared K/V's rows (ggml_flash_attn_ext_rows)
+extern fn supports_fa_rows(b: Backend, hs_k: i64, hs_v: i64) -> bool = "lg_supports_fa_rows";

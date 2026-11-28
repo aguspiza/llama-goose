@@ -38,7 +38,14 @@ fn n_ctx(c: context::Context&, m: model::Model&, n_ctx: i64) -> i64 {
     let auto = n_ctx == 0;
     var cur = if auto { n_ctx_max } else { n_ctx };
     let margin = target_mib * 1024 * 1024;
-    let total = ggml::host_memory_total();
+    // offloaded, the GPU's free memory (common_fit_params with a device)
+    var total = ggml::host_memory_total();
+    if m.gpu >= 0 {
+        var free = 0;
+        var dev_total = 0;
+        ggml::dev_memory(ggml::dev_get(m.gpu), free, dev_total);
+        total = free;
+    }
     let used = context::projected_bytes(c, m, cur);
     if total - used >= margin { return cur; }
     if auto && n_ctx_max > n_ctx_min {
