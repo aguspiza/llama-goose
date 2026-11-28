@@ -1,6 +1,6 @@
-# Builds the tools for Windows x64 and Linux x64 and publishes them as a
-# GitHub release. A tag v* makes the release of that tag; a manual run only
-# keeps the archives as the run's artifacts.
+# Builds the tools for Windows x64 (and a build with Vulkan) and Linux x64
+# and publishes them as a GitHub release. A tag v* makes the release of that
+# tag; a manual run only keeps the archives as the run's artifacts.
 #
 # The binaries are built for x86-64-v3 (AVX2, FMA, F16C, BMI2: Haswell, Zen
 # and later), not for the runner's CPU, so that other machines run them.
@@ -87,6 +87,71 @@ jobs:
           name: windows-x64
           path: ${{ env.ZIP }}
 
+  windows-vulkan:
+    # The same programs with ggml's Vulkan backend built in: the shaders are the
+    # last successful run of vulkan.yml's (scripts/fetch-vulkan.sh), which
+    # builds them for the commit in UPSTREAM
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the Vulkan shaders
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/fetch-vulkan.sh
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-curl
+            git
+            unzip
+            zip
+
+      - name: Install Goose
+        shell: msys2 {0}
+        run: |
+          curl -fsSL -o goose.zip             "https://github.com/aardappel/goose/releases/download/$GOOSE_VERSION/goose-$GOOSE_VERSION-windows-x64.zip"
+          unzip -q goose.zip -d "$HOME"
+          echo "GOOSE=$HOME/goose-$GOOSE_VERSION-windows-x64/goose.exe" >> "$GITHUB_ENV"
+
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          sed -i "s/\"-march=native\"/\"-march=$MARCH\"/" ggml/cpu/ggml_cpu.build
+          grep -q -- "-march=$MARCH" ggml/cpu/ggml_cpu.build
+          scripts/build.sh tools/server.goose tools/cli.goose tools/completion.goose             tools/simple.goose tools/simple_chat.goose tools/perplexity.goose             tools/batched.goose tools/parallel.goose tools/mtmd_cli.goose
+
+      - name: Package
+        shell: msys2 {0}
+        run: |
+          name="llama-goose-${GITHUB_REF_NAME//\//-}-windows-x64-vulkan"
+          mkdir "$name"
+          cp tools/*.exe "$name/"
+          ldd "$name"/*.exe | grep -io '/mingw64/bin/[^ ]*\.dll' | sort -u | xargs -r -I{} cp {} "$name/"
+          cp /mingw64/bin/libcurl-4.dll "$name/"
+          ldd /mingw64/bin/libcurl-4.dll | grep -io '/mingw64/bin/[^ ]*\.dll' | sort -u | xargs -r -I{} cp -n {} "$name/"
+          cp README.md "$name/"
+          # the backend is in: it starts and lists the devices (none on the runner, or its own)
+          out=$(PATH=/usr/bin "$name/completion.exe" --list-devices 2>&1 || true)
+          grep -q "Available devices" <<< "$out" || { echo "$out"; exit 1; }
+          grep -qa "ggml_vulkan" "$name/completion.exe"
+          zip -qr "$name.zip" "$name"
+          echo "ZIP=$name.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-vulkan
+          path: ${{ env.ZIP }}
+
   linux:
     # Ubuntu 24.04: the server's HTTP package needs liburing 2.5 and the io_uring of
     # kernel 6.x (22.04's lack them); the binaries need glibc 2.39 or later
@@ -137,7 +202,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    needs: [windows, windows-vulkan, linux]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
