@@ -1,3 +1,4 @@
 sync-report.md
 *.exe
 ui/
+ggml/vulkan/gen/

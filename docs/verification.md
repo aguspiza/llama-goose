@@ -33,6 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
+| Vulkan (`ggml/vulkan`): the backend built in, its devices | built and listed; the models do not run on it yet | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
 ## The argument parser
@@ -59,8 +60,9 @@ no model, and the variables: `LLAMA_ARG_N_PREDICT=abc`,
 command line overrides (its warning) and `LLAMA_ARG_NO_CONTEXT_SHIFT`. The
 programs give the same output as before through it: completion's text
 (short and long prompts, samplers, `--samplers`, `--sampling-seq`, `-r`,
-`-f`, `-st`, `--jinja`, variables for `-n` and `-c`) on the first 10
-models of the regression list, perplexity's, batched's and parallel's on
+`-f`, `-st`, `--jinja`, variables for `-n` and `-c`) on Qwen3, and greedy
+with a short and a long prompt on 66 of the 68 models of the regression
+list (not PLM and flan-t5, as below), perplexity's, batched's and parallel's on
 Qwen3, mtmd_cli's on SmolVLM and gemma-3 4B, and the server's 29 requests
 on Qwen3 and the image cases on SmolVLM.
 
@@ -77,6 +79,20 @@ The differences, all known:
   log, with a time stamp and a level before it and on its own thread, so
   after the other warnings; the port writes it plainly, in order.
 - llama.cpp writes its text in Windows text mode (`\r\n`).
+
+## Vulkan
+
+`ggml/vulkan` compiles ggml's Vulkan backend (its sources unchanged) when
+`ggml/vulkan/gen` holds the shaders that llama.cpp's build compiles with
+glslc (`scripts/fetch-vulkan.sh`, from `.github/workflows/vulkan.yml`), with
+the defines CMake gave it, and ggml's registry then registers it, as
+llama.cpp's build does with `GGML_USE_VULKAN`. The few Vulkan functions the
+backend calls by name are taken from the loader at run time, so the
+programs link no Vulkan library. `--list-devices` prints the same devices as
+the workflow's llama-completion on the Radeon iGPU here
+(`Vulkan0: AMD Radeon(TM) Graphics (16335 MiB, 15518 MiB free)`); the
+backend's two `ggml_vulkan:` lines on stderr, which llama.cpp's log keeps
+quiet, are the difference. The models do not run on it yet.
 
 ## tools/simple
 
@@ -126,8 +142,9 @@ A prompt longer than a ubatch (512 tokens) is decoded in ubatches of 512,
 as `llama_decode` splits a batch: one graph over the whole batch gave other
 logits (the matrix products sum in another order), and with Qwen3 a
 570-token prompt then went on with other text. Greedy, with a short prompt
-and a 3000-byte one, the first 10 models of the regression list write the
-same text as `llama-completion`.
+and a 3000-byte one, 66 of the 68 models of the regression list write the
+same text as `llama-completion` (the two others are PLM and flan-t5, as
+below).
 
 Past the context, with `--context-shift` (`-c 256`, 600 tokens, greedy, 8
 threads), `tools/completion` writes the same text as `llama-completion` on

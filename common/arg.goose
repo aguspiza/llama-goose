@@ -12,6 +12,8 @@
 import std;
 import os;
 import exception;
+import ffi;
+import ggml from "../ggml";
 import llama from "../llama";
 import llama.model;
 import llama.sampler;
@@ -725,6 +727,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         ChatTemplateFile => { read_into(v, params.chat_template); },
         PrefillAssistant => { params.prefill_assistant = b; },
         Offline => { download::offline = true; },
+        ListDevices => { print_devices(); exit(0); },
         _ => { invalid("not ported"); },
     }
 }
@@ -934,6 +937,28 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
         runtime(str("error: the supplied chat template is not supported: ", params.chat_template,
                     if params.use_jinja { "" } else { "\nnote: llama.cpp was started without --jinja, we only support commonly used templates" }, "\n"));
     }
+}
+
+// common_print_available_devices: the devices but the CPU.
+fn print_devices() {
+    var out = str("Available devices:\n");
+    var any = false;
+    for i in ggml::dev_count() {
+        let dev = ggml::dev_get(i);
+        guard ggml::dev_type(dev) != ggml::DEV_TYPE_CPU else { continue; }
+        var free = 0;
+        var total = 0;
+        ggml::dev_memory(dev, free, total);
+        out.append("  ");
+        ffi::cstr(ggml::dev_name(dev), out);
+        out.append(": ");
+        ffi::cstr(ggml::dev_description(dev), out);
+        out.append(str(" (", total / (1024 * 1024), " MiB, ", free / (1024 * 1024), " MiB free)"));
+        out.push(10);
+        any = true;
+    }
+    if !any { out.append("  (none)\n"); }
+    write_stdout(out);
 }
 
 // common_chat_verify_template: whether the template renders a user message.

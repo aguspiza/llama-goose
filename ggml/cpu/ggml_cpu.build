@@ -19,12 +19,20 @@ c_sources = [
     "../src/ggml-cpu/llamafile/sgemm.cpp",
     "../units/x86_quants.c",
     "../units/x86_repack.cpp",
-    "../src/ggml-backend-reg.cpp",
+    // the registry, with Vulkan when it is built (../vulkan/gen: scripts/fetch-vulkan.sh)
+    "../vulkan/backend_reg.cpp",
+    "../vulkan/vulkan.cpp",
+    "../vulkan/vulkan_buffers.cpp",
+    "../vulkan/vulkan_comm.cpp",
+    "../vulkan/vulkan_debug.cpp",
+    "../vulkan/vulkan_shaders.cpp",
+    "../vulkan/vulkan_loader.cpp",
     "../src/ggml-backend-dl.cpp",
     "cpu_shim.c",
     "load.c",
 ];
-c_include = ["../include", "../src", "../src/ggml-cpu", "../units"];
+c_include = ["../include", "../src", "../src/ggml-cpu", "../units",
+             "../vulkan/gen/shaders", "../vulkan/gen/include"];
 c_defines = [
     "GGML_SCHED_MAX_COPIES=4",
     "GGML_USE_CPU",

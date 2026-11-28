@@ -8,6 +8,7 @@ struct Graph { p: i64 }
 struct Backend { p: i64 }
 struct Buffer { p: i64 }
 struct Gallocr { p: i64 }
+struct Dev { p: i64 }       // ggml_backend_dev_t
 
 let NONE = Tensor { p: 0 };
 
@@ -146,6 +147,14 @@ extern fn build_forward_expand(g: Graph, t: Tensor) = "ggml_build_forward_expand
 // adds t to the graph in its order, without marking it to compute
 extern fn build_forward_order(g: Graph, t: Tensor) = "ggml_build_forward_order";
 extern fn graph_n_nodes(g: Graph) -> i32 = "ggml_graph_n_nodes";
+
+// a device of the registry: its type (ggml_backend_dev_type), its name and
+// description (C strings, ffi::cstr) and its memory, free and total
+let DEV_TYPE_CPU: i32 = 0;
+extern fn dev_type(d: Dev) -> i32 = "ggml_backend_dev_type";
+extern fn dev_name(d: Dev) -> u64 = "ggml_backend_dev_name";
+extern fn dev_description(d: Dev) -> u64 = "ggml_backend_dev_description";
+extern fn dev_memory(d: Dev, free: i64&, total: i64&) = "ggml_backend_dev_memory";
 
 extern fn backend_free(b: Backend) = "ggml_backend_free";
 extern fn backend_alloc_ctx_tensors(ctx: Ctx, b: Backend) -> Buffer = "ggml_backend_alloc_ctx_tensors";

@@ -59,7 +59,7 @@ in part.
 
 | Area | Missing |
 |---|---|
-| ❌ GPU | Every backend but the CPU's: CUDA, Vulkan, Metal, SYCL, OpenCL, ... ggml's sources are here, but only its CPU backend is built. |
+| 🟡 GPU | Vulkan's backend builds in (see [Building](#building)) and `--list-devices` lists its devices, but the models do not run on it yet. Not the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
 | 🟡 Architectures | 65 are ported. Not the ones with no model of 4 GB or less in Q4 (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4, nemotron_h and k2-horizon. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |
@@ -375,6 +375,15 @@ missing, so the program's C is compiled once, not twice as a `goose build`
 followed by the optimized compile would. v2026.4 names a package's objects
 by a hash, and only a whole `goose build` writes the response files that
 list them for the link, so `scripts/build.sh` writes those itself.
+
+`scripts/fetch-vulkan.sh` downloads the last run of
+`.github/workflows/vulkan.yml` (a manual run, which builds llama.cpp with
+Vulkan at `UPSTREAM`): the shaders compiled to SPIR-V and the Vulkan
+headers, into `ggml/vulkan/gen`. With them there, the build compiles ggml's
+Vulkan backend into the programs; no Vulkan SDK is needed, and the programs
+load the Vulkan loader when they start, so they run where there is none
+(with no Vulkan device). `scripts/fetch-vulkan.sh --remove` goes back to the
+CPU alone.
 
 ggml's C is compiled once (about 1.5 minutes) and cached under `~/.goose`.
 After that each program takes a few seconds to a minute ([Numbers](#numbers)):

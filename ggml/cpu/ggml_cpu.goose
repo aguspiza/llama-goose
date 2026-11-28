@@ -40,3 +40,7 @@ extern fn set_quiet(q: i32) = "lg_set_quiet";
 extern fn host_memory_total() -> i64 = "lg_host_memory_total";
 extern fn dummy_alloc(ctx: Ctx, size: i64&) -> Buffer = "lg_dummy_alloc";
 extern fn gallocr_measure(g: Gallocr, graph: Graph) -> i64 = "lg_gallocr_measure";
+
+// ggml's registry of devices (ggml-backend-reg.cpp): how many, and the i-th
+extern fn dev_count() -> i64 = "ggml_backend_dev_count";
+extern fn dev_get(i: i64) -> Dev = "ggml_backend_dev_get";
