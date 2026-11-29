@@ -84,6 +84,10 @@ its own workflow on a fork.
 
 ## Writing it down
 
+- A decision the code does not explain (a trade-off, a deviation from the
+  obvious, an approach ruled out) gets an ADR in `decisions/`, numbered,
+  with what was discarded and why.
+
 - A change to what is ported updates its row in README.md ("What is missing",
   "What is ported", "Programs") and docs/verification.md: what it does and how
   it was compared, with the results.
