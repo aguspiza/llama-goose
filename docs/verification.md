@@ -107,13 +107,20 @@ host buffer type for the CPU's part: llama_context's scheduler. Qwen3
 MiB), and its text is the same as the workflow's llama-completion's with
 `-ngl 99` (greedy with a short prompt and a 570-token one, and sampling with
 a seed), in the same time (4.2 s against 5.0 s, loading included, for 128
-tokens after the 570). Greedy, with a short and a 3000-byte prompt, 65 of
+tokens after the 570). Greedy, with a short and a 3000-byte prompt, 66 of
 the 68 models of the regression list write the same text as
 llama-completion's on the GPU with `-ngl 99` (dfm-mimir, hrm_text with 128
-layers, then offloaded in part); of the others, flan-t5 and PLM are as on
-the CPU, and GLM-OCR's long prompt goes on with other text (not looked into
-yet). `--context-shift` (`-c 256`, 300
-tokens) gives the same text too.
+layers, then offloaded in part); the others, flan-t5 and PLM, are as on the
+CPU. `--context-shift` (`-c 256`, 300 tokens) gives the same text too.
+
+The accumulation precision llama.cpp's load_tensors gives some weights'
+products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
+in BF16 or F32, as it has numerical issues with F16 accumulators. On the CPU
+nothing changes; on Vulkan, without it, GLM-OCR's 3000-byte prompt went on
+with other text. Found with the workflow's `llama-eval-callback` against
+the sums of the port's nodes (a test callback of the scheduler, since
+reverted): the first node apart was layer 0's `attn_output` product, from
+the same inputs.
 
 A buffer type's weights go in as many buffers as its largest one allows
 (`ggml_backend_buft_alloc_buffer_n`, as `ggml_backend_alloc_ctx_tensors_from_buft`
@@ -147,12 +154,10 @@ offloaded, as llama_context's graph callback does: without it the scheduler
 gave the norms of Qwen3's CPU layers to the GPU, and split a 3-token prompt
 in 169 parts where llama.cpp's splits it in 57. With it, the scheduler's
 node by node assignment (`GGML_SCHED_DEBUG=2`) is llama.cpp's, and the text
-too: greedy, with a short and a 3000-byte prompt, with `-ngl 10` 65 of the
-68 models of the regression list write the same text as the workflow's
-llama-completion (Qwen3 and qwen2.5 also with `-ngl 1` and `20`), with
-`-ngl 0` 66, and with all offloaded 65, as above. The others are flan-t5
-and PLM, as on the CPU, and GLM-OCR's long prompt when its layers are on the
-GPU. The recurrent layers have the nodes of llama.cpp's `build_rs` for
+too: greedy, with a short and a 3000-byte prompt, with `-ngl 10` and with
+`-ngl 0` 66 of the 68 models of the regression list write the same text as
+the workflow's llama-completion (Qwen3 and qwen2.5 also with `-ngl 1` and
+`20`); the others are flan-t5 and PLM, as on the CPU. The recurrent layers have the nodes of llama.cpp's `build_rs` for
 their one state: the state set to zero before its first ubatch (`rs_z`), the
 rows read, and the extra states (none) copied. They change nothing for one
 sequence, but without them the scheduler placed their neighbours otherwise,

@@ -535,7 +535,19 @@ fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor) -> ggml::Ten
 // first n_kv cells; q, k, v are [head, n_head(_kv), n_tokens].
 fn build_attn(b: Build&, m: model::Model&, c: Context&, il: i64, wo: ggml::Tensor, wo_b: ggml::Tensor,
               q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
-    return add_bias(b, ggml::mul_mat(b.ctx, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale)), wo_b);
+    let cur = ggml::mul_mat(b.ctx, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale));
+    apply_prec(m, cur, wo);
+    return add_bias(b, cur, wo_b);
+}
+
+// llama_prec_policy::apply: the accumulation precision load_tensors gives a
+// weight's products. glm4's wo and ffn_down accumulate in BF16 or F32 (it has
+// numerical issues with F16 accumulators); on the CPU it changes nothing.
+fn apply_prec(m: model::Model&, res: ggml::Tensor, w: ggml::Tensor) {
+    guard m.hp.arch == model::Arch.Glm4 else { return; }
+    for ly in m.layers {
+        if w.p == ly.wo.p || w.p == ly.ffn_down.p { ggml::prec_set_acc(res, ggml::PREC_BF16); return; }
+    }
 }
 
 // build_attn before the output projection: the heads' outputs, [head * n_head, n_tokens].
@@ -2631,6 +2643,7 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
+        apply_prec(m, cur, ly.ffn_down);
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }

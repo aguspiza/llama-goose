@@ -23,6 +23,7 @@ let TYPE_I64 = 27;
 
 // enum ggml_prec
 let PREC_F32 = 10;
+let PREC_BF16 = 15;
 
 let ROPE_TYPE_NONE = -1;      // llama_rope_type's, for models without rope
 let ROPE_TYPE_NORMAL = 0;
