@@ -248,26 +248,13 @@ fn local_time(fmt: const u8[:]) -> u8[>..] {
 
 // The two patches llama.cpp applies to template sources that would throw.
 fn patch_source(src: const u8[:], out: u8[>..]&) {
-    out.append(src);
-    if find(out, "<|channel|>") >= 0 && find(out, "in message.content or") >= 0 {
-        replace_all(out, "{%- if \"<|channel|>analysis<|message|>\" in message.content or \"<|channel|>final<|message|>\" in message.content %}", "{%- if false %}");
+    if find(src, "<|channel|>") >= 0 && find(src, "in message.content or") >= 0 {
+        format_replaced(out, src, "{%- if \"<|channel|>analysis<|message|>\" in message.content or \"<|channel|>final<|message|>\" in message.content %}", "{%- if false %}");
+    } else {
+        out.append(src);
     }
 }
 
-fn replace_all(s: u8[>..]&, from: const u8[:], to: const u8[:]) {
-    var out: u8[>..] = [];
-    var pos = 0;
-    loop {
-        let p = find(s[pos..], from);
-        if p < 0 { break; }
-        out.append(s[pos..pos + p]);
-        out.append(to);
-        pos += p + from.len;
-    }
-    out.append(s[pos..]);
-    s.clear();
-    s.append(out);
-}
 
 // system_message_not_supported: the first message, a system one, joined to
 // the next (or dropped when it is the only one).
