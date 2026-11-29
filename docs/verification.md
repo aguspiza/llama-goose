@@ -33,7 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
-| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it | all the layers on one GPU; not a part of them, several GPUs, the image encoder | [below](#vulkan) |
+| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers on one GPU; not a part of them, several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
 ## The argument parser
@@ -144,9 +144,15 @@ here: the workflow's is built with MSYS2's gcc 16.2 for AVX2, whose CPU
 kernels give other numbers than the local gcc 15.2's (the same Qwen3
 prompt, all of it on the CPU with repack, gives other text there), and with
 a GPU llama.cpp computes the CPU's layers from its host buffer type, without
-repack, also with `-ngl 0`. Not ported either: several GPUs, and the image
-encoder (`--mmproj`) on the GPU: it runs on the CPU, where llama.cpp runs it
-on the GPU (`--mmproj-offload`).
+repack, also with `-ngl 0`. Not ported either: several GPUs.
+
+The image encoder (`--mmproj`) runs on the GPU too unless
+`--no-mmproj-offload`, as mtmd_backends does: the first GPU (else integrated
+one), its weights in the device's buffer type, the graph scheduled over it
+and the CPU with their default buffer types. mtmd_cli gives the same text
+as the workflow's llama-mtmd-cli with SmolVLM and gemma-3 4B, both ways, and
+the server's image cases with SmolVLM are as on the CPU (38 of 40, the
+other two the `video` modality).
 
 ## tools/simple
 

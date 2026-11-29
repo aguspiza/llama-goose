@@ -8,6 +8,8 @@ import std;
 import math;
 import ggml from "../ggml";
 import ggml.gguf;
+import llama from "../llama";
+import llama.backend;
 import .image;
 namespace mtmd;
 
@@ -34,6 +36,8 @@ struct Clip {
     buf: ggml::Buffer,
     backend: ggml::Backend,
     galloc: ggml::Gallocr,
+    gpu_backend: ggml::Backend,   // with use_gpu and a GPU: the encoder runs there,
+    sched: ggml::Sched,           // scheduled with the CPU, instead of galloc
     n_threads: i32,
     proj: Projector,
     n_embd: i64,
@@ -101,8 +105,10 @@ fn layer_tensor(c: Clip&, il: i64, name: const u8[:], suffix: const u8[:], requi
     return get_tensor(c, str("v.blk.", il, ".", name, ".", suffix), required);
 }
 
-// Loads an mmproj file's vision encoder (mtmd_model_load).
-fn load_clip(c: Clip&, path: const u8[:], n_threads: i32) {
+// Loads an mmproj file's vision encoder (mtmd_model_load). With use_gpu
+// (--mmproj-offload), on the first GPU or, with none, integrated GPU, as
+// mtmd_select_device picks it (mtmd_backends).
+fn load_clip(c: Clip&, path: const u8[:], n_threads: i32, use_gpu: bool) {
     c.ctx = ggml::Ctx { p: 0 };
     c.meta = gguf::init_with_tensors(path, true, c.ctx);
     guard c.meta.p != 0 else { abort(str("failed to load the mmproj ", path)); }
@@ -175,10 +181,32 @@ fn load_clip(c: Clip&, path: const u8[:], n_threads: i32) {
     }
 
     c.backend = ggml::backend_cpu_init();
-    c.buf = ggml::backend_alloc_ctx_tensors(c.ctx, c.backend);
+    let dev = if use_gpu { gpu_device() } else { -1 };
+    if dev >= 0 {
+        // the weights in the GPU's buffer type; the graphs scheduled over the GPU
+        // and the CPU, each with its default buffer type
+        let d = ggml::dev_get(dev);
+        c.gpu_backend = ggml::dev_init(d, 0);
+        c.buf = ggml::backend_alloc_ctx_tensors_from_buft(c.ctx, ggml::dev_buffer_type(d));
+        c.sched = llama::sched_new(c.gpu_backend, c.backend, ggml::dev_buffer_type(d),
+                                   ggml::backend_get_default_buffer_type(c.backend), CLIP_MAX_NODES);
+    } else {
+        c.buf = ggml::backend_alloc_ctx_tensors(c.ctx, c.backend);
+        c.galloc = ggml::gallocr_new(c.backend);
+    }
     guard gguf::load_tensor_data(c.meta, c.ctx, path) else { abort(str("failed to read the tensors of ", path)); }
-    c.galloc = ggml::gallocr_new(c.backend);
     c.n_threads = n_threads;
+}
+
+// mtmd_select_device: the first GPU, else the first integrated one; -1 for none.
+fn gpu_device() -> i64 {
+    var igpu = -1;
+    for i in ggml::dev_count() {
+        let t = ggml::dev_type(ggml::dev_get(i));
+        if t == ggml::DEV_TYPE_GPU { return i; }
+        if t == ggml::DEV_TYPE_IGPU && igpu < 0 { igpu = i; }
+    }
+    return igpu;
 }
 
 // The embeddings an image of nx by ny pixels becomes (n_mmproj_embd, n_output_tokens).
@@ -350,7 +378,12 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: img.nx, ny: img.ny };
     let inp_raw, emb = build_siglip(g, c);
-    guard ggml::gallocr_alloc_graph(c.galloc, g.gf) else { abort("mtmd: failed to allocate the graph"); }
+    if c.sched.p != 0 {
+        ggml::sched_reset(c.sched);
+        guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
+    } else {
+        guard ggml::gallocr_alloc_graph(c.galloc, g.gf) else { abort("mtmd: failed to allocate the graph"); }
+    }
     // the pixels by channel: R, then G, then B
     let n = img.nx * img.ny;
     var planes: f32[>..] = [];
@@ -362,7 +395,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     }
     ggml::backend_set_f32(inp_raw, planes);
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
-    guard ggml::backend_graph_compute(c.backend, g.gf) == 0 else { abort("mtmd: graph compute failed"); }
+    let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
+    guard status == 0 else { abort("mtmd: graph compute failed"); }
     out.clear();
     out.resize(ggml::nelements(emb), 0.0);
     ggml::backend_get_f32(emb, out, 0);

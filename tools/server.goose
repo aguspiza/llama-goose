@@ -3109,7 +3109,7 @@ fn setup() {
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     context::init(c, m, fit::n_ctx(c, m, n_ctx));
     if mmproj_path.len > 0 {
-        mtmd::load_clip(clip, mmproj_path, c.n_threads);
+        mtmd::load_clip(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu);
         if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
             write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
             write_stderr("hint: you may be using wrong mmproj\n");
