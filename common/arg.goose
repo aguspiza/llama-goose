@@ -101,6 +101,7 @@ root struct Params {
     n_tg: i64[>..] = [],                // the generation lengths,
     n_pl: i64[>..] = [],                // and the numbers of parallel prompts
     batched_bench_output_jsonl: bool = false,
+    check: bool = false,                // results: check rather than generate
     parse_special: bool = false,        // tokenize: special tokens parsed (on by default there)
     tokenize_ids: bool = false,         // tokenize: the ids alone, as a list
     tokenize_stdin: bool = false,       // tokenize: the prompt from stdin
@@ -727,6 +728,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         ShowCount => { params.tokenize_show_count = true; },
         Pps => { params.is_pp_shared = true; },
         Tgs => { params.is_tg_separate = true; },
+        Check => { params.check = true; },
         Npp => { split_ints(v, params.n_pp); },
         Ntg => { split_ints(v, params.n_tg); },
         Npl => { split_ints(v, params.n_pl); },
@@ -835,6 +837,7 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     else if ex == Example.Mtmd { params.use_jinja = false; params.sampling.temp = 0.2; }
     else if ex == Example.Server { params.n_parallel = -1; }
     else if ex == Example.Tokenize { params.parse_special = true; }
+    else if ex == Example.Results { params.escape = false; }
     params.use_color = console::tty_can_use_colors();
     ex_cur = ex;
     text.clear();

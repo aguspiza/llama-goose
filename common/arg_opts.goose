@@ -35,7 +35,7 @@ enum Opt {
     NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
     Fit, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
-    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, EmbdNormalize, Host, Port, ReusePort, Path,
+    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -1322,6 +1322,11 @@ fn add_options(ex: Example) {
     }
     if add(Opt.TtsVoice, Kind.Str, "--tts-voice", "", "VOICE", "", "", EX_TTS | EX_SERVER, 0, 0) {
         h("voice for audio generation (model-dependent)\nsee docs/multimodal/tts.md for per-model usage notes");
+    }
+    if add(Opt.Check, Kind.Void, "--check", "", "", "", "", EX_RESULTS, 0, 0) {
+        h("check rather than generate results (default: ");
+        h(if params.check { "true" } else { "false" });
+        h(")");
     }
     if add(Opt.EmbdGemmaDefault, Kind.Void, "--embd-gemma-default", "", "", "", "", EX_EMBEDDING | EX_SERVER, 0, 0) {
         h("use default EmbeddingGemma model (note: can download weights from the internet)");

@@ -11,6 +11,8 @@ extern fn init_graph(mem_size: i64) -> Ctx = "lg_init_graph";
 extern fn get_tensor(ctx: Ctx, name: const u8[:]) -> Tensor = "lg_get_tensor";
 extern fn tensor_name(t: Tensor, out: u8[>..]&) = "lg_tensor_name";
 extern fn set_name(t: Tensor, name: const u8[:]) = "lg_set_name";
+// bytes copied into the data of a tensor whose context holds it
+extern fn tensor_set_data(t: Tensor, src: const u8[:]) = "lg_tensor_set_data";
 extern fn ne(t: Tensor, i: i32) -> i64 = "lg_tensor_ne";
 extern fn nb(t: Tensor, i: i32) -> i64 = "lg_tensor_nb";
 extern fn tensor_type(t: Tensor) -> i32 = "lg_tensor_type";

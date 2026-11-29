@@ -9,6 +9,11 @@ extern fn init_from_file(path: const u8[:]) -> Ctx = "lg_gguf_init_meta";
 // (no_alloc: without their data).
 extern fn init_with_tensors(path: const u8[:], no_alloc: bool, ctx: ggml::Ctx&) -> Ctx = "lg_gguf_init";
 extern fn find_key(ctx: Ctx, key: const u8[:]) -> i64 = "lg_gguf_find_key";   // -1 if absent
+// writing a GGUF file
+extern fn init_empty() -> Ctx = "gguf_init_empty";
+extern fn set_val_str(ctx: Ctx, key: const u8[:], val: const u8[:]) = "lg_gguf_set_val_str";
+extern fn add_tensor(ctx: Ctx, t: ggml::Tensor) = "gguf_add_tensor";
+extern fn write_to_file(ctx: Ctx, path: const u8[:], only_meta: bool) -> bool = "lg_gguf_write_to_file";
 extern fn get_key(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_key";
 extern fn get_val_str(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_val_str";
 extern fn get_arr_str(ctx: Ctx, id: i64, i: i64, out: u8[>..]&) = "lg_gguf_get_arr_str";

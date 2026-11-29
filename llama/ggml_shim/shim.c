@@ -79,6 +79,28 @@ struct gguf_context * lg_gguf_init_meta(lg_bytes path) {
     return gguf_init_from_file(lg_cstr(path), p);
 }
 
+// gguf_set_val_str with both strings NUL-terminated (two copies: lg_cstr has
+// one buffer).
+void lg_gguf_set_val_str(struct gguf_context * ctx, lg_bytes key, lg_bytes val) {
+    char * k = (char *) malloc((size_t) key.len + 1);
+    char * v = (char *) malloc((size_t) val.len + 1);
+    memcpy(k, key.data, (size_t) key.len); k[key.len] = 0;
+    memcpy(v, val.data, (size_t) val.len); v[val.len] = 0;
+    gguf_set_val_str(ctx, k, v);
+    free(k);
+    free(v);
+}
+
+bool lg_gguf_write_to_file(const struct gguf_context * ctx, lg_bytes path, bool only_meta) {
+    return gguf_write_to_file(ctx, lg_cstr(path), only_meta);
+}
+
+// The bytes of src copied into the data of t, a tensor of a context that
+// holds its data (no_alloc false), from its first byte.
+void lg_tensor_set_data(struct ggml_tensor * t, lg_bytes src) {
+    memcpy(t->data, src.data, (size_t) src.len);
+}
+
 int64_t lg_gguf_find_key(const struct gguf_context * ctx, lg_bytes key) {
     return gguf_find_key(ctx, lg_cstr(key));
 }

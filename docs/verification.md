@@ -285,6 +285,19 @@ sequence, 93-97 against 99-104 with four). Measured the same way on
 runs vary by; its GPU time per graph is the same (16.9 against 16.6 ms,
 `GGML_VK_PERF_LOGGER`). Where the rest goes is still to be found.
 
+## tools/results
+
+`tools/results` is llama.cpp's `llama-results`: the prompt is decoded with
+every token an output, and its tokens, logits and the model's path are
+written to a GGUF file (`-o`); with `--check` the file is read back instead
+and compared with the logits by their normalized mean squared error, OK
+below 1e-6. Against the workflow's `llama-results`, the same arguments: the
+files are identical byte for byte on Qwen3 0.6B (a short prompt, `-ngl` 0,
+10 and 99) and on Qwen3 0.6B, gemma 3 270M, LFM2.5 230M, granite 3.1 2B and
+SmolLM3 with a 3000-byte prompt (`-ngl` 0 and 99); each side's `--check` of
+the other's file prints OK. The CPU-only reference is not comparable: the
+port keeps the GPU with `-ngl 0`, as the Vulkan build does.
+
 ## tools/tokenize
 
 `tools/tokenize` is llama.cpp's `llama-tokenize`: the vocabulary alone is

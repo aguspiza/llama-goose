@@ -73,7 +73,6 @@ tools/llama-bench/llama-bench.cpp      not ported yet
 tools/llama-bench/main.cpp             not ported yet
 tools/quantize/quantize.cpp            not ported yet
 tools/quantize/main.cpp                not ported yet
-tools/results/results.cpp              not ported yet
 tools/rpc/rpc-server.cpp               the RPC backend: not ported yet
 tools/tts/tts.cpp                      not ported yet
 tools/tuning/bench.cpp                 not ported yet
