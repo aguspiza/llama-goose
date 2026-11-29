@@ -1,6 +1,6 @@
 // The bindings whose C is shim.c (see ggml_shim.build), in namespace ggml
 // with the rest; the gguf ones are in gguf_shim.goose.
-import ggml from "..";
+import ggml from "../../ggml";
 import .gguf_shim;
 namespace ggml;
 

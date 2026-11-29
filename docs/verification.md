@@ -33,7 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
-| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
+| Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
 ## The argument parser
@@ -82,8 +82,8 @@ The differences, all known:
 
 ## Vulkan
 
-`ggml/vulkan` compiles ggml's Vulkan backend (its sources unchanged) when
-`ggml/vulkan/gen` holds the shaders that llama.cpp's build compiles with
+`llama/ggml_build` compiles ggml's Vulkan backend (its sources unchanged) when
+`llama/ggml_build/gen` holds the shaders that llama.cpp's build compiles with
 glslc (`scripts/fetch-vulkan.sh`, from `.github/workflows/vulkan.yml`), with
 the defines CMake gave it, and ggml's registry then registers it, as
 llama.cpp's build does with `GGML_USE_VULKAN`. The few Vulkan functions the

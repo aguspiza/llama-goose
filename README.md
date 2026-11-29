@@ -319,13 +319,21 @@ over 4 GB in Q4.
 
 ```
 UPSTREAM            the llama.cpp commit this port follows
-ggml/               ggml, copied unchanged from llama.cpp, as three Goose packages:
+licenses/           ggml's license, as the ggml project ships it
+ggml/               ggml, copied unchanged from llama.cpp, and the .goose and
+                    .build files of its two Goose packages, nothing else
+                    (scripts/check-ggml.sh):
   ggml.goose          bindings (extern fn), and gguf.goose
   ggml.build          the base's C, built as CMake builds it (not native)
-  cpu/                package ggml_cpu: the CPU backend, built -march=native
-  shim/               package ggml_shim: shim.c, the calls Goose cannot make directly
-  units/              wrappers for sources whose file names collide
-llama/              libllama in Goose (package `llama`):
+  cpu/                package ggml_cpu: the CPU backend, built -march=native,
+                      and the registry of backends, with Vulkan when built in
+llama/              libllama in Goose (package `llama`), and the port's C:
+  shim.c, load.c      the C behind backend.goose: loading, scheduling, probes
+  ggml_shim/          package ggml_shim: the calls Goose cannot make directly
+                      to ggml (structs by value, fields through a pointer)
+  ggml_build/         what building ggml takes beyond its sources: the
+                      generated ggml-version.h, the Vulkan backend's wrappers
+                      and loader, and its shaders in gen/ (scripts/fetch-vulkan.sh)
   unicode.goose       pre-tokenizer splits, NFD/NFC (unicode_data.* generated)
   ecma_regex.goose    a backtracking matcher with std::regex's rules
   vocab.goose         vocabularies and tokenizers (vocab_pre.goose generated)
@@ -379,7 +387,7 @@ list them for the link, so `scripts/build.sh` writes those itself.
 `scripts/fetch-vulkan.sh` downloads the last run of
 `.github/workflows/vulkan.yml` (a manual run, which builds llama.cpp with
 Vulkan at `UPSTREAM`): the shaders compiled to SPIR-V and the Vulkan
-headers, into `ggml/vulkan/gen`. With them there, the build compiles ggml's
+headers, into `llama/ggml_build/gen`. With them there, the build compiles ggml's
 Vulkan backend into the programs; no Vulkan SDK is needed, and the programs
 load the Vulkan loader when they start, so they run where there is none
 (with no Vulkan device). `scripts/fetch-vulkan.sh --remove` goes back to the

@@ -81,7 +81,7 @@ git -C "$llama" archive "$new" ggml/include ggml/src ggml/CMakeLists.txt | tar -
 rm -rf "$root/ggml/include" "$root/ggml/src"
 cp -r "$tmp/ggml/include" "$tmp/ggml/src" "$root/ggml/"
 # goose build caches a package's object by its source file alone: one whose
-# headers or included sources changed (ggml.h's ops, the files units/ wraps)
+# headers or included sources changed (ggml.h's ops, the files llama/ggml_build wraps)
 # would stay as built before. Forget them all; the next build makes them again.
 find "${GOOSE_HOME:-$HOME/.goose}/build/pkg/local" -name '*.o' -delete 2>/dev/null || true
 
@@ -92,13 +92,13 @@ version=$major.$minor.$patch
 { echo "// What CMake generates from src/ggml-version.h.in."
   sed -e "s/@GGML_VERSION@/$version/" -e "s/@GGML_BUILD_COMMIT@/${new:0:9}/" \
       -e "s/@GGML_VERSION_MAJOR@/$major/" -e "s/@GGML_VERSION_MINOR@/$minor/" -e "s/@GGML_VERSION_PATCH@/$patch/" \
-      "$tmp/ggml/src/ggml-version.h.in"; } > "$root/ggml/units/ggml-version.h"
+      "$tmp/ggml/src/ggml-version.h.in"; } > "$root/llama/ggml_build/ggml-version.h"
 
-# Sources ggml's CMake builds for an x86 CPU that the sidecar does not compile,
-# itself or through a wrapper in units/.
+# Sources ggml's CMake builds for an x86 CPU that the sidecars do not compile,
+# themselves or through a wrapper in llama/ggml_build/.
 covered=$( { sed -n -E 's#^ *"src/([^"]+)",#\1#p' "$root/ggml/ggml.build"
              sed -n -E 's#^ *"\.\./src/([^"]+)",#\1#p' "$root/ggml/cpu/ggml_cpu.build"
-             sed -n -E 's#^\#include "\.\./src/([^"]+)"#\1#p' "$root/ggml/units/"*.c* ; } | sort -u)
+             sed -n -E 's#^\#include "\.\./\.\./ggml/src/([^"]+)"#\1#p' "$root/llama/ggml_build/"*.c* ; } | sort -u)
 missing=$( { sed -n -E 's#^ +(ggml[A-Za-z0-9_.-]*\.(c|cpp)|gguf\.cpp)\)?$#\1#p' "$root/ggml/src/CMakeLists.txt"
              grep -o -E 'ggml-cpu/[A-Za-z0-9_/-]+\.(c|cpp)' "$root/ggml/src/ggml-cpu/CMakeLists.txt" ; } \
            | grep -v -E 'arch/(arm|loongarch|powerpc|riscv|s390|wasm)|kleidiai|spacemit|cpu-feats|/cmake/' \

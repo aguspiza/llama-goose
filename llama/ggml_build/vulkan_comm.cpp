@@ -2,5 +2,5 @@
 // shaders (scripts/fetch-vulkan.sh) and the defines they were compiled with.
 #if __has_include("ggml-vulkan-shaders.hpp")
 #include "gen/defines.h"
-#include "../src/ggml-vulkan/ggml-vulkan-comm.cpp"
+#include "../../ggml/src/ggml-vulkan/ggml-vulkan-comm.cpp"
 #endif

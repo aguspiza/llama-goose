@@ -1,5 +1,5 @@
 // The gguf bindings whose C is shim.c.
-import ggml from "..";
+import ggml from "../../ggml";
 import ggml.gguf;
 namespace gguf;
 

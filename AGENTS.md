@@ -33,6 +33,12 @@ done is in [README.md](README.md); how each part is checked, in
 - Fix the root cause. A workaround is only a test to learn something: say so,
   keep a backup, and revert it.
 - `scripts/test.sh` passes before a commit.
+- `ggml/` holds llama.cpp's ggml as it is at the commit in `UPSTREAM`, and
+  the `.goose` and `.build` files that bind and build it, nothing else: the
+  port's own C, the wrappers that `#include` ggml's sources and the files
+  generated for its build go in `llama/` (`llama/ggml_build`,
+  `llama/ggml_shim`). `scripts/check-ggml.sh`, part of `scripts/test.sh`,
+  checks it.
 
 ## Finding where a difference starts
 
@@ -52,6 +58,8 @@ most specific:
   `LLAMA_GOOSE_TRACE_NODES=1`, compared by `scripts/compare-node-sums.py`,
   which names the first node whose sum differs. `LLAMA_GOOSE_TRACE=1`
   sums layer 0's tensors on the CPU alone.
+- `ggml/` itself: `scripts/check-ggml.sh` names any file there that is not
+  llama.cpp's at `UPSTREAM`, byte for byte, nor a `.goose` or `.build`.
 - The build, when the same code gives other numbers: compare the compile
   commands (`compile_commands.json` of a CMake build) and, function by
   function, the disassembly (`objdump -d --disassemble=<symbol>`). A flag

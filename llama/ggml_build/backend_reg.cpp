@@ -4,4 +4,4 @@
 #if __has_include("ggml-vulkan-shaders.hpp")
 #define GGML_USE_VULKAN
 #endif
-#include "../src/ggml-backend-reg.cpp"
+#include "../../ggml/src/ggml-backend-reg.cpp"

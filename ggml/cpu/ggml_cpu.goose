@@ -1,6 +1,6 @@
 // ggml's CPU backend (see ggml_cpu.build) and its registry of devices, in
 // namespace ggml with the rest.
-import ggml_shim from "../shim";
+import ggml_shim from "../../llama/ggml_shim";
 import ggml from "..";
 import ggml.gguf;
 namespace ggml;

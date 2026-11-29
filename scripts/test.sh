@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Check the port-of lines (scripts/check-port-of.sh), then build and run every
-# program in tests/; each exits non-zero on failure.
+# Check the port-of lines (scripts/check-port-of.sh) and that ggml/ is
+# llama.cpp's (scripts/check-ggml.sh), then build and run every program in
+# tests/; each exits non-zero on failure.
 # tokenizer_0 runs once per test vocab of llama.cpp (LLAMA_CPP_DIR/models,
 # default ../llama.cpp/models), since a process holds one vocab.
 set -euo pipefail
@@ -16,6 +17,8 @@ run() {
 
 # every llama.cpp source named on a port-of line or in not-ported.txt
 "$root/scripts/check-port-of.sh" || failed=$((failed + 1))
+# ggml/: llama.cpp's ggml unchanged, and the .goose and .build that build it
+"$root/scripts/check-ggml.sh" || failed=$((failed + 1))
 
 for program in "$root"/tests/*.goose; do
     "$root/scripts/build.sh" "$program" > /dev/null

@@ -4,7 +4,7 @@
 // would differ from llama.cpp's. The CPU backend is ggml/cpu, built native.
 c_sources = [
     "src/ggml.c",
-    "units/ggml_cxx.cpp",
+    "src/ggml.cpp",
     "src/ggml-alloc.c",
     "src/ggml-backend.cpp",
     "src/ggml-backend-meta.cpp",
@@ -13,7 +13,7 @@ c_sources = [
     "src/ggml-quants.c",
     "src/gguf.cpp",
 ];
-c_include = ["include", "src", "units"];
+c_include = ["include", "src", "../llama/ggml_build"];
 c_defines = [
     "GGML_SCHED_MAX_COPIES=4",
     "NDEBUG",

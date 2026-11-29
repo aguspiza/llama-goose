@@ -10,7 +10,7 @@ import std;
 import os;
 import ggml from "../ggml";
 import ggml_cpu from "../ggml/cpu";
-import ggml_shim from "../ggml/shim";
+import ggml_shim from "../llama/ggml_shim";
 import llama from "../llama";
 import llama.vocab;
 import llama.model;

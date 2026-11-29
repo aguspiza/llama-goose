@@ -35,6 +35,11 @@ for program in "$@"; do
     for obj in $(grep -o '[^ "]*/build/runtime/[^ "]*\.o' <<< "$link"); do
         [[ -f $obj ]] || { "$goose" build -O0 "$program" > /dev/null; break; }
     done
+    # and so is a package's directory the first time (a new package, or one
+    # moved): its goose.h, which its C includes, and its link-cc.rsp
+    for rsp in $(grep -o '@[^ "]*link-cc\.rsp' <<< "$link" | cut -c2-); do
+        [[ -f $rsp && -f $(dirname "$rsp")/include/goose.h ]] || { "$goose" build -O0 "$program" > /dev/null; break; }
+    done
     # the packages' objects that are missing or older than their source
     while read -r cmd; do
         src=$(grep -o -- ' -c [^ ]*' <<< "$cmd" | cut -c5- | tr -d '"')

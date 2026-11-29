@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Downloads what building ggml's Vulkan backend needs beyond its sources (the
 # ggml-vulkan-gen artifact of .github/workflows/vulkan.yml: the shaders
-# compiled to SPIR-V, the Vulkan and SPIR-V headers) into ggml/vulkan/gen.
+# compiled to SPIR-V, the Vulkan and SPIR-V headers) into llama/ggml_build/gen.
 # With it there, ggml/cpu's build compiles the backend in, and the programs
 # find the Vulkan devices; without it, they are built for the CPU alone.
 #   scripts/fetch-vulkan.sh [run-id]     (default: the latest successful run)
@@ -9,7 +9,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-gen=$root/ggml/vulkan/gen
+gen=$root/llama/ggml_build/gen
 # goose build's cache keeps the wrappers' objects built with or without gen/
 # (their dependencies are the headers that existed then): built again
 forget_objects() {
@@ -34,4 +34,4 @@ commit=$(cat "$gen/COMMIT")
 # the defines CMake compiled ggml-vulkan.cpp with (which shader features glslc had)
 python -I "$root/scripts/vulkan-defines.py" "$gen/compile_commands.json" > "$gen/defines.h"
 forget_objects
-echo "ggml/vulkan/gen: $(wc -l < "$gen/shaders.inc") shaders, $(grep -c define "$gen/defines.h") defines, from run $run"
+echo "llama/ggml_build/gen: $(wc -l < "$gen/shaders.inc") shaders, $(grep -c define "$gen/defines.h") defines, from run $run"
