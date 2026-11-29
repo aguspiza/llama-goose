@@ -138,13 +138,17 @@ measures the GPU's): the context it picks can differ from llama.cpp's
 (125952 cells for llama-parallel's 4 streams of Qwen3 here).
 
 Not ported: offloading only some of the layers (the cache and the
-scheduler then split by layer; the port stops). It can be checked only
-against a llama.cpp built with the compiler and flags of the CPU's part
-here: the workflow's is built with MSYS2's gcc 16.2 for AVX2, whose CPU
-kernels give other numbers than the local gcc 15.2's (the same Qwen3
-prompt, all of it on the CPU with repack, gives other text there), and with
-a GPU llama.cpp computes the CPU's layers from its host buffer type, without
-repack, also with `-ngl 0`. Not ported either: several GPUs.
+scheduler then split by layer; the port stops). With a GPU, llama.cpp
+keeps the CPU's layers in the GPU's host buffer type (no repack), also with
+`-ngl 0`, and its scheduler runs many of their ops on the GPU: with the
+cache split by layer and the same buffers, the port's scheduler splits a
+3-token prompt of Qwen3 in 169 parts where llama.cpp's splits it in 57, and
+the text differs (`-ngl 1` and `10`; `-ngl 28` and up are the same). The
+graphs differ there: llama.cpp's starts from inputs the port's has not
+(`inp_mixed_embd`, `inp_mixed_slots`), so the scheduler assigns the ops
+around them otherwise. The workflow's llama.cpp is built as the local
+reference is (MinGW-Builds' gcc 15.2.0, `-march=native`'s znver2), so its
+CPU part can be compared. Not ported either: several GPUs.
 
 The image encoder (`--mmproj`) runs on the GPU too unless
 `--no-mmproj-offload`, as mtmd_backends does: the first GPU (else integrated
