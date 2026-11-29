@@ -108,8 +108,8 @@ fn consume_while(lx: Lexer&, what: Want, quote: u8) -> i64, i64 {
             lx.pos++;
             if e == 'x' {
                 if lx.pos + 1 >= lx.src.len { lex_fail("incomplete hexadecimal escape", lx.source, lx.pos); }
-                let hi = hex_value(lx.src[lx.pos]);
-                let lo = hex_value(lx.src[lx.pos + 1]);
+                let hi = ascii::hex_value(lx.src[lx.pos]);
+                let lo = ascii::hex_value(lx.src[lx.pos + 1]);
                 if hi < 0 || lo < 0 { lex_fail("invalid hexadecimal escape", lx.source, lx.pos); }
                 push_utf8(atext, hi * 16 + lo);
                 lx.pos += 2;
@@ -133,13 +133,6 @@ fn consume_while(lx: Lexer&, what: Want, quote: u8) -> i64, i64 {
         if lx.pos > lx.src.len { lex_fail("unexpected end of input during consume_while", lx.source, lx.pos); }
     }
     return start, atext.len - start;
-}
-
-fn hex_value(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
-    return -1;
 }
 
 // Digits, and a fraction if a digit follows the point.

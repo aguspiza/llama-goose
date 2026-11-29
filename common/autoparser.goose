@@ -5,6 +5,7 @@
 // parser of the model's output built from those markers.
 // port-of: common/chat-diff-analyzer.cpp, common/chat-auto-parser-helpers.cpp, common/chat-auto-parser-generator.cpp, common/chat-auto-parser.h
 import std;
+import .ctype;
 import exception;
 import .jinja;
 import .jinja_caps;
@@ -19,20 +20,19 @@ namespace autoparser;
 // text helpers
 //
 
-fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
 fn trim_whitespace(s: const u8[:]) -> const u8[:] {
     var a = 0;
-    while a < s.len && is_space(s[a]) { a++; }
+    while a < s.len && ascii::is_space(s[a]) { a++; }
     if a == s.len { return ""; }
     var e = s.len - 1;
-    while e > a && is_space(s[e]) { e--; }
+    while e > a && ascii::is_space(s[e]) { e--; }
     return s[a..e + 1];
 }
 
 fn trim_leading_whitespace(s: const u8[:]) -> const u8[:] {
     var a = 0;
-    while a < s.len && is_space(s[a]) { a++; }
+    while a < s.len && ascii::is_space(s[a]) { a++; }
     return s[a..];
 }
 
@@ -40,16 +40,6 @@ fn find_from(s: const u8[:], needle: const u8[:], from: i64) -> i64 {
     if from > s.len { return -1; }
     let r = find(s[from..], needle);
     return if r < 0 { -1 } else { r + from };
-}
-
-fn rfind(s: const u8[:], needle: const u8[:]) -> i64 {
-    if needle.len > s.len { return -1; }
-    var i = s.len - needle.len;
-    loop {
-        if s[i..i + needle.len] == needle { return i; }
-        if i == 0 { return -1; }
-        i--;
-    }
 }
 
 fn contains(s: const u8[:], needle: const u8[:]) -> bool { find(s, needle) >= 0 }

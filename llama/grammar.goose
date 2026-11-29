@@ -108,8 +108,7 @@ fn add_rule(id: u32, from: i64) {
     building.resize(from);
 }
 
-fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-fn is_word_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || is_digit(c) }
+fn is_word_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || ascii::is_digit(c) }
 
 fn parse_space(p: i64, newline_ok: bool) -> i64 {
     var pos = p;
@@ -132,7 +131,7 @@ fn parse_name(p: i64) -> i64 {
 
 fn parse_int_end(p: i64) -> i64 {
     var pos = p;
-    while is_digit(at(pos)) { pos++; }
+    while ascii::is_digit(at(pos)) { pos++; }
     if pos == p { fail(str("expecting integer at ", rest(p))); }
     return pos;
 }
@@ -336,7 +335,7 @@ recursive fn parse_sequence(p: i64, rule_name: Range, rule_from: i64, is_nested:
             n_prev_rules = rep_n_prev;
         } else if c == '{' {
             pos = parse_space(pos + 1, is_nested);
-            if !is_digit(at(pos)) { fail(str("expecting an int at ", rest(pos))); }
+            if !ascii::is_digit(at(pos)) { fail(str("expecting an int at ", rest(pos))); }
             let int_end = parse_int_end(pos);
             let min_times = parse_u64(src[pos..int_end]);
             pos = parse_space(int_end, is_nested);
@@ -346,7 +345,7 @@ recursive fn parse_sequence(p: i64, rule_name: Range, rule_from: i64, is_nested:
                 pos = parse_space(pos + 1, is_nested);
             } else if at(pos) == ',' {
                 pos = parse_space(pos + 1, is_nested);
-                if is_digit(at(pos)) {
+                if ascii::is_digit(at(pos)) {
                     let int_end2 = parse_int_end(pos);
                     max_times = parse_u64(src[pos..int_end2]);
                     pos = parse_space(int_end2, is_nested);
@@ -1005,16 +1004,6 @@ fn add_trigger_word(word: const u8[:]) {
 
 fn awaiting_trigger() -> bool { awaiting }
 
-fn find_bytes(hay: const u8[:], needle: const u8[:]) -> i64 {
-    if needle.len == 0 { return 0; }
-    var i = 0;
-    while i + needle.len <= hay.len {
-        if hay[i..i + needle.len] == needle { return i; }
-        i++;
-    }
-    return -1;
-}
-
 // accept_impl while awaiting a trigger.
 fn accept_awaiting(token: i32, piece: const u8[:]) {
     for t in ttokens {
@@ -1027,7 +1016,7 @@ fn accept_awaiting(token: i32, piece: const u8[:]) {
     tpos.push(TPos { token: token, start: tbuf.len, end: tbuf.len + piece.len });
     tbuf.append(piece);
     for r in tword_at {
-        let start = find_bytes(tbuf, twords[r.at..r.at + r.len]);
+        let start = find(tbuf, twords[r.at..r.at + r.len]);
         guard start >= 0 else { continue; }
         awaiting = false;
         // the tokens from start on, the first maybe in part

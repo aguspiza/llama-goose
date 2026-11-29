@@ -168,13 +168,6 @@ fn type_name() -> const u8[:] {
 
 fn hex_digit(v: i64) -> u8 { "0123456789ABCDEF"[v] }
 
-fn hex_value(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
-    return -1;
-}
-
 // <0xXX> for a byte.
 fn byte_token_text(out: u8[..6]&, ch: u8) {
     out.append("<0x");
@@ -190,7 +183,7 @@ fn token_to_byte(id: i64) -> u8 {
     let t = token_text(id);
     var v = 0;
     for c in t[3..min(5, t.len)] {
-        let h = hex_value(c);
+        let h = ascii::hex_value(c);
         if h < 0 { break; }
         v = v * 16 + h;
     }
@@ -1357,8 +1350,8 @@ fn token_to_piece(token: i32, out: u8[>..]&, lstrip: i64, special: bool, use_cac
         },
         Plamo2, Plamo3 => {
             if is_byte(token) && t.len == 6 && starts_with(t, "<0x") && t[5] == '>' &&
-               hex_value(t[3]) >= 0 && hex_value(t[4]) >= 0 {
-                out.push((hex_value(t[3]) * 16 + hex_value(t[4])) as! u8);
+               ascii::hex_value(t[3]) >= 0 && ascii::hex_value(t[4]) >= 0 {
+                out.push((ascii::hex_value(t[3]) * 16 + ascii::hex_value(t[4])) as! u8);
                 return 1;
             }
             out.append(t);
@@ -1742,8 +1735,8 @@ fn plamo_build() {
     for id in n_tokens() {
         let t = token_text(id);
         if is_byte(id) {
-            if t.len == 6 && starts_with(t, "<0x") && t[5] == '>' && hex_value(t[3]) >= 0 && hex_value(t[4]) >= 0 {
-                plamo_bytes[hex_value(t[3]) * 16 + hex_value(t[4])] = id as i32;
+            if t.len == 6 && starts_with(t, "<0x") && t[5] == '>' && ascii::hex_value(t[3]) >= 0 && ascii::hex_value(t[4]) >= 0 {
+                plamo_bytes[ascii::hex_value(t[3]) * 16 + ascii::hex_value(t[4])] = id as i32;
             }
             continue;
         }

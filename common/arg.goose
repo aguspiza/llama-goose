@@ -10,6 +10,7 @@
 // "not ported" as its invalid value.
 // port-of: common/arg.cpp (common_arg, common_params_parse, common_params_parse_ex, common_params_print_usage, common_params_print_completion, break_str_into_lines, common_arg_utils, parse_bool_value, parse_csv_row, read_file, list_builtin_chat_templates), common/arg.h, common/common.cpp (string_process_escapes), common/common.h (LLM_FFN_EXPS_REGEX, llm_ffn_block_regex)
 import std;
+import .ctype;
 import os;
 import exception;
 import ffi;
@@ -326,10 +327,10 @@ fn break_lines<F>(s: const u8[:], width: i64) {
             var cur: u8[>..] = [];
             var k = 0;
             while k < line.len {
-                while k < line.len && is_space(line[k]) { k++; }
+                while k < line.len && ascii::is_space(line[k]) { k++; }
                 if k >= line.len { break; }
                 let w0 = k;
-                while k < line.len && !is_space(line[k]) { k++; }
+                while k < line.len && !ascii::is_space(line[k]) { k++; }
                 let word = line[w0..k];
                 let sep = if cur.len > 0 { 1 } else { 0 };
                 if cur.len + sep + word.len > width {
@@ -347,7 +348,6 @@ fn break_lines<F>(s: const u8[:], width: i64) {
     }
 }
 
-fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11 || c == 12 }
 
 fn is_truthy(v: const u8[:]) -> bool { v == "on" || v == "enabled" || v == "true" || v == "1" }
 fn is_falsey(v: const u8[:]) -> bool { v == "off" || v == "disabled" || v == "false" || v == "0" }
@@ -436,8 +436,8 @@ fn add_csv_row(v: const u8[:], out: u8[>..]&, skip_empty: bool) {
 fn strip(s: const u8[:]) -> const u8[:] {
     var a = 0;
     var b = s.len;
-    while a < b && is_space(s[a]) { a++; }
-    while b > a && is_space(s[b - 1]) { b--; }
+    while a < b && ascii::is_space(s[a]) { a++; }
+    while b > a && ascii::is_space(s[b - 1]) { b--; }
     return s[a..b];
 }
 
@@ -1079,8 +1079,8 @@ fn process_escapes(s: u8[>..]&) {
         else if e == 'r' { out.push('\r'); }
         else if e == 't' { out.push('\t'); }
         else if e == '\'' || e == '"' || e == '\\' { out.push(e); }
-        else if e == 'x' && i + 2 < s.len && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0 {
-            out.push((hex(s[i + 1]) * 16 + hex(s[i + 2])) as! u8);
+        else if e == 'x' && i + 2 < s.len && ascii::hex_value(s[i + 1]) >= 0 && ascii::hex_value(s[i + 2]) >= 0 {
+            out.push((ascii::hex_value(s[i + 1]) * 16 + ascii::hex_value(s[i + 2])) as! u8);
             i += 2;
         } else {
             out.push('\\');
@@ -1109,9 +1109,3 @@ fn process_list_escapes(list: u8[>..]&) {
     list.append(out);
 }
 
-fn hex(c: u8) -> i64 {
-    if c >= '0' && c <= '9' { return c - '0'; }
-    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
-    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
-    return -1;
-}

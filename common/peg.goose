@@ -10,6 +10,7 @@
 // port-of: common/peg-parser.cpp, common/peg-parser.h, common/trie.cpp
 // port-of: common/unicode.cpp (common_parse_utf8_codepoint)
 import std;
+import .ctype;
 import exception;
 import .json_schema;
 
@@ -1225,7 +1226,7 @@ recursive fn exec(id: i64, pos: i64) -> Res {
     }
     if k == Parser.Space {
         var q = pos;
-        while q < input.len && is_space(input[q]) { q++; }
+        while q < input.len && ascii::is_space(input[q]) { q++; }
         return res(ResultKind.Success, pos, q);
     }
     if k == Parser.Chars { return exec_chars(p, pos); }
@@ -1262,7 +1263,6 @@ recursive fn exec(id: i64, pos: i64) -> Res {
 }
 
 // std::isspace in the C locale
-fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
 var cur_parse = -1;
 var result_nodes: i64[>..] = [];

@@ -7,6 +7,7 @@
 // The tools are JSON values of json_schema's (json_schema::json_value).
 // port-of: common/chat-peg-parser.cpp, common/chat-peg-parser.h
 import std;
+import .ctype;
 import exception;
 import .json_schema;
 import .peg;
@@ -48,7 +49,6 @@ fn tool_arg_value(p: i64) -> i64 { peg::tag(TOOL_ARG_VALUE, p) }
 fn tool_arg_string_value(p: i64) -> i64 { peg::tag(TOOL_ARG_STRING_VALUE, p) }
 fn tool_arg_json_value(p: i64) -> i64 { peg::tag(TOOL_ARG_VALUE, p) }
 
-fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
 // The parts of tag-wrapped content outside p: chunks that do not start
 // with the marker.
@@ -103,9 +103,9 @@ fn optspace(tag_text: const u8[:]) -> i64 {
     var parser = peg::eps();
     var end_of_prefix = tag_text.len;
     var start_of_suffix = tag_text.len;
-    for i in tag_text.len { if !is_space(tag_text[i]) { end_of_prefix = i; break; } }
+    for i in tag_text.len { if !ascii::is_space(tag_text[i]) { end_of_prefix = i; break; } }
     var i = tag_text.len;
-    while i > 0 { if !is_space(tag_text[i - 1]) { start_of_suffix = i; break; } i--; }
+    while i > 0 { if !ascii::is_space(tag_text[i - 1]) { start_of_suffix = i; break; } i--; }
     for k in end_of_prefix {
         let o = peg::optional(peg::literal(tag_text[k..k + 1]));
         parser = peg::seq2(parser, o);
@@ -570,8 +570,8 @@ fn args_target_empty() -> bool {
     return args_buffer.len == 0;
 }
 
-fn trim_trailing(s: const u8[:]) -> const u8[:] { var e = s.len; while e > 0 && is_space(s[e - 1]) { e--; } return s[..e]; }
-fn trim_one_leading(s: const u8[:]) -> const u8[:] { return if s.len > 0 && is_space(s[0]) { s[1..] } else { s }; }
+fn trim_trailing(s: const u8[:]) -> const u8[:] { var e = s.len; while e > 0 && ascii::is_space(s[e - 1]) { e--; } return s[..e]; }
+fn trim_one_leading(s: const u8[:]) -> const u8[:] { return if s.len > 0 && ascii::is_space(s[0]) { s[1..] } else { s }; }
 
 // json_brace_depth: the '{' not closed, outside strings.
 fn brace_depth(s: const u8[:]) -> i64 {

@@ -131,7 +131,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
         // (any layer on the GPU then decides it)
-        c.fused_kv_rows = m.i_gpu_start >= n_layer || llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
+        c.fused_kv_rows = m.i_gpu_start >= n_layer || llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k, m.hp.n_embd_head_v);
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
         c.galloc = ggml::gallocr_new(m.backend);
@@ -2894,7 +2894,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 // models/gemma4.cpp (without experts)
 // gemma4: whether the graph prunes the rows before the layers that share a cache.
 fn prune_shared(hp: model::HParams&) -> bool {
-    return hp.arch == model::Arch.Gemma4 && hp.n_layer_kv_from_start > 0 && hp.n_layer_kv_from_start < hp.n_layer as i64;
+    return hp.arch == model::Arch.Gemma4 && hp.n_layer_kv_from_start > 0 && hp.n_layer_kv_from_start < hp.n_layer;
 }
 var kept_slice_outputs = 0;     // the shape's n_slice_outputs, for build_gemma4
 
@@ -3366,20 +3366,6 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 
 let NEG_INF: f32 = -1.0 / 0.0;
 
-// The lowest sequence of a token's bits: its seq_id[0].
-fn first_seq(bits: u64) -> u64 {
-    var s: u64 = 0;
-    while (bits >> s) & 1 == 0 { s++; }
-    return s;
-}
-
-fn n_bits(bits: u64) -> i64 {
-    var n = 0;
-    var x = bits;
-    while x != 0 { x &= x - 1; n++; }
-    return n;
-}
-
 // One past the last cell in use of cache k, counted from its first (used_max_p1).
 fn used_max_p1(k: i64) -> i64 {
     let lo = caches[k].lo;
@@ -3427,7 +3413,7 @@ fn fill_mask(mask: f32[>..]&, k: i64, n_cols: i64, pos: const i64[:], seqs: cons
     let n_tps = pos.len / n_slices;
     for t in pos.len {
         let p1 = pos[t];
-        let bit: u64 = 1 << first_seq(seqs[t]);
+        let bit: u64 = 1 << ctz(seqs[t]);
         let base = (t / n_tps) * n_cols;
         for col in n_cols {
             let j: i64 = if rows.len > 0 { rows[base + col] } else { col };
@@ -3791,7 +3777,7 @@ fn load_swa(c: Context&, m: model::Model&, s: i64, pos: const i64[:], data: cons
 fn fits(seqs: const u64[:]) -> bool {
     var need: i64[..64] = [];
     for _ in n_stream { need.push(0); }
-    for bits in seqs { need[stream_of(first_seq(bits) as i64)]++; }
+    for bits in seqs { need[stream_of(ctz(bits))]++; }
     for st in n_stream {
         if caches[base_cache(st)].size - caches[base_cache(st)].n_used < need[st] { return false; }
     }
@@ -3823,8 +3809,8 @@ fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
         head_cur++;
         n_tested++;
         var can_use = cell_pos[lo + idx] < 0;
-        if !can_use && swa > 0 && n_bits(cell_seqs[lo + idx]) == 1 {
-            can_use = next[first_seq(cell_seqs[lo + idx])] - cell_pos[lo + idx] >= swa;
+        if !can_use && swa > 0 && popcount(cell_seqs[lo + idx]) == 1 {
+            can_use = next[ctz(cell_seqs[lo + idx])] - cell_pos[lo + idx] >= swa;
         }
         if can_use { idxs.push(idx); }
         if idxs.len == n { break; }
@@ -3842,7 +3828,7 @@ fn apply_slot(k: i64, idxs: const i64[:], pos: const i64[:], seqs: const u64[:])
     for s in 64 { max_rm.push(-1); }
     for idx, i in idxs {
         if cell_pos[lo + idx] >= 0 {
-            let s = first_seq(cell_seqs[lo + idx]);
+            let s = ctz(cell_seqs[lo + idx]);
             max_rm[s] = max(max_rm[s], cell_pos[lo + idx]);
             caches[k].n_used--;
         }
@@ -3864,13 +3850,13 @@ fn apply_slot(k: i64, idxs: const i64[:], pos: const i64[:], seqs: const u64[:])
 fn n_slices_of(seqs: const u64[:]) -> i64 {
     var all: u64 = 0;
     for s in seqs { all |= s; }
-    let n_unq = n_bits(all);
+    let n_unq = popcount(all);
     if n_unq == 1 { return 1; }
     if seqs.len % n_unq == 0 {
         let n_tps = seqs.len / n_unq;
         var runs = true;
         for s, i in seqs {
-            if n_bits(s) != 1 || s != seqs[i - i % n_tps] { runs = false; break; }
+            if popcount(s) != 1 || s != seqs[i - i % n_tps] { runs = false; break; }
         }
         if runs { return n_unq; }
     }
@@ -3907,7 +3893,7 @@ fn kv_rows(k: i64, pos: const i64[:], seqs: const u64[:], n_slices: i64, rows: i
         var n = 0;
         for i in size {
             let q = cell_pos[lo + i];
-            if q >= 0 && q >= p_mins[s] { n += n_bits(cell_seqs[lo + i] & masks[s]); }
+            if q >= 0 && q >= p_mins[s] { n += popcount(cell_seqs[lo + i] & masks[s]); }
         }
         n_max = max(n_max, min(n, used));
     }
@@ -3979,7 +3965,7 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
                   logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64) {
     let n = tokens.len;
     for bits in seqs {
-        guard n_bits(bits) == 1 else {
+        guard popcount(bits) == 1 else {
             abort("split_equal: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)");
         }
     }
@@ -4004,7 +3990,7 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
         var set: i64[..64] = [];
         for i in n {
             guard !used[i] else { continue; }
-            let sq = first_seq(seqs[i]) as i64;
+            let sq = ctz(seqs[i]);
             if set.len == 0 || sq == set[set.len - 1] + 1 { set.push(sq); }
         }
         // the tokens of each not used yet, in order
@@ -4017,7 +4003,7 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
             var next: i64[..64] = [];
             for sl, j in set {
                 var i = cur[j];
-                while i < n && (used[i] || first_seq(seqs[i]) as i64 != sl) { i++; }
+                while i < n && (used[i] || ctz(seqs[i]) != sl) { i++; }
                 guard i < n else { break; }
                 next.push(i);
             }
@@ -4284,8 +4270,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if n_stream > 1 {
         var all: u64 = 0;
         for bits in seqs { all |= bits; }
-        n_ub_streams = n_bits(all);
-        s0 = first_seq(all) as i64;
+        n_ub_streams = popcount(all);
+        s0 = ctz(all);
     }
     let n_tps = n_tokens / n_ub_streams;
     // the cells, in each cache of each stream (find_slot, apply_ubatch); their rows in the tensors
@@ -4294,7 +4280,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     var cells: i64[>..] = [];
     for sl in n_ub_streams {
         let a = sl * n_tps;
-        let st = stream_of(first_seq(seqs[a]) as i64);
+        let st = stream_of(ctz(seqs[a]));
         for kind in 2 {
             guard kind == 0 || c.n_swa_cells > 0 else { continue; }
             let k = if kind == 0 { base_cache(st) } else { swa_cache(st) };

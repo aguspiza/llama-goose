@@ -2621,7 +2621,7 @@ fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
         if starts_with(name, "blk.") {
             var k = 4;
             il = 0;
-            while k < name.len && name[k] >= '0' && name[k] <= '9' { il = il * 10 + (name[k] - '0') as i64; k++; }
+            while k < name.len && name[k] >= '0' && name[k] <= '9' { il = il * 10 + (name[k] - '0'); k++; }
         } else if any_base(name, INPUT_TENSORS) {
             il = -1;
         } else if any_base(name, LAYER0_TENSORS) {
