@@ -319,7 +319,8 @@ over 4 GB in Q4.
 
 ```
 UPSTREAM            the llama.cpp commit this port follows
-licenses/           ggml's license, as the ggml project ships it
+LICENSE             MIT
+licenses/           llama.cpp's and its ggml's license (MIT), which the port keeps
 ggml/               ggml, copied unchanged from llama.cpp, and the .goose and
                     .build files of its two Goose packages, nothing else
                     (scripts/check-ggml.sh):
@@ -454,3 +455,9 @@ report's sorting stays true; [AGENTS.md](AGENTS.md) says how.
 [docs/feasibility-study.md](docs/feasibility-study.md) is the study written
 before the port: where llama.cpp's build time goes, what Goose could and
 could not change, and the plan that was followed.
+
+## License
+
+MIT ([LICENSE](LICENSE)). The port is a translation of llama.cpp and builds
+its ggml: their MIT license, The ggml authors', is in
+[licenses/LICENSE-llama.cpp](licenses/LICENSE-llama.cpp).
