@@ -80,6 +80,10 @@ trap 'rm -rf "$tmp"' EXIT
 git -C "$llama" archive "$new" ggml/include ggml/src ggml/CMakeLists.txt | tar -x -C "$tmp"
 rm -rf "$root/ggml/include" "$root/ggml/src"
 cp -r "$tmp/ggml/include" "$tmp/ggml/src" "$root/ggml/"
+# goose build caches a package's object by its source file alone: one whose
+# headers or included sources changed (ggml.h's ops, the files units/ wraps)
+# would stay as built before. Forget them all; the next build makes them again.
+find "${GOOSE_HOME:-$HOME/.goose}/build/pkg/local" -name '*.o' -delete 2>/dev/null || true
 
 # What CMake would generate from ggml/src/ggml-version.h.in.
 ver() { sed -n -E "s/^set\(GGML_VERSION_$1 ([0-9]+)\)/\1/p" "$tmp/ggml/CMakeLists.txt"; }
