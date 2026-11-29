@@ -2,8 +2,9 @@
 # Windows, and keeps as the run's artifacts:
 #   llama-cpp-vulkan  llama.cpp's programs, to compare the port with, built
 #                     as the reference beside the port is: by MinGW-Builds'
-#                     gcc 15.2.0 for its Zen 2 (-march=native there), so that
-#                     the ops left to the CPU give the same numbers;
+#                     gcc 15.2.0, ggml-cpu for its Zen 2 (-march=native there)
+#                     and the rest for any x86-64, so that the ops left to the
+#                     CPU give the same numbers;
 #   ggml-vulkan-gen   what building ggml-vulkan needs beyond its sources: the
 #                     shaders compiled to SPIR-V and embedded in C++ by
 #                     vulkan-shaders-gen, the compile flags CMake gave
@@ -69,17 +70,20 @@ jobs:
         run: |
           # as the reference built beside the port (static, no OpenMP, no OpenSSL,
           # Release, AVX moves that need no aligned stack), with Vulkan, by its gcc
-          # and for its CPU: what -march=native is on that Zen 2; Windows 10's API
-          # for cpp-httplib
+          # and for its CPU; Windows 10's API for cpp-httplib. GGML_NATIVE gives
+          # -march=native to ggml-cpu alone: here it is what that flag is on the
+          # Zen 2 (gcc -march=native -###), not this runner's CPU. In all the code
+          # it would change ggml-base's (de)quantization, and the numbers.
           gcc15=$HOME/gcc15/mingw64/bin
-          march="-march=znver2 -mtune=znver2 --param l1-cache-size=32 --param l1-cache-line-size=64 --param l2-cache-size=512"
-          flags="-Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0A00 $march"
+          march="-march=znver2 -mtune=znver2 --param=l1-cache-size=32 --param=l1-cache-line-size=64 --param=l2-cache-size=512"
+          sed -i "s/list(APPEND ARCH_FLAGS -march=native)/list(APPEND ARCH_FLAGS $march)/" llama.cpp/ggml/src/ggml-cpu/CMakeLists.txt
+          grep -q -- "-march=znver2" llama.cpp/ggml/src/ggml-cpu/CMakeLists.txt
+          flags="-Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0A00"
           cmake -S llama.cpp -B build -G Ninja \
             -DCMAKE_C_COMPILER="$gcc15/gcc.exe" -DCMAKE_CXX_COMPILER="$gcc15/g++.exe" \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
             -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
-            -DGGML_VULKAN=ON -DGGML_NATIVE=OFF \
-            -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_BMI2=OFF \
+            -DGGML_VULKAN=ON -DGGML_NATIVE=ON \
             -DVulkan_INCLUDE_DIR="$HOME/vkinc" -DVulkan_LIBRARY=/mingw64/lib/libvulkan-1.dll.a \
             -DVulkan_GLSLC_EXECUTABLE=/mingw64/bin/glslc.exe -DGGML_VULKAN_SPIRV_INCLUDE_DIR="$HOME/vkinc" \
             -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=OFF \
