@@ -157,6 +157,10 @@ their one state: the state set to zero before its first ubatch (`rs_z`), the
 rows read, and the extra states (none) copied. They change nothing for one
 sequence, but without them the scheduler placed their neighbours otherwise,
 and the long prompts of plamo-2 and Falcon-H1 went on with other text.
+With `-ngl 10` on Qwen3 and gemma-3 270M, the server's 29 requests are the
+same as llama-server's (one chat request, with no limit, goes on for over
+3000 tokens in both), and so are llama-parallel's clients (one cache, and a
+stream each) and llama-perplexity's chunks.
 
 The workflow's llama.cpp is built as the local reference is (MinGW-Builds'
 gcc 15.2.0, ggml-cpu with what `-march=native` is on its Zen 2 and the rest
