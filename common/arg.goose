@@ -96,6 +96,11 @@ root struct Params {
     mmproj_use_gpu: bool = true,
     n_junk: i64 = 250,
     is_pp_shared: bool = false,
+    is_tg_separate: bool = false,
+    n_pp: i64[>..] = [],                // batched-bench: the prompt lengths,
+    n_tg: i64[>..] = [],                // the generation lengths,
+    n_pl: i64[>..] = [],                // and the numbers of parallel prompts
+    batched_bench_output_jsonl: bool = false,
     parse_special: bool = false,        // tokenize: special tokens parsed (on by default there)
     tokenize_ids: bool = false,         // tokenize: the ids alone, as a list
     tokenize_stdin: bool = false,       // tokenize: the prompt from stdin
@@ -363,6 +368,36 @@ fn is_autoy(v: const u8[:]) -> bool { v == "auto" || v == "-1" }
 // exits rather than returning false).
 struct Fail { runtime: bool }
 var err: u8[>..] = [];
+
+// string_split<int>: the values between commas (a last empty one left out,
+// as std::getline does), each read as `stream >> int` reads it: blanks
+// skipped, a sign, digits up to the first other byte; none, or past an int,
+// is an invalid value.
+fn split_ints(v: const u8[:], out: i64[>..]&) {
+    var start = 0;
+    while start < v.len {
+        var end = start;
+        while end < v.len && v[end] != ',' { end++; }
+        let tok = v[start..end];
+        var i = 0;
+        while i < tok.len && ascii::is_space(tok[i]) { i++; }
+        var neg = false;
+        if i < tok.len && (tok[i] == '+' || tok[i] == '-') { neg = tok[i] == '-'; i++; }
+        let d0 = i;
+        var x = 0;
+        var ok = true;
+        while i < tok.len && ascii::is_digit(tok[i]) {
+            if ok {
+                x = x * 10 + (tok[i] - '0');
+                if x > 2147483648 { ok = false; }
+            }
+            i++;
+        }
+        if i == d0 || !ok || (!neg && x > 2147483647) { invalid(str("invalid value: \"", tok, "\"")); }
+        out.push(if neg { -x } else { x });
+        start = end + 1;
+    }
+}
 
 fn invalid(msg: const u8[:]) {
     err.clear();
@@ -691,6 +726,15 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         NoParseSpecial => { params.parse_special = false; },
         ShowCount => { params.tokenize_show_count = true; },
         Pps => { params.is_pp_shared = true; },
+        Tgs => { params.is_tg_separate = true; },
+        Npp => { split_ints(v, params.n_pp); },
+        Ntg => { split_ints(v, params.n_tg); },
+        Npl => { split_ints(v, params.n_pl); },
+        BenchOutputFormat => {
+            if v == "jsonl" { params.batched_bench_output_jsonl = true; }
+            else if v == "md" { params.batched_bench_output_jsonl = false; }
+            else { invalid("invalid value"); }
+        },
         ServerBase => { params.server_base.clear(); params.server_base.append(v); },
         Output => { params.out_file.clear(); params.out_file.append(v); },
         Host => {

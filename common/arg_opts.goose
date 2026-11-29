@@ -35,7 +35,7 @@ enum Opt {
     NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
     Fit, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
-    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, EmbdNormalize, Host, Port, ReusePort, Path,
+    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -835,6 +835,15 @@ fn add_options(ex: Example) {
         h("false");
         h(")");
     }
+    if add(Opt.Npp, Kind.Str, "-npp", "", "n0,n1,...", "", "", EX_BENCH, 0, 0) {
+        h("number of prompt tokens");
+    }
+    if add(Opt.Ntg, Kind.Str, "-ntg", "", "n0,n1,...", "", "", EX_BENCH, 0, 0) {
+        h("number of text generation tokens");
+    }
+    if add(Opt.Npl, Kind.Str, "-npl", "", "n0,n1,...", "", "", EX_BENCH, 0, 0) {
+        h("number of parallel prompts");
+    }
     if add(Opt.EmbdNormalize, Kind.Int, "--embd-normalize", "", "N", "", "", EX_EMBEDDING | EX_SERVER | EX_DEBUG, 0, 0) {
         h("normalisation for embeddings (default: ");
         hi(2);
@@ -1077,6 +1086,9 @@ fn add_options(ex: Example) {
     }
     if add(Opt.SimpleIo, Kind.Void, "--simple-io", "", "", "", "", EX_COMPLETION | EX_CLI, 0, 0) {
         h("use basic IO for better compatibility in subprocesses and limited consoles");
+    }
+    if add(Opt.BenchOutputFormat, Kind.Str, "--output-format", "", "{md,jsonl}", "", "", EX_BENCH, 0, 0) {
+        h("output format for batched-bench results (default: md)");
     }
     if add(Opt.LogDisable, Kind.Void, "--log-disable", "", "", "", "", EX_COMMON, 0, 0) {
         h("Log disable");

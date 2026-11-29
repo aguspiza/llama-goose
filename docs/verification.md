@@ -265,6 +265,24 @@ is compiled without `-march=native`, as CMake compiles it, while its CPU
 backend is compiled with it: with FMA, gcc fuses the multiply-adds of the
 reference quantizers and their results differ in the last bits.
 
+## tools/batched_bench
+
+`tools/batched_bench` is llama.cpp's `llama-batched-bench`: after 16 tokens
+of warm-up, for each prompt length (`-npp`), generation length (`-ntg`) and
+number of sequences (`-npl`) that fit the context, it times the prompts'
+decode and the generation, with one shared prompt copied to every sequence
+(`-pps`), the sequences generated one after another (`-tgs`), and one cache
+or a stream each (`-kvu`); the tokens are drawn with the C library's
+`rand()`, as `std::rand()`. Its header, table and JSON lines
+(`--output-format jsonl`) are llama.cpp's (the numbers printed as `printf`
+prints them); the rows (PP, TG, B, N_KV) are the same, for `-pps`, `-tgs`
+and `-kvu` on Qwen3 0.6B. The times, against the workflow's
+`llama-batched-bench` on the GPU: the prompts at the same speed (530-590
+t/s), the generation some 6% slower (49-51 against 53-55 t/s with one
+sequence, 93-97 against 99-104 with four), as `tools/completion` is on the
+GPU (51.5 against 54.8-58.3 t/s): a gap of the decode on the GPU, not of
+this program, still to be found.
+
 ## tools/tokenize
 
 `tools/tokenize` is llama.cpp's `llama-tokenize`: the vocabulary alone is

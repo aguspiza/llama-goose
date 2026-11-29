@@ -34,6 +34,7 @@ let ROPE_TYPE_IMROPE = 40;
 let DEFAULT_GRAPH_SIZE = 2048;
 
 extern fn free(ctx: Ctx) = "ggml_free";
+extern fn time_us() -> i64 = "ggml_time_us";
 extern fn tensor_overhead() -> i64 = "ggml_tensor_overhead";
 extern fn graph_overhead() -> i64 = "ggml_graph_overhead";
 extern fn graph_overhead_custom(size: i64, grads: bool) -> i64 = "ggml_graph_overhead_custom";

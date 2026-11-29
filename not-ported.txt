@@ -61,8 +61,6 @@ tools/mtmd/debug/mtmd-debug.cpp      llama-mtmd-debug: not ported yet
 tools/mtmd/deprecation-warning.cpp   the old programs' names: not needed
 
 # programs
-tools/batched-bench/batched-bench.cpp  not ported yet
-tools/batched-bench/main.cpp           not ported yet
 tools/cvector-generator/cvector-generator.cpp  not ported yet
 tools/cvector-generator/mean.hpp       not ported yet
 tools/cvector-generator/pca.hpp        not ported yet

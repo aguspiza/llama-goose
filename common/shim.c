@@ -92,6 +92,11 @@ int64_t jinja_fmt_fixed(lg_buf out, double v) {
     return snprintf(out.data, (size_t) out.len, "%f", v);
 }
 
+// snprintf(out, "%*.*f", width, prec, v), a printf %W.Pf: the length.
+int64_t common_fmt_f(lg_buf out, int64_t width, int64_t prec, double v) {
+    return snprintf(out.data, (size_t) out.len, "%*.*f", (int) width, (int) prec, v);
+}
+
 // snprintf(out, "%.*e", prec, v): the length.
 int64_t jinja_fmt_exp(lg_buf out, int64_t prec, double v) {
     return snprintf(out.data, (size_t) out.len, "%.*e", (int) prec, v);
