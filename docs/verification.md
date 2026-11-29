@@ -147,16 +147,16 @@ offloaded, as llama_context's graph callback does: without it the scheduler
 gave the norms of Qwen3's CPU layers to the GPU, and split a 3-token prompt
 in 169 parts where llama.cpp's splits it in 57. With it, the scheduler's
 node by node assignment (`GGML_SCHED_DEBUG=2`) is llama.cpp's, and the text
-too: greedy, with a short and a 3000-byte prompt, with `-ngl 10` 64 of the
+too: greedy, with a short and a 3000-byte prompt, with `-ngl 10` 65 of the
 68 models of the regression list write the same text as the workflow's
-llama-completion (Qwen3 and qwen2.5 also with `-ngl 0`, `1`, `20`), and
-with `-ngl 0` 64 too. The others are flan-t5 and PLM, as on the CPU,
-GLM-OCR's long prompt with `-ngl 10`, as with all offloaded, and the long
-prompts of plamo-2 (`-ngl 10` and `0`) and Falcon-H1 (`-ngl 0`): the port's
-recurrent layers lack the nodes of llama.cpp's `build_rs` (the state set to
-zero, the extra states copied), which change nothing for one sequence but
-anchor the scheduler, which places their neighbours otherwise. With all the
-layers offloaded, 65 of the 68, as above.
+llama-completion (Qwen3 and qwen2.5 also with `-ngl 1` and `20`), with
+`-ngl 0` 66, and with all offloaded 65, as above. The others are flan-t5
+and PLM, as on the CPU, and GLM-OCR's long prompt when its layers are on the
+GPU. The recurrent layers have the nodes of llama.cpp's `build_rs` for
+their one state: the state set to zero before its first ubatch (`rs_z`), the
+rows read, and the extra states (none) copied. They change nothing for one
+sequence, but without them the scheduler placed their neighbours otherwise,
+and the long prompts of plamo-2 and Falcon-H1 went on with other text.
 
 The workflow's llama.cpp is built as the local reference is (MinGW-Builds'
 gcc 15.2.0, ggml-cpu with what `-march=native` is on its Zen 2 and the rest

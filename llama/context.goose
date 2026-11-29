@@ -36,6 +36,7 @@ struct Context {
     n_threads: i32 = 0,          // 0: llama::default_threads()
     kv_ctx: ggml::Ctx,
     kv_buf: ggml::Buffer,
+    rs_has_state: bool = false,  // the recurrent state written by a ubatch since it was cleared
     kv_ctx_cpu: ggml::Ctx,       // with the model offloaded in part: the cache of the layers left on the CPU
     kv_buf_cpu: ggml::Buffer,
     k: ggml::Tensor[..512],      // per attention layer: [n_embd_k_gqa, n_ctx], f16, stream after stream
@@ -137,6 +138,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     c.n_past = 0;
+    c.rs_has_state = false;
     cell_pos.clear();
     let n_cells = c.n_ctx + n_stream * c.n_swa_cells;
     cell_pos.resize(n_cells, -1);
@@ -195,6 +197,7 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
             s0: 0,
             n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
             embd: false,
+            rs_z: 0,
         };
         kept_slice_outputs = sh.n_slice_outputs;
         compute = max(compute, build_graph(t, m, sh, false, true));
@@ -280,6 +283,7 @@ struct Build {
     // is set on its layer's device (fewer than 32 tokens or all offloaded)
     sched: ggml::Sched = ggml::Sched { p: 0 },
     norm_on_dev: bool = false,
+    rs_z: i64 = -1,              // the recurrent state slot set to zero first, -1 none (get_rs_z)
     // LLAMA_GOOSE_TRACE=1: tensors whose sums decode prints, to compare
     // with llama.cpp's eval callback
     tracing: bool,
@@ -305,6 +309,51 @@ fn print_traced(b: Build&) {
         ggml::tensor_name(t, name);
         write_stderr(str("SUM ", name, " ", s, " ", s2, "\n"));
     }
+}
+
+// llm_graph_context::build_rs for the one sequence in the one state slot (n_rs
+// and n_seqs 1, head 0): the state at rs_z set to zero first (a view of no
+// size when none is), then read through s_copy, and the extra states (none)
+// copied back. Nothing more for one sequence, but the scheduler places the
+// nodes around them as llama.cpp's.
+fn rs_states(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
+    let states = ggml::reshape_2d(b.ctx, s, state_size, ggml::ne(s, 1));
+    let z = if b.rs_z >= 0 { 1 } else { 0 };
+    let state_zero = ggml::view_1d(b.ctx, states, state_size * z, b.rs_z * ggml::nb(states, 1) * z);
+    ggml::build_forward_expand(b.gf, ggml::fill_inplace(b.ctx, state_zero, 0.0));
+    return states;
+}
+
+// The extra states copied: states_all read from the first i0 = n_rs - its rows.
+fn rs_copy_extra(b: Build&, s: ggml::Tensor, states_all: ggml::Tensor, state_size: i64, i0: i64) {
+    let ctx = b.ctx;
+    let extra = ggml::view_2d(ctx, states_all, state_size, 0, ggml::nb(states_all, 1), (1 - i0) * ggml::nb(states_all, 1));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, extra, ggml::view_2d(ctx, s, state_size, 0, ggml::nb(s, 1), ggml::nb(s, 1))));
+}
+
+// build_rs without a getter of its own: the state's rows.
+fn build_rs(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
+    let states = rs_states(b, s, state_size);
+    let states_all = ggml::get_rows(b.ctx, states, b.inp.s_copy);
+    let out = ggml::view_2d(b.ctx, states_all, state_size, 1, ggml::nb(states_all, 1), 0);
+    ggml::build_forward_expand(b.gf, out);
+    rs_copy_extra(b, s, states_all, state_size, 0);
+    return out;
+}
+
+// build_rs with mamba's getter: the scan reads the states itself, and the
+// gather is of s_copy's tail (no rows for one sequence).
+fn build_rs_scan(b: Build&, s: ggml::Tensor, state_size: i64, d_state: i64, head_dim: i64, n_head: i64,
+                 x: ggml::Tensor, dt: ggml::Tensor, a: ggml::Tensor, bm: ggml::Tensor, cm: ggml::Tensor, k: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let states = rs_states(b, s, state_size);
+    let ssm = ggml::reshape_4d(ctx, states, d_state, head_dim, n_head, ggml::ne(states, 1));
+    let s_copy_main = ggml::view_1d(ctx, b.inp.s_copy, 1, 0);
+    let y = ggml::ssm_scan(ctx, ssm, x, dt, a, bm, cm, s_copy_main, k);
+    ggml::build_forward_expand(b.gf, y);
+    let s_copy_tail = ggml::view_1d(ctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
+    rs_copy_extra(b, s, ggml::get_rows(ctx, states, s_copy_tail), state_size, 1);
+    return y;
 }
 
 // A layer's norm runs on that layer's device, not the one the scheduler
@@ -1604,7 +1653,7 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     let conv_states_all = c.r[il];
     let ssm_states_all = c.s[il];
 
-    var conv = ggml::get_rows(ctx, conv_states_all, b.inp.s_copy);
+    var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, 1);
     let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_tokens, 1);
     let xz = ggml::mul_mat(ctx, ly.ssm_in, x3);       // {2*d_inner, n_tokens, 1}
@@ -1640,8 +1689,7 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     dt = ggml::add(ctx, dt, ly.ssm_dt_b);
     let x_in = x;
     x = ggml::reshape_4d(ctx, x, head_dim, n_head, n_tokens, 1);
-    let ssm = ggml::reshape_4d(ctx, ssm_states_all, d_state, head_dim, n_head, 1);
-    let y_ssm = ggml::ssm_scan(ctx, ssm, x, dt, ly.ssm_a, bm, cm, b.inp.s_copy, 1);
+    let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_head, x, dt, ly.ssm_a, bm, cm, 1);
     ggml::build_forward_expand(b.gf, y_ssm);
     // the last state back into the cache
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, y_ssm, d_state * d_inner, ggml::nb(x, 3) * ggml::ne(x, 3)),
@@ -1668,7 +1716,7 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     let ssm_states_all = c.s[il];
     let conv_dim = d_inner + 2 * n_group * d_state;
 
-    var conv = ggml::get_rows(ctx, conv_states_all, b.inp.s_copy);
+    var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv = ggml::reshape_3d(ctx, conv, d_conv - 1, conv_dim, 1);
     var zxBCdt = ggml::mul_mat(ctx, ly.ssm_in, cur);
     zxBCdt = ggml::reshape_3d(ctx, zxBCdt, ggml::ne(zxBCdt, 0), n_tokens, 1);
@@ -1695,8 +1743,7 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     let cm = ggml::view_4d(ctx, xBC, d_state, n_group, n_tokens, 1, d_state * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2),
                            (d_inner + n_group * d_state) * ex);
     dt = ggml::add(ctx, ggml::cont(ctx, dt), ly.ssm_dt_b);
-    let ssm = ggml::reshape_4d(ctx, ssm_states_all, d_state, head_dim, n_head, ggml::ne(ssm_states_all, 1));
-    let y_ssm = ggml::ssm_scan(ctx, ssm, x, dt, ly.ssm_a, bm, cm, b.inp.s_copy, 1);
+    let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_head, x, dt, ly.ssm_a, bm, cm, 1);
     ggml::build_forward_expand(b.gf, y_ssm);
     // the last state back into the cache
     let n_d = d_state * d_inner;
@@ -1917,7 +1964,7 @@ fn build_rwkv6_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     if is_qrwkv { k = ggml::sub(ctx, k, ggml::mul(ctx, k, w)); }
 
     let states = c.s[il];
-    let wkv_state = ggml::get_rows(ctx, states, b.inp.s_copy);
+    let wkv_state = build_rs(b, states, model::n_embd_s(hp));
     let hs: f64 = head_size;
     let neg_half: f64 = -0.5;
     let wkv_output = if is_qrwkv { ggml::gated_linear_attn(ctx, k, v, r, w, wkv_state, pow(hs, neg_half) as f32) }
@@ -1987,7 +2034,7 @@ fn build_rwkv7_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     a = ggml::reshape_3d(ctx, a, head_size, head_count, n_tokens);
 
     let states = c.s[il];
-    let wkv_state = ggml::get_rows(ctx, states, b.inp.s_copy);
+    let wkv_state = build_rs(b, states, model::n_embd_s(hp));
     let wkv_output = ggml::rwkv_wkv7(ctx, r, w, k, v, ggml::neg(ctx, kk), ggml::mul(ctx, kk, a), wkv_state);
     var cur = ggml::view_1d(ctx, wkv_output, n_embd * n_tokens, 0);
     let new_state = ggml::view_1d(ctx, wkv_output, n_embd * head_size, n_embd * n_tokens * f32s);
@@ -2024,7 +2071,7 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         inpL = ggml::reshape_3d(ctx, inpL, n_embd, n_tokens, 1);
         // build_rwkv_token_shift_load
-        var token_shift = ggml::get_rows(ctx, c.r[il], b.inp.s_copy);
+        var token_shift = build_rs(b, c.r[il], model::n_embd_r(hp));
         token_shift = ggml::reshape_3d(ctx, token_shift, n_embd, hp.token_shift_count, 1);
         let att_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2), 0);
         let ffn_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2),
@@ -2090,7 +2137,7 @@ fn build_plamo2_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model:
     let conv_states_all = c.r[il];
     let ssm_states_all = c.s[il];
 
-    var conv = ggml::get_rows(ctx, conv_states_all, b.inp.s_copy);
+    var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, 1);
     let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_tokens, 1);
     var zx = ggml::mul_mat(ctx, ly.ssm_in, x3);
@@ -2125,8 +2172,7 @@ fn build_plamo2_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model:
     x = ggml::view_4d(ctx, x, head_dim, n_heads, n_tokens, 1, head_dim * ex, head_dim * n_heads * ex, head_dim * n_heads * n_tokens * ex, 0);
     bm = ggml::view_4d(ctx, bm, d_state, 1, n_tokens, 1, d_state * ggml::nb(bm, 0), ggml::nb(bm, 1), ggml::nb(bm, 2), 0);
     cm = ggml::view_4d(ctx, cm, d_state, 1, n_tokens, 1, d_state * ggml::nb(cm, 0), ggml::nb(cm, 1), ggml::nb(cm, 2), 0);
-    let ssm = ggml::reshape_4d(ctx, ssm_states_all, d_state, head_dim, n_heads, 1);
-    let y_ssm = ggml::ssm_scan(ctx, ssm, x, dt, a, bm, cm, b.inp.s_copy, 1);
+    let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_heads, x, dt, a, bm, cm, 1);
     ggml::build_forward_expand(b.gf, y_ssm);
     let n_s = n_heads * head_dim * d_state;
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
@@ -3068,7 +3114,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     let ssm_states_all = c.s[il];
     let conv_kernel_size = ggml::ne(ly.ssm_conv1d, 0);
     let conv_channels = d_inner + 2 * num_k_heads * head_k_dim;
-    var conv_states = ggml::get_rows(ctx, conv_states_all, b.inp.s_copy);
+    var conv_states = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv_states = ggml::reshape_3d(ctx, conv_states, conv_kernel_size - 1, conv_channels, 1);
     let conv_input = ggml::concat(ctx, conv_states, ggml::transpose(ctx, qkv_mixed), 0);
     let s_idx = ggml::ne(conv_input, 0) - ggml::ne(conv_states, 0);
@@ -3079,7 +3125,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, conv_state_last,
                                                ggml::view_2d(ctx, conv_states_all, row_count, 1, ggml::nb(conv_states_all, 1), 0)));
 
-    var state = ggml::get_rows(ctx, ssm_states_all, b.inp.s_copy);
+    var state = build_rs(b, ssm_states_all, model::n_embd_s(hp));
     state = ggml::reshape_4d(ctx, state, head_v_dim, head_v_dim, num_v_heads, 1);
 
     let conv_out = ggml::silu(ctx, ggml::ssm_conv(ctx, conv_input, ly.ssm_conv1d));
@@ -3207,7 +3253,7 @@ fn build_shortconv(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
 
     // the state's rows (build_rs), and the inputs it keeps in front of this batch's
     let state = c.r[il];
-    let conv = ggml::reshape_3d(ctx, ggml::get_rows(ctx, state, b.inp.s_copy), d_conv, n_embd, 1);
+    let conv = ggml::reshape_3d(ctx, build_rs(b, state, model::n_embd_r(hp)), d_conv, n_embd, 1);
     bx = ggml::concat(ctx, conv, bx, 0);
 
     // the last d_conv inputs become the new state
@@ -3391,6 +3437,7 @@ fn any_recurrent(m: model::Model&) -> bool {
 
 // Forgets everything: llama_memory_clear(mem, true).
 fn clear(c: Context&) {
+    c.rs_has_state = false;
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
     c.n_past = 0;
@@ -4024,7 +4071,8 @@ fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64
 struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices: i64, n_rows: i64, n_rows_swa: i64, n_enc: i64,
                n_stream: i64, s0: i64,  // the ubatch's streams, a slice each, and the first
                n_slice_outputs: i64,    // gemma4 prunes: the most outputs of a slice
-               embd: bool }             // embeddings in place of tokens
+               embd: bool,              // embeddings in place of tokens
+               rs_z: i64 = -1 }         // the recurrent state slot set to zero, -1 none (build_rs)
 
 // The graph of the last ubatch (llama.cpp's gf_res_prev), kept: a ubatch of
 // the same shape runs it again (llm_graph_result::can_reuse), and so is
@@ -4098,6 +4146,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             out_mask: ggml::NONE,
             out_mask_swa: ggml::NONE,
         },
+        rs_z: sh.rs_z,
         tracing: tracing,
         traced: [],
     };
@@ -4277,7 +4326,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         s0: s0,
         n_slice_outputs: 0,
         embd: embd.len > 0,
+        // the one recurrent state is set to zero before its first ubatch (find_slot's rs_z)
+        rs_z: if c.rs_has_state { -1 } else { 0 },
     };
+    c.rs_has_state = true;
     if prune_shared(m.hp) {
         let n_slice_tokens = n_tokens / n_slices;
         for sl in n_slices {
