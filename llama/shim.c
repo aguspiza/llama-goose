@@ -407,7 +407,6 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     ggml_backend_buffer_type_t by_name[LG_MAX_BUFTS];
     memcpy(by_name, bufts, (size_t) n * sizeof by_name[0]);
     qsort(by_name, (size_t) n, sizeof by_name[0], lg_buft_name_cmp);
-    struct ggml_tallocr talloc[LG_MAX_BUFTS];
     // the buffers over the mapping, kept; each tensor's group: its buffer type, or LG_LAZY
     ggml_backend_buffer_t * mapped = (ggml_backend_buffer_t *) malloc((size_t) (2 * n_tensors + 2) * sizeof(ggml_backend_buffer_t));
     int64_t n_mapped = 0;
@@ -429,7 +428,21 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
             ok = lg_map_group(ctx, offs, group, cpu, mapped, &n_mapped, shown_name, shown_size, &n_shown);
             continue;
         }
-        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(bufts[b], size[b] + ggml_backend_buft_get_alignment(bufts[b]));
+        // the buffer type's tensors in ctx order (the copy last), placed in
+        // buffers of at most its max size, as ggml_backend_alloc_ctx_tensors_from_buft does
+        struct ggml_tensor ** placed = (struct ggml_tensor **) malloc((size_t) (n_tensors + 1) * sizeof(struct ggml_tensor *));
+        int n_placed = 0;
+        int64_t j = 0;
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t), j++) {
+            if (pick[j] == b && j != lazy_i) {
+                placed[n_placed++] = t;
+            }
+        }
+        if (dup && dup_pick == b) {
+            placed[n_placed++] = dup;
+        }
+        ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer_n(bufts[b], placed, n_placed);
+        free(placed);
         ok = buf != NULL;
         if (!ok) {
             break;
@@ -444,7 +457,6 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         shown_name[n_shown] = ggml_backend_buft_name(bufts[b]);
         shown_size[n_shown++] = size[b];
         bufs[nb++] = buf;
-        talloc[b] = ggml_tallocr_new(buf);
     }
     // the lazy context comes after the others
     if (ok && lazy_i >= 0) {
@@ -457,15 +469,6 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     free(shown_name);
     free(shown_size);
 
-    i = 0;
-    for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t && ok; t = ggml_get_next_tensor(ctx, t), i++) {
-        if (!(use_mmap && pick[i] == cpu) && i != lazy_i && pick[i] != LG_UNUSED) {
-            ggml_tallocr_alloc(&talloc[pick[i]], t);
-        }
-    }
-    if (dup && ok) {
-        ggml_tallocr_alloc(&talloc[dup_pick], dup);
-    }
 
     // the data
     if (ok && use_mmap) {

@@ -107,10 +107,23 @@ host buffer type for the CPU's part: llama_context's scheduler. Qwen3
 MiB), and its text is the same as the workflow's llama-completion's with
 `-ngl 99` (greedy with a short prompt and a 570-token one, and sampling with
 a seed), in the same time (4.2 s against 5.0 s, loading included, for 128
-tokens after the 570). Greedy, with a short and a 3000-byte prompt, the
-first 10 models of the regression list write the same text as on the CPU
-and as llama-completion's on the GPU; `--context-shift` (`-c 256`, 300
-tokens) too. The server's 29 requests are the same as llama-server's with
+tokens after the 570). Greedy, with a short and a 3000-byte prompt, 64 of
+the 68 models of the regression list write the same text as
+llama-completion's on the GPU with `-ngl 99`; of the others, flan-t5 and
+PLM are as on the CPU, dfm-mimir (hrm_text, 128 layers) needs more for all
+of its layers (`-ngl 999`, then the same), and GLM-OCR's long prompt goes on
+with other text (not looked into yet). `--context-shift` (`-c 256`, 300
+tokens) gives the same text too.
+
+A buffer type's weights go in as many buffers as its largest one allows
+(`ggml_backend_buft_alloc_buffer_n`, as `ggml_backend_alloc_ctx_tensors_from_buft`
+does): the Vulkan device here takes no single buffer of a 4B model's 2.6 GB.
+A tensor out of a block goes to the layer llama.cpp's `create_tensor` gives
+it: the input layer's (`token_embd`, `per_layer_token_embd`, ...) to the CPU,
+the repeating ones made with layer 0 (`per_layer_model_proj`, `rope_freqs`,
+...) to layer 0's device, the rest (`altup_proj`, ...) to the output
+layer's; gemma-3n, gemma-4 and minicpm3 then have llama.cpp's buffers and
+text. The server's 29 requests are the same as llama-server's with
 `-ngl 99`, on Qwen3 and gemma-3 270M, and on the CPU with `-ngl 0`; so are
 llama-parallel's clients (one cache, and a stream each), llama-batched's
 sequences and llama-perplexity's.
@@ -125,7 +138,13 @@ measures the GPU's): the context it picks can differ from llama.cpp's
 (125952 cells for llama-parallel's 4 streams of Qwen3 here).
 
 Not ported: offloading only some of the layers (the cache and the
-scheduler then split by layer; the port stops), several GPUs, and the image
+scheduler then split by layer; the port stops). It can be checked only
+against a llama.cpp built with the compiler and flags of the CPU's part
+here: the workflow's is built with MSYS2's gcc 16.2 for AVX2, whose CPU
+kernels give other numbers than the local gcc 15.2's (the same Qwen3
+prompt, all of it on the CPU with repack, gives other text there), and with
+a GPU llama.cpp computes the CPU's layers from its host buffer type, without
+repack, also with `-ngl 0`. Not ported either: several GPUs, and the image
 encoder (`--mmproj`) on the GPU: it runs on the CPU, where llama.cpp runs it
 on the GPU (`--mmproj-offload`).
 

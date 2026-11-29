@@ -2580,9 +2580,25 @@ fn gpu_device() -> i64 {
 
 // llama_model::load_tensors' devices: the input layer on the CPU, the last
 // n_gpu_layers of the repeating layers and the output layer on the GPU (in
-// m.gpu, with m.n_gpu_layers). The tensors offloaded into gpu, by their
-// names' layer (blk.N.; output and output_norm are the output layer's).
+// m.gpu, with m.n_gpu_layers). The tensors offloaded into gpu, by the layer
+// llama.cpp's create_tensor gives them: blk.N.'s the N-th; the input
+// layer's (LLM_TENSOR_LAYER_INPUT) the CPU; the repeating ones out of a
+// block, made with layer 0, its device; the rest the output layer's.
 // Whether the output layer is offloaded.
+let INPUT_TENSORS = ["token_embd", "position_embd", "token_types", "value_embd", "per_layer_token_embd",
+                     "masked_embd_centroids", "masked_embd_ordering", "mask_embd"];
+let LAYER0_TENSORS = ["per_layer_model_proj", "per_layer_proj_norm", "rope_freqs", "rope_factors_long",
+                      "rope_factors_short", "token_embd_norm", "token_embd_proj", "hrm.z_l_init", "res_scale_in",
+                      "conv1d", "nextn.pre_projection"];
+
+// Whether name is base.<suffix> (or base itself) for one of the bases.
+fn any_base<B>(name: const u8[:], bases: B) -> bool {
+    for b in bases {
+        if name == b || (starts_with(name, b) && name.len > b.len && name[b.len] == '.') { return true; }
+    }
+    return false;
+}
+
 fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
     let dev = gpu_device();
     guard dev >= 0 && n_gpu_layers != 0 else { return false; }
@@ -2603,7 +2619,11 @@ fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
             var k = 4;
             il = 0;
             while k < name.len && name[k] >= '0' && name[k] <= '9' { il = il * 10 + (name[k] - '0') as i64; k++; }
-        } else if starts_with(name, "output.") || starts_with(name, "output_norm.") {
+        } else if any_base(name, INPUT_TENSORS) {
+            il = -1;
+        } else if any_base(name, LAYER0_TENSORS) {
+            il = 0;
+        } else {
             il = n_layer;
         }
         guard il >= 0 && offloaded(il) else { continue; }
