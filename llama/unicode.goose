@@ -4,6 +4,7 @@
 import std;
 import .unicode_data;
 import .ecma_regex;
+import platform from "./platform";
 namespace unicode;
 
 let MAX_CODEPOINTS = 0x110000;
@@ -683,10 +684,15 @@ fn split_with_regex(cpts: const u32[:], regex: const u8[:], offsets: const i64[:
         }
         pattern.append(collapse_regex(regex));
     } else {
+        // std::wstring(cpts.begin(), cpts.end()): a codepoint past the
+        // wchar_t's width loses its high bits, as on Windows (16), and the
+        // whitespace test sees what is left
+        let mask: u32 = if platform::wchar_bits() < 32 { 0xFFFF } else { 0xFFFFFFFF };
         for cpt in cpts {
-            text.push(if cpt > 0x7F && is(flags(cpt), WHITESPACE) { 0x0B } else { cpt });
+            let w = cpt & mask;
+            text.push(if w > 0x7F && is(flags(w), WHITESPACE) { 0x0B } else { w });
         }
-        pattern.append(cpts_from_utf8(regex));
+        for c in cpts_from_utf8(regex) { pattern.push(c & mask); }
     }
     var insts: ecma::Inst[>..] = [];
     var items: ecma::Item[>..] = [];

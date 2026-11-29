@@ -13,6 +13,7 @@ import ggml from "../ggml";
 import ggml_cpu from "../ggml/cpu";
 import ggml_shim from "../llama/ggml_shim";
 import llama from "../llama";
+import platform from "../llama/platform";
 import llama.vocab;
 import llama.model;
 import llama.backend;

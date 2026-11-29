@@ -97,6 +97,7 @@ in part.
 | `tools/server` | `llama-server` | `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; 4 slots decoded together, the prompt cache of each slot; images with `--mmproj` |
 | `tools/cli` | `llama-cli` | the chat over a server it starts, with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, `/image` |
 | `tools/mtmd_cli` | `llama-mtmd-cli` | a prompt and its images (`--mmproj`, `--image`), one turn |
+| `tools/tokenize` | `llama-tokenize` | a prompt's tokens and their pieces, or their ids (`--ids`), from `-p`, `-f` or `--stdin`; the vocabulary alone is loaded |
 
 ## Quick start
 
@@ -332,6 +333,8 @@ llama/              libllama in Goose (package `llama`), and the port's C:
   shim.c, load.c      the C behind backend.goose: loading, scheduling, probes
   ggml_shim/          package ggml_shim: the calls Goose cannot make directly
                       to ggml (structs by value, fields through a pointer)
+  platform/           package platform: what the port needs of the platform's C
+                      (a wchar_t's width, for the pre-tokenizer)
   ggml_build/         what building ggml takes beyond its sources: the
                       generated ggml-version.h, the Vulkan backend's wrappers
                       and loader, and its shaders in gen/ (scripts/fetch-vulkan.sh)

@@ -6,6 +6,7 @@
 import std;
 import os;
 import llama from "../llama";
+import platform from "../llama/platform";
 import llama.chat;
 import common from "../common";
 import common.jinja;

@@ -1,0 +1,4 @@
+// The C behind platform.goose; a package of its own, which needs nothing
+// else (llama/shim.c needs ggml).
+c_sources = ["platform.c"];
+c_flags_cc = ["-O2"];

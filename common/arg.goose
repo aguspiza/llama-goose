@@ -96,6 +96,11 @@ root struct Params {
     mmproj_use_gpu: bool = true,
     n_junk: i64 = 250,
     is_pp_shared: bool = false,
+    parse_special: bool = false,        // tokenize: special tokens parsed (on by default there)
+    tokenize_ids: bool = false,         // tokenize: the ids alone, as a list
+    tokenize_stdin: bool = false,       // tokenize: the prompt from stdin
+    tokenize_no_bos: bool = false,      // tokenize: no BOS even if the model adds one
+    tokenize_show_count: bool = false,  // tokenize: the number of tokens too
     n_ctx_checkpoints: i64 = 32,
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
@@ -680,6 +685,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         HfFile => { download::hf_file.clear(); download::hf_file.append(v); },
         HfToken => { download::hf_token.clear(); download::hf_token.append(v); },
         Junk => { params.n_junk = n; },
+        Ids => { params.tokenize_ids = true; },
+        Stdin => { params.tokenize_stdin = true; },
+        NoBos => { params.tokenize_no_bos = true; },
+        NoParseSpecial => { params.parse_special = false; },
+        ShowCount => { params.tokenize_show_count = true; },
         Pps => { params.is_pp_shared = true; },
         ServerBase => { params.server_base.clear(); params.server_base.append(v); },
         Output => { params.out_file.clear(); params.out_file.append(v); },
@@ -780,6 +790,7 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     if ex == Example.Completion { params.use_jinja = false; }
     else if ex == Example.Mtmd { params.use_jinja = false; params.sampling.temp = 0.2; }
     else if ex == Example.Server { params.n_parallel = -1; }
+    else if ex == Example.Tokenize { params.parse_special = true; }
     params.use_color = console::tty_can_use_colors();
     ex_cur = ex;
     text.clear();

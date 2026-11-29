@@ -1,6 +1,7 @@
 // The pre-tokenizer splits on a few texts, against what llama.cpp gives.
 import std;
 import llama from "../llama";
+import platform from "../llama/platform";
 import llama.unicode;
 
 fn check(name: const u8[:], text: const u8[:], regexes: const u8[:][:], want: const u8[:][:]) -> bool {

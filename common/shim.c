@@ -55,6 +55,30 @@ int64_t common_args_utf8(lg_buf out) {
 #endif
 }
 
+// tokenize's write_utf8_cstr_to_stdout on Windows: s written to the console
+// as UTF-16 when stdout is one: 1. 0 when it is not (or not on Windows): the
+// caller writes s as it is, as printf does. 2 when s is not UTF-8 (nothing
+// written), 3 when the conversion failed otherwise.
+int64_t common_write_console_utf8(lg_text s) {
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return 0;
+    if (s.len == 0) return 1;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data, (int) s.len, NULL, 0);
+    if (n == 0) return GetLastError() == ERROR_NO_UNICODE_TRANSLATION ? 2 : 3;
+    WCHAR * w = (WCHAR *) calloc((size_t) n + 1, sizeof(*w));
+    if (!w) return 3;
+    MultiByteToWideChar(CP_UTF8, 0, s.data, (int) s.len, w, n);
+    WriteConsoleW(h, w, (DWORD) n, NULL, NULL);
+    free(w);
+    return 1;
+#else
+    (void) s;
+    return 0;
+#endif
+}
+
 // s with a terminating NUL, in buf (cut at its size).
 static const char * lg_cstr(lg_text s, char * buf, size_t size) {
     size_t n = (size_t) s.len < size - 1 ? (size_t) s.len : size - 1;

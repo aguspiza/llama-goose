@@ -8,6 +8,8 @@ import os;
 namespace console;
 
 extern fn is_tty(fd: i64) -> i64 = "common_is_tty";
+// s to the console as UTF-16 when stdout is one (common_write_console_utf8)
+extern fn write_console_utf8(s: const u8[:]) -> i64 = "common_write_console_utf8";
 extern fn c_args_utf8(out: u8[:]) -> i64 = "common_args_utf8";
 
 // The program's arguments, in UTF-8 on Windows too (where llama.cpp's

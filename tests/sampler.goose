@@ -6,6 +6,7 @@ import ggml_cpu from "../ggml/cpu";
 import ggml_shim from "../llama/ggml_shim";
 import ggml.gguf;
 import llama from "../llama";
+import platform from "../llama/platform";
 import llama.sampler;
 
 var failed = 0;

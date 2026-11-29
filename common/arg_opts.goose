@@ -35,7 +35,7 @@ enum Opt {
     NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
     Fit, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
-    HfRepo, HfFile, HfToken, Junk, Output, Pps, Tgs, EmbdNormalize, Host, Port, ReusePort, Path,
+    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -799,6 +799,31 @@ fn add_options(ex: Example) {
         h("output file (default: '");
         h(params.out_file);
         h("')");
+    }
+    if add(Opt.Ids, Kind.Void, "--ids", "", "", "", "", EX_TOKENIZE, 0, 0) {
+        h("only print the token IDs, in a Python-parseable list form like [1, 2, 3] (default: ");
+        h(if params.tokenize_ids { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.Stdin, Kind.Void, "--stdin", "", "", "", "", EX_TOKENIZE, 0, 0) {
+        h("read the prompt from stdin (takes precedence over -f/--file and -p/--prompt) (default: ");
+        h(if params.tokenize_stdin { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.NoBos, Kind.Void, "--no-bos", "", "", "", "", EX_TOKENIZE, 0, 0) {
+        h("do not add a BOS token to the prompt, even if the model normally uses one (default: ");
+        h(if params.tokenize_no_bos { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.NoParseSpecial, Kind.Void, "--no-parse-special", "", "", "", "", EX_TOKENIZE, 0, 0) {
+        h("do not parse special tokens (chat, tool, etc) (default: ");
+        h(if !params.parse_special { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.ShowCount, Kind.Void, "--show-count", "", "", "", "", EX_TOKENIZE, 0, 0) {
+        h("print the total number of tokens (default: ");
+        h(if params.tokenize_show_count { "true" } else { "false" });
+        h(")");
     }
     if add(Opt.Pps, Kind.Void, "-pps", "", "", "", "", EX_BENCH | EX_PARALLEL, 0, 0) {
         h("is the prompt shared across parallel sequences (default: ");

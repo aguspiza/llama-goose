@@ -11,7 +11,7 @@ has the summary.
 |---|---|---|
 | ggml (C, CPU backend) | built by `goose build`, unchanged | `tests/ggml_smoke` |
 | Unicode, pre-tokenizer splits | ported | `tests/unicode_split` |
-| SPM and BPE tokenizers | ported | all 15 SPM/BPE test vocabs give identical tokens (`tests/tokenizer_0`) |
+| SPM and BPE tokenizers | ported | all 15 SPM/BPE test vocabs give identical tokens (`tests/tokenizer_0`); `tools/tokenize` on the 68 models of the regression list |
 | UGM, RWKV, PLaMo2 and PLaMo3 tokenizers | ported | through `tools/simple` with T5, RWKV and PLaMo 2 and 3 models |
 | WPM tokenizer | loads, does not tokenize yet | |
 | model loading, KV cache (unified for several sequences, as `-kvu`, or a stream per sequence), recurrent states, decode; T5's encoder | ported for 65 architectures (see [Architectures](../README.md#architectures)); recurrent models and T5 hold one sequence | `tools/simple`, `tools/perplexity`, `tools/batched`, `tools/parallel` |
@@ -264,6 +264,28 @@ go to the CPU's repack buffers, as llama.cpp places them. And ggml's base
 is compiled without `-march=native`, as CMake compiles it, while its CPU
 backend is compiled with it: with FMA, gcc fuses the multiply-adds of the
 reference quantizers and their results differ in the last bits.
+
+## tools/tokenize
+
+`tools/tokenize` is llama.cpp's `llama-tokenize`: the vocabulary alone is
+loaded (no weights), and a prompt from `-p`, `-f` (read verbatim, its
+escapes processed) or `--stdin` is written as its tokens and pieces, or as
+a list of ids with `--ids`; `--no-bos`, `--no-parse-special` (special tokens
+are parsed by default there) and `--show-count` as in llama.cpp. On a
+Windows console a piece goes out as UTF-16, and one that is not UTF-8 in
+hex, as `write_utf8_cstr_to_stdout` writes it.
+
+On the 68 models of the regression list, seven runs each (a prompt with
+accents, CJK, an emoji, a special token and `<0x41>`, with `--ids`,
+`--show-count`, `--no-bos`, `--no-parse-special`, a file with and without
+escapes, stdin) write what `llama-tokenize` writes. It found a difference in
+the tokenizer itself: a pre-tokenizer regex that llama.cpp runs through
+`std::wregex` gets the codepoints copied into a `std::wstring`, whose
+`wchar_t` is 16 bits on Windows: an emoji (U+1F999) becomes U+F999, which
+AFMoE's CJK range then takes, and so Trinity split " 🦙" as " " and "🦙".
+The port keeps the bits a `wchar_t` keeps there (`llama/platform`), so on
+Windows it splits as llama.cpp on Windows does, and elsewhere as it does
+elsewhere (ADR 0006).
 
 ## tools/perplexity
 
