@@ -35,6 +35,19 @@ enum TokType {
     Comment,         // {# ... #}
 }
 
+// The number llama.cpp's lexer gives a token's type (token::type), which its
+// parser's messages print: one more from Additive on, for its call_operator,
+// a type it never makes.
+fn type_number(t: TokType) -> i64 {
+    return match t {
+        Eof => 0, Text => 1, Number => 2, String => 3, Ident => 4, Equals => 5, OpenParen => 6,
+        CloseParen => 7, OpenStmt => 8, CloseStmt => 9, OpenExpr => 10, CloseExpr => 11,
+        OpenSquare => 12, CloseSquare => 13, OpenCurly => 14, CloseCurly => 15, Comma => 16,
+        Dot => 17, Colon => 18, Pipe => 19, Additive => 21, Multiplicative => 22, Power => 23,
+        Comparison => 24, Comment => 25,
+    };
+}
+
 // A token: its type, its value (atext[s..s + n]) and where it starts.
 struct Tok { t: TokType, s: i64, n: i64, pos: i64 }
 

@@ -81,7 +81,8 @@ fn make(src: const u8[:], bos: const u8[:], eos: const u8[:]) -> chat_render::Te
 
 // common_chat_templates_init with a template's source (empty or "chatml"
 // for ChatML, or the tool-use one when there is one); false, and the
-// message in err, if it does not parse.
+// message in err, if the main one does not parse. A tool-use template that
+// does not parse is left out, as llama.cpp does, saying so.
 fn init(src: const u8[:], tool_use_src: const u8[:], bos: const u8[:], eos: const u8[:], add_bos: bool, add_eos: bool) -> Templates, bool {
     var ts = Templates { has_explicit_template: src.len > 0 || tool_use_src.len > 0, add_bos: add_bos, add_eos: add_eos, .. };
     var ok = false;
@@ -93,16 +94,30 @@ fn init(src: const u8[:], tool_use_src: const u8[:], bos: const u8[:], eos: cons
     }
     var tsrc: u8[>..] = [];
     tsrc.append(tool_use_src);
-    fn body() {
+    fn main_body() {
         ts.main = make(main_src, bos, eos);
-        if tsrc.len > 0 {
+        ok = true;
+    }
+    exception::try<jinja::Fail>(main_body) { f =>
+        write_stderr(str("common_chat_templates_init: error: ", jinja::err, "\n"));
+        write_stderr("common_chat_templates_init: failed to initialize chat template\n");
+        write_stderr("common_chat_templates_init: please consider disabling jinja via --no-jinja, or using another chat template\n");
+        // llama.cpp rethrows it with `throw e`: a copy of the std::exception
+        // alone, whose what() is its name
+        err.clear();
+        err.append("std::exception");
+    };
+    if !ok { return ts, false; }
+    if tsrc.len > 0 {
+        fn tool_body() {
             ts.tool_use = make(tsrc, bos, eos);
             ts.has_tool_use = true;
         }
-        ok = true;
+        exception::try<jinja::Fail>(tool_body) { f =>
+            write_stderr(str("common_chat_templates_init: failed to parse tool use chat template (ignoring it): ", jinja::err, "\n"));
+        };
     }
-    exception::try<jinja::Fail>(body) { f => err.clear(); err.append(jinja::err); };
-    return ts, ok;
+    return ts, true;
 }
 
 //

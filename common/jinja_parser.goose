@@ -633,7 +633,7 @@ recursive fn parse_args(allow_spread: bool = true) -> i64, i64 {
         var arg = -1;
         let t = peek(0);
         if t.t == TokType.Power || (t.t == TokType.Multiplicative && tok_text(t) == "*") {
-            if !allow_spread { fail_plain(str("Unexpected token: ", tok_text(t), " of type ", t.t)); }
+            if !allow_spread { fail_plain(str("Unexpected token: ", tok_text(t), " of type ", type_number(t.t))); }
             let start = cur;
             cur++;
             let e = parse_expression();
@@ -772,6 +772,6 @@ recursive fn parse_primary() -> i64 {
         nodes[r].n0 = n / 2;
         return r;
     }
-    fail_plain(str("Unexpected token: ", tok_text(t), " of type ", t.t));
+    fail_plain(str("Unexpected token: ", tok_text(t), " of type ", type_number(t.t)));
     return -1;
 }
