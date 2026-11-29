@@ -36,6 +36,8 @@ struct Context {
     n_threads: i32 = 0,          // 0: llama::default_threads()
     kv_ctx: ggml::Ctx,
     kv_buf: ggml::Buffer,
+    kv_ctx_cpu: ggml::Ctx,       // with the model offloaded in part: the cache of the layers left on the CPU
+    kv_buf_cpu: ggml::Buffer,
     k: ggml::Tensor[..512],      // per attention layer: [n_embd_k_gqa, n_ctx], f16, stream after stream
     v: ggml::Tensor[..512],
     r: ggml::Tensor[..512],      // per recurrent layer: its convolution's state, [n_embd_r, 1], f32
@@ -71,6 +73,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
     }
     let n_layer = m.hp.n_layer as i64;
     c.kv_ctx = ggml::init(4 * n_layer * ggml::tensor_overhead(), true);
+    c.kv_ctx_cpu = ggml::init(4 * n_layer * ggml::tensor_overhead(), true);
     // llama_kv_cache_iswa: the sliding-window layers keep their own cache, of the
     // cells their windows need, plus a ubatch's, padded to 256
     c.n_swa_cells = 0;
@@ -84,18 +87,20 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         var v = ggml::NONE;
         var r = ggml::NONE;
         var s = ggml::NONE;
+        // a layer's cache on its device: the CPU for those not offloaded
+        let kctx = if m.gpu >= 0 && il < m.i_gpu_start { c.kv_ctx_cpu } else { c.kv_ctx };
         if model::has_kv(m.hp, il) {
             let n_cells = n_stream * (if c.n_swa_cells > 0 && m.hp.is_swa[il] { c.n_swa_cells } else { c.n_ctx_seq });
-            k = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F16, model::n_embd_k_gqa(m.hp, il), n_cells);
-            v = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F16, model::n_embd_v_gqa(m.hp, il), n_cells);
+            k = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_k_gqa(m.hp, il), n_cells);
+            v = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_v_gqa(m.hp, il), n_cells);
             ggml::set_name(k, str("cache_k_l", il));
             ggml::set_name(v, str("cache_v_l", il));
         }
         if m.hp.is_recr[il] {
-            r = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F32, model::n_embd_r(m.hp), 1);
+            r = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_r(m.hp), 1);
             ggml::set_name(r, str("cache_r_l", il));
             if model::n_embd_s(m.hp) > 0 {
-                s = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F32, model::n_embd_s(m.hp), 1);
+                s = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_s(m.hp), 1);
                 ggml::set_name(s, str("cache_s_l", il));
             }
         }
@@ -114,18 +119,23 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     if m.gpu >= 0 {
         // the cache of the offloaded layers on the GPU (offload_kqv); the
         // graphs scheduled over the GPU and the CPU, as llama_context does
-        guard m.n_gpu_layers > m.hp.n_layer as i64 else { abort("context: the layers are offloaded to the GPU all or none (-ngl)"); }
-        c.kv_buf = ggml::backend_alloc_ctx_tensors_from_buft(c.kv_ctx, m.gpu_buft);
+        let n_layer = m.hp.n_layer as i64;
+        if m.i_gpu_start < n_layer { c.kv_buf = ggml::backend_alloc_ctx_tensors_from_buft(c.kv_ctx, m.gpu_buft); }
+        if m.i_gpu_start > 0 {
+            c.kv_buf_cpu = ggml::backend_alloc_ctx_tensors(c.kv_ctx_cpu, m.backend);
+            ggml::backend_buffer_clear(c.kv_buf_cpu, 0);
+        }
         let cpu_buft = if m.host_buft.p != 0 { m.host_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
         c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, MAX_NODES);
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
-        c.fused_kv_rows = llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
+        // (any layer on the GPU then decides it)
+        c.fused_kv_rows = m.i_gpu_start >= n_layer || llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k as i64, m.hp.n_embd_head_v as i64);
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
         c.galloc = ggml::gallocr_new(m.backend);
     }
-    ggml::backend_buffer_clear(c.kv_buf, 0);
+    if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     c.n_past = 0;
     cell_pos.clear();
     let n_cells = c.n_ctx + n_stream * c.n_swa_cells;
@@ -193,6 +203,7 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
     ggml::gallocr_free(t.galloc);
     ggml::backend_buffer_free(dummy);
     ggml::free(t.kv_ctx);
+    ggml::free(t.kv_ctx_cpu);
     return (if m.gpu >= 0 { m.gpu_weight_bytes } else { m.host_weight_bytes }) + kv_bytes + compute;
 }
 
@@ -265,6 +276,10 @@ struct Build {
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
     inp: Inputs,
+    // with the model offloaded: the scheduler, and whether each layer's norm
+    // is set on its layer's device (fewer than 32 tokens or all offloaded)
+    sched: ggml::Sched = ggml::Sched { p: 0 },
+    norm_on_dev: bool = false,
     // LLAMA_GOOSE_TRACE=1: tensors whose sums decode prints, to compare
     // with llama.cpp's eval callback
     tracing: bool,
@@ -292,14 +307,24 @@ fn print_traced(b: Build&) {
     }
 }
 
-fn build_norm_rms(b: Build&, m: model::Model&, cur: ggml::Tensor, w: ggml::Tensor) -> ggml::Tensor {
+// A layer's norm runs on that layer's device, not the one the scheduler
+// would give it from the layer before (graph_get_cb's "norm").
+fn norm_on_layer_dev(b: Build&, m: model::Model&, t: ggml::Tensor, il: i64) {
+    guard b.sched.p != 0 && b.norm_on_dev && il != -1 else { return; }
+    let be = if il < m.i_gpu_start { m.backend } else { m.gpu_backend };
+    if ggml::backend_supports_op(be, t) { ggml::sched_set_tensor_backend(b.sched, t, be); }
+}
+
+fn build_norm_rms(b: Build&, m: model::Model&, cur: ggml::Tensor, w: ggml::Tensor, il: i64) -> ggml::Tensor {
     let n = ggml::rms_norm(b.ctx, cur, m.hp.f_norm_rms_eps);
+    if w.p != 0 { norm_on_layer_dev(b, m, n, il); }
     return if w.p != 0 { ggml::mul(b.ctx, n, w) } else { n };
 }
 
 // LayerNorm, with an optional weight and bias (build_norm, LLM_NORM).
-fn build_norm_ln(b: Build&, m: model::Model&, cur: ggml::Tensor, w: ggml::Tensor, bias: ggml::Tensor) -> ggml::Tensor {
+fn build_norm_ln(b: Build&, m: model::Model&, cur: ggml::Tensor, w: ggml::Tensor, bias: ggml::Tensor, il: i64) -> ggml::Tensor {
     var n = ggml::norm(b.ctx, cur, m.hp.f_norm_eps);
+    if w.p != 0 || bias.p != 0 { norm_on_layer_dev(b, m, n, il); }
     if w.p != 0 { n = ggml::mul(b.ctx, n, w); }
     return add_bias(b, n, bias);
 }
@@ -609,7 +634,7 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         {
             let q, k, v = build_qkv(b, m, ly, cur, il);
             let rel_b = if ly.attn_rel_b.p != 0 { ly.attn_rel_b } else { m.layers[0].attn_rel_b };
@@ -618,7 +643,7 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, inpSA);
         var inpCA = cur;
-        cur = build_norm_rms(b, m, cur, ly.attn_norm_cross);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm_cross, il);
         {
             var q = ggml::mul_mat(ctx, ly.wq_cross, cur);
             var k = ggml::mul_mat(ctx, ly.wk_cross, embd_enc);
@@ -643,11 +668,11 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpCA = ggml::get_rows(ctx, inpCA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpCA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_t5(b, ly.ffn_up, ly.ffn_gate, ly.ffn_down, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -663,7 +688,7 @@ fn build_t5_enc(b: Build&, m: model::Model&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm_enc);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm_enc, il);
         {
             var q = ggml::mul_mat(ctx, ly.wq_enc, cur);
             var k = ggml::mul_mat(ctx, ly.wk_enc, cur);
@@ -690,11 +715,11 @@ fn build_t5_enc(b: Build&, m: model::Model&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm_enc);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm_enc, il);
         cur = build_ffn_t5(b, ly.ffn_up_enc, ly.ffn_gate_enc, ly.ffn_down_enc, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    return build_norm_rms(b, m, inpL, m.output_norm_enc);
+    return build_norm_rms(b, m, inpL, m.output_norm_enc, -1);
 }
 
 // Runs tokens, at positions 0.., through the model's encoder, without its
@@ -736,6 +761,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) {
         tracing: false,
         traced: [],
     };
+    on_sched(b, c, m);
     ggml::set_input(b.inp.tokens);
     ggml::set_input(b.inp.out_ids);
     ggml::set_input(b.inp.mask);
@@ -846,13 +872,13 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
         let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
 
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
 
         // self-attention
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         q = rope(b, m, q, freq_base, freq_scale);
-        k = build_norm_rms(b, m, k, ly.attn_k_norm);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         k = rope(b, m, k, freq_base, freq_scale);
         // ref: https://github.com/google/gemma_pytorch/blob/014acb7ac4563a5f77c76d7ff98f31b568c16508/gemma/model.py#L315
         q = ggml::scale(ctx, q, hp.f_attention_scale);
@@ -862,19 +888,19 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let sa_out = ggml::add(ctx, cur, inpL);
 
         // feed-forward: GELU-gated, gate and up in parallel
-        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm);
+        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm, il);
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         inpL = ggml::add(ctx, cur, sa_out);
     }
 
-    var cur = build_norm_rms(b, m, inpL, m.output_norm);
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     let cap = hp.f_final_logit_softcapping;
     if cap != 0.0 {
@@ -895,7 +921,7 @@ fn build_phi2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
-        var attn_norm_output = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b);
+        var attn_norm_output = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var q, k, v = build_qkv(b, m, ly, attn_norm_output, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -913,7 +939,7 @@ fn build_phi2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::add(ctx, cur, ffn);
         inpL = ggml::add(ctx, cur, inpL);
     }
-    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b);
+    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::add(ctx, ggml::mul_mat(ctx, m.output, cur), m.output_b);
 }
 
@@ -929,7 +955,7 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var residual = inpL;
         let factors = rope_factors(m, c, ly);
-        let attn_norm_output = build_norm_rms(b, m, inpL, ly.attn_norm);
+        let attn_norm_output = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, attn_norm_output, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
@@ -941,12 +967,12 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, residual);
         residual = cur;
-        cur = build_norm_rms(b, m, cur, ly.ffn_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         // SwiGLU over the two halves of up
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         inpL = ggml::add(ctx, residual, cur);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return add_bias(b, ggml::mul_mat(ctx, m.output, cur), m.output_b);
 }
 
@@ -960,11 +986,11 @@ fn build_stablelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
-        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b);
+        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var inpSA = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        if ly.attn_q_norm.p != 0 { q = build_norm_ln(b, m, q, ly.attn_q_norm, ggml::NONE); }
-        if ly.attn_k_norm.p != 0 { k = build_norm_ln(b, m, k, ly.attn_k_norm, ggml::NONE); }
+        if ly.attn_q_norm.p != 0 { q = build_norm_ln(b, m, q, ly.attn_q_norm, ggml::NONE, il); }
+        if ly.attn_k_norm.p != 0 { k = build_norm_ln(b, m, k, ly.attn_k_norm, ggml::NONE, il); }
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -975,11 +1001,11 @@ fn build_stablelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         let ffn_inp = ggml::add(ctx, cur, inpL);
         // without its own norm the feed-forward reads the attention's normed input
-        cur = if ly.ffn_norm.p != 0 { build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b) } else { inpSA };
+        cur = if ly.ffn_norm.p != 0 { build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il) } else { inpSA };
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b);
+    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1000,7 +1026,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         let use_rope = if granite { hp.rope_finetuned }
                        else { (il + 1) % hp.n_no_rope_layer_step != 0 };
@@ -1016,7 +1042,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if ly.ffn_gate_inp.p != 0 {
             // granitemoe, and its shared expert
             let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax);
@@ -1030,7 +1056,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     let logits = ggml::mul_mat(ctx, m.output, cur);
     return if granite { ggml::scale(ctx, logits, 1.0 / hp.f_logit_scale) } else { logits };
 }
@@ -1048,10 +1074,10 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 
     var inpL = inp_embd(b, m);
     if m.pos_embd.p != 0 { inpL = ggml::add(ctx, inpL, ggml::get_rows(ctx, m.pos_embd, b.inp.pos)); }
-    if m.tok_norm.p != 0 { inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b); }
+    if m.tok_norm.p != 0 { inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b, 0); }
     for il in n_layer {
         let ly = m.layers[il];
-        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b);
+        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if ly.attn_q_norm.p != 0 {
             // mpt: Q and K normed whole
@@ -1059,8 +1085,8 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let n_head_kv = hp.n_head_kv[il] as i64;
             q = ggml::reshape_2d(ctx, q, n_embd_head * n_head, b.n_tokens);
             k = ggml::reshape_2d(ctx, k, n_embd_head * n_head_kv, b.n_tokens);
-            q = build_norm_ln(b, m, q, ly.attn_q_norm, ly.attn_q_norm_b);
-            k = build_norm_ln(b, m, k, ly.attn_k_norm, ly.attn_k_norm_b);
+            q = build_norm_ln(b, m, q, ly.attn_q_norm, ly.attn_q_norm_b, il);
+            k = build_norm_ln(b, m, k, ly.attn_k_norm, ly.attn_k_norm_b, il);
             q = ggml::reshape_3d(ctx, q, n_embd_head, n_head, b.n_tokens);
             k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, b.n_tokens);
         }
@@ -1076,20 +1102,20 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         if hp.use_par_res {
             // the feed-forward reads the layer's input, not the attention's output
             let attn_out = cur;
-            cur = build_norm_ln(b, m, inpL, ly.ffn_norm, ly.ffn_norm_b);
+            cur = build_norm_ln(b, m, inpL, ly.ffn_norm, ly.ffn_norm_b, il);
             cur = build_ffn_gelu(b, ly, cur);
             cur = ggml::add(ctx, cur, inpL);
             inpL = ggml::add(ctx, cur, attn_out);
         } else {
             let ffn_inp = ggml::add(ctx, cur, inpL);
-            cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b);
+            cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il);
             cur = if hp.arch == model::Arch.Jais { build_ffn_swiglu(b, ly, cur) }
                   else if hp.arch == model::Arch.Nemotron { build_ffn_relu_sqr(b, ly, cur) }
                   else { build_ffn_gelu(b, ly, cur) };
             inpL = ggml::add(ctx, cur, ffn_inp);
         }
     }
-    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b);
+    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1120,27 +1146,27 @@ fn build_bitnet(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
-        cur = build_norm_rms(b, m, cur, ly.attn_sub_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_sub_norm, il);
         cur = add_bias(b, mul_mat_s(b, ly.wo, cur, ly.wo_s), ly.bo);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         let up = mul_mat_s(b, ly.ffn_up, cur, ly.ffn_up_s);
         let gate = mul_mat_s(b, ly.ffn_gate, cur, ly.ffn_gate_s);
         cur = ggml::swiglu_split(ctx, gate, up);
-        cur = build_norm_rms(b, m, cur, ly.ffn_sub_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_sub_norm, il);
         cur = mul_mat_s(b, ly.ffn_down, cur, ly.ffn_down_s);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.tok_embd, cur);
 }
 
@@ -1155,7 +1181,7 @@ fn build_chatglm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -1165,11 +1191,11 @@ fn build_chatglm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1184,7 +1210,7 @@ fn build_gemma(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     inpL = ggml::scale(ctx, inpL, sqrt(hp.n_embd as f32));
     for il in n_layer {
         let ly = m.layers[il];
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -1195,13 +1221,13 @@ fn build_gemma(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
         }
         let sa_out = ggml::add(ctx, cur, inpL);
-        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm);
+        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm, il);
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
         inpL = ggml::add(ctx, cur, sa_out);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1213,13 +1239,13 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd_head = hp.n_embd_head_v as i64;
     let n_layer = hp.n_layer as i64;
     let olmo = hp.arch == model::Arch.Olmo;
-    fn norm(x: ggml::Tensor, w: ggml::Tensor) -> ggml::Tensor { if olmo { build_norm_ln(b, m, x, ggml::NONE, ggml::NONE) } else { build_norm_rms(b, m, x, w) } }
+    fn norm(x: ggml::Tensor, w: ggml::Tensor, il: i64) -> ggml::Tensor { if olmo { build_norm_ln(b, m, x, ggml::NONE, ggml::NONE, il) } else { build_norm_rms(b, m, x, w, il) } }
 
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = norm(inpL, ly.attn_norm);
+        var cur = norm(inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if olmo {
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -1231,11 +1257,11 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = norm(ffn_inp, ly.ffn_norm);
+        cur = norm(ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = norm(inpL, m.output_norm);
+    let cur = norm(inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1250,10 +1276,10 @@ fn build_openelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var residual = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
-        k = build_norm_rms(b, m, k, ly.attn_k_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -1262,11 +1288,11 @@ fn build_openelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, residual, cur);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1286,7 +1312,7 @@ fn build_smallthinker(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         var inpSA = inpL;
         let use_rope = hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0;
         var probs = ggml::mul_mat(ctx, ly.ffn_gate_inp, inpL);     // [n_expert, n_tokens]
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if use_rope {
             q = rope(b, m, q, freq_base, freq_scale);
@@ -1299,11 +1325,11 @@ fn build_smallthinker(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
             probs = ggml::get_rows(ctx, probs, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_moe_ffn(b, m, ly, cur, Ffn.Relu, true, hp.expert_weights_scale, hp.expert_gating_func, probs);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1319,7 +1345,7 @@ fn build_arcee(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = rope_factors(m, c, ly);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
@@ -1330,12 +1356,12 @@ fn build_arcee(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::sqr(ctx, ggml::relu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         cur = ggml::mul_mat(ctx, ly.ffn_down, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1359,8 +1385,8 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var v = ggml::NONE;
         if olmo2 {
             q, k, v = build_qkv_2d(b, m, ly, inpL, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], b.n_tokens);
             k = ggml::reshape_3d(ctx, k, n_embd_head, hp.n_head_kv[il], b.n_tokens);
             v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], b.n_tokens);
@@ -1376,8 +1402,8 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             }
         } else {
             q, k, v = build_qkv(b, m, ly, inpL, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             if hp.is_swa[il] || hp.swa_type == model::Swa.None {
                 let factors = rope_factors(m, c, ly);
                 let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
@@ -1391,13 +1417,13 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_ffn_swiglu(b, ly, ffn_inp);
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1413,24 +1439,24 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = rope_factors(m, c, ly);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-        k = build_norm_rms(b, m, k, ly.attn_k_norm);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1447,7 +1473,7 @@ fn build_gemma2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
         let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
 
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, freq_base, freq_scale);
         k = rope(b, m, k, freq_base, freq_scale);
@@ -1458,19 +1484,19 @@ fn build_gemma2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let sa_out = ggml::add(ctx, cur, inpL);
 
         // feed-forward: GELU-gated, gate and up in parallel
-        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm);
+        cur = build_norm_rms(b, m, sa_out, ly.ffn_norm, il);
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         inpL = ggml::add(ctx, cur, sa_out);
     }
 
-    var cur = build_norm_rms(b, m, inpL, m.output_norm);
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     // final logit soft-capping
     cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
@@ -1491,7 +1517,7 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
 
         if il == 0 { trace(b, "attn_norm-0", cur); }
         var q, k, v = build_qkv(b, m, ly, cur, il);
@@ -1507,16 +1533,16 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
         if il == 0 { trace(b, "l_out-0", inpL); }
         // nanbeige: the output norm between loops of its layers
         if hp.n_loops > 1 && (il + 1) % hp.n_layer_phys == 0 && il + 1 < n_layer && !hp.skip_loop_final_norm {
-            inpL = build_norm_rms(b, m, inpL, m.output_norm);
+            inpL = build_norm_rms(b, m, inpL, m.output_norm, il);
         }
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -1538,12 +1564,12 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
 
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        if ly.attn_q_norm.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm); }
+        if ly.attn_q_norm.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm, il); }
         q = if multi { rope_multi(b, m, q) } else { rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train) };
-        if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm); }
+        if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
         k = if multi { rope_multi(b, m, k) } else { rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train) };
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
 
@@ -1552,7 +1578,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
         if il < hp.n_deepstack_layers {
@@ -1560,7 +1586,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpL = ggml::add(ctx, inpL, ds);
         }
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return add_bias(b, ggml::mul_mat(ctx, m.output, cur), m.output_b);
 }
 
@@ -1604,9 +1630,9 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
                            ggml::element_size(x_db) * (dt_rank + d_state));
     // FalconMamba and jamba norm dt, B and C
     if hp.ssm_dt_b_c_rms || (ly.ssm_dt_norm.p != 0 && ly.ssm_b_norm.p != 0 && ly.ssm_c_norm.p != 0) {
-        dt = build_norm_rms(b, m, dt, ly.ssm_dt_norm);
-        bm = build_norm_rms(b, m, bm, ly.ssm_b_norm);
-        cm = build_norm_rms(b, m, cm, ly.ssm_c_norm);
+        dt = build_norm_rms(b, m, dt, ly.ssm_dt_norm, il);
+        bm = build_norm_rms(b, m, bm, ly.ssm_b_norm, il);
+        cm = build_norm_rms(b, m, cm, ly.ssm_c_norm, il);
     } else {
         dt = ggml::cont(ctx, dt);
     }
@@ -1685,7 +1711,7 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     // grouped RMS norm
     if ly.ssm_norm.p != 0 {
         y = ggml::reshape_4d(ctx, y, d_inner / n_group, n_group, n_tokens, 1);
-        y = build_norm_rms(b, m, y, ly.ssm_norm);
+        y = build_norm_rms(b, m, y, ly.ssm_norm, il);
     }
     y = ggml::reshape_2d(ctx, y, d_inner, n_tokens);
     return ggml::mul_mat(ctx, ly.ssm_out, y);
@@ -1705,14 +1731,14 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         if arch == model::Arch.FalconH1 {
             // attention and mamba2, both on the normed input, added
             var q, k, v = build_qkv(b, m, ly, cur, il);
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
             k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
             let attn_out = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
-            cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+            cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
             let ssm_out = build_mamba2_layer(b, m, c, ly, cur, il);
             cur = ggml::add(ctx, attn_out, ssm_out);
             inpSA = ggml::add(ctx, cur, inpSA);
@@ -1720,7 +1746,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
                 cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
                 inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
             }
-            cur = build_norm_rms(b, m, inpSA, ly.ffn_norm);
+            cur = build_norm_rms(b, m, inpSA, ly.ffn_norm, il);
             cur = build_ffn_swiglu(b, ly, cur);
             inpL = ggml::add(ctx, cur, inpSA);
             continue;
@@ -1742,7 +1768,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if ly.ffn_gate_inp.p != 0 {
             let jamba = arch == model::Arch.Jamba;
             let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, !jamba, hp.expert_weights_scale, model::Gating.Softmax);
@@ -1756,7 +1782,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
         inpL = ggml::add(ctx, ffn_inp, cur);
     }
-    var cur = build_norm_rms(b, m, inpL, m.output_norm);
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, 1.0 / hp.f_logit_scale); }
     return cur;
@@ -1787,10 +1813,10 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let n_head = hp.n_head[il] as i64;
         var inpSA = inpL;
         let factors = rope_factors(m, c, ly);
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
 
         var q = ggml::mul_mat(ctx, ly.wq_a, cur);
-        q = build_norm_rms(b, m, q, ly.attn_q_a_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_a_norm, il);
         q = ggml::mul_mat(ctx, ly.wq_b, q);
         q = ggml::reshape_3d(ctx, q, head_k, n_head, n_tokens);
 
@@ -1798,7 +1824,7 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var kv_compressed = ggml::view_2d(ctx, kv_pe, kv_lora_rank, n_tokens, ggml::nb(kv_pe, 1), 0);
         var k_pe = ggml::view_3d(ctx, kv_pe, n_rope, 1, n_tokens, ggml::nb(kv_pe, 1), ggml::nb(kv_pe, 1),
                                  ggml::row_size(ggml::tensor_type(kv_pe), kv_lora_rank));
-        kv_compressed = build_norm_rms(b, m, kv_compressed, ly.attn_kv_a_norm);
+        kv_compressed = build_norm_rms(b, m, kv_compressed, ly.attn_kv_a_norm, il);
         let kv = ggml::mul_mat(ctx, ly.wkv_b, kv_compressed);
         let ty = ggml::tensor_type(kv);
         let k_nope = ggml::view_3d(ctx, kv, n_nope, n_head, n_tokens, ggml::row_size(ty, n_nope + head_v),
@@ -1819,12 +1845,12 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::scale(ctx, cur, scale_res);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         cur = ggml::scale(ctx, cur, scale_res);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    var cur = build_norm_rms(b, m, inpL, m.output_norm);
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     let n_embd_f: f32 = hp.n_embd;
     cur = ggml::scale(ctx, cur, n_embd_base / n_embd_f);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1993,7 +2019,7 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var v_first = ggml::NONE;
 
     var inpL = inp_embd(b, m);
-    inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b);
+    inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b, 0);
     for il in n_layer {
         let ly = m.layers[il];
         inpL = ggml::reshape_3d(ctx, inpL, n_embd, n_tokens, 1);
@@ -2003,13 +2029,13 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let att_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2), 0);
         let ffn_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2),
                                       n_embd * ggml::element_size(token_shift));
-        let att_norm = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b);
+        let att_norm = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var x_prev = ggml::concat(ctx, att_shift,
                                   ggml::view_3d(ctx, att_norm, n_embd, n_tokens - 1, 1, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), 0), 1);
         var cur = if rwkv7 { build_rwkv7_time_mix(b, m, c, ly, att_norm, x_prev, v_first, il) }
                   else { build_rwkv6_time_mix(b, m, c, ly, att_norm, x_prev, il) };
         var ffn_inp = ggml::add(ctx, cur, inpL);
-        var ffn_norm = build_norm_ln(b, m, ffn_inp, ly.attn_norm_2, ly.attn_norm_2_b);
+        var ffn_norm = build_norm_ln(b, m, ffn_inp, ly.attn_norm_2, ly.attn_norm_2_b, il);
         x_prev = ggml::concat(ctx, ffn_shift,
                               ggml::view_3d(ctx, ffn_norm, n_embd, n_tokens - 1, 1, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), 0), 1);
         token_shift = ggml::concat(ctx,
@@ -2046,7 +2072,7 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         inpL = cur;
     }
-    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b);
+    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2089,9 +2115,9 @@ fn build_plamo2_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model:
     var bm = ggml::view_3d(ctx, x_bcdt, d_state, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), 0);
     var cm = ggml::view_3d(ctx, x_bcdt, d_state, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * d_state);
     var dt = ggml::view_3d(ctx, x_bcdt, dt_dim, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * 2 * d_state);
-    bm = build_norm_rms(b, m, bm, ly.ssm_b_norm);
-    cm = build_norm_rms(b, m, cm, ly.ssm_c_norm);
-    dt = build_norm_rms(b, m, dt, ly.ssm_dt_norm);
+    bm = build_norm_rms(b, m, bm, ly.ssm_b_norm, il);
+    cm = build_norm_rms(b, m, cm, ly.ssm_c_norm, il);
+    dt = build_norm_rms(b, m, dt, ly.ssm_dt_norm, il);
     dt = ggml::mul_mat(ctx, ly.ssm_dt, dt);
     dt = ggml::add(ctx, dt, ly.ssm_dt_b);
     let a = ggml::reshape_2d(ctx, ly.ssm_a, 1, n_heads);
@@ -2126,14 +2152,14 @@ fn build_plamo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var residual = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         if hp.is_recr[il] {
             cur = build_plamo2_mamba_layer(b, m, c, ly, cur, il);
         } else {
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head_v as f32));
         }
@@ -2141,15 +2167,15 @@ fn build_plamo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         cur = ggml::add(ctx, cur, residual);
         residual = cur;
-        cur = build_norm_rms(b, m, cur, ly.ffn_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = ggml::add(ctx, cur, residual);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2166,7 +2192,7 @@ fn build_nemotron_h(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         if hp.is_recr[il] {
             cur = build_mamba2_layer(b, m, c, ly, cur, il);
         } else if hp.n_ff[il] == 0 {
@@ -2181,7 +2207,7 @@ fn build_nemotron_h(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         inpL = ggml::add(ctx, cur, inpSA);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2199,10 +2225,10 @@ fn build_plamo3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let swa = hp.swa_type != model::Swa.None && hp.is_swa[il];
         let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
         let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
-        k = build_norm_rms(b, m, k, ly.attn_k_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         q = rope(b, m, q, freq_base, freq_scale);
         k = rope(b, m, k, freq_base, freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, attn_scale);
@@ -2210,15 +2236,15 @@ fn build_plamo3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         cur = ggml::add(ctx, cur, residual);
         residual = cur;
-        cur = build_norm_rms(b, m, cur, ly.ffn_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = ggml::add(ctx, cur, residual);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2234,7 +2260,7 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
-        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ggml::NONE);
+        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ggml::NONE, il);
         var ffn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if hp.is_swa[il] {
@@ -2253,7 +2279,7 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::add(ctx, cur, inpL);
         inpL = ggml::add(ctx, cur, attn_out);
     }
-    var cur = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE);
+    var cur = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_logit_scale); }
     return cur;
@@ -2271,7 +2297,7 @@ fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -2281,11 +2307,11 @@ fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2304,7 +2330,7 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     // value embeddings, looked up by token
     let n_head_kv0 = hp.n_head_kv[0] as i64;
     let inp_ve = ggml::reshape_3d(ctx, ggml::get_rows(ctx, m.value_embd, b.inp.tokens), n_embd_head, n_head_kv0, n_tokens);
-    inpL = build_norm_rms(b, m, inpL, ggml::NONE);
+    inpL = build_norm_rms(b, m, inpL, ggml::NONE, -1);
 
     // hist[il]: the input of layer il, read by the dense connections
     var hist: ggml::Tensor[>..] = [];
@@ -2317,7 +2343,7 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = inpL;
         if ly.mudd_up.p != 0 {
             if n_taps == 4 { abort("limite with four taps (dsv4_hc_pre): not ported yet"); }
-            var w = build_norm_rms(b, m, inpL, ggml::NONE);
+            var w = build_norm_rms(b, m, inpL, ggml::NONE, -1);
             w = ggml::gelu_erf(ctx, ggml::mul_mat(ctx, ly.mudd_down, w));
             w = ggml::add(ctx, ggml::mul_mat(ctx, ly.mudd_up, w), ly.mudd_up_b);
             var stack = ggml::NONE;
@@ -2335,7 +2361,7 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = mix(0);
             resid = mix(n_taps * ggml::nb(w, 0));
         }
-        let attn_in = build_norm_rms(b, m, cur, ggml::NONE);
+        let attn_in = build_norm_rms(b, m, cur, ggml::NONE, -1);
         var q, k, v = build_qkv(b, m, ly, attn_in, il);
         if ly.attn_ve_gate.p != 0 {
             var gate = ggml::sigmoid(ctx, ggml::mul_mat(ctx, ly.attn_ve_gate, attn_in));
@@ -2374,11 +2400,11 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, ggml::mul(ctx, resid, ly.attn_resid_scale), cur);
         let ffn_inp = cur;
-        cur = build_norm_rms(b, m, cur, ggml::NONE);
+        cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, ggml::mul(ctx, ffn_inp, ly.ffn_resid_scale), cur);
     }
-    var cur = build_norm_rms(b, m, inpL, ggml::NONE);
+    var cur = build_norm_rms(b, m, inpL, ggml::NONE, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     // scale * sigmoid((x + shift) / temperature)
     let cap = hp.final_logit_sigmoid_capping;
@@ -2405,7 +2431,7 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let s = slot_base + il;
             let ly = m.layers[s];
             var inpSA = cur;
-            cur = build_norm_rms(b, m, cur, ggml::NONE);
+            cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
             var gate = ggml::mul_mat(ctx, ly.attn_gate, cur);
             var q, k, v = build_qkv(b, m, ly, cur, s);
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
@@ -2416,11 +2442,11 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::mul_mat(ctx, ly.wo, cur);
             cur = ggml::add(ctx, cur, inpSA);
             inpSA = cur;
-            cur = build_norm_rms(b, m, cur, ggml::NONE);
+            cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
             cur = build_ffn_swiglu(b, ly, cur);
             cur = ggml::add(ctx, cur, inpSA);
         }
-        return build_norm_rms(b, m, cur, ggml::NONE);
+        return build_norm_rms(b, m, cur, ggml::NONE, -1);
     }
 
     var zH = inp_embd(b, m);
@@ -2448,7 +2474,7 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let n_head = hp.n_head[il] as i64;
         let swa = hp.is_swa[il];
         let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
@@ -2470,13 +2496,13 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate_ffn = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate_ffn, up));
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2541,7 +2567,7 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if use_mrope {
             q = rope_multi(b, m, q);
@@ -2555,14 +2581,14 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2582,11 +2608,11 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
         var inpSA = inpL;
         let use_rope = hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         var gate = ggml::mul_mat(ctx, ly.attn_gate, cur);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
-        k = build_norm_rms(b, m, k, ly.attn_k_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if use_rope {
             q = rope(b, m, q, freq_base, freq_scale);
             k = rope(b, m, k, freq_base, freq_scale);
@@ -2594,13 +2620,13 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
         cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, gate));
         cur = ggml::mul_mat(ctx, ly.wo, cur);
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if il >= hp.n_layer_dense_lead {
             let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func);
             cur = if hp.n_expert_shared > 0 {
@@ -2610,10 +2636,10 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         } else {
             cur = build_ffn_swiglu(b, ly, cur);
         }
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = ggml::add(ctx, cur, ffn_inp);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -2627,9 +2653,9 @@ fn slice_2d(b: Build&, x: ggml::Tensor, idx: i64) -> ggml::Tensor {
 fn calc_magnitude(b: Build&, x: ggml::Tensor) -> ggml::Tensor { ggml::sqrt(b.ctx, ggml::sum_rows(b.ctx, ggml::sqr(b.ctx, x))) }
 
 // gemma3n's AltUp router: [n_embd, n_tokens] -> [n_altup, n_tokens]
-fn altup_router_modalities(b: Build&, m: model::Model&, ly: model::Layer, x: ggml::Tensor) -> ggml::Tensor {
+fn altup_router_modalities(b: Build&, m: model::Model&, ly: model::Layer, x: ggml::Tensor, il: i64) -> ggml::Tensor {
     let n_embd_f: f32 = m.hp.n_embd;
-    var r = build_norm_rms(b, m, x, ly.altup_router_norm);
+    var r = build_norm_rms(b, m, x, ly.altup_router_norm, il);
     r = ggml::scale(b.ctx, r, 1.0 / n_embd_f);
     return ggml::tanh(b.ctx, ggml::mul_mat(b.ctx, ly.altup_router, r));
 }
@@ -2662,7 +2688,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var proj = ggml::mul_mat(ctx, m.per_layer_model_proj, inpL);
         proj = ggml::scale(ctx, proj, 1.0 / sqrt(n_embd_f));
         proj = ggml::reshape_3d(ctx, proj, n_embd_altup, n_layer, n_tokens);
-        proj = build_norm_rms(b, m, proj, m.per_layer_proj_norm);
+        proj = build_norm_rms(b, m, proj, m.per_layer_proj_norm, -1);
         inp_per_layer = ggml::add(ctx, proj, inp_per_layer);
         inp_per_layer = ggml::scale(ctx, inp_per_layer, 1.0 / sqrt(sqrt2));
         inp_per_layer = ggml::cont(ctx, ggml::permute(ctx, inp_per_layer, 0, 2, 1, 3));
@@ -2687,7 +2713,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var predictions = ggml::NONE;
         {
             let activated = slice_2d(b, inpL, act);
-            let modalities = altup_router_modalities(b, m, ly, activated);
+            let modalities = altup_router_modalities(b, m, ly, activated, il);
             var all_coefs = ggml::mul_mat(ctx, ly.altup_predict_coef, modalities);
             all_coefs = ggml::reshape_3d(ctx, all_coefs, n_altup, n_altup, n_tokens);
             let cur_permuted = ggml::cont(ctx, ggml::permute(ctx, inpL, 1, 2, 0, 3));
@@ -2696,19 +2722,19 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             predictions = ggml::add(ctx, predictions, inpL);
         }
         let active_prediction = slice_2d(b, predictions, act);
-        var cur = build_norm_rms(b, m, active_prediction, ly.attn_norm);
+        var cur = build_norm_rms(b, m, active_prediction, ly.attn_norm, il);
 
         // laurel
         var laurel_out = ggml::mul_mat(ctx, ly.laurel_l, cur);
         laurel_out = ggml::mul_mat(ctx, ly.laurel_r, laurel_out);
-        laurel_out = build_norm_rms(b, m, laurel_out, ly.laurel_post_norm);
+        laurel_out = build_norm_rms(b, m, laurel_out, ly.laurel_post_norm, il);
         laurel_out = ggml::add(ctx, laurel_out, cur);
 
         // self-attention
         if model::has_kv(hp, il) {
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             v = ggml::rms_norm(ctx, v, hp.f_norm_rms_eps);
             q = rope(b, m, q, freq_base, freq_scale);
             k = rope(b, m, k, freq_base, freq_scale);
@@ -2723,14 +2749,14 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
                 q = ggml::mul_mat(ctx, ly.wq, cur);
             }
             q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], n_tokens);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
             q = rope(b, m, q, freq_base, freq_scale);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, ggml::NONE, ggml::NONE, hp.f_attention_scale);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         cur = ggml::add(ctx, cur, active_prediction);
         let attn_laurel = ggml::scale(ctx, ggml::add(ctx, cur, laurel_out), 1.0 / sqrt(sqrt2));
-        cur = build_norm_rms(b, m, attn_laurel, ly.ffn_norm);
+        cur = build_norm_rms(b, m, attn_laurel, ly.ffn_norm, il);
 
         // feed-forward, with activation sparsity in the first layers
         {
@@ -2748,13 +2774,13 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::mul(ctx, up_proj, gate_proj);
             cur = ggml::mul_mat(ctx, ly.ffn_down, cur);
         }
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         let attn_ffw_laurel_gated = ggml::add(ctx, cur, attn_laurel);
 
         // altup_correct
         var corrected = ggml::NONE;
         {
-            let modalities = altup_router_modalities(b, m, ly, attn_ffw_laurel_gated);
+            let modalities = altup_router_modalities(b, m, ly, attn_ffw_laurel_gated, il);
             let innovation0 = ggml::sub(ctx, attn_ffw_laurel_gated, active_prediction);
             var all_coefs = ggml::mul_mat(ctx, ly.altup_correct_coef, modalities);
             all_coefs = ggml::scale_bias(ctx, all_coefs, 1.0, 1.0);
@@ -2770,7 +2796,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         first_prediction = ggml::gelu(ctx, first_prediction);
         first_prediction = ggml::mul(ctx, first_prediction, slice_2d(b, inp_per_layer, il));
         first_prediction = ggml::mul_mat(ctx, ly.per_layer_proj, first_prediction);
-        first_prediction = build_norm_rms(b, m, first_prediction, ly.per_layer_post_norm);
+        first_prediction = build_norm_rms(b, m, first_prediction, ly.per_layer_post_norm, il);
         // corrected[1:] += first_prediction
         {
             let slice_first = slice_2d(b, corrected, 0);
@@ -2798,7 +2824,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::scale(ctx, cur, 1.0 / n_altup_f);
     }
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-    cur = build_norm_rms(b, m, cur, m.output_norm);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     // final logit soft-capping
     cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
@@ -2905,7 +2931,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
         let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
         let n_rot_l = model::rot(hp, il);
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = if hp.is_swa[il] { ggml::NONE } else { ly.rope_freqs };
 
         // Q, for the layers with and without keys and values of their own
@@ -2918,7 +2944,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             q = ggml::mul_mat(ctx, ly.wq, cur);
         }
         q = ggml::reshape_3d(ctx, q, n_embd_head, n_head, n_rows);
-        q = build_norm_rms(b, m, q, ly.attn_q_norm);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         q = rope(b, m, q, freq_base, freq_scale, factors, n_rot_l);
 
         if model::has_kv(hp, il) {
@@ -2936,7 +2962,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             }
             k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens);
             v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             v = ggml::rms_norm(ctx, v, hp.f_norm_rms_eps);
             k = rope(b, m, k, freq_base, freq_scale, factors, n_rot_l);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, hp.f_attention_scale);
@@ -2947,13 +2973,13 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
         }
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let attn_out = ggml::add(ctx, cur, inpL);
-        cur = build_norm_rms(b, m, attn_out, ly.ffn_norm);
+        cur = build_norm_rms(b, m, attn_out, ly.ffn_norm, il);
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
-        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         cur = ggml::add(ctx, cur, attn_out);
         // the per-layer input
         if inp_per_layer.p != 0 {
@@ -2966,7 +2992,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             else if il == n_layer - 1 { inp_this_layer = ggml::get_rows(ctx, inp_this_layer, b.inp.out_ids); }
             cur = ggml::mul(ctx, cur, inp_this_layer);
             cur = ggml::mul_mat(ctx, ly.per_layer_proj, cur);
-            cur = build_norm_rms(b, m, cur, ly.per_layer_post_norm);
+            cur = build_norm_rms(b, m, cur, ly.per_layer_post_norm, il);
             cur = ggml::add(ctx, pe_in, cur);
         }
         if ly.out_scale.p != 0 { cur = ggml::mul(ctx, cur, ly.out_scale); }
@@ -2979,7 +3005,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         b.inp.mask_swa = full_mask_swa;
         b.inp.pos = full_pos;
     }
-    var cur = build_norm_rms(b, m, inpL, m.output_norm);
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
@@ -2998,7 +3024,7 @@ fn build_mamba(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         cur = if hp.arch == model::Arch.Mamba2 { build_mamba2_layer(b, m, c, ly, cur, il) } else { build_mamba_layer(b, m, c, ly, cur, il) };
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -3006,7 +3032,7 @@ fn build_mamba(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         inpL = ggml::add(ctx, cur, inpL);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -3089,7 +3115,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
 
     // the gated norm: norm(output) * silu(z)
     let z_4d = ggml::reshape_4d(ctx, z, head_v_dim, num_v_heads, n_tokens, 1);
-    let normed = ggml::mul(ctx, build_norm_rms(b, m, output, ly.ssm_norm), ggml::silu(ctx, z_4d));
+    let normed = ggml::mul(ctx, build_norm_rms(b, m, output, ly.ssm_norm, il), ggml::silu(ctx, z_4d));
     let final_output = ggml::reshape_2d(ctx, normed, head_v_dim * num_v_heads, n_tokens);
     return ggml::mul_mat(ctx, ly.ssm_out, final_output);
 }
@@ -3110,9 +3136,9 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     var v = ggml::mul_mat(ctx, ly.wv, cur);
     let es = ggml::element_size(q_full);
     var q = ggml::view_3d(ctx, q_full, n_embd_head, n_head, n_tokens, es * n_embd_head * 2, es * n_embd_head * 2 * n_head, 0);
-    q = build_norm_rms(b, m, q, ly.attn_q_norm);
+    q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
     k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens);
-    k = build_norm_rms(b, m, k, ly.attn_k_norm);
+    k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
     var gate = ggml::view_3d(ctx, q_full, n_embd_head, n_head, n_tokens, es * n_embd_head * 2, es * n_embd_head * 2 * n_head,
                              es * n_embd_head);
     gate = ggml::cont_2d(ctx, gate, n_embd_head * n_head, n_tokens);
@@ -3143,7 +3169,7 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         ggml::build_forward_expand(b.gf, cur);
         cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) } else { build_qwen35_attn(b, m, c, ly, cur, il) };
         if il == n_layer - 1 {
@@ -3152,11 +3178,11 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, inpSA);
         let ffn_residual = cur;
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         inpL = ggml::add(ctx, cur, ffn_residual);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm);
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -3207,13 +3233,13 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var prev = cur;
-        cur = build_norm_rms(b, m, cur, ly.attn_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
         if hp.is_recr[il] {
             cur = build_shortconv(b, m, c, ly, cur, il);
         } else {
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
             k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -3223,10 +3249,10 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             prev = ggml::get_rows(ctx, prev, b.inp.out_ids);
         }
         cur = ggml::add(ctx, prev, cur);
-        let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm);
+        let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         cur = ggml::add(ctx, cur, build_ffn_swiglu(b, ly, ffn_norm_out));
     }
-    cur = build_norm_rms(b, m, cur, m.output_norm);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -3242,7 +3268,7 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for il in n_layer {
         let ly = m.layers[il];
         var prev = cur;
-        cur = build_norm_rms(b, m, cur, ly.attn_norm);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
         if hp.is_recr[il] {
             cur = build_shortconv(b, m, c, ly, cur, il);
         } else {
@@ -3252,8 +3278,8 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
             let factors = if swa { ggml::NONE } else { ly.rope_freqs };
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = build_norm_rms(b, m, q, ly.attn_q_norm);
-            k = build_norm_rms(b, m, k, ly.attn_k_norm);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             q = rope(b, m, q, freq_base, freq_scale, factors);
             k = rope(b, m, k, freq_base, freq_scale, factors);
             var attn = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -3264,18 +3290,18 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             attn = ggml::reshape_2d(ctx, attn_3d, n_embd_head * n_head, b.n_tokens);
             cur = ggml::mul_mat(ctx, ly.wo, attn);
         }
-        if ly.attn_post_norm.p != 0 { cur = build_norm_rms(b, m, cur, ly.attn_post_norm); }
+        if ly.attn_post_norm.p != 0 { cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il); }
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             prev = ggml::get_rows(ctx, prev, b.inp.out_ids);
         }
         cur = ggml::add(ctx, prev, cur);
-        let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm);
+        let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         var ffn_out = build_ffn_swiglu(b, ly, ffn_norm_out);
-        if ly.ffn_post_norm.p != 0 { ffn_out = build_norm_rms(b, m, ffn_out, ly.ffn_post_norm); }
+        if ly.ffn_post_norm.p != 0 { ffn_out = build_norm_rms(b, m, ffn_out, ly.ffn_post_norm, il); }
         cur = ggml::add(ctx, cur, ffn_out);
     }
-    cur = build_norm_rms(b, m, cur, m.output_norm);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
@@ -3365,7 +3391,8 @@ fn any_recurrent(m: model::Model&) -> bool {
 
 // Forgets everything: llama_memory_clear(mem, true).
 fn clear(c: Context&) {
-    ggml::backend_buffer_clear(c.kv_buf, 0);
+    if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
+    if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
     c.n_past = 0;
     for i in cell_pos.len { cell_pos[i] = -1; cell_seqs[i] = 0; cell_shift[i] = 0; }
     has_shift = false;
@@ -3604,6 +3631,7 @@ fn apply_shift(c: Context&, m: model::Model&) {
             any = true;
         }
         if any {
+            if c.sched.p != 0 { ggml::sched_reset(c.sched); }
             guard alloc_graph(c, gf) else { abort("decode: failed to allocate the K-shift graph"); }
             var lo = 0;
             for t in shifts {
@@ -4009,10 +4037,7 @@ var kept = Kept { .. };
 // Allocates graph g: through the scheduler, over the GPU's and the CPU's
 // buffers, when the model is offloaded; else in the CPU's.
 fn alloc_graph(c: Context&, g: ggml::Graph) -> bool {
-    if c.sched.p != 0 {
-        ggml::sched_reset(c.sched);
-        return ggml::sched_alloc_graph(c.sched, g);
-    }
+    if c.sched.p != 0 { return ggml::sched_alloc_graph(c.sched, g); }
     return ggml::gallocr_alloc_graph(c.galloc, g);
 }
 
@@ -4021,6 +4046,15 @@ fn compute_graph(c: Context&, m: model::Model&, g: ggml::Graph) -> bool {
     ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
     if c.sched.p != 0 { return ggml::sched_graph_compute(c.sched, g) == 0; }
     return ggml::backend_graph_compute(m.backend, g) == 0;
+}
+
+// The scheduler forgets the last graph's backends before one is built,
+// which may set some (process_ubatch, graph_get_cb).
+fn on_sched(b: Build&, c: Context&, m: model::Model&) {
+    guard c.sched.p != 0 else { return; }
+    ggml::sched_reset(c.sched);
+    b.sched = c.sched;
+    b.norm_on_dev = b.n_tokens < 32 || m.n_gpu_layers > m.hp.n_layer;
 }
 
 fn drop_graph() {
@@ -4067,6 +4101,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         tracing: tracing,
         traced: [],
     };
+    on_sched(b, c, m);
     let has_swa = m.hp.swa_type != model::Swa.None;
     if sh.n_rows > 0 {      // unified
         b.inp.rows = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, sh.n_rows, sh.n_slices);

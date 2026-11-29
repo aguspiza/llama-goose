@@ -320,6 +320,7 @@ struct Model {
     gpu_buft: ggml::Buft,         // its buffer type, and its host one (pinned memory)
     host_buft: ggml::Buft,
     n_gpu_layers: i64 = 0,        // the layers offloaded, the output one counted
+    i_gpu_start: i64 = 0,         // the first layer offloaded; those before stay on the CPU
     tok_embd: ggml::Tensor,
     pos_embd: ggml::Tensor,  // gpt2, starcoder: learned positions
     tok_norm: ggml::Tensor,  // bloom: a LayerNorm of the embeddings
@@ -2601,15 +2602,17 @@ fn any_base<B>(name: const u8[:], bases: B) -> bool {
 
 fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
     let dev = gpu_device();
-    guard dev >= 0 && n_gpu_layers != 0 else { return false; }
+    guard dev >= 0 else { return false; }
     let n_layer = m.hp.n_layer as i64;
     let ngl = if n_gpu_layers < 0 { n_layer + 1 } else { n_gpu_layers };
     let i_gpu_start = max(n_layer + 1 - ngl, 0);
     let act = min(ngl, n_layer + 1);
     fn offloaded(il: i64) -> bool { il >= i_gpu_start && il - i_gpu_start < act }
-    guard act > 0 else { return false; }
+    // with no layer offloaded (-ngl 0) the GPU is still the model's device:
+    // the weights in its host buffers, and the large batches' products on it
     m.gpu = dev;
     m.n_gpu_layers = act;
+    m.i_gpu_start = i_gpu_start;
     var name: u8[>..] = [];
     for id in gguf::get_n_tensors(m.meta) {
         name.clear();

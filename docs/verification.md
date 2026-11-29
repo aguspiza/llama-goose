@@ -33,7 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
-| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers on one GPU; not a part of them, several GPUs | [below](#vulkan) |
+| Vulkan (`ggml/vulkan`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
 ## The argument parser
@@ -107,12 +107,12 @@ host buffer type for the CPU's part: llama_context's scheduler. Qwen3
 MiB), and its text is the same as the workflow's llama-completion's with
 `-ngl 99` (greedy with a short prompt and a 570-token one, and sampling with
 a seed), in the same time (4.2 s against 5.0 s, loading included, for 128
-tokens after the 570). Greedy, with a short and a 3000-byte prompt, 64 of
+tokens after the 570). Greedy, with a short and a 3000-byte prompt, 65 of
 the 68 models of the regression list write the same text as
-llama-completion's on the GPU with `-ngl 99`; of the others, flan-t5 and
-PLM are as on the CPU, dfm-mimir (hrm_text, 128 layers) needs more for all
-of its layers (`-ngl 999`, then the same), and GLM-OCR's long prompt goes on
-with other text (not looked into yet). `--context-shift` (`-c 256`, 300
+llama-completion's on the GPU with `-ngl 99` (dfm-mimir, hrm_text with 128
+layers, then offloaded in part); of the others, flan-t5 and PLM are as on
+the CPU, and GLM-OCR's long prompt goes on with other text (not looked into
+yet). `--context-shift` (`-c 256`, 300
 tokens) gives the same text too.
 
 A buffer type's weights go in as many buffers as its largest one allows
@@ -137,18 +137,33 @@ the cache and the compute buffer as the CPU's graph would take it (llama.cpp
 measures the GPU's): the context it picks can differ from llama.cpp's
 (125952 cells for llama-parallel's 4 streams of Qwen3 here).
 
-Not ported: offloading only some of the layers (the cache and the
-scheduler then split by layer; the port stops). With a GPU, llama.cpp
-keeps the CPU's layers in the GPU's host buffer type (no repack), also with
-`-ngl 0`, and its scheduler runs many of their ops on the GPU: with the
-cache split by layer and the same buffers, the port's scheduler splits a
-3-token prompt of Qwen3 in 169 parts where llama.cpp's splits it in 57, and
-the text differs (`-ngl 1` and `10`; `-ngl 28` and up are the same). The
-graphs differ there: llama.cpp's starts from inputs the port's has not
-(`inp_mixed_embd`, `inp_mixed_slots`), so the scheduler assigns the ops
-around them otherwise. The workflow's llama.cpp is built as the local
-reference is (MinGW-Builds' gcc 15.2.0, `-march=native`'s znver2), so its
-CPU part can be compared. Not ported either: several GPUs.
+With only some of the layers offloaded (`-ngl N`), the last N - 1
+repeating layers and the output layer go to the GPU, and the rest stay in
+the GPU's host buffer type (no repack), also with `-ngl 0`, as llama.cpp
+keeps them when there is a GPU; each layer's cache is on its layer's
+device. A layer's norm (`build_norm`'s "norm", with a weight) is set on
+that layer's device when the ubatch has fewer than 32 tokens or all is
+offloaded, as llama_context's graph callback does: without it the scheduler
+gave the norms of Qwen3's CPU layers to the GPU, and split a 3-token prompt
+in 169 parts where llama.cpp's splits it in 57. With it, the scheduler's
+node by node assignment (`GGML_SCHED_DEBUG=2`) is llama.cpp's, and the text
+too: greedy, with a short and a 3000-byte prompt, with `-ngl 10` 64 of the
+68 models of the regression list write the same text as the workflow's
+llama-completion (Qwen3 and qwen2.5 also with `-ngl 0`, `1`, `20`), and
+with `-ngl 0` 64 too. The others are flan-t5 and PLM, as on the CPU,
+GLM-OCR's long prompt with `-ngl 10`, as with all offloaded, and the long
+prompts of plamo-2 (`-ngl 10` and `0`) and Falcon-H1 (`-ngl 0`): the port's
+recurrent layers lack the nodes of llama.cpp's `build_rs` (the state set to
+zero, the extra states copied), which change nothing for one sequence but
+anchor the scheduler, which places their neighbours otherwise. With all the
+layers offloaded, 65 of the 68, as above.
+
+The workflow's llama.cpp is built as the local reference is (MinGW-Builds'
+gcc 15.2.0, ggml-cpu with what `-march=native` is on its Zen 2 and the rest
+for any x86-64), so its CPU part can be compared. With `-march=znver2` for
+all the code, ggml-base's `dequantize_row_q8_0` and `quantize_row_q8_0_ref`
+were compiled otherwise, and qwen2.5's text on the CPU differed from the
+local build's with `--no-repack`. Not ported: several GPUs.
 
 The image encoder (`--mmproj`) runs on the GPU too unless
 `--no-mmproj-offload`, as mtmd_backends does: the first GPU (else integrated
