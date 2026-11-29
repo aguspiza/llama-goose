@@ -19,7 +19,7 @@ src/llama-kv-cache-dsv4.cpp       DeepSeek V4's cache: not ported yet
 src/llama-kv-cache-msa.cpp        the cache of the MSA models: not ported yet
 src/llama-memory-hybrid-idx.cpp   the hybrid memory of the sparse-attention models: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
-src/llama-impl.cpp         logging and string helpers: the port writes its own (llama_prefetch_rows is in ggml/cpu)
+src/llama-impl.cpp         logging and string helpers: the port writes its own (llama_prefetch_rows is in llama/shim.c)
 
 # common/
 common/base64.hpp          replaced by Goose's standard library (base64)
