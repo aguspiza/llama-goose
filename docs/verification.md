@@ -230,7 +230,10 @@ stdout in Windows text mode, `\r\n`, which it reads as `\n`).
 A prompt longer than a ubatch (512 tokens) is decoded in ubatches of 512,
 as `llama_decode` splits a batch: one graph over the whole batch gave other
 logits (the matrix products sum in another order), and with Qwen3 a
-570-token prompt then went on with other text. Greedy, with a short prompt
+570-token prompt then went on with other text. A ubatch with no output asked
+for computes none, as llama_decode's (its last rows are of no token); one
+with the last token's before, then dropped, had a graph of other shapes
+there. Greedy, with a short prompt
 and a 3000-byte one, 66 of the 68 models of the regression list write the
 same text as `llama-completion` (the two others are PLM and flan-t5, as
 below).
@@ -583,3 +586,14 @@ command line as UTF-8 (a Japanese prompt failed before it).
 
 `LLAMA_GOOSE_TRACE=1` prints sums of layer 0's tensors to compare with
 llama.cpp's eval callback.
+
+`LLAMA_GOOSE_TRACE_NODES=1` makes the scheduler's eval callback print the
+op, shape and sum of every node it runs (`llama/shim.c`), summed as
+llama.cpp's `common_debug_cb_eval` sums them; it needs the scheduler, so a
+GPU in the registry, with any `-ngl`. `scripts/compare-node-sums.py` sets
+it against `llama-eval-callback`'s log, node by node, and names the first
+that differs: that is how glm4's precision was found, and that a ubatch with
+no output computed one. The branches of an input that
+`ggml_build_forward_select` leaves aside (the mixed batch's, for a text
+batch) read inputs neither side sets: their sums can differ, and change
+nothing.

@@ -635,6 +635,47 @@ int64_t lg_gallocr_measure(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     return (int64_t) size;
 }
 
+// LLAMA_GOOSE_TRACE_NODES: the scheduler's eval callback prints each node's
+// op, shape and sum, the sum taken as common_debug_cb_eval takes it (a float
+// over the elements in order), to set against llama-eval-callback's log
+// (scripts/compare-node-sums.py). Asking for every node makes the scheduler
+// run them one at a time, as llama-eval-callback's does, with no fusion.
+static bool lg_trace_node(struct ggml_tensor * t, bool ask, void * user_data) {
+    (void) user_data;
+    if (ask) return true;
+    size_t n = ggml_nbytes(t);
+    uint8_t * data = (uint8_t *) malloc(n ? n : 1);
+    if (!data) return true;
+    ggml_backend_tensor_get(t, data, 0, n);
+    bool known = true;
+    float sum = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3] && known; i3++)
+    for (int64_t i2 = 0; i2 < t->ne[2] && known; i2++)
+    for (int64_t i1 = 0; i1 < t->ne[1] && known; i1++)
+    for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+        size_t i = i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1] + i0*t->nb[0];
+        float v;
+        switch (t->type) {
+            case GGML_TYPE_F32:  v = *(const float *) &data[i]; break;
+            case GGML_TYPE_F16:  v = ggml_fp16_to_fp32(*(const ggml_fp16_t *) &data[i]); break;
+            case GGML_TYPE_BF16: v = ggml_bf16_to_fp32(*(const ggml_bf16_t *) &data[i]); break;
+            case GGML_TYPE_I64:  v = (float) *(const int64_t *) &data[i]; break;
+            case GGML_TYPE_I32:  v = (float) *(const int32_t *) &data[i]; break;
+            case GGML_TYPE_I16:  v = (float) *(const int16_t *) &data[i]; break;
+            case GGML_TYPE_I8:   v = (float) *(const int8_t *) &data[i]; break;
+            default: known = false; v = 0; break;   // quantized: llama.cpp prints no sum either
+        }
+        if (!known) break;
+        sum += v;
+    }
+    if (known) {
+        fprintf(stderr, "TRACE %s %lld,%lld,%lld,%lld sum = %f\n", ggml_op_desc(t), (long long) t->ne[0],
+                (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], sum);
+    }
+    free(data);
+    return true;
+}
+
 // A scheduler over a GPU's backend and the CPU's (ggml_backend_sched_new),
 // with their buffer types for the compute buffers: the GPU's, and its host
 // one for the CPU's part, as llama.cpp's context makes it; ops are offloaded
@@ -643,7 +684,10 @@ ggml_backend_sched_t lg_sched_new(ggml_backend_t gpu, ggml_backend_t cpu, ggml_b
                                   ggml_backend_buffer_type_t cpu_buft, int64_t graph_size) {
     ggml_backend_t backends[2] = { gpu, cpu };
     ggml_backend_buffer_type_t bufts[2] = { gpu_buft, cpu_buft };
-    return ggml_backend_sched_new(backends, bufts, 2, (size_t) graph_size, false, true);
+    ggml_backend_sched_t s = ggml_backend_sched_new(backends, bufts, 2, (size_t) graph_size, false, true);
+    const char * trace = getenv("LLAMA_GOOSE_TRACE_NODES");
+    if (trace && *trace && strcmp(trace, "0") != 0) ggml_backend_sched_set_eval_callback(s, lg_trace_node, NULL);
+    return s;
 }
 
 // Whether the i-th device of the registry can load weights from a mapping.

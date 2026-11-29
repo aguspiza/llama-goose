@@ -3961,9 +3961,10 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
         let end = min(start + n_ubatch, tokens.len);
         outs.clear();
         while k0 < outputs.len && outputs[k0] < end { outs.push(outputs[k0] - start as i32); k0++; }
-        // a ubatch whose logits are not asked for: those of its last token, dropped
-        let wanted = outs.len > 0 || (outputs.len == 0 && end == tokens.len);
-        if outs.len == 0 { outs.push((end - start - 1) as i32); }
+        // with none asked for, the batch's last token's (llama_batch_allocr); a
+        // ubatch with no output computes none, as llama_decode's
+        if outputs.len == 0 && end == tokens.len { outs.push((end - start - 1) as i32); }
+        let wanted = outs.len > 0;
         decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
         if wanted { logits.append(row); }
         start = end;
@@ -4041,8 +4042,7 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
             }
         }
         // a ubatch whose logits are not asked for: those of its last token, dropped
-        let wanted = outs.len > 0;
-        if !wanted { outs.push((ub_tokens.len - 1) as i32); }
+        let wanted = outs.len > 0;   // a ubatch with no output computes none
         decode_ubatch(c, m, ub_tokens, ub_pos, ub_seqs, outs, row);
         guard wanted else { continue; }
         let n_vocab = row.len / outs.len;

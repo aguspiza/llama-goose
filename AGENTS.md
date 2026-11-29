@@ -34,6 +34,46 @@ done is in [README.md](README.md); how each part is checked, in
   keep a backup, and revert it.
 - `scripts/test.sh` passes before a commit.
 
+## Finding where a difference starts
+
+What found the differences so far, roughly from the cheapest step to the
+most specific:
+
+- The text first: `scripts/compare-completion.sh` (stdout against
+  `llama-completion`, the same arguments), then narrowing by the arguments:
+  `-ngl`, `-ub`, `-fa`, the prompt's length, `-t`. Run each side twice to
+  rule out a nondeterminism.
+- The graph and where each node runs: `GGML_SCHED_DEBUG=2` on both sides
+  (ggml's scheduler, so with a GPU in the registry) prints every node with
+  its op, sizes, backend and inputs. Align the two lists by op (Python's
+  `difflib`) before comparing backends: a node more or less on one side
+  shifts all the rest.
+- The values: `llama-eval-callback` (built by the Vulkan workflow) against
+  `LLAMA_GOOSE_TRACE_NODES=1`, compared by `scripts/compare-node-sums.py`,
+  which names the first node whose sum differs. `LLAMA_GOOSE_TRACE=1`
+  sums layer 0's tensors on the CPU alone.
+- The build, when the same code gives other numbers: compare the compile
+  commands (`compile_commands.json` of a CMake build) and, function by
+  function, the disassembly (`objdump -d --disassemble=<symbol>`). A flag
+  that reaches more of the code than CMake gives it (`-march` for ggml-base
+  too) is enough to change a quantization.
+- A crash in ggml's C: gdb, on ggml built with `-g` as a test (its
+  `.build` flags, reverted after). goose build caches a package's objects
+  by the compiled file alone, not its headers: after ggml's headers change,
+  delete them (`find "${GOOSE_HOME:-$HOME/.goose}/build/pkg/local" -name '*.o' -delete`), as
+  `scripts/sync-upstream.sh` does. The Goose side has no `#line` yet, so
+  gdb shows the generated C's names (`context_build_graph_g7_2359`).
+- ggml-vulkan's switches (`GGML_VK_DISABLE_FUSION` and the other
+  `GGML_VK_*`) rule out a GPU path quickly.
+
+## Builds on other compilers and systems
+
+What this machine cannot build or run is built and tested by GitHub
+Actions: `.github/workflows/vulkan.yml` (llama.cpp's Vulkan reference, its
+shaders and `llama-eval-callback`), `release.yml` (the release builds and
+the Linux checks). A change to a dependency is tested the same way, with
+its own workflow on a fork.
+
 ## Writing it down
 
 - A change to what is ported updates its row in README.md ("What is missing",
