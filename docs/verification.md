@@ -279,9 +279,11 @@ prints them); the rows (PP, TG, B, N_KV) are the same, for `-pps`, `-tgs`
 and `-kvu` on Qwen3 0.6B. The times, against the workflow's
 `llama-batched-bench` on the GPU: the prompts at the same speed (530-590
 t/s), the generation some 6% slower (49-51 against 53-55 t/s with one
-sequence, 93-97 against 99-104 with four), as `tools/completion` is on the
-GPU (51.5 against 54.8-58.3 t/s): a gap of the decode on the GPU, not of
-this program, still to be found.
+sequence, 93-97 against 99-104 with four). Measured the same way on
+`tools/completion` (the time of 257 tokens less that of 1), a token takes
+18.2-18.6 ms against llama-completion's 17.5-18.3, a gap near the 5% the
+runs vary by; its GPU time per graph is the same (16.9 against 16.6 ms,
+`GGML_VK_PERF_LOGGER`). Where the rest goes is still to be found.
 
 ## tools/tokenize
 
