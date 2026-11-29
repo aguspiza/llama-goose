@@ -3,7 +3,7 @@
 // the template's workarounds, and the parser of the model's output (a
 // template's dedicated one, or the autoparser's) with its grammar and
 // triggers; and that output parsed back into a message.
-// port-of: common/chat.cpp (templates_apply_jinja, to_json_oaicompat, msgs_parse_oaicompat, common_chat_peg_parse, workarounds)
+// port-of: common/chat.cpp (templates_init, templates_apply_jinja, format_single, to_json_oaicompat, msgs_parse_oaicompat, common_chat_peg_parse, workarounds), common/chat.h
 import std;
 import exception;
 import os;
@@ -22,13 +22,17 @@ namespace chat_apply;
 struct ToolCall { name: const u8[:], arguments: const u8[:], id: const u8[:] = "" }
 struct Part { kind: const u8[:], text: const u8[:] = "", name: const u8[:] = "" }
 
+// No tool calls, no parts: what a message of text alone points to.
+var no_calls: ToolCall[..1] = [];
+var no_parts: Part[..1] = [];
+
 // common_chat_msg
 struct Message {
     role: const u8[:],
     content: const u8[:] = "",
     reasoning: const u8[:] = "",
-    tool_calls: const ToolCall[:] = [],
-    parts: const Part[:] = [],
+    tool_calls: const ToolCall[:] = no_calls[..],
+    parts: const Part[:] = no_parts[..],
     tool_name: const u8[:] = "",
     tool_call_id: const u8[:] = "",
     extra_json: const u8[:] = "",
@@ -60,6 +64,7 @@ struct Templates {
     main: chat_render::Template = chat_render::Template { .. },
     tool_use: chat_render::Template = chat_render::Template { .. },
     has_tool_use: bool = false,
+    has_explicit_template: bool = false,   // a template given, not ChatML by default
     add_bos: bool = false,
     add_eos: bool = false,
 }
@@ -78,7 +83,7 @@ fn make(src: const u8[:], bos: const u8[:], eos: const u8[:]) -> chat_render::Te
 // for ChatML, or the tool-use one when there is one); false, and the
 // message in err, if it does not parse.
 fn init(src: const u8[:], tool_use_src: const u8[:], bos: const u8[:], eos: const u8[:], add_bos: bool, add_eos: bool) -> Templates, bool {
-    var ts = Templates { add_bos: add_bos, add_eos: add_eos, .. };
+    var ts = Templates { has_explicit_template: src.len > 0 || tool_use_src.len > 0, add_bos: add_bos, add_eos: add_eos, .. };
     var ok = false;
     var main_src: u8[>..] = [];
     if src.len == 0 || src == "chatml" {
@@ -543,6 +548,33 @@ fn map_result() {
     if chat_render::format == chat_render::Format.PegGemma4 { chat_parsers::map_gemma4(); }
     else if chat_render::format == chat_render::Format.PegMinimaxM3 { chat_parsers::map_minimax_m3(); }
     else { chat_peg::map_parse(); }
+}
+
+// common_chat_format_single: what new_msg adds to the prompt of past, with
+// the generation prompt when add_ass; false, and the message in err, if the
+// template fails.
+fn format_single(ts: Templates, past: const Message[:], new_msg: Message, add_ass: bool, out: u8[>..]&) -> bool {
+    // new_msg's text, kept apart from what apply resets
+    var text: u8[>..] = [];
+    text.append(new_msg.role);
+    let r1 = text.len;
+    text.append(new_msg.content);
+    let c1 = text.len;
+    text.append(new_msg.reasoning);
+    let msg = Message { role: text[..r1], content: text[r1..c1], reasoning: text[c1..] };
+    var before: u8[>..] = [];
+    if past.len > 0 {
+        if !apply(ts, Inputs { messages: past, add_generation_prompt: false, .. }) { return false; }
+        before.append(chat_render::prompt);
+    }
+    // a past prompt ending with a newline keeps it
+    if add_ass && before.len > 0 && before[before.len - 1] == '\n' { out.push('\n'); }
+    var all: Message[>..] = [];
+    all.append(past);
+    all.push(msg);
+    if !apply(ts, Inputs { messages: all, add_generation_prompt: add_ass, .. }) { return false; }
+    out.append(chat_render::prompt[min(before.len, chat_render::prompt.len)..]);
+    return true;
 }
 
 fn format_name(f: chat_render::Format) -> const u8[:] {

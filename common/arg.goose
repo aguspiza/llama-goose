@@ -24,7 +24,7 @@ import .download;
 import .fit;
 import .json_schema;
 import .jinja;
-import .chat;
+import .chat_apply;
 import .number;
 import .arg_opts;
 
@@ -975,10 +975,11 @@ fn print_devices() {
 // common_chat_verify_template: whether the template renders a user message.
 fn verify_template(tmpl: const u8[:], use_jinja: bool) -> bool {
     if use_jinja {
-        var ts, ok = common_chat::init(tmpl, "", "", "", false, false);
-        let msgs = [common_chat::Msg { role: "user", content: "test" }];
-        if ok { ok = common_chat::apply(ts, msgs, common_chat::Inputs { .. }); }
-        if !ok { write_stderr(str("common_chat_verify_template: failed to apply template: ", jinja::err, "\n")); }
+        var ts, ok = chat_apply::init(tmpl, "", "", "", false, false);
+        var msgs: chat_apply::Message[>..] = [];
+        msgs.push(chat_apply::Message { role: "user", content: "test" });
+        if ok { ok = chat_apply::apply(ts, chat_apply::Inputs { messages: msgs, .. }); }
+        if !ok { write_stderr(str("common_chat_verify_template: failed to apply template: ", chat_apply::err, "\n")); }
         return ok;
     }
     var out: u8[>..] = [];

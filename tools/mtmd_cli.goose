@@ -19,7 +19,7 @@ import llama.context;
 import llama.sampler;
 import common from "../common";
 import common.jinja;
-import common.chat;
+import common.chat_apply;
 import common.download;
 import common.fit;
 import common.console;
@@ -87,8 +87,8 @@ fn main() {
     if !sampler::meta_str(m.meta, "tokenizer.chat_template.tool_use", tool_use) { tool_use.clear(); }
     let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id, true) } else { str("") };
     let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id, true) } else { str("") };
-    var ts, ts_ok = common_chat::init(tmpl, tool_use, bos, eos, vocab::add_bos, vocab::add_eos);
-    if !ts_ok { fail(str("failed to initialize the chat template: ", jinja::err)); }
+    var ts, ts_ok = chat_apply::init(tmpl, tool_use, bos, eos, vocab::add_bos, vocab::add_eos);
+    if !ts_ok { fail(str("failed to initialize the chat template: ", chat_apply::err)); }
 
     // a marker before the prompt for each image, unless it has them
     var n_images = 0;
@@ -100,7 +100,7 @@ fn main() {
     content.append(prompt);
 
     var chat_text: u8[>..] = [];
-    var chat_msgs: common_chat::Msg[>..] = [];
+    var chat_msgs: chat_apply::Message[>..] = [];
     var n_past = 0;
     var logits: f32[>..] = [];
 
@@ -111,10 +111,10 @@ fn main() {
         chat_text.append(role);
         let c0 = chat_text.len;
         chat_text.append(text);
-        let msg = common_chat::Msg { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] };
+        let msg = chat_apply::Message { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] };
         var formatted: u8[>..] = [];
-        if !common_chat::format_single(ts, chat_msgs, msg, role == "user", formatted) {
-            fail(str("failed to apply the chat template: ", jinja::err));
+        if !chat_apply::format_single(ts, chat_msgs, msg, role == "user", formatted) {
+            fail(str("failed to apply the chat template: ", chat_apply::err));
         }
         chat_msgs.push(msg);
         mtmd::clear_bitmaps();

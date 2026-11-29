@@ -21,7 +21,8 @@ import llama.chat;
 import llama.grammar;
 import common from "../common";
 import common.jinja;
-import common.chat;
+import common.chat_apply;
+import common.chat_render;
 import common.console;
 import common.json_schema;
 import common.download;
@@ -66,7 +67,7 @@ enum Conversation { Auto, Off, On }
 
 // The text of the chat's messages; the messages are views of it.
 var chat_text: u8[>..] = [];
-var chat_msgs: common_chat::Msg[>..] = [];
+var chat_msgs: chat_apply::Message[>..] = [];
 
 fn main() {
     let args = console::utf8_args();
@@ -132,8 +133,8 @@ fn main() {
     if !sampler::meta_str(m.meta, "tokenizer.chat_template.tool_use", tool_use) { tool_use.clear(); }
     let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id, true) } else { str("") };
     let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id, true) } else { str("") };
-    var ts, ts_ok = common_chat::init(tmpl, tool_use, bos, eos, vocab::add_bos, vocab::add_eos);
-    if !ts_ok { fail(str("common_chat_templates_init: failed to initialize chat template: ", jinja::err)); }
+    var ts, ts_ok = chat_apply::init(tmpl, tool_use, bos, eos, vocab::add_bos, vocab::add_eos);
+    if !ts_ok { fail(str("common_chat_templates_init: failed to initialize chat template: ", chat_apply::err)); }
 
     let has_chat_template = ts.has_explicit_template;
     if conversation == Conversation.Auto { conversation = if has_chat_template { Conversation.On } else { Conversation.Off }; }
@@ -153,17 +154,23 @@ fn main() {
         chat_text.append(role);
         let c0 = chat_text.len;
         chat_text.append(content);
-        let msg = common_chat::Msg { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] };
         formatted.clear();
-        if !format_single(msg, role == "user") { fail(str("failed to apply the chat template: ", jinja::err)); }
-        chat_msgs.push(msg);
+        let ok = if use_jinja {
+            chat_apply::format_single(ts, chat_msgs, chat_apply::Message { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] },
+                                      role == "user", formatted)
+        } else {
+            legacy_format_single(r0, c0, role == "user")
+        };
+        if !ok { fail(str("failed to apply the chat template: ", chat_apply::err)); }
+        // the views made again: the template's run may move what they could have pointed into
+        chat_msgs.push(chat_apply::Message { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] });
     }
-    fn format_single(msg: common_chat::Msg, add_ass: bool) -> bool {
-        if use_jinja { return common_chat::format_single(ts, chat_msgs, msg, add_ass, formatted); }
-        // the built-in templates (common_chat_templates_apply_legacy)
+    // common_chat_format_single with a built-in template (common_chat_templates_apply_legacy):
+    // the message is chat_text from r0 (its role) and c0 (its content) on
+    fn legacy_format_single(r0: i64, c0: i64, add_ass: bool) -> bool {
         var before: u8[>..] = [];
         if chat_msgs.len > 0 && !legacy_apply(tmpl, chat_msgs.len, false, before) { return false; }
-        chat_msgs.push(msg);
+        chat_msgs.push(chat_apply::Message { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] });
         var after: u8[>..] = [];
         let ok = legacy_apply(tmpl, chat_msgs.len, add_ass, after);
         chat_msgs.pop();
@@ -179,10 +186,10 @@ fn main() {
         if prompt.len > 0 { chat_add_and_format("user", prompt); } else { waiting_for_first_input = true; }
         if system_prompt.len > 0 || prompt.len > 0 {
             if use_jinja {
-                if !common_chat::apply(ts, chat_msgs, common_chat::Inputs { add_generation_prompt: prompt.len > 0, .. }) {
-                    fail(str("failed to apply the chat template: ", jinja::err));
+                if !chat_apply::apply(ts, chat_apply::Inputs { messages: chat_msgs, add_generation_prompt: prompt.len > 0, .. }) {
+                    fail(str("failed to apply the chat template: ", chat_apply::err));
                 }
-                prompt_text.append(common_chat::prompt);
+                prompt_text.append(chat_render::prompt);
             } else if !legacy_apply(tmpl, chat_msgs.len, prompt.len > 0, prompt_text) {
                 fail("this custom template is not supported, try using --jinja");
             }

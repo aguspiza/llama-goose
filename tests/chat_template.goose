@@ -9,7 +9,8 @@ import llama from "../llama";
 import llama.chat;
 import common from "../common";
 import common.jinja;
-import common.chat;
+import common.chat_apply;
+import common.chat_render;
 
 var data: u8[>..] = [];
 var at = 0;
@@ -56,14 +57,14 @@ fn main() {
     // The Jinja path, as test-chat-template's format_using_common.
     fn check_jinja(name: const u8[:], tmpl: const u8[:], bos: const u8[:], eos: const u8[:], msgs: const chat::Message[:], expected: const u8[:]) {
         var got: u8[>..] = [];
-        var ts, ok = common_chat::init(tmpl, "", bos, eos, false, false);
-        var cm: common_chat::Msg[>..] = [];
-        for m in msgs { cm.push(common_chat::Msg { role: m.role, content: m.content }); }
-        if ok && common_chat::apply(ts, cm, common_chat::Inputs { .. }) {
-            got.append(common_chat::prompt);
+        var ts, ok = chat_apply::init(tmpl, "", bos, eos, false, false);
+        var cm: chat_apply::Message[>..] = [];
+        for m in msgs { cm.push(chat_apply::Message { role: m.role, content: m.content }); }
+        if ok && chat_apply::apply(ts, chat_apply::Inputs { messages: cm, .. }) {
+            got.append(chat_render::prompt);
         } else {
             got.append("<ERROR>");
-            got.append(jinja::err);
+            got.append(chat_apply::err);
         }
         checked += 1;
         if got != expected {

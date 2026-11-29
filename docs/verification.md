@@ -434,7 +434,7 @@ port wrote:
 `tests/chat_template` applies every built-in template, and the template of
 every case in llama.cpp's `test-chat-template.cpp`, to its conversation,
 and compares with what libllama writes (180 checks); it also renders each
-case's Jinja template through `common/chat.goose` and compares with what
+case's Jinja template through `common/chat_apply.goose` and compares with what
 libcommon's `common_chat_templates_apply` writes (35 checks). The cases and
 llama.cpp's answers are in `tests/data/chat_cases.txt`;
 `scripts/gen-chat-cases.sh` regenerates it from a llama.cpp build.
