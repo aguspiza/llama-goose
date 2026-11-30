@@ -47,6 +47,14 @@ extern fn new_tensor_4d(ctx: Ctx, typ: i32, ne0: i64, ne1: i64, ne2: i64, ne3: i
 extern fn nbytes(t: Tensor) -> i64 = "ggml_nbytes";
 extern fn nelements(t: Tensor) -> i64 = "ggml_nelements";
 extern fn row_size(typ: i32, ne: i64) -> i64 = "ggml_row_size";
+extern fn nrows(t: Tensor) -> i64 = "ggml_nrows";
+extern fn n_dims(t: Tensor) -> i32 = "ggml_n_dims";
+// a type's traits: its name (a C string), elements and bytes per block
+let TYPE_COUNT: i32 = 44;
+extern fn type_name(typ: i32) -> u64 = "ggml_type_name";
+extern fn blck_size(typ: i32) -> i64 = "ggml_blck_size";
+extern fn type_size(typ: i32) -> i64 = "ggml_type_size";
+extern fn is_quantized(typ: i32) -> bool = "ggml_is_quantized";
 extern fn set_input(t: Tensor) = "ggml_set_input";
 extern fn set_output(t: Tensor) = "ggml_set_output";
 

@@ -42,6 +42,11 @@ extern fn get_val_f64(ctx: Ctx, id: i64) -> f64 = "gguf_get_val_f64";
 extern fn get_val_bool(ctx: Ctx, id: i64) -> bool = "gguf_get_val_bool";
 
 extern fn get_arr_n(ctx: Ctx, id: i64) -> i64 = "gguf_get_arr_n";
+// where a value's (or a numeric array's) data lies, to read with ffi::bytes
+extern fn get_val_data(ctx: Ctx, id: i64) -> u64 = "gguf_get_val_data";
+extern fn get_arr_data(ctx: Ctx, id: i64) -> u64 = "gguf_get_arr_data";
+// gguf_type_name of a type: "u8", ..., "arr"
+extern fn type_name(t: i32) -> u64 = "gguf_type_name";
 
 extern fn get_n_tensors(ctx: Ctx) -> i64 = "gguf_get_n_tensors";
 extern fn get_tensor_offset(ctx: Ctx, id: i64) -> i64 = "gguf_get_tensor_offset";

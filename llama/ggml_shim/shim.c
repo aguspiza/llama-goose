@@ -103,6 +103,26 @@ void lg_gguf_set_val_i32(struct gguf_context * ctx, lg_bytes key, int32_t val) {
     gguf_set_val_i32(ctx, lg_cstr(key), val);
 }
 
+void lg_gguf_set_val_u32(struct gguf_context * ctx, lg_bytes key, uint32_t val) {
+    gguf_set_val_u32(ctx, lg_cstr(key), val);
+}
+
+void lg_gguf_set_val_f32(struct gguf_context * ctx, lg_bytes key, float val) {
+    gguf_set_val_f32(ctx, lg_cstr(key), val);
+}
+
+void lg_gguf_set_val_bool(struct gguf_context * ctx, lg_bytes key, bool val) {
+    gguf_set_val_bool(ctx, lg_cstr(key), val);
+}
+
+void lg_gguf_remove_key(struct gguf_context * ctx, lg_bytes key) {
+    gguf_remove_key(ctx, lg_cstr(key));
+}
+
+void lg_gguf_set_tensor_type(struct gguf_context * ctx, lg_bytes name, int32_t type) {
+    gguf_set_tensor_type(ctx, lg_cstr(name), (enum ggml_type) type);
+}
+
 // The metadata as gguf_write_to_file writes it, into dst (gguf_get_meta_size bytes).
 void lg_gguf_get_meta_data(const struct gguf_context * ctx, lg_bytes dst) {
     gguf_get_meta_data(ctx, dst.data);

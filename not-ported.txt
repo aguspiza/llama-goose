@@ -11,14 +11,12 @@ src/llama-ext.h            the C API's staging part
 src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-io.cpp           saving and loading a context's state: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
-src/llama-quant.cpp        quantization (llama-quantize): not ported yet
 src/llama-kv-cache-dsa.cpp        the sparse-attention cache of DeepSeek's models: not ported yet
 src/llama-kv-cache-dsa-iswa.cpp   the same with sliding windows: not ported yet
 src/llama-kv-cache-dsv4.cpp       DeepSeek V4's cache: not ported yet
 src/llama-kv-cache-msa.cpp        the cache of the MSA models: not ported yet
 src/llama-memory-hybrid-idx.cpp   the hybrid memory of the sparse-attention models: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
-src/llama-impl.cpp         logging and string helpers: the port writes its own (llama_prefetch_rows is in llama/shim.c)
 
 # common/
 common/base64.hpp          replaced by Goose's standard library (base64)
@@ -29,7 +27,6 @@ common/log.cpp             replaced: the programs write their log lines themselv
 common/debug.cpp           tensor dumps for debugging: replaced by LLAMA_GOOSE_TRACE
 common/chat-tts-norm.cpp   text normalization for TTS: not ported yet
 common/file-lock.cpp       the download cache's lock files: not ported yet
-common/imatrix-loader.cpp  importance matrices: not ported yet
 common/llguidance.cpp      llguidance grammars: not ported yet
 common/ngram-cache.cpp     n-gram speculative decoding: not ported yet
 common/ngram-map.cpp       n-gram speculative decoding: not ported yet
@@ -67,8 +64,6 @@ tools/export-lora/export-lora.cpp      not ported yet
 tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common/fit)
 tools/fit-params/main.cpp              not ported yet
 tools/imatrix/imatrix.cpp              not ported yet
-tools/quantize/quantize.cpp            not ported yet
-tools/quantize/main.cpp                not ported yet
 tools/rpc/rpc-server.cpp               the RPC backend: not ported yet
 tools/tts/tts.cpp                      not ported yet
 tools/tuning/bench.cpp                 not ported yet

@@ -285,6 +285,50 @@ sequence, 93-97 against 99-104 with four). Measured the same way on
 runs vary by; its GPU time per graph is the same (16.9 against 16.6 ms,
 `GGML_VK_PERF_LOGGER`). Where the rest goes is still to be found.
 
+## tools/quantize
+
+`tools/quantize` is llama.cpp's `llama-quantize`: each tensor, in the order
+of the loader's `weights_map` (by block, then by name), converted to the
+type the file type picks for it (`llama/quant.goose`, from
+`src/llama-quant.cpp`) or copied, into a new GGUF file with the first's
+metadata; the conversion itself (slabs of rows, dequantized and quantized
+over threads by ggml) is `llama/quant.c`. The loader's dump of the metadata
+is printed as llama.cpp prints it. The search for a target size
+(`--target-bpw`, `--target-size`, `--target-exclude`, `--state-file`) is
+refused, not ported yet.
+
+Against the workflow's `llama-quantize`, the same arguments, with the times
+masked (stderr's `\r\n` read as `\n`), the files are identical byte for byte
+and so are stdout, stderr and the exit codes:
+- Qwen3 0.6B (Q4_K_M, `--allow-requantize`) to Q8_0, Q4_K_M, Q4_0, Q5_K_S,
+  Q6_K, IQ4_XS, IQ4_NL, Q3_K_M, Q2_K, F16, BF16, COPY and `15`; with
+  `--pure`, `--leave-output-tensor`, `--output-tensor-type` and
+  `--token-embedding-type`, `--tensor-type` (regexes), `--prune-layers`
+  (two sets), `--keep-split`, `--max-buffer-size 1` (a slab of one row),
+  `--override-kv` of the four kinds;
+- with an importance matrix from the workflow's `llama-imatrix`, GGUF and
+  legacy `.dat`: IQ2_XXS, IQ2_XS, IQ3_XXS, Q2_K_S, IQ1_S, IQ1_M, IQ2_M,
+  IQ3_M, Q4_0, `--include-weights` and `--exclude-weights`; IQ2_XXS without
+  one stops with llama.cpp's error, and its dry run warns as llama.cpp's;
+- flan-t5-small (F16) to Q4_K_M, Q8_0 (four threads) and IQ4_XS;
+- `--dry-run` on the 68 models of the regression list, as Q4_K_M and
+  Q3_K_M (the first 10) or Q4_K_M, IQ2_M, Q2_K and MXFP4_MOE (the rest):
+  the same types, sizes and logs for all, once nanbeige's loops counted its
+  blocks again and phi3's warning about its sliding window was printed, as
+  their `load_arch_hparams` do (dflash, dspark, eagle3 and minimax-m3 log
+  there too, and are not in the list); gemma 3 270M, LFM2.5 and granite
+  3.1 1B-A400M (experts) quantized for real to Q4_K_M and IQ4_XS: the same
+  files;
+- 20 argument errors (usage, an unknown option or type, a malformed
+  `--tensor-type` or `--override-kv`, a bad layer id, `--max-buffer-size 0`,
+  a missing or invalid file type, the same input and output, a file that
+  does not exist, requantizing without `--allow-requantize`).
+
+One difference is known: with `--override-kv`, llama.cpp's loader prints
+`validate_override: Using metadata override ...` for each overridden key it
+reads while it loads the hyperparameters; the port reads none of them that
+way, so it prints no such line (the file is the same).
+
 ## tools/llama_bench
 
 `tools/llama_bench` is llama.cpp's `llama-bench`: every combination of the

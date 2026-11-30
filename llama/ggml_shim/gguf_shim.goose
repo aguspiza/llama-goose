@@ -16,6 +16,12 @@ extern fn add_tensor(ctx: Ctx, t: ggml::Tensor) = "gguf_add_tensor";
 extern fn write_to_file(ctx: Ctx, path: const u8[:], only_meta: bool) -> bool = "lg_gguf_write_to_file";
 extern fn set_val_u16(ctx: Ctx, key: const u8[:], val: u16) = "lg_gguf_set_val_u16";
 extern fn set_val_i32(ctx: Ctx, key: const u8[:], val: i32) = "lg_gguf_set_val_i32";
+extern fn set_val_u32(ctx: Ctx, key: const u8[:], val: u32) = "lg_gguf_set_val_u32";
+extern fn set_val_f32(ctx: Ctx, key: const u8[:], val: f32) = "lg_gguf_set_val_f32";
+extern fn set_val_bool(ctx: Ctx, key: const u8[:], val: bool) = "lg_gguf_set_val_bool";
+extern fn remove_key(ctx: Ctx, key: const u8[:]) = "lg_gguf_remove_key";
+// the type a tensor added to ctx is written with (its size follows)
+extern fn set_tensor_type(ctx: Ctx, name: const u8[:], typ: i32) = "lg_gguf_set_tensor_type";
 // every key and value of src set in ctx too
 extern fn set_kv(ctx: Ctx, src: Ctx) = "gguf_set_kv";
 extern fn get_meta_size(ctx: Ctx) -> i64 = "gguf_get_meta_size";

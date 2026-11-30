@@ -495,6 +495,28 @@ fn ftype_name(ft: i64, out: u8[>..]&) {
     });
 }
 
+// llama_model_loader's weight_name_comparer: the tensors of no block first,
+// then by block ("blk.%d."), then by name.
+fn weight_layer(name: const u8[:]) -> i64 {
+    guard name.len >= 4 && name[..4] == "blk." else { return -1; };
+    var i = 4;
+    while i < name.len && (name[i] == ' ' || (name[i] >= '\t' && name[i] <= '\r')) { i++; }
+    var neg = false;
+    if i < name.len && (name[i] == '-' || name[i] == '+') { neg = name[i] == '-'; i++; }
+    let d0 = i;
+    var v = 0;
+    while i < name.len && name[i] >= '0' && name[i] <= '9' { v = v * 10 + (name[i] - '0'); i++; }
+    guard i > d0 else { return -1; };
+    return if neg { -v } else { v };
+}
+
+fn weight_before(a: const u8[:], b: const u8[:]) -> bool {
+    let la = weight_layer(a);
+    let lb = weight_layer(b);
+    if la != lb { return la < lb; }
+    return compare(a, b) < 0;
+}
+
 // The model's llama_ftype: general.file_type, or guessed, as the loader does,
 // from the type most of its tensors have (the first to reach that count, by name).
 fn ftype(m: Model&) -> i64 {
@@ -510,7 +532,7 @@ fn ftype(m: Model&) -> i64 {
         ids.push(i);
     }
     from.push(names.len);
-    sort(ids) { a, b => compare(names[from[a]..from[a + 1]], names[from[b]..from[b + 1]]) < 0 };
+    sort(ids) { a, b => weight_before(names[from[a]..from[a + 1]], names[from[b]..from[b + 1]]) };
     var n_type: i64[64] = [0; 64];
     var n_type_max = 0;
     var type_max = 0;
