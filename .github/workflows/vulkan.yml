@@ -10,6 +10,11 @@
 #                     vulkan-shaders-gen, the compile flags CMake gave
 #                     ggml-vulkan.cpp, the Vulkan and SPIR-V headers and the
 #                     Vulkan loader's import library.
+#   llama-cpp-rpc     ggml-rpc-server and llama-completion built the same way
+#                     but on the CPU alone and with the RPC backend
+#                     (GGML_RPC): the server to compare the port's with, and
+#                     a client for both. Apart, since the RPC backend adds
+#                     --rpc to every program's options.
 # A manual run only: gh run download gets the artifacts.
 
 name: Vulkan
@@ -92,6 +97,27 @@ jobs:
             llama-perplexity llama-batched llama-parallel llama-mtmd-cli llama-bench llama-eval-callback \
             llama-tokenize llama-batched-bench llama-results llama-gguf-split llama-quantize llama-imatrix
 
+      - name: Build with RPC
+        run: |
+          # the same compiler and flags (the -march of ggml-cpu set above), the
+          # CPU alone, with the RPC backend
+          gcc15=$HOME/gcc15/mingw64/bin
+          flags="-Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0A00"
+          cmake -S llama.cpp -B build-rpc -G Ninja \
+            -DCMAKE_C_COMPILER="$gcc15/gcc.exe" -DCMAKE_CXX_COMPILER="$gcc15/g++.exe" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
+            -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
+            -DGGML_RPC=ON -DGGML_NATIVE=ON \
+            -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build build-rpc -j 4 --target ggml-rpc-server llama-completion
+          bin=llama-cpp-rpc
+          mkdir "$bin"
+          cp build-rpc/bin/*.exe build-rpc/compile_commands.json "$bin/"
+          for d in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do cp "$HOME/gcc15/mingw64/bin/$d" "$bin/"; done
+          echo "$(cat UPSTREAM)" > "$bin/COMMIT"
+          ls -la "$bin"
+
       - name: Package
         run: |
           bin=llama-cpp-vulkan
@@ -125,3 +151,8 @@ jobs:
         with:
           name: ggml-vulkan-gen
           path: ggml-vulkan-gen
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-rpc
+          path: llama-cpp-rpc
