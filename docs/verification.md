@@ -872,9 +872,14 @@ depthwise then a grouped two-tap convolution, their history in one
 state) plus their heads' means, l2-normed, K by a temperature per head;
 V half the token's and half the previous token's (the other state);
 residuals with scales and biases; a router MLP over the layer's input
-and the previous layer's router state, choosing one expert or none. The
-accumulation precision some weights' products get (`llama_prec_policy`:
-glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
+and the previous layer's router state, choosing one expert or none.
+zonos3: qwen35's gated delta nets (their l2 norms with an eps of 1e-6)
+and attention layers with Q normed by a weight per head and a sigmoid
+gate per head, a dense FFN or experts in a latent space routed on the
+RMS-normed input; each sublayer's input is a softmax-weighted sum of
+every earlier output (`ggml_dsv4_hc_pre`, now bound). The accumulation
+precision some weights' products get (`llama_prec_policy`: glm4's and
+jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
 `build_lora_mm` sets it, on every product of those weights rather than
 at two call sites.
 

@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3408,6 +3408,83 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// zonos3's residual (attn_res_route): every earlier output in bank, weighed
+// by a softmax of the query against each's RMS norm.
+fn zonos3_res_route(b: Build&, m: model::Model&, bank: ggml::Tensor, query: ggml::Tensor) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_src = ggml::ne(bank, 1);
+    var scores = ggml::rms_norm(ctx, bank, m.hp.f_norm_rms_eps);
+    scores = ggml::mul(ctx, scores, query);
+    scores = ggml::sum_rows(ctx, scores);                                  // [1, n_src, n_tokens]
+    scores = ggml::reshape_2d(ctx, scores, n_src, b.n_tokens);
+    let probs = ggml::soft_max(ctx, scores);
+    return ggml::dsv4_hc_pre(ctx, bank, probs);
+}
+
+fn zonos3_res_push(b: Build&, bank: ggml::Tensor, cur: ggml::Tensor) -> ggml::Tensor {
+    let src = ggml::reshape_3d(b.ctx, cur, ggml::ne(cur, 0), 1, b.n_tokens);
+    return if bank.p != 0 { ggml::concat(b.ctx, bank, src, 1) } else { src };
+}
+
+// zonos3's attention layer: Q normed with a weight per head and K without,
+// a sigmoid gate per head on the output before its projection.
+fn build_zonos3_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_head = hp.n_head[il] as i64;
+    let n_tokens = b.n_tokens;
+    var q, k, v = build_qkv(b, m, ly, cur, il);
+    var gate = mm(b, ly.attn_gate, cur);
+    gate = ggml::sigmoid(ctx, ggml::reshape_3d(ctx, gate, 1, n_head, n_tokens));
+    q = ggml::mul(ctx, ggml::rms_norm(ctx, q, 1e-6), ly.attn_q_norm);
+    k = ggml::rms_norm(ctx, k, 1e-6);
+    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    var o = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+    o = ggml::reshape_3d(ctx, o, n_embd_head, n_head, n_tokens);
+    o = ggml::mul(ctx, o, gate);
+    o = ggml::reshape_2d(ctx, o, n_embd_head * n_head, n_tokens);
+    return mm(b, ly.wo, o);
+}
+
+// models/zonos3.cpp: the embeddings RMS-normed; gated delta nets and gated
+// attention layers, a dense FFN or experts in a latent space; each sublayer's
+// input routed over every earlier output.
+fn build_zonos3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+
+    var inpL = inp_embd(b, m);
+    inpL = ggml::rms_norm(ctx, inpL, hp.f_norm_rms_eps);
+    var bank = zonos3_res_push(b, ggml::NONE, inpL);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = zonos3_res_route(b, m, bank, ly.attn_res_score);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) } else { build_zonos3_attn(b, m, c, ly, cur, il) };
+        bank = zonos3_res_push(b, bank, cur);
+        cur = zonos3_res_route(b, m, bank, ly.ffn_res_score);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let logits = mm(b, ly.ffn_gate_inp, ggml::rms_norm(ctx, cur, hp.f_norm_rms_eps));
+            let latent = mm(b, ly.ffn_latent_down, cur);
+            cur = build_moe_ffn(b, m, ly, latent, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                logits, ggml::NONE, -1, -1, il);
+            cur = mm(b, ly.ffn_latent_up, cur);
+        }
+        cur = l_out(b, cur, il);
+        bank = zonos3_res_push(b, bank, cur);
+    }
+    var cur = zonos3_res_route(b, m, bank, m.output_res_score);
+    cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // zaya1's residual: hs * s_hs + res * s_res + b
 fn zaya1_residual_scale(ctx: ggml::Ctx, hs: ggml::Tensor, res: ggml::Tensor, s_hs: ggml::Tensor, s_res: ggml::Tensor,
                         bias: ggml::Tensor) -> ggml::Tensor {
@@ -4961,7 +5038,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
                                ggml::row_size(ty, head_v_dim), nb1_qkv, nb1_qkv * n_tokens,
                                ggml::row_size(ty, 2 * head_k_dim * num_k_heads));
     // build_gdn_l2_norm
-    let eps = hp.f_norm_rms_eps;
+    let eps: f32 = if hp.arch == model::Arch.Zonos3 { 1e-6 } else { hp.f_norm_rms_eps };
     let n_k: f32 = head_k_dim;
     q_conv = ggml::scale(ctx, ggml::rms_norm(ctx, q_conv, eps / n_k), 1.0 / sqrt(n_k));
     k_conv = ggml::scale(ctx, ggml::rms_norm(ctx, k_conv, eps / n_k), 1.0 / sqrt(n_k));
@@ -6142,6 +6219,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Mellum => build_mellum(b, m, c),
         Mimo2 => build_mimo2(b, m, c),
         Zaya1 => build_zaya1(b, m, c),
+        Zonos3 => build_zonos3(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),

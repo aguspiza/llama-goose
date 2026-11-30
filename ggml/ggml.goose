@@ -90,6 +90,7 @@ extern fn sqr(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sqr";
 extern fn silu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_silu";
 extern fn softplus(ctx: Ctx, a: Tensor) -> Tensor = "ggml_softplus";
 extern fn step(ctx: Ctx, a: Tensor) -> Tensor = "ggml_step";
+extern fn dsv4_hc_pre(ctx: Ctx, x: Tensor, weights: Tensor) -> Tensor = "ggml_dsv4_hc_pre";
 extern fn gelu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu";
 extern fn gelu_erf(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu_erf";
 extern fn geglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_split";
