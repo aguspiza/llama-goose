@@ -894,10 +894,16 @@ bailingmoe3's kimi delta attention (now `context::build_kda` for both)
 with its gate a softplus of two projections and Q, K and V maybe from
 one product; experts with a selection bias and a shared expert; its
 models without the MLA cache (`attn_kv_b`) or with a low-rank Q abort as
-not ported. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+not ported. kimi-k3: kimi-linear's layers (its KDA gate, with a bound, a
+sigmoid of minus the gate times the bound) with an optional sigmoid gate
+on the attention's output, SiTU feed-forwards (`Ffn.Situ` in
+`build_moe_ffn` too), routed experts in a latent space with a norm, a
+shared expert; every `attn_res.block_size` layers bank their input, and
+each sublayer's input is mixed over the banked ones
+(`ggml_dsv4_hc_pre`). The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 
