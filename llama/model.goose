@@ -861,6 +861,9 @@ fn load_hparams(m: Model&) {
         get_u32(m, "attention.value_length", hp.n_embd_head_v, false);
         hp.n_rot = hp.n_embd_head_k;
         get_u32(m, "rope.dimension_count", hp.n_rot, false);
+        if (hp.arch == Arch.Llama || hp.arch == Arch.Falcon) && hp.n_rot != hp.n_embd_head_k {
+            abort(str("invalid n_rot: ", hp.n_rot, ", expected ", hp.n_embd_head_k));
+        }
         hp.n_embd_head_k_swa = hp.n_embd_head_k;
         hp.n_embd_head_v_swa = hp.n_embd_head_v;
         get_u32(m, "attention.key_length_swa", hp.n_embd_head_k_swa, false);

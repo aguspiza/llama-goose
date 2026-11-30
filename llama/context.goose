@@ -987,7 +987,7 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     let n_embd = hp.n_embd as i64;
     let n_embd_inp = n_embd * (1 + hp.n_deepstack_layers as i64);
     let n_tokens = b.n_tokens;
-    let has_mixed = hp.arch != model::Arch.Limite;      // llm_arch_supports_mixed_batch
+    let has_mixed = hp.arch != model::Arch.Limite && hp.arch != model::Arch.Cogvlm;      // llm_arch_supports_mixed_batch
     b.inp.embd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd_inp, n_tokens);
     ggml::set_input(b.inp.embd);
     var mixed_tokens = ggml::NONE;
