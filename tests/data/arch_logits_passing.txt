@@ -32,6 +32,7 @@ gpt2-dense.gguf
 gptneox-dense.gguf
 granite-dense.gguf
 granite-moe.gguf
+granite_swa-dense.gguf
 granitehybrid-dense.gguf
 granitemoe-dense.gguf
 granitemoe-moe.gguf

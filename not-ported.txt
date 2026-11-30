@@ -94,7 +94,6 @@ src/models/gemma-embedding2.cpp      not ported yet
 src/models/gemma4-assistant.cpp      not ported yet
 src/models/glm-dsa.cpp               not ported yet
 src/models/glm5-next.cpp             not ported yet
-src/models/granite-swa.cpp           not ported yet
 src/models/granite-switch.cpp        not ported yet
 src/models/hy-v3.cpp                 not ported yet
 src/models/hy-v4.cpp                 not ported yet

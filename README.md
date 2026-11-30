@@ -24,7 +24,7 @@ Follows llama.cpp `dfdfca22b` (2026-11-24), ggml 1.0.0.
 | Server speed, four requests at once | 130 tokens/s | 138 tokens/s |
 | Build system | `goose build` and one shell script | CMake |
 | Backends | CPU | CPU, CUDA, Vulkan, Metal, ... |
-| Architectures | 103 (38 checked on their tiny model alone) | more than a hundred |
+| Architectures | 104 (39 checked on their tiny model alone) | more than a hundred |
 | Platforms checked | Windows, MinGW-w64 gcc | Windows, Linux, macOS, Android, ... |
 
 Where the figures come from: [Numbers](#numbers).
@@ -61,7 +61,7 @@ in part.
 |---|---|
 | 🟡 GPU | Vulkan's backend builds in (see [Building](#building)), and the models run on it on one device, all their layers offloaded or some (`-ngl`, by default all of them, as llama.cpp's; the rest stay on the CPU). Not several GPUs, nor the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
-| 🟡 Architectures | 103 are ported: 65 checked with a real model, 38 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
+| 🟡 Architectures | 104 are ported: 65 checked with a real model, 39 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |
 | 🟡 Multimodal | Images through the SigLIP encoder, with the projectors of gemma3 and idefics3 (SmolVLM), in `tools/mtmd_cli`, the server (`--mmproj`: `image_url` parts and `multimodal_data`) and the cli (`--image`, `/image`). Not the other 70 encoders of `mtmd` (Qwen-VL, LLaVA, InternVL, ...), audio, video, nor images from http URLs. |
 | ❌ Adapters and state | LoRA adapters, control vectors, saving and loading a context's state (session and prompt cache files). |
@@ -320,6 +320,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | falcon | fused QKV; the feed-forward reads the attention's norm |
 | flint | sliding windows, rope by pattern, attention sinks, experts and a shared expert |
 | glm4moe | optional Q/K norms, M-RoPE with sections, experts with a selection bias and shared experts |
+| granite_swa | granite's graph with sliding windows, attention sinks, rope by pattern, experts |
 | grok | attention without flash attention, scores softcapped; GELU experts beside a dense feed-forward |
 | grovemoe | qwen3's attention, experts then chunk experts on their output |
 | hunyuan-moe | hunyuan-dense's attention, experts and a shared expert |
@@ -357,8 +358,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
   minimax, kimi, step35, laguna, ...).
   Their graphs reuse much of what is ported (experts, MLA-like attention,
   YaRN).
-- granite_swa: the only small GGUF (granite-swash-3b-a600m) does not load in
-  llama.cpp (its shared expert is not fused). graniteswitch: only a BF16
+- graniteswitch: only a BF16
   preview, and its adapter router is not ported. qwen4exp: only a
   random-weight test file, on which llama.cpp asserts. gptj: llama.cpp has
   the name but no graph.

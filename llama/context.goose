@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp
 import std;
 import math;
 import os;
@@ -3045,6 +3045,61 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/granite-swa.cpp: granite's graph with sliding windows, a sink per
+// head, rope on the layers of its pattern (with the global base), experts
+// and a shared expert (SwiGLU over the halves of its up).
+fn build_granite_swa(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd = hp.n_embd as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
+
+    let scale_tok_only = hp.f_embedding_scale != 0.0 && hp.n_deepstack_layers > 0;
+    var inpL = inp_embd(b, m, if scale_tok_only { hp.f_embedding_scale } else { 1.0 });
+    if hp.f_embedding_scale != 0.0 && !scale_tok_only { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    for il in n_layer {
+        let ly = m.layers[il];
+        if il > 0 && hp.deepstack_map[il] >= 0 {
+            let ds = ggml::view_2d(ctx, b.t_inp_embd, n_embd, b.n_tokens, ggml::nb(b.t_inp_embd, 1), hp.deepstack_map[il] * n_embd * 4);
+            inpL = ggml::add(ctx, inpL, ds);
+        }
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        if has_rope(hp, il) {
+            let factors = rope_factors(m, c, ly);
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale, ly.attn_sinks);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            if hp.n_ff_shexp > 0 {
+                let shexp = mm(b, ly.ffn_down_shexp, ggml::swiglu(ctx, mm(b, ly.ffn_up_shexp, cur)));
+                cur = ggml::add(ctx, moe_out, shexp);
+            } else {
+                cur = moe_out;
+            }
+        }
+        if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return ggml::scale(ctx, mm(b, m.output, cur), 1.0 / hp.f_logit_scale);
+}
+
 // models/ricursive.cpp: the embeddings scaled; sliding windows (roped) and
 // full layers; the values from the norm mixed with the embeddings, a sigmoid
 // gate before the output projection; norms after both halves; a clamped
@@ -4490,7 +4545,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
-    if a == model::Arch.Ricursive { return hp.rope_pattern[il]; }
+    if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa { return hp.rope_pattern[il]; }
     if a == model::Arch.MuseGlimmer { return hp.is_swa[il]; }
     return true;
 }
@@ -4519,7 +4574,7 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
         k_norm: ggml::NONE,
     };
     let a = hp.arch;
-    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe {
+    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.GraniteSwa {
         // the sliding-window layers with the global base and scale
         rp.freq_base = hp.rope_freq_base_train;
         rp.freq_scale = hp.rope_freq_scale_train;
@@ -5133,6 +5188,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Grovemoe => build_grovemoe(b, m, c),
         Maple => build_maple(b, m, c),
         Ricursive => build_ricursive(b, m, c),
+        GraniteSwa => build_granite_swa(b, m, c),
         Flint, ExaoneMoe => build_flint(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         Plamo => build_plamo(b, m, c),
