@@ -843,10 +843,13 @@ weight and K with one, norms after the attention and the FFN;
 roped on the sliding-window layers alone, norms after the attention and
 the FFN, every `interleave_moe_layer_step`-th layer's experts in a
 latent space (`ffn_latent_down`, `ffn_latent_up`) routed on the full
-one. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+one. moshi: llama's layers without the FFN's scales, every layer
+attending to the same window through the one cache (`llama_kv_cache`
+with `n_swa`, not the iSWA pair), the logits of the input-only tokens
+past the head's -inf. The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

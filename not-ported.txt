@@ -111,7 +111,6 @@ src/models/minimax-01.cpp            not ported yet
 src/models/minimax-m3.cpp            not ported yet
 src/models/mistral-large4.cpp        not ported yet
 src/models/modern-bert.cpp           not ported yet
-src/models/moshi.cpp                 not ported yet
 src/models/nemotron-h-moe.cpp        not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet

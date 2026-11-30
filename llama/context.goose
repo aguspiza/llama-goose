@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp
 import std;
 import math;
 import os;
@@ -159,7 +159,9 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     caches.clear();
     for st in n_stream {
         let row0 = st * c.n_ctx_seq;
-        caches.push(Cache { lo: row0, row0: row0, size: c.n_ctx_seq, swa: 0, chunked: false, strm: st, head: 0, n_used: 0 });
+        // moshi: every layer attends to the same window, masked by the one cache
+        let swa = if m.hp.arch == model::Arch.Moshi { m.hp.n_swa } else { 0 };
+        caches.push(Cache { lo: row0, row0: row0, size: c.n_ctx_seq, swa: swa, chunked: false, strm: st, head: 0, n_used: 0 });
     }
     if c.n_swa_cells > 0 {
         for st in n_stream {
@@ -3405,6 +3407,42 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/moshi.cpp: llama's layers, without the FFN's scales; the logits of
+// the input-only tokens past the head's are -inf.
+fn build_moshi(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpL);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_swiglu(b, ly, cur, false);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = mm(b, m.output, cur);
+    let n_pad = ggml::ne(m.tok_embd, 1) - ggml::ne(m.output, 1);
+    if n_pad > 0 {
+        var neg_inf = ggml::scale_bias(ctx, ggml::view_1d(ctx, m.output_norm, 1, 0), 0.0, NEG_INF);
+        neg_inf = ggml::repeat_4d(ctx, neg_inf, n_pad, ggml::ne(cur, 1), 1, 1);
+        cur = ggml::concat(ctx, cur, neg_inf, 0);
+    }
+    return cur;
+}
+
 // models/maion-coder.cpp: qwen3's attention, roped on the sliding-window
 // layers alone, norms after the attention and the FFN; the experts work in a
 // latent space, routed on the full one.
@@ -5742,6 +5780,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Flint, ExaoneMoe, HyV3 => build_flint(b, m, c),
         DomynEdge => build_domyn_edge(b, m, c),
         MaionCoder => build_maion_coder(b, m, c),
+        Moshi => build_moshi(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
