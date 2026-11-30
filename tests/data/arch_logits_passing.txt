@@ -8,6 +8,7 @@ bailingmoe2-moe.gguf
 beam-moe.gguf
 bloom-dense.gguf
 chatglm-dense.gguf
+clover_moe-moe.gguf
 codeshell-dense.gguf
 cogvlm-dense.gguf
 cohere2-dense.gguf

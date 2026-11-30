@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -5038,7 +5038,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
                                ggml::row_size(ty, head_v_dim), nb1_qkv, nb1_qkv * n_tokens,
                                ggml::row_size(ty, 2 * head_k_dim * num_k_heads));
     // build_gdn_l2_norm
-    let eps: f32 = if hp.arch == model::Arch.Zonos3 { 1e-6 } else { hp.f_norm_rms_eps };
+    let eps: f32 = if hp.arch == model::Arch.Zonos3 || hp.arch == model::Arch.CloverMoe { 1e-6 } else { hp.f_norm_rms_eps };
     let n_k: f32 = head_k_dim;
     q_conv = ggml::scale(ctx, ggml::rms_norm(ctx, q_conv, eps / n_k), 1.0 / sqrt(n_k));
     k_conv = ggml::scale(ctx, ggml::rms_norm(ctx, k_conv, eps / n_k), 1.0 / sqrt(n_k));
@@ -5156,7 +5156,7 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         ggml::build_forward_expand(b.gf, cur);
         cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) }
-              else if hp.arch == model::Arch.Qwen3next { build_qwen3next_attn(b, m, c, ly, cur, il) }
+              else if hp.arch == model::Arch.Qwen3next || hp.arch == model::Arch.CloverMoe { build_qwen3next_attn(b, m, c, ly, cur, il) }
               else { build_qwen35_attn(b, m, c, ly, cur, il) };
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -5164,17 +5164,21 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, inpSA);
         let ffn_residual = cur;
-        let qwen35moe = hp.arch == model::Arch.Qwen35moe || hp.arch == model::Arch.Qwen3next;
+        let qwen35moe = hp.arch == model::Arch.Qwen35moe || hp.arch == model::Arch.Qwen3next || hp.arch == model::Arch.CloverMoe;
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         if qwen35moe {
             // the experts, and the shared expert times its sigmoid gate
             let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax,
                                         ggml::NONE, ggml::NONE, -1, -1, il);
-            var shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
-                                                           ffn_down: ly.ffn_down_shexp, .. }, cur);
-            let shared_gate = ggml::sigmoid(ctx, mm(b, ly.ffn_gate_inp_shexp, cur));
-            shexp = ggml::mul(ctx, shexp, shared_gate);
-            cur = ggml::add(ctx, moe_out, shexp);
+            if ly.ffn_up_shexp.p != 0 {
+                var shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                               ffn_down: ly.ffn_down_shexp, .. }, cur);
+                let shared_gate = ggml::sigmoid(ctx, mm(b, ly.ffn_gate_inp_shexp, cur));
+                shexp = ggml::mul(ctx, shexp, shared_gate);
+                cur = ggml::add(ctx, moe_out, shexp);
+            } else {
+                cur = moe_out;      // clover_moe without a shared expert
+            }
         } else {
             cur = build_ffn_swiglu(b, ly, cur);
         }
@@ -6196,7 +6200,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Ernie4_5Moe => build_ernie4_5_moe(b, m, c),
         Lfm3 => build_lfm3(b, m, c),
         Qwen2, Qwen3 => build_qwen(b, m, c),
-        Qwen35, Qwen35moe, Qwen3next => build_qwen35(b, m, c),
+        Qwen35, Qwen35moe, Qwen3next, CloverMoe => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
         Phi3, Phimoe => build_phi3(b, m, c),
