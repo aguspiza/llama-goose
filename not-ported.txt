@@ -79,7 +79,6 @@ src/models/deepseek4.cpp             not ported yet
 src/models/deepseek41.cpp            not ported yet
 src/models/dflash.cpp                not ported yet
 src/models/dflash2.cpp               not ported yet
-src/models/domyn-edge.cpp            not ported yet
 src/models/dots3note.cpp             not ported yet
 src/models/dream.cpp                 not ported yet
 src/models/dspark.cpp                not ported yet

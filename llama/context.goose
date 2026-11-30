@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp
 import std;
 import math;
 import os;
@@ -438,10 +438,11 @@ fn add_bias(b: Build&, cur: ggml::Tensor, bias: ggml::Tensor) -> ggml::Tensor {
 }
 
 // Q, K and V as [head, n_head(_kv), n_tokens] (build_qkv).
-fn build_qkv(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
+fn build_qkv(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, il: i64,
+             head_in: i64 = -1) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
-    let head = hp.n_embd_head_k as i64;
+    let head = if head_in >= 0 { head_in } else { hp.n_embd_head_k as i64 };
     let n_head = hp.n_head[il] as i64;
     let n_head_kv = hp.n_head_kv[il] as i64;
     if ly.wqkv.p != 0 {
@@ -3404,6 +3405,43 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/domyn-edge.cpp: sliding windows with heads of their own size, rope
+// on the layers of a pattern, Q normed without a weight, norms after the
+// attention and the FFN.
+fn build_domyn_edge(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_embd_head = model::head_k(hp, il);
+        var residual = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il, n_embd_head);
+        q = build_norm_rms(b, m, q, ggml::NONE, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, ggml::NONE, model::rot(hp, il));
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, ggml::NONE, model::rot(hp, il));
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, residual);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_swiglu(b, ly, cur, false);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/openai-moe.cpp: sliding windows and full layers, a sink per head,
 // experts with biases and OpenAI's SwiGLU, weighted by a softmax of the
 // chosen ones.
@@ -5008,7 +5046,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
     if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
     if a == model::Arch.Llama4 { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; }
-    if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
+    if a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.DomynEdge { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
     if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa || a == model::Arch.Cohere2moe { return hp.rope_pattern[il]; }
     if a == model::Arch.MuseGlimmer || a == model::Arch.MuseSpark { return hp.is_swa[il]; }
@@ -5040,7 +5078,7 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     };
     let a = hp.arch;
     if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.GraniteSwa ||
-       a == model::Arch.Cohere2moe {
+       a == model::Arch.Cohere2moe || a == model::Arch.DomynEdge {
         // the sliding-window layers with the global base and scale
         rp.freq_base = hp.rope_freq_base_train;
         rp.freq_scale = hp.rope_freq_scale_train;
@@ -5657,6 +5695,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         GraniteSwa => build_granite_swa(b, m, c),
         GptOss => build_gpt_oss(b, m, c),
         Flint, ExaoneMoe, HyV3 => build_flint(b, m, c),
+        DomynEdge => build_domyn_edge(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),

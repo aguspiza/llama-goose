@@ -836,10 +836,13 @@ and the key heads repeated to the value heads'; its legacy `ssm_in` (no
 `attn_qkv`) aborts as not ported. hy_v3: flint's graph without sinks or
 rope pattern, the router's bias `exp_probs_b` without a `.bias` suffix,
 sigmoid gating by default; its NextN layers are neither loaded nor run.
-The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+domynedge: sliding-window layers with heads and a rope of their own
+size, rope on the layers of `attention.rope_pattern`, Q normed without a
+weight and K with one, norms after the attention and the FFN;
+`build_qkv` takes the layer's head size. The accumulation precision some
+weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
+every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 
