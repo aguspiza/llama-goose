@@ -1,0 +1,4 @@
+// The few calls of rpc.c, over ggml's RPC backend.
+c_sources = ["rpc.c"];
+c_include = ["../../ggml/include"];
+c_flags_cc = ["-O2"];

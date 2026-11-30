@@ -380,6 +380,34 @@ A perplexity printed with all its digits (MiniCPM 2B's, over 10^100) can
 differ in its last ones: llama.cpp adds its threads' partial sums in the
 order they finish, the port adds the rows in order.
 
+## tools/rpc_server
+
+`tools/rpc_server` is llama.cpp's `ggml-rpc-server`: its arguments, the
+devices it picks, and ggml's RPC server itself (`ggml/rpc` builds
+`ggml-rpc.cpp`, `transport.cpp` and `log.cpp` unchanged, with CMake's
+defines), reached through the RPC backend's reg as llama.cpp reaches it.
+The RPC backend is not in the port's registry, as in no build the port is
+compared with. The reference is the workflow's `llama-cpp-rpc`, a CPU build
+with `GGML_RPC` (a Vulkan one would add `--rpc` to every program's options);
+the port's server is run with `-d CPU` to serve the same device:
+- the same output and exit code for `-h`, starting (`-d CPU`, `-t 2`, a
+  device named twice, `CPU/`), `-H localhost` (its warning), `-c` with
+  `LLAMA_CACHE` (the cache's path), and the errors: an unknown device (the
+  port lists its Vulkan device too), `-t 0`, `-t abc` and a number past an
+  int (libstdc++'s `terminate` message, exit code 3), `-p 0`, `-p 70000`,
+  a missing value, an unknown argument;
+- the workflow's `llama-completion --rpc` with all the layers on the
+  server (`-ngl 99`), greedy: the same text from either server, on Qwen3
+  0.6B, qwen2.5 0.5B, granite 3.1 1B-A400M (experts) and gemma-2 2B with a
+  3000-byte prompt, and on Qwen3 with `-t 2 -c`, whose cache gets the same
+  file.
+
+`scripts/build.sh` puts the C++ runtime the programs link to
+(`libstdc++-6.dll` and the rest, from the gcc that built them) beside them,
+as llama.cpp's build and the release do: Windows otherwise loads the first
+one on PATH, which in Git's shell is another gcc's, and ggml-rpc's
+`std::ofstream` crashed the server in it.
+
 ## tools/llama_bench
 
 `tools/llama_bench` is llama.cpp's `llama-bench`: every combination of the

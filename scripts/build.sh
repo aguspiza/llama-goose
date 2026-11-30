@@ -58,5 +58,16 @@ for program in "$@"; do
     done
     link=${link/ -O2 / -O$opt -march=$march $avx_fix }
     eval "$link"
+    # MinGW: the C++ runtime the program links to, beside it, as llama.cpp's
+    # programs and the release ship theirs: else Windows loads the first
+    # libstdc++-6.dll on PATH (Git's is another gcc's), and ggml-rpc's
+    # std::ofstream crashed in it
+    if [[ -n $windows ]]; then
+        rt=$(dirname "$(command -v gcc)")
+        for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
+            dst=$(dirname "$program")/$dll
+            [[ -f $rt/$dll ]] && ! cmp -s "$rt/$dll" "$dst" && cp "$rt/$dll" "$dst"
+        done
+    fi
     echo "built ${program%.goose}${windows:+.exe}"
 done

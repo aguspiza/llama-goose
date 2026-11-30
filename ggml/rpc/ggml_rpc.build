@@ -1,0 +1,23 @@
+// ggml's RPC backend (CMake's ggml-rpc target, GGML_RPC), unchanged from
+// llama.cpp: its server, for tools/rpc_server. Not registered in the port's
+// registry, as no llama.cpp build the port is compared with registers it.
+c_sources = [
+    "../src/ggml-rpc/ggml-rpc.cpp",
+    "../src/ggml-rpc/log.cpp",
+    "../src/ggml-rpc/transport.cpp",
+];
+c_include = ["../include", "../src"];
+c_defines = [
+    "GGML_SCHED_MAX_COPIES=4",
+    "NDEBUG",
+    "_CRT_SECURE_NO_WARNINGS",
+    "_XOPEN_SOURCE=600",
+];
+// as the reference: the Windows 10 API (-D_WIN32_WINNT=0x0A00 in its flags)
+c_defines_windows = ["_WIN32_WINNT=0x0A00"];
+c_defines_linux = ["_GNU_SOURCE"];
+c_defines_macos = ["_DARWIN_C_SOURCE"];
+c_flags_cc = ["-O3"];
+c_flags_msvc = ["/O2", "/std:c++17", "/utf-8"];
+c_libs = ["stdc++"];
+c_libs_windows = ["ws2_32"];

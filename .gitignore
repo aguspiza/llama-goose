@@ -2,3 +2,4 @@ sync-report.md
 *.exe
 ui/
 llama/ggml_build/gen/
+*.dll

@@ -103,6 +103,7 @@ in part.
 | `tools/llama_bench` | `llama-bench` | prompt and generation speed for every combination of the parameters, at a depth (`-d`); markdown, CSV, JSON, JSON lines or SQL; what the port cannot run yet (other KV cache types, `-fa 0`, several devices) is refused ([ADR 0007](decisions/0007-llama-bench-refuses-what-the-port-cannot-run.md)) |
 | `tools/quantize` | `llama-quantize` | a model to another file type (Q4_K_M, IQ4_XS, F16, ...), with an importance matrix (GGUF or `.dat`), `--pure`, `--tensor-type`, `--prune-layers`, `--override-kv`, `--dry-run`; not the search for a target size (`--target-bpw`, `--target-size`) |
 | `tools/imatrix` | `llama-imatrix` | the importance matrix of a model over a text, GGUF (with each tensor's statistics) or `.dat`, saved every `-ofreq` chunks and copied every `--save-frequency`; merged with earlier files (`--in-file`); `--show-statistics`; not the NextN layers (`--nextn` on a model that has them, `--model-draft`); a recurrent model or T5 takes one sequence per batch (`-b` at most `-c`) ([ADR 0008](decisions/0008-imatrix-collector-in-goose.md)) |
+| `tools/rpc_server` | `ggml-rpc-server` | this host's devices served to the RPC backend of a llama.cpp elsewhere (ggml's server, unchanged), `-d`, `-t`, `-H`, `-p`, the local cache (`-c`); the port's own programs have no RPC client yet |
 | `tools/tokenize` | `llama-tokenize` | a prompt's tokens and their pieces, or their ids (`--ids`), from `-p`, `-f` or `--stdin`; the vocabulary alone is loaded |
 
 ## Quick start
