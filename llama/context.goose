@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp
 import std;
 import math;
 import os;
@@ -4441,15 +4441,34 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     qkv_mixed = ggml::reshape_3d(ctx, qkv_mixed, ggml::ne(qkv_mixed, 0), n_tokens, 1);
     let z = mm(b, ly.attn_gate, cur);
 
-    var beta = mm(b, ly.ssm_beta, cur);
-    beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_tokens, 1);
-    beta = ggml::sigmoid(ctx, beta);
+    var beta = ggml::NONE;
+    var gate = ggml::NONE;
+    if ly.ssm_beta_alpha.p != 0 {
+        // qwen3next: beta and alpha from one product, per group of key heads
+        let mixed_ba = mm(b, ly.ssm_beta_alpha, cur);
+        let ba_new_dim = 2 * num_v_heads / num_k_heads;
+        let ba = ggml::reshape_4d(ctx, mixed_ba, ba_new_dim, num_k_heads, n_tokens, 1);
+        let split = num_v_heads / num_k_heads;
+        let bv = ggml::view_4d(ctx, ba, split, num_k_heads, n_tokens, 1, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3), 0);
+        let av = ggml::view_4d(ctx, ba, split, num_k_heads, n_tokens, 1, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3),
+                               split * ggml::element_size(ba));
+        beta = ggml::sigmoid(ctx, bv);
+        let alpha = ggml::cont_3d(ctx, av, num_v_heads, n_tokens, 1);
+        let alpha_softplus = ggml::softplus(ctx, ggml::add(ctx, alpha, ly.ssm_dt));
+        gate = ggml::mul(ctx, alpha_softplus, ly.ssm_a);    // -A_log.exp() * softplus
+        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_tokens, 1);
+        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_tokens, 1);
+    } else {
+        beta = mm(b, ly.ssm_beta, cur);
+        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_tokens, 1);
+        beta = ggml::sigmoid(ctx, beta);
 
-    var alpha = mm(b, ly.ssm_alpha, cur);
-    alpha = ggml::reshape_3d(ctx, alpha, num_v_heads, n_tokens, 1);
-    let alpha_softplus = ggml::softplus(ctx, ggml::add(ctx, alpha, ly.ssm_dt));
-    var gate = ggml::mul(ctx, alpha_softplus, ly.ssm_a);    // -A_log.exp() * softplus
-    gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_tokens, 1);
+        var alpha = mm(b, ly.ssm_alpha, cur);
+        alpha = ggml::reshape_3d(ctx, alpha, num_v_heads, n_tokens, 1);
+        let alpha_softplus = ggml::softplus(ctx, ggml::add(ctx, alpha, ly.ssm_dt));
+        gate = ggml::mul(ctx, alpha_softplus, ly.ssm_a);    // -A_log.exp() * softplus
+        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_tokens, 1);
+    }
 
     // the convolution over the layer's last d_conv - 1 inputs and this
     // batch's; the last d_conv - 1 become the new state (build_conv_state)
@@ -4488,6 +4507,17 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     let n_k: f32 = head_k_dim;
     q_conv = ggml::scale(ctx, ggml::rms_norm(ctx, q_conv, eps / n_k), 1.0 / sqrt(n_k));
     k_conv = ggml::scale(ctx, ggml::rms_norm(ctx, k_conv, eps / n_k), 1.0 / sqrt(n_k));
+    if hp.arch == model::Arch.Qwen3next && num_k_heads != num_v_heads {
+        // qwen3next: the key heads repeated to the value heads'
+        assert(num_v_heads % num_k_heads == 0);
+        let repeat_factor = num_v_heads / num_k_heads;
+        let qr = ggml::reshape_4d(ctx, q_conv, head_k_dim, 1, num_k_heads, n_tokens);
+        let kr = ggml::reshape_4d(ctx, k_conv, head_k_dim, 1, num_k_heads, n_tokens);
+        q_conv = ggml::reshape_4d(ctx, ggml::repeat_4d(ctx, qr, head_k_dim, repeat_factor, num_k_heads, n_tokens),
+                                  head_k_dim, num_k_heads * repeat_factor, n_tokens, 1);
+        k_conv = ggml::reshape_4d(ctx, ggml::repeat_4d(ctx, kr, head_k_dim, repeat_factor, num_k_heads, n_tokens),
+                                  head_k_dim, num_k_heads * repeat_factor, n_tokens, 1);
+    }
 
     // build_delta_net_fused, and the new state into the cache
     let result = ggml::gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta, state, 1);
@@ -4541,6 +4571,36 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     return mm(b, ly.wo, attn);
 }
 
+// models/qwen3next.cpp: qwen35's gated attention with a plain rope, the gate
+// made contiguous after the attention (build_layer_attn).
+fn build_qwen3next_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k);
+    let n_head = hp.n_head[il] as i64;
+    let n_head_kv = hp.n_head_kv[il] as i64;
+    let n_tokens = b.n_tokens;
+
+    let q0, k0, v0 = build_qkv_2d(b, m, ly, cur, il, 2);
+    let q_full = ggml::reshape_4d(ctx, q0, n_embd_head * 2, n_head, n_tokens, 1);
+    var q = ggml::view_4d(ctx, q_full, n_embd_head, n_head, n_tokens, 1, ggml::nb(q_full, 1), ggml::nb(q_full, 2), ggml::nb(q_full, 3), 0);
+    var gate = ggml::view_4d(ctx, q_full, n_embd_head, n_head, n_tokens, 1, ggml::nb(q_full, 1), ggml::nb(q_full, 2), ggml::nb(q_full, 3),
+                             n_embd_head * ggml::element_size(q_full));
+    var k = ggml::reshape_3d(ctx, k0, n_embd_head, n_head_kv, n_tokens);
+    let v = ggml::reshape_3d(ctx, v0, n_embd_head, n_head_kv, n_tokens);
+    q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+    k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
+    var attn = build_kqv(b, m, c, il, q, k, v, kq_scale);
+    gate = ggml::cont_2d(ctx, gate, n_embd_head * n_head, n_tokens);
+    gate = ggml::sigmoid(ctx, gate);
+    attn = ggml::mul(ctx, attn, gate);
+    return mm(b, ly.wo, attn);
+}
+
 fn rope_multi(b: Build&, m: model::Model&, x: ggml::Tensor) -> ggml::Tensor {
     let hp .= m.hp;
     return ggml::rope_multi(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_sections, hp.rope_type,
@@ -4560,14 +4620,16 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         ggml::build_forward_expand(b.gf, cur);
-        cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) } else { build_qwen35_attn(b, m, c, ly, cur, il) };
+        cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) }
+              else if hp.arch == model::Arch.Qwen3next { build_qwen3next_attn(b, m, c, ly, cur, il) }
+              else { build_qwen35_attn(b, m, c, ly, cur, il) };
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         cur = ggml::add(ctx, cur, inpSA);
         let ffn_residual = cur;
-        let qwen35moe = hp.arch == model::Arch.Qwen35moe;
+        let qwen35moe = hp.arch == model::Arch.Qwen35moe || hp.arch == model::Arch.Qwen3next;
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         if qwen35moe {
             // the experts, and the shared expert times its sigmoid gate
@@ -5580,7 +5642,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Ernie4_5Moe => build_ernie4_5_moe(b, m, c),
         Lfm3 => build_lfm3(b, m, c),
         Qwen2, Qwen3 => build_qwen(b, m, c),
-        Qwen35, Qwen35moe => build_qwen35(b, m, c),
+        Qwen35, Qwen35moe, Qwen3next => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
         Phi3, Phimoe => build_phi3(b, m, c),

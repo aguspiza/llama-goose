@@ -830,7 +830,10 @@ attention, its cache the latent keys alone, the values a view of them
 (`build_attn_inp_k`), each head's value out of the latent after the
 attention (`v_mla`), YaRN's mscale in the scores' scale; deepseek2's own
 mscale (`TAG_DEEPSEEK2_YARN_LOG_MUL_FIX`). The models without MLA
-(`attn_kv_b`) abort as not ported: the tiny models have MLA. The accumulation precision some
+(`attn_kv_b`) abort as not ported: the tiny models have MLA. qwen3next:
+qwen35's gated delta nets with beta and alpha in one product (`ssm_ba`)
+and the key heads repeated to the value heads'; its legacy `ssm_in` (no
+`attn_qkv`) aborts as not ported. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.
