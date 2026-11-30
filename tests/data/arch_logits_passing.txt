@@ -59,6 +59,7 @@ lfm3-dense.gguf
 limite-dense.gguf
 llama-dense.gguf
 llama-moe.gguf
+llama4-moe.gguf
 maincoder-dense.gguf
 mamba-dense.gguf
 mamba2-dense.gguf

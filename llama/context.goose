@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp
 import std;
 import math;
 import os;
@@ -156,12 +156,13 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     caches.clear();
     for st in n_stream {
         let row0 = st * c.n_ctx_seq;
-        caches.push(Cache { lo: row0, row0: row0, size: c.n_ctx_seq, swa: 0, strm: st, head: 0, n_used: 0 });
+        caches.push(Cache { lo: row0, row0: row0, size: c.n_ctx_seq, swa: 0, chunked: false, strm: st, head: 0, n_used: 0 });
     }
     if c.n_swa_cells > 0 {
         for st in n_stream {
             let row0 = st * c.n_swa_cells;
-            caches.push(Cache { lo: c.n_ctx + row0, row0: row0, size: c.n_swa_cells, swa: m.hp.n_swa, strm: st, head: 0, n_used: 0 });
+            caches.push(Cache { lo: c.n_ctx + row0, row0: row0, size: c.n_swa_cells, swa: m.hp.n_swa, chunked: m.hp.swa_type == model::Swa.Chunked,
+                                 strm: st, head: 0, n_used: 0 });
         }
     }
 }
@@ -246,6 +247,7 @@ struct Cache {
     row0: i64,                   // and in its layers' tensors
     size: i64,
     swa: u32,
+    chunked: bool,               // the window: the chunk of swa positions the token is in
     strm: i64,                   // its stream
     head: i64,                   // where the search for free cells starts
     n_used: i64,                 // the cells not empty
@@ -525,6 +527,8 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     let n_expert_used = if n_used_in >= 0 { n_used_in } else { hp.n_expert_used as i64 };
     let grove = hp.arch == model::Arch.Grovemoe;
 
+    // llama4 weighs the experts' input, not their output
+    let weight_before_ffn = hp.arch == model::Arch.Llama4;
     var logits = if probs_in.p != 0 { probs_in } else { mm(b, ly.ffn_gate_inp, cur) };   // [n_expert, n_tokens]
     if ly.ffn_gate_inp_b.p != 0 { logits = ggml::add(ctx, logits, ly.ffn_gate_inp_b); }
     var probs = match gating {
@@ -535,6 +539,7 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     };
     // a bias of the choice only: the weights come from the unbiased probabilities
     var selection_probs = if ly.ffn_exp_probs_b.p != 0 && selected_in.p == 0 { ggml::add(ctx, probs, ly.ffn_exp_probs_b) } else { probs };
+    if weight_before_ffn { selection_probs = logits; }       // llama4 chooses by the logits, sigmoid after
     if grove { selection_probs = ggml::sigmoid(ctx, logits); }
     // the experts chosen, or those given (kolibri1)
     var selected = if selected_in.p != 0 { selected_in } else { ggml::argsort_top_k(ctx, selection_probs, n_expert_used as i32) };
@@ -562,7 +567,8 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     if w_scale != 0.0 && w_scale != 1.0 { weights = ggml::scale(ctx, weights, w_scale); }
     ggml::build_forward_expand(b.gf, weights);
 
-    let x = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
+    var x = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
+    if weight_before_ffn { x = ggml::mul(ctx, ggml::repeat_4d(ctx, x, n_embd, n_expert_used, n_tokens, 1), weights); }
     var up = ggml::NONE;                                                        // [n_ff, n_expert_used, n_tokens]
     var h = ggml::NONE;
     if ly.ffn_gate_up_exps.p != 0 {
@@ -619,7 +625,7 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
         experts = ggml::mul(ctx, experts, post_exp_norm);
         experts = ggml::rms_norm(ctx, experts, post_exp_norm_eps);
     }
-    experts = ggml::mul(ctx, experts, weights);
+    if !weight_before_ffn { experts = ggml::mul(ctx, experts, weights); }
     ggml::build_forward_expand(b.gf, experts);
 
     // the experts' outputs, added up: their views first, then the adds
@@ -3030,6 +3036,61 @@ fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
     return mm(b, m.output, cur);
 }
 
+// models/llama4.cpp: chunked attention layers with rope (and, but the
+// 128-expert model, Q/K normed) and full ones without, their queries scaled
+// by the position's temperature; dense layers or experts with a shared one.
+fn build_llama4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k && n_embd_head == hp.n_rot);
+    let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        let use_rope = has_rope(hp, il);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        if use_rope {
+            let swa = hp.is_swa[il];
+            let base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
+            let scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+            q = rope(b, m, q, base, scale, ly.rope_freqs);
+            k = rope(b, m, k, base, scale, ly.rope_freqs);
+        } else {
+            guard b.inp.attn_scale.p != 0 else { abort("llama4: a layer without rope needs the attention temperature"); }
+            q = ggml::mul(ctx, q, b.inp.attn_scale);
+        }
+        if use_rope && hp.use_kq_norm {
+            q = ggml::rms_norm(ctx, q, hp.f_norm_rms_eps);
+            k = ggml::rms_norm(ctx, k, hp.f_norm_rms_eps);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+            cur = build_ffn_swiglu(b, ly, cur, false);
+        } else {
+            let normed = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+            let moe_out = build_moe_ffn(b, m, ly, normed, Ffn.Silu, false, hp.expert_weights_scale, model::Gating.Sigmoid,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                           ffn_down: ly.ffn_down_shexp, .. }, normed);
+            cur = ggml::add(ctx, moe_out, shexp);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/beam.cpp: the residual sums scaled by the depth (beam_residual_add)
 fn beam_residual_add(b: Build&, h: ggml::Tensor, r: ggml::Tensor, i: i64) -> ggml::Tensor {
     let fi: f64 = i;
@@ -4597,6 +4658,14 @@ fn seq_pos_max(s: i64) -> i64 { cache_pos_max(swa_cache(s), s) }
 
 // mask[t][col] for token t, at pos[t] of the first of its sequences, and the
 // cell of cache k of column col (rows[slice][col] with rows, else col itself):
+// Whether cache k's window hides position p0 from a token at p1
+// (llama_hparams::is_masked_swa).
+fn swa_masked(k: i64, p0: i64, p1: i64) -> bool {
+    let swa = caches[k].swa as i64;
+    guard swa > 0 else { return false; }
+    return if caches[k].chunked { p0 < (p1 / swa) * swa } else { p1 - p0 >= swa };
+}
+
 // 0, or -inf when the cell is empty, of another sequence, in the token's
 // future, or (swa) out of its window. With ALiBi the kept cells hold minus
 // their distance to the token (set_input_attn_mask). Appended to mask.
@@ -4614,7 +4683,7 @@ fn fill_mask(mask: f32[>..]&, k: i64, n_cols: i64, pos: const i64[:], seqs: cons
             var keep = j >= 0 && cell_pos[lo + j] >= 0 && cell_seqs[lo + j] & bit != 0;
             if keep {
                 let p0 = cell_pos[lo + j];
-                keep = (!causal || p0 <= p1) && !(swa > 0 && p1 - p0 >= swa);
+                keep = (!causal || p0 <= p1) && !swa_masked(k, p0, p1);
             }
             mask.push(if !keep { NEG_INF } else if alibi { -abs(p1 - cell_pos[lo + j]) as f32 } else { 0.0 });
         }
@@ -4785,6 +4854,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Granite || a == model::Arch.GraniteHybrid { return hp.rope_finetuned; }
     if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
     if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
+    if a == model::Arch.Llama4 { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
     if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa || a == model::Arch.Cohere2moe { return hp.rope_pattern[il]; }
@@ -4940,7 +5010,7 @@ fn save_swa(c: Context&, m: model::Model&, s: i64, pos: i64[>..]&, data: u8[>..]
     var idxs: i64[>..] = [];
     for i in caches[k].size {
         let q = cell_pos[lo + i];
-        if q >= 0 && cell_seqs[lo + i] & bit != 0 && p_max - q < caches[k].swa { idxs.push(i); pos.push(q); }
+        if q >= 0 && cell_seqs[lo + i] & bit != 0 && !swa_masked(k, q, p_max) { idxs.push(i); pos.push(q); }
     }
     for kv in 2 {
         for il in m.hp.n_layer as i64 {
@@ -5024,7 +5094,7 @@ fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
         n_tested++;
         var can_use = cell_pos[lo + idx] < 0;
         if !can_use && swa > 0 && popcount(cell_seqs[lo + idx]) == 1 {
-            can_use = next[ctz(cell_seqs[lo + idx])] - cell_pos[lo + idx] >= swa;
+            can_use = swa_masked(k, cell_pos[lo + idx], next[ctz(cell_seqs[lo + idx])]);
         }
         if can_use { idxs.push(idx); }
         if idxs.len == n { break; }
@@ -5097,7 +5167,7 @@ fn kv_rows(k: i64, pos: const i64[:], seqs: const u64[:], n_slices: i64, rows: i
         if swa > 0 {
             var p = pos[s * n_tps];
             for i in 1..n_tps { p = min(p, pos[s * n_tps + i]); }
-            p_min = p - swa + 1;
+            p_min = if caches[k].chunked { (p / swa) * swa } else { p - swa + 1 };
         }
         p_mins.push(p_min);
     }
@@ -5437,6 +5507,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
+        Llama4 => build_llama4(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),

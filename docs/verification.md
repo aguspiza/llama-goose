@@ -820,7 +820,12 @@ shared experts averaged. muse-spark: weighted residuals and experts in a latent
 space, each expert's output normed (`build_moe_ffn`'s `post_exp_norm`). beam: the
 full layers' queries scaled by `(1 + (pos + 1) / length) ^ scale`
 (`attn_temp_pow`; the attention temperature now also takes its position
-offset), residuals scaled by depth. The accumulation precision some
+offset), residuals scaled by depth. llama4: chunked attention
+(`LLAMA_SWA_TYPE_CHUNKED`: a token sees its chunk of `n_swa` positions;
+the mask, the free cells and the rows of the sliding-window cache now go
+through one `swa_masked`), its experts weighing their input. Its tiny
+model's chunks are of 8192 positions, more than the test's 84, so the
+chunks' mask is not exercised by it. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.
