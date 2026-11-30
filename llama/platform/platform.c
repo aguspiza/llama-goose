@@ -58,6 +58,12 @@ bool lg_file_write(uint64_t f, lg_bytes src) {
 
 // len bytes of in from offset written to out (only read, if out is 0), in
 // pieces of up to 64 MiB: 0 if done, 1 if a read failed, 2 if a write did.
+// dst.len bytes of f from offset into dst: false if they cannot be read.
+bool lg_file_read(uint64_t f, int64_t offset, lg_bytes dst) {
+    if (!lg_file_seek(f, offset)) return false;
+    return fread(dst.data, 1, (size_t) dst.len, (FILE *) (uintptr_t) f) == (size_t) dst.len;
+}
+
 int64_t lg_file_copy(uint64_t in, int64_t offset, int64_t len, uint64_t out) {
     if (!lg_file_seek(in, offset)) return 1;
     const int64_t piece = 64 << 20;

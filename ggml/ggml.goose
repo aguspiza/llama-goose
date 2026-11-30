@@ -43,6 +43,7 @@ extern fn graph_overhead_custom(size: i64, grads: bool) -> i64 = "ggml_graph_ove
 extern fn new_tensor_1d(ctx: Ctx, typ: i32, ne0: i64) -> Tensor = "ggml_new_tensor_1d";
 extern fn new_tensor_2d(ctx: Ctx, typ: i32, ne0: i64, ne1: i64) -> Tensor = "ggml_new_tensor_2d";
 extern fn new_tensor_3d(ctx: Ctx, typ: i32, ne0: i64, ne1: i64, ne2: i64) -> Tensor = "ggml_new_tensor_3d";
+extern fn dup_tensor(ctx: Ctx, a: Tensor) -> Tensor = "ggml_dup_tensor";
 extern fn new_tensor_4d(ctx: Ctx, typ: i32, ne0: i64, ne1: i64, ne2: i64, ne3: i64) -> Tensor = "ggml_new_tensor_4d";
 extern fn nbytes(t: Tensor) -> i64 = "ggml_nbytes";
 extern fn nelements(t: Tensor) -> i64 = "ggml_nelements";
@@ -156,6 +157,7 @@ extern fn prec_set_acc(a: Tensor, prec: i32) -> bool = "ggml_prec_set_acc";
 // graphs
 extern fn new_graph_custom(ctx: Ctx, size: i64, grads: bool) -> Graph = "ggml_new_graph_custom";
 extern fn new_graph(ctx: Ctx) -> Graph = "ggml_new_graph";
+extern fn graph_node(g: Graph, i: i32) -> Tensor = "ggml_graph_node";
 extern fn build_forward_expand(g: Graph, t: Tensor) = "ggml_build_forward_expand";
 // adds t to the graph in its order, without marking it to compute
 extern fn build_forward_order(g: Graph, t: Tensor) = "ggml_build_forward_order";

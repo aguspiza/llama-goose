@@ -380,6 +380,27 @@ A perplexity printed with all its digits (MiniCPM 2B's, over 10^100) can
 differ in its last ones: llama.cpp adds its threads' partial sums in the
 order they finish, the port adds the rows in order.
 
+## tools/export_lora
+
+`tools/export_lora` is llama.cpp's `llama-export-lora`: the base model's
+tensors in name order, each copied or, where every adapter has its
+`.lora_a` and `.lora_b`, dequantized to F32 and added `scale * B·A` per
+adapter (`B·A` the other way round for `token_embd`) in one ggml graph on
+the CPU, then cast to F16 (F32 and BF16 keep theirs). `--lora`,
+`--lora-scaled`, `-v` and `-lv` are taken only by it; the other programs
+still refuse them as not ported.
+
+Against the workflow's `llama-export-lora`, each in its own directory, with
+synthetic adapters for Qwen3 0.6B (F32 rank 8 with an alpha, F16 rank 4
+without, one of `token_embd`): the merged files are identical byte for
+byte, and so are stdout, stderr and the exit codes, for one adapter, two
+at once, `--lora-scaled`, the token embeddings with `-t 3`, `-lv 1` (no
+tensor list), `-v` and the default output name; and for the errors: no
+base file, a model given as an adapter (the output left empty, as there),
+adapters of different tensors, an architecture mismatch, a malformed
+`--lora-scaled` and a scale that is not a number. `-h` differs in the
+program's path alone.
+
 ## tools/rpc_server
 
 `tools/rpc_server` is llama.cpp's `ggml-rpc-server`: its arguments, the

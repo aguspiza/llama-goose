@@ -12,4 +12,6 @@ extern fn file_seek(f: u64, offset: i64) -> bool = "lg_file_seek";
 extern fn file_write(f: u64, src: const u8[:]) -> bool = "lg_file_write";
 // len bytes of src from offset written to dst (only read if dst is 0): 0 if
 // done, 1 if a read failed, 2 if a write did
+// dst.len bytes from offset into dst: false if they cannot be read
+extern fn file_read(f: u64, offset: i64, dst: u8[:]) -> bool = "lg_file_read";
 extern fn file_copy(src: u64, offset: i64, len: i64, dst: u64) -> i64 = "lg_file_copy";

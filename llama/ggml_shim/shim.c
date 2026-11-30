@@ -190,6 +190,10 @@ struct ggml_tensor * lg_get_tensor(struct ggml_context * ctx, lg_bytes name) {
 void lg_tensor_name(const struct ggml_tensor * t, gs_rref out) { lg_append_cstr(out, t->name); }
 void lg_set_name(struct ggml_tensor * t, lg_bytes name) { ggml_set_name(t, lg_cstr(name)); }
 int64_t lg_tensor_nb(const struct ggml_tensor * t, int32_t i) { return (int64_t) t->nb[i]; }
+// The type's to_float (ggml_get_type_traits): dst.len values from the blocks in src.
+void lg_to_float(int32_t type, lg_bytes src, lg_f32s dst) {
+    ggml_get_type_traits((enum ggml_type) type)->to_float(src.data, dst.data, dst.len);
+}
 struct ggml_tensor * lg_tensor_src(const struct ggml_tensor * t, int32_t i) { return t->src[i]; }
 // 1 for a matrix product (GGML_OP_MUL_MAT), 2 for one of experts (MUL_MAT_ID), else 0.
 int32_t lg_tensor_mul_mat(const struct ggml_tensor * t) {

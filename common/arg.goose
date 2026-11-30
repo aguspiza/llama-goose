@@ -116,6 +116,9 @@ root struct Params {
     compute_ppl: bool = true,
     i_chunk: i64 = 0,                   // imatrix: the chunks skipped
     show_statistics: bool = false,
+    lora_paths: u8[>..] = [],           // export-lora: the adapters, each ended by a NUL,
+    lora_scales: f32[>..] = [],         // and their scales
+    verbosity: i64 = 3,                 // LOG_LEVEL_INFO
     n_ctx_checkpoints: i64 = 32,
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
@@ -775,6 +778,48 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         FromChunk => { params.i_chunk = n; },
         ShowStatistics => { params.show_statistics = true; },
         ParseSpecial => { params.parse_special = true; },
+        // only export-lora uses LoRA adapters and the verbosity: elsewhere they are not ported
+        Lora => {
+            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                if ch != 0 { continue; }
+                params.lora_paths.append(items[start..k]);
+                params.lora_paths.push(0);
+                params.lora_scales.push(1.0);
+                start = k + 1;
+            }
+        },
+        LoraScaled => {
+            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                if ch != 0 { continue; }
+                // string_split<std::string>(item, ':'): every ':' splits, empty parts kept
+                let item = items[start..k];
+                start = k + 1;
+                var n_parts = 1;
+                var colon = -1;
+                for c, j in item { if c == ':' { n_parts++; colon = j; } }
+                if n_parts != 2 { invalid("lora-scaled format: FNAME:SCALE"); }
+                let scale = stof(item[colon + 1..]);
+                params.lora_paths.append(item[..colon]);
+                params.lora_paths.push(0);
+                params.lora_scales.push(scale);
+            }
+        },
+        Verbose => {
+            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            params.verbosity = 2147483647;
+        },
+        Verbosity => {
+            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            params.verbosity = n;
+        },
         InFile => {
             var items: u8[>..] = [];
             add_csv_row(v, items, false);

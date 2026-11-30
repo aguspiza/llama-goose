@@ -99,6 +99,7 @@ in part.
 | `tools/mtmd_cli` | `llama-mtmd-cli` | a prompt and its images (`--mmproj`, `--image`), one turn |
 | `tools/batched_bench` | `llama-batched-bench` | prompts of `-npp` tokens and `-ntg` generated, for `-npl` sequences at once (`-pps`, `-tgs`, `-kvu`), a table or JSON lines |
 | `tools/results` | `llama-results` | the logits of every token of a prompt to a GGUF file (`-o`), or compared with one by their NMSE (`--check`) |
+| `tools/export_lora` | `llama-export-lora` | a model with LoRA adapters merged into its weights (`--lora`, `--lora-scaled`), written in F16; the other programs do not apply LoRA adapters yet |
 | `tools/gguf_split` | `llama-gguf-split` | a GGUF file split by tensors or by size, or its splits merged back (`--merge`, `--delete-splits`), `--dry-run` |
 | `tools/llama_bench` | `llama-bench` | prompt and generation speed for every combination of the parameters, at a depth (`-d`); markdown, CSV, JSON, JSON lines or SQL; what the port cannot run yet (other KV cache types, `-fa 0`, several devices) is refused ([ADR 0007](decisions/0007-llama-bench-refuses-what-the-port-cannot-run.md)) |
 | `tools/quantize` | `llama-quantize` | a model to another file type (Q4_K_M, IQ4_XS, F16, ...), with an importance matrix (GGUF or `.dat`), `--pure`, `--tensor-type`, `--prune-layers`, `--override-kv`, `--dry-run`; not the search for a target size (`--target-bpw`, `--target-size`) |
