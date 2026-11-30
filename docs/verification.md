@@ -800,7 +800,7 @@ clamped (`ggml_swiglu_clamp`, its `swiglu_clamp_exp`). qwen35moe: the experts'
 gate and up in one tensor (`ffn_gate_up_exps`), a shared expert behind a
 sigmoid gate. bailingmoe2: dots1's graph with a fused QKV. glm4moe:
 the NextN layers not loaded, as glm4's; its `ffn_down_shexp` accumulates in
-BF16 too. The accumulation precision some
+BF16 too. minimax-m2: olmoe's graph with a selection bias. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.

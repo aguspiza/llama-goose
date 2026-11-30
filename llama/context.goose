@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp
 import std;
 import math;
 import os;
@@ -3377,7 +3377,10 @@ fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
-        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, false, hp.expert_weights_scale, model::Gating.Softmax);
+        // minimax-m2: the weights normalized, its own gating
+        let mm2 = hp.arch == model::Arch.MinimaxM2;
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, mm2, hp.expert_weights_scale,
+                            if mm2 { hp.expert_gating_func } else { model::Gating.Softmax }, ggml::NONE, ggml::NONE, -1, -1, il);
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -5110,7 +5113,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Glm4 => build_glm4(b, m, c),
         Glm4moe => build_glm4moe(b, m, c),
         Qwen3moe, Qwen2moe => build_qwen(b, m, c),
-        Olmoe => build_olmoe(b, m, c),
+        Olmoe, MinimaxM2 => build_olmoe(b, m, c),
         Internlm2, Exaone, Ernie4_5, Mistral3 => build_llama(b, m, c),
         Arcee => build_arcee(b, m, c),
         Olmo2, Exaone4 => build_post_norm(b, m, c),

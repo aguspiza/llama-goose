@@ -117,7 +117,6 @@ src/models/mellum.cpp                not ported yet
 src/models/metis16.cpp               not ported yet
 src/models/mimo2.cpp                 not ported yet
 src/models/minimax-01.cpp            not ported yet
-src/models/minimax-m2.cpp            not ported yet
 src/models/minimax-m3.cpp            not ported yet
 src/models/mistral-large4.cpp        not ported yet
 src/models/mistral4.cpp              not ported yet

@@ -61,6 +61,7 @@ maple-moe.gguf
 minicpm-dense.gguf
 minicpm-moe.gguf
 minicpm3-dense.gguf
+minimax-m2-moe.gguf
 mistral3-dense.gguf
 mistral3-moe.gguf
 mpt-dense.gguf
