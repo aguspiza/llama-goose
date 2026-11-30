@@ -95,7 +95,6 @@ src/models/jina-bert-v2.cpp          not ported yet
 src/models/jina-bert-v3.cpp          not ported yet
 src/models/kimi-k3.cpp               not ported yet
 src/models/kimi-k31.cpp              not ported yet
-src/models/kimi-linear.cpp           not ported yet
 src/models/kokoro.cpp                not ported yet
 src/models/lilicorr.cpp              not ported yet
 src/models/llada-moe.cpp             not ported yet

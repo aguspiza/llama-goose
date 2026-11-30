@@ -889,10 +889,15 @@ the products llama.cpp makes with `ggml_mul_mat` alone skip the weights'
 scales here too. llama.cpp's `build_ffn` clamps every SwiGLU at the
 layer's `swiglu_clamp_shexp` when set: `build_ffn_swiglu` takes that
 limit (`model::get_f32_per_layer` reads it, and maple's
-`swiglu_clamp_exp`). The accumulation precision some weights' products
-get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
-set in `context::mm`, as `build_lora_mm` sets it, on every product of
-those weights rather than at two call sites.
+`swiglu_clamp_exp`). kimi-linear: MLA attention layers without rope and
+bailingmoe3's kimi delta attention (now `context::build_kda` for both)
+with its gate a softplus of two projections and Q, K and V maybe from
+one product; experts with a selection bias and a shared expert; its
+models without the MLA cache (`attn_kv_b`) or with a low-rank Q abort as
+not ported. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 

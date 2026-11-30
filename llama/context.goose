@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3418,17 +3418,18 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
-// bailingmoe3's KDA: Q, K or V (qkv 0, 1, 2) projected without bias or scale
-// and convolved over the layer's last d_conv - 1 inputs, which its slice of
-// the recurrent state keeps (build_causal_conv1d, one sequence).
-fn bm3_causal_conv1d(b: Build&, conv_states_all: ggml::Tensor, conv_state_all: ggml::Tensor, qkv: i64, x: ggml::Tensor,
+// Kimi delta attention (KDA): Q, K or V (qkv 0, 1, 2) projected without bias
+// or scale (unless already, proj_w NONE) and convolved over the layer's last
+// d_conv - 1 inputs, which its slice of the recurrent state keeps
+// (bailingmoe3's build_causal_conv1d, kimi-linear's causal_conv1d; one sequence).
+fn kda_causal_conv1d(b: Build&, conv_states_all: ggml::Tensor, conv_state_all: ggml::Tensor, qkv: i64, x: ggml::Tensor,
                      proj_w: ggml::Tensor, conv_w: ggml::Tensor, d_conv: i64, head_dim: i64, n_head: i64) -> ggml::Tensor {
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
     let d_inner = head_dim * n_head;
     let conv_state_size = (d_conv - 1) * d_inner;
     let total_state_size = 3 * conv_state_size;
-    var x_proj = ggml::mul_mat(ctx, proj_w, x);
+    var x_proj = if proj_w.p != 0 { ggml::mul_mat(ctx, proj_w, x) } else { x };
     x_proj = ggml::reshape_3d(ctx, x_proj, d_inner, n_tokens, 1);
     let es = ggml::element_size(conv_state_all);
     let conv_state = ggml::view_3d(ctx, conv_state_all, d_conv - 1, d_inner, 1, (d_conv - 1) * es, total_state_size * es,
@@ -3447,9 +3448,10 @@ fn bm3_causal_conv1d(b: Build&, conv_states_all: ggml::Tensor, conv_state_all: g
     return ggml::reshape_4d(ctx, out, head_dim, n_head, n_tokens, 1);
 }
 
-// bailingmoe3's kimi delta attention layer: Q, K, V convolved, a gate per
-// element bounded below, the gated delta net, its output normed and gated.
-fn build_bm3_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+// A kimi delta attention layer: Q, K, V convolved, a gate per element
+// (bailingmoe3's bounded below, kimi-linear's a softplus of two
+// projections), the gated delta net, its output normed and gated.
+fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
@@ -3459,14 +3461,41 @@ fn build_bm3_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     let d_conv = hp.ssm_d_conv as i64;
     let conv_states_all = c.r[il];
     let conv_state_all = build_rs(b, conv_states_all, ggml::ne(conv_states_all, 0));
-    let q0 = bm3_causal_conv1d(b, conv_states_all, conv_state_all, 0, cur, ly.wq, ly.ssm_q_conv, d_conv, head_dim, n_head);
-    let k0 = bm3_causal_conv1d(b, conv_states_all, conv_state_all, 1, cur, ly.wk, ly.ssm_k_conv, d_conv, head_dim, n_head);
-    let v = bm3_causal_conv1d(b, conv_states_all, conv_state_all, 2, cur, ly.wv, ly.ssm_v_conv, d_conv, head_dim, n_head);
-    var gate = ggml::mul_mat(ctx, ly.ssm_f_a, cur);
-    gate = ggml::add(ctx, gate, ly.ssm_dt);
-    gate = ggml::reshape_3d(ctx, gate, head_dim, n_head, n_tokens);
+    var q_in = cur;
+    var k_in = cur;
+    var v_in = cur;
+    var q_w = ly.wq;
+    var k_w = ly.wk;
+    var v_w = ly.wv;
+    if ly.wqkv.p != 0 {
+        // kimi-linear: Q, K and V from one product
+        let qkv = ggml::mul_mat(ctx, ly.wqkv, cur);
+        let es = ggml::element_size(qkv);
+        q_in = ggml::cont(ctx, ggml::view_2d(ctx, qkv, d_inner, n_tokens, ggml::nb(qkv, 1), 0));
+        k_in = ggml::cont(ctx, ggml::view_2d(ctx, qkv, d_inner, n_tokens, ggml::nb(qkv, 1), d_inner * es));
+        v_in = ggml::cont(ctx, ggml::view_2d(ctx, qkv, d_inner, n_tokens, ggml::nb(qkv, 1), 2 * d_inner * es));
+        q_w = ggml::NONE;
+        k_w = ggml::NONE;
+        v_w = ggml::NONE;
+    }
+    let q0 = kda_causal_conv1d(b, conv_states_all, conv_state_all, 0, q_in, q_w, ly.ssm_q_conv, d_conv, head_dim, n_head);
+    let k0 = kda_causal_conv1d(b, conv_states_all, conv_state_all, 1, k_in, k_w, ly.ssm_k_conv, d_conv, head_dim, n_head);
+    let v = kda_causal_conv1d(b, conv_states_all, conv_state_all, 2, v_in, v_w, ly.ssm_v_conv, d_conv, head_dim, n_head);
+    var gate = ggml::NONE;
     let a = ggml::reshape_3d(ctx, ly.ssm_a, 1, n_head, 1);
-    gate = ggml::scale(ctx, ggml::sigmoid(ctx, ggml::mul(ctx, gate, a)), hp.kda_gate_lower_bound);
+    if ly.ssm_f_b.p != 0 {
+        // kimi-linear: softplus(f_b(f_a(x)) + dt_b) * A
+        gate = ggml::mul_mat(ctx, ly.ssm_f_b, ggml::mul_mat(ctx, ly.ssm_f_a, cur));
+        gate = ggml::softplus(ctx, ggml::add(ctx, gate, ly.ssm_dt));
+        gate = ggml::reshape_3d(ctx, gate, head_dim, n_head, n_tokens);
+        gate = ggml::mul(ctx, gate, a);
+    } else {
+        // bailingmoe3: sigmoid((f_a(x) + dt_b) * A) times the lower bound
+        gate = ggml::mul_mat(ctx, ly.ssm_f_a, cur);
+        gate = ggml::add(ctx, gate, ly.ssm_dt);
+        gate = ggml::reshape_3d(ctx, gate, head_dim, n_head, n_tokens);
+        gate = ggml::scale(ctx, ggml::sigmoid(ctx, ggml::mul(ctx, gate, a)), hp.kda_gate_lower_bound);
+    }
     gate = ggml::reshape_4d(ctx, gate, head_dim, n_head, n_tokens, 1);
     var beta = ggml::mul_mat(ctx, ly.ssm_beta, cur);
     beta = ggml::sigmoid(ctx, ggml::reshape_4d(ctx, beta, 1, n_head, n_tokens, 1));
@@ -3492,6 +3521,7 @@ fn build_bm3_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
                                                ggml::view_2d(ctx, states_all, model::n_embd_s(hp), 1, ggml::nb(states_all, 1), 0)));
     var out = ggml::cont(ctx, output);
     var out_gate = ggml::mul_mat(ctx, ly.ssm_g_a, cur);
+    if ly.ssm_g_b.p != 0 { out_gate = ggml::mul_mat(ctx, ly.ssm_g_b, out_gate); }    // kimi-linear
     out_gate = ggml::reshape_3d(ctx, out_gate, head_dim, n_head, n_tokens);
     out = ggml::reshape_3d(ctx, out, head_dim, n_head, n_tokens);
     out = build_norm_rms(b, m, out, ly.ssm_norm, il);
@@ -3551,6 +3581,71 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     return ggml::mul_mat(ctx, ly.wo, ggml::cont_2d(ctx, o, v_head_dim * n_head, n_tokens));
 }
 
+// models/kimi-linear.cpp: MLA attention without rope, kimi delta attention;
+// a dense FFN or experts and a shared expert.
+fn build_kimi_linear(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd_head_k_mla = hp.n_embd_head_k_mla as i64;
+    let kv_lora_rank = hp.n_lora_kv as i64;
+    let n_embd_head_qk_rope = hp.n_rot as i64;
+    let n_embd_head_qk_nope = n_embd_head_k_mla - n_embd_head_qk_rope;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        ggml::build_forward_expand(b.gf, cur);
+        if hp.is_recr[il] {
+            cur = build_kda(b, m, c, ly, cur, il);
+        } else {
+            let n_head = hp.n_head[il] as i64;
+            if ly.wq.p == 0 { abort("kimi-linear with a low-rank Q: not ported yet"); }
+            let q = ggml::mul_mat(ctx, ly.wq, cur);
+            let kv_cmpr_pe = ggml::mul_mat(ctx, ly.wkv_a_mqa, cur);
+            let kt = ggml::tensor_type(kv_cmpr_pe);
+            var kv_cmpr = ggml::view_2d(ctx, kv_cmpr_pe, kv_lora_rank, n_tokens, ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), 0);
+            let k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
+                                     ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope),
+                                     ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(kt, kv_lora_rank));
+            kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
+            let qt = ggml::tensor_type(q);
+            var q_nope = ggml::view_3d(ctx, q, n_embd_head_qk_nope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k_mla),
+                                       ggml::row_size(qt, n_embd_head_k_mla) * n_head, 0);
+            let q_pe = ggml::view_3d(ctx, q, n_embd_head_qk_rope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k_mla),
+                                     ggml::row_size(qt, n_embd_head_k_mla) * n_head, ggml::row_size(qt, n_embd_head_qk_nope));
+            q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+            var q_nope_absorbed = ggml::mul_mat(ctx, ly.wk_b, q_nope);
+            q_nope_absorbed = ggml::permute(ctx, q_nope_absorbed, 0, 2, 1, 3);
+            let qcur = ggml::concat(ctx, q_nope_absorbed, q_pe, 0);
+            kv_cmpr = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
+            let kcur = ggml::concat(ctx, kv_cmpr, k_pe, 0);
+            cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, qcur, kcur, kv_cmpr, 1.0 / sqrt(n_embd_head_k_mla as f32), ggml::NONE, ly.wv_b);
+        }
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, hp.expert_gating_func,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                           ffn_down: ly.ffn_down_shexp, .. }, cur);
+            cur = ggml::add(ctx, moe_out, shexp);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return ggml::mul_mat(ctx, m.output, cur);
+}
+
 // models/bailingmoe3.cpp
 fn build_bailingmoe3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -3562,7 +3657,7 @@ fn build_bailingmoe3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
-        cur = if hp.is_recr[il] { build_bm3_kda(b, m, c, ly, cur, il) } else { build_bm3_mla(b, m, c, ly, cur, il) };
+        cur = if hp.is_recr[il] { build_kda(b, m, c, ly, cur, il) } else { build_bm3_mla(b, m, c, ly, cur, il) };
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
@@ -6402,6 +6497,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Zaya1 => build_zaya1(b, m, c),
         Zonos3 => build_zonos3(b, m, c),
         Bailingmoe3 => build_bailingmoe3(b, m, c),
+        KimiLinear => build_kimi_linear(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
