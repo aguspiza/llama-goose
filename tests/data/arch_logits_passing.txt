@@ -64,6 +64,7 @@ llama-dense.gguf
 llama-moe.gguf
 llama4-moe.gguf
 maincoder-dense.gguf
+maion-coder-moe.gguf
 mamba-dense.gguf
 mamba2-dense.gguf
 maple-moe.gguf

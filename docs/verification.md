@@ -839,10 +839,14 @@ sigmoid gating by default; its NextN layers are neither loaded nor run.
 domynedge: sliding-window layers with heads and a rope of their own
 size, rope on the layers of `attention.rope_pattern`, Q normed without a
 weight and K with one, norms after the attention and the FFN;
-`build_qkv` takes the layer's head size. The accumulation precision some
-weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
-`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
-every product of those weights rather than at two call sites.
+`build_qkv` takes the layer's head size. maion-coder: qwen3's attention
+roped on the sliding-window layers alone, norms after the attention and
+the FFN, every `interleave_moe_layer_step`-th layer's experts in a
+latent space (`ffn_latent_down`, `ffn_latent_up`) routed on the full
+one. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 
