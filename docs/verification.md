@@ -368,12 +368,10 @@ compared, as for the other programs):
 - granite 3.1 1B-A400M and SmallThinker 4B-A0.6B (experts): the same files,
   GGUF and `.dat`, and the same warnings of partial data, in the same order;
 - the 66 models of the regression list, `-c 128 --chunks 2` (16 chunks
-  per batch, on the GPU): 52 the same; the 9 recurrent and hybrid ones
+  per batch, on the GPU): 54 the same; the 9 recurrent and hybrid ones
   (mamba, mamba2, RWKV 6 and 7, Falcon-H1, Jamba, granite 4.0-H, plamo-2,
   Nemotron 3) the same with `-b 128`, which the port asks them for;
-  gemma-3n and gemma-4 the same with `-b 128`, but not with several
-  sequences per batch, where the port's values differ from llama.cpp's (a
-  bug of the port's streams with those models, next to fix); MiniCPM 2B
+  MiniCPM 2B
   the same file, with a perplexity that differs past its 14th digit (below);
   PLM and flan-t5 stop in both (flan-t5 at the same assertion, with exit
   code 3 there and 1 here).
@@ -522,6 +520,17 @@ sliding-window layers have a stream each too; with a context too small for
 the prompts, both retry with smaller batches and fail alike. `tools/batched`
 without `-kvu` fails as llama-batched does, since its prompt belongs to all
 the sequences at once.
+
+With several streams llama.cpp's cache tensors are `[n_embd, cells,
+n_stream]`, and a ubatch's keys and values are written through a reshape of
+them into rows (`cpy_k`, `cpy_v`). The port writes through the same reshape:
+without it, ggml-vulkan's reordering of the graph (`graph_optimize`, which
+follows views) placed nodes otherwise, fused others, and gemma-3n's and
+gemma-4's logits moved by up to 1.4 (found by llama-imatrix, whose values
+then matched with `GGML_VK_DISABLE_GRAPH_OPTIMIZE` only). `tools/parallel`
+without `-kvu` (3 clients, 5 requests, greedy) then logs the same requests
+and responses as llama-parallel on Qwen3, gemma-3 4B, gemma-3n, gemma-4,
+Trinity Nano and tiny-aya.
 
 ## tools/mtmd_cli
 

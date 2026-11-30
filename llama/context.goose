@@ -594,8 +594,12 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
         // heads and their values merged into rows; k and v may be views of a fused QKV (cpy_k, cpy_v)
         let k_rows = ggml::view_2d(ctx, k_cur, n_embd_k, b.n_tokens, ggml::nb(k_cur, 2), 0);
         let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, b.n_tokens, ggml::nb(v_cur, 2), 0);
-        ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, c.k[il], k_rows, kv_idxs));
-        ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, c.v[il], v_rows, kv_idxs));
+        // with several streams llama.cpp's cache is [n_embd, cells, n_stream], merged into rows by a
+        // reshape (cpy_k, cpy_v): the same node here, which ggml-vulkan's reordering of the graph sees
+        let k_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.k[il], ggml::ne(c.k[il], 0), ggml::ne(c.k[il], 1)) } else { c.k[il] };
+        let v_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.v[il], ggml::ne(c.v[il], 0), ggml::ne(c.v[il], 1)) } else { c.v[il] };
+        ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, k_dst, k_rows, kv_idxs));
+        ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, kv_idxs));
     }
     let cache_k = c.k[src];
     let cache_v = c.v[src];
