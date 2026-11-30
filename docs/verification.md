@@ -813,7 +813,9 @@ exactly), but the graph had 66 nodes fewer, and with quantized experts the
 input of their product would have been quantized otherwise. cogvlm, as
 limite, has no mixed batches (`llm_arch_supports_mixed_batch`), and llama
 and falcon refuse a `rope.dimension_count` other than the head's size, as
-llama.cpp's loader does. The accumulation precision some
+llama.cpp's loader does. deci: llama's graph; its layers without attention or
+without feed-forward (Nemotron's NAS) abort as not ported, as no tiny model
+has them. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.

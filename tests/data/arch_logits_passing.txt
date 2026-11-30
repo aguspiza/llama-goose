@@ -12,6 +12,7 @@ cogvlm-dense.gguf
 cohere2-dense.gguf
 command-r-dense.gguf
 dbrx-moe.gguf
+deci-dense.gguf
 deepseek-moe.gguf
 dots1-moe.gguf
 ernie4_5-moe-moe.gguf
