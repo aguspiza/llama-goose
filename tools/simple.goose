@@ -1,5 +1,5 @@
 // llama.cpp's examples/simple: greedy generation from a prompt.
-//   simple -m model.gguf [-n n_predict] [prompt]
+//   simple -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [prompt]
 // port-of: examples/simple/simple.cpp
 import std;
 import os;
@@ -14,8 +14,8 @@ import llama.context;
 import common from "../common";
 import common.console;
 
-fn usage() {
-    print("example usage:\n\n    simple -m model.gguf [-n n_predict] [prompt]\n");
+fn usage(argv0: const u8[:]) {
+    print(str("\nexample usage:\n\n    ", argv0, " -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [prompt]\n"));
     exit(1);
 }
 
@@ -30,16 +30,24 @@ fn piece(out: u8[>..]&, t: i32) { vocab::token_to_piece(t, out, 0, true); }
 fn main() {
     let args = console::utf8_args();     // the prompt in UTF-8, on Windows too
     var model_path: u8[>..] = [];
+    var ngl = 99;          // the layers offloaded to the GPU
     var n_predict = 32;
     var prompt: u8[>..] = [];
     var i = 1;
     while i < args.len {
         let a = args[i];
-        if a == "-m" && i + 1 < args.len { model_path.clear(); model_path.append(args[i + 1]); i += 2; continue; }
-        if a == "-n" && i + 1 < args.len {
+        if a == "-m" {
+            if i + 1 >= args.len { usage(args[0]); }
+            model_path.clear();
+            model_path.append(args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if a == "-n" || a == "-ngl" {
+            if i + 1 >= args.len { usage(args[0]); }
             let v, ok = parse_int(args[i + 1]);
-            if !ok { usage(); }
-            n_predict = v;
+            if !ok { usage(args[0]); }
+            if a == "-n" { n_predict = v; } else { ngl = v; }
             i += 2;
             continue;
         }
@@ -50,10 +58,11 @@ fn main() {
         }
         break;
     }
-    if model_path.len == 0 { usage(); }
+    if model_path.len == 0 { usage(args[0]); }
     if prompt.len == 0 { prompt.append("Hello my name is"); }
 
     var m = model::Model { .. };
+    model::n_gpu_layers = ngl;
     model::load(m, model_path);
 
     var prompt_tokens: i32[>..] = [];
