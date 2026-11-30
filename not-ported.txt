@@ -65,9 +65,9 @@ tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common
 tools/fit-params/main.cpp              not ported yet
 tools/rpc/rpc-server.cpp               the RPC backend: not ported yet
 tools/tts/tts.cpp                      not ported yet
-tools/tuning/bench.cpp                 not ported yet
-tools/tuning/fa-vec.cpp                not ported yet
-tools/tuning/main.cpp                  not ported yet
+tools/tuning/bench.cpp                 not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
+tools/tuning/fa-vec.cpp                not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
+tools/tuning/main.cpp                  not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
 
 # architectures not ported yet (README.md: Architectures)
 src/models/apertus.cpp               not ported yet
