@@ -20,6 +20,7 @@
 // port-of: src/models/gemma2.cpp src/models/qwen2.cpp src/models/qwen3.cpp src/models/qwen35.cpp src/models/delta-net-base.cpp
 // port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
+// port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 import std;
 import math;
 import os;
@@ -1080,7 +1081,7 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var residual = inpL;
         let factors = rope_factors(m, c, ly);
-        let attn_norm_output = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_norm_output = add_bias(b, build_norm_rms(b, m, inpL, ly.attn_norm, il), ly.attn_norm_b);
         var q, k, v = build_qkv(b, m, ly, attn_norm_output, il);
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
@@ -1092,12 +1093,17 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, residual);
         residual = cur;
-        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
-        // SwiGLU over the two halves of up
-        cur = mm(b, ly.ffn_down, ggml::swiglu(ctx, mm(b, ly.ffn_up, cur)));
+        cur = add_bias(b, build_norm_rms(b, m, cur, ly.ffn_norm, il), ly.ffn_norm_b);
+        cur = if ly.ffn_gate_inp.p != 0 {
+            // phimoe
+            build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax)
+        } else {
+            // SwiGLU over the two halves of up
+            mm(b, ly.ffn_down, ggml::swiglu(ctx, mm(b, ly.ffn_up, cur)))
+        };
         inpL = l_out(b, ggml::add(ctx, residual, cur), il);
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    let cur = add_bias(b, build_norm_rms(b, m, inpL, m.output_norm, -1), m.output_norm_b);
     return add_bias(b, mm(b, m.output, cur), m.output_b);
 }
 
@@ -1716,7 +1722,22 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
-        cur = build_ffn_swiglu(b, ly, cur);
+        if ly.ffn_gate_inp.p != 0 {
+            // qwen3moe, qwen2moe: the experts (qwen2moe's weights not
+            // normalized), and qwen2moe's shared expert times a sigmoid gate
+            var moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.arch != model::Arch.Qwen2moe, hp.expert_weights_scale,
+                                        model::Gating.Softmax);
+            if ly.ffn_gate_inp_shexp.p != 0 {
+                let gate_inp = mm(b, ly.ffn_gate_inp_shexp, cur);
+                let gate = ggml::div(ctx, ggml::silu(ctx, gate_inp), gate_inp);
+                let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                               ffn_down: ly.ffn_down_shexp, .. }, cur);
+                moe_out = ggml::add(ctx, moe_out, ggml::mul(ctx, shexp, gate));
+            }
+            cur = moe_out;
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         if il < hp.n_deepstack_layers {
             let ds = ggml::view_2d(ctx, inp_embd, n_embd, b.n_tokens, ggml::nb(inp_embd, 1), (il + 1) * n_embd * 4);
@@ -2764,6 +2785,43 @@ fn k2_horizon_routed_value(b: Build&, m: model::Model&, ly: model::Layer, cur: g
     }
     if n_used == 1 { out = ggml::cont(ctx, out); }
     return out;
+}
+
+// models/olmoe.cpp: Q and K normed over all their heads at once, before
+// the rope; experts with unnormalized weights.
+fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k && n_embd_head == hp.n_rot);
+    let n_tokens = b.n_tokens;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv_2d(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], n_tokens);
+        k = ggml::reshape_3d(ctx, k, n_embd_head, hp.n_head_kv[il], n_tokens);
+        v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], n_tokens);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, false, hp.expert_weights_scale, model::Gating.Softmax);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
 }
 
 // models/glm4.cpp
@@ -4361,7 +4419,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Qwen35 => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
-        Phi3 => build_phi3(b, m, c),
+        Phi3, Phimoe => build_phi3(b, m, c),
         Stablelm => build_stablelm(b, m, c),
         Smollm3, Granite, GraniteMoe, Minicpm => build_smollm3_granite(b, m, c),
         Smallthinker => build_smallthinker(b, m, c),
@@ -4392,6 +4450,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Spark2_5 => build_spark2_5(b, m, c),
         K2Horizon => build_k2_horizon(b, m, c),
         Glm4 => build_glm4(b, m, c),
+        Qwen3moe, Qwen2moe => build_qwen(b, m, c),
+        Olmoe => build_olmoe(b, m, c),
         Internlm2, Exaone, Ernie4_5, Mistral3 => build_llama(b, m, c),
         Arcee => build_arcee(b, m, c),
         Olmo2, Exaone4 => build_post_norm(b, m, c),

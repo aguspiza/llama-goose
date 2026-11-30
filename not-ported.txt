@@ -151,17 +151,13 @@ src/models/nemotron-h-moe.cpp        not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
 src/models/nomic-bert.cpp            not ported yet
-src/models/olmoe.cpp                 not ported yet
 src/models/openai-moe.cpp            not ported yet
 src/models/orion.cpp                 not ported yet
 src/models/paddleocr.cpp             not ported yet
-src/models/phimoe.cpp                not ported yet
 src/models/plamo.cpp                 not ported yet
 src/models/plm.cpp                   not ported yet
 src/models/pockettts.cpp             not ported yet
-src/models/qwen2moe.cpp              not ported yet
 src/models/qwen35moe.cpp             not ported yet
-src/models/qwen3moe.cpp              not ported yet
 src/models/qwen3next.cpp             not ported yet
 src/models/qwen3tts.cpp              not ported yet
 src/models/qwen3vlmoe.cpp            not ported yet

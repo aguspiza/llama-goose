@@ -17,6 +17,7 @@
 // port-of: src/models/rwkv6.cpp src/models/rwkv6-base.cpp src/models/rwkv7.cpp src/models/rwkv7-base.cpp src/models/minicpm3.cpp
 // port-of: src/models/qwen2vl.cpp src/models/qwen3vl.cpp src/models/nemotron-h.cpp src/models/afmoe.cpp src/models/gemma3n.cpp src/models/gemma4.cpp src/models/t5.cpp
 // port-of: src/models/minicpm.cpp src/models/plamo3.cpp src/models/cohere2.cpp src/models/pangu-embed.cpp src/models/limite.cpp src/models/hrm-text.cpp src/models/spark2-5.cpp src/models/k2-horizon.cpp src/models/glm4.cpp
+// port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
@@ -48,7 +49,7 @@ enum Arch {
     Olmo, Qwen, Refact, Mpt, Jais, Nemotron, Maincoder, Nanbeige, Bitnet, Chatglm, Mamba,
     Mamba2, FalconH1, GraniteHybrid, Jamba, Plamo2, Rwkv6, Rwkv7, Minicpm3, Qwen2vl, Qwen3vl,
     NemotronH, Afmoe, Gemma3n, Gemma4, T5, Minicpm, Plamo3, Cohere2, PanguEmbed, Limite,
-    HrmText, Spark2_5, K2Horizon, Glm4,
+    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe,
 }
 
 struct HParams {
@@ -203,6 +204,7 @@ struct Layer {
     shortconv_conv: ggml::Tensor,
     shortconv_in_proj: ggml::Tensor,
     shortconv_out_proj: ggml::Tensor,
+    ffn_gate_inp_shexp: ggml::Tensor,  // qwen2moe: the shared expert's sigmoid gate
     attn_v_gate: ggml::Tensor,       // k2-horizon's MoVA: the value router,
     attn_v_gate_b: ggml::Tensor,     // its bias of the choice,
     attn_v_exps: ggml::Tensor,       // and the value experts
@@ -360,7 +362,7 @@ fn arch_name_of(arch: Arch) -> const u8[:] {
             GraniteMoe => "granitemoe", Smallthinker => "smallthinker",
             Gemma => "gemma", Olmo => "olmo", Qwen => "qwen", Refact => "refact", Mpt => "mpt", Jais => "jais", Nemotron => "nemotron",
             Maincoder => "maincoder", Nanbeige => "nanbeige", Bitnet => "bitnet", Chatglm => "chatglm", Mamba => "mamba", Mamba2 => "mamba2",
-            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", _ => "unknown" }
+            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", _ => "unknown" }
 }
 
 // llm_type_name of the type each architecture's load_arch_hparams gives the
@@ -481,6 +483,10 @@ fn type_name(m: Model&) -> const u8[:] {
         Spark2_5 => if nl == 28 { "1.7B" } else { U },
         K2Horizon => match nl { 28 => "1B", 36 => match ne { 2560 => "4B", 4096 => "7B", _ => U }, 48 => "36B", 64 => "32B", _ => U },
         Glm4 => match nl { 17 => "1B", 40 => "9B", 61 => "32B", _ => U },
+        Qwen3moe => match nl { 48 => "30B.A3B", 94 => "235B.A22B", _ => U },
+        Qwen2moe => match nl { 24 => "A2.7B", 28 => "57B.A14B", _ => U },
+        Olmoe => if nl == 16 { "A1.7B" } else { U },
+        Phimoe => if nl == 32 { "16x3.8B" } else { U },
         // jamba, nanbeige, qwen2vl: none
         _ => U,
     };
@@ -591,6 +597,10 @@ fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "lfm3" { return Arch.Lfm3; }
     if name == "qwen2" { return Arch.Qwen2; }
     if name == "qwen3" { return Arch.Qwen3; }
+    if name == "qwen3moe" { return Arch.Qwen3moe; }
+    if name == "qwen2moe" { return Arch.Qwen2moe; }
+    if name == "olmoe" { return Arch.Olmoe; }
+    if name == "phimoe" { return Arch.Phimoe; }
     if name == "qwen35" { return Arch.Qwen35; }
     if name == "gemma2" { return Arch.Gemma2; }
     if name == "phi2" { return Arch.Phi2; }
@@ -771,7 +781,7 @@ fn load_hparams(m: Model&) {
         Qwen35 => load_hparams_qwen35(m),
         Gemma2 => load_hparams_gemma2(m),
         Phi2, Stablelm => load_hparams_layernorm(m),
-        Phi3 => load_hparams_phi3(m),
+        Phi3, Phimoe => load_hparams_phi3(m),
         Smollm3 => load_hparams_smollm3(m),
         Granite => load_hparams_granite(m),
         Internlm2, Ernie4_5, Arcee => load_hparams_rms(m, ggml::ROPE_TYPE_NORMAL),
@@ -812,6 +822,11 @@ fn load_hparams(m: Model&) {
         Spark2_5 => load_hparams_spark2_5(m),
         K2Horizon => load_hparams_k2_horizon(m),
         Glm4 => load_hparams_glm4(m),
+        Qwen3moe, Olmoe => load_hparams_qwen(m),
+        Qwen2moe => {
+            get_u32(m, "expert_shared_feed_forward_length", m.hp.n_ff_shexp, false);
+            load_hparams_qwen(m);
+        },
         _ => abort("unknown architecture"),
     }
     resolve_rope(hp);
@@ -1767,16 +1782,38 @@ fn load_tensors_qwen(m: Model&) {
     m.output = tensor(m, "output.weight", false);
     if m.hp.arch == Arch.Qwen2 || m.hp.arch == Arch.Qwen2vl { m.output_b = tensor(m, "output.bias", false); }
     if m.hp.arch == Arch.Qwen3vl && tensor(m, "cls_out.weight", false).p != 0 { abort("qwen3vl classifier: not ported yet"); }
-    if m.output.p == 0 { m.output = m.tok_embd; }
+    if m.output.p == 0 {
+        if m.hp.arch == Arch.Qwen2moe { abort("missing tensor 'output.weight'"); }   // required there
+        m.output = m.tok_embd;
+    }
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         load_qkv(m, il, ly);
         ly.wo = layer_tensor(m, il, "attn_output");
-        if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Qwen3vl {
+        if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Qwen3vl || m.hp.arch == Arch.Qwen3moe {
             ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
             ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
         }
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        if m.hp.arch == Arch.Qwen3moe || m.hp.arch == Arch.Qwen2moe {
+            // every layer's feed-forward is the experts; qwen2moe's with a
+            // gated shared expert
+            let name = if m.hp.arch == Arch.Qwen3moe { "QWEN3MOE" } else { "QWEN2MOE" };
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            if m.hp.n_expert == 0 { abort(str("n_expert must be > 0 for ", name)); }
+            if m.hp.n_expert_used == 0 { abort(str("n_expert_used must be > 0 for ", name)); }
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            if m.hp.arch == Arch.Qwen2moe {
+                ly.ffn_gate_inp_shexp = layer_tensor(m, il, "ffn_gate_inp_shexp");
+                ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+                ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+                ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+            }
+            m.layers.push(ly);
+            continue;
+        }
         ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
         ly.ffn_down = layer_tensor(m, il, "ffn_down");
         ly.ffn_up = layer_tensor(m, il, "ffn_up");
@@ -2551,6 +2588,55 @@ fn load_tensors_k2_horizon(m: Model&) {
     }
 }
 
+// models/olmoe.cpp: full-width Q/K norms, experts in every layer
+fn load_tensors_olmoe(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        if m.hp.n_expert == 0 { abort("n_expert must be > 0"); }
+        if m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0"); }
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        m.layers.push(ly);
+    }
+}
+
+// models/phimoe.cpp: phi3's layers with biased norms and experts
+fn load_tensors_phimoe(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output_norm_b = tensor(m, "output_norm.bias");
+    m.output = tensor(m, "output.weight");
+    m.output_b = tensor(m, "output.bias");
+    let rope_long = tensor(m, "rope_factors_long.weight", false);     // one, shared by every layer
+    let rope_short = tensor(m, "rope_factors_short.weight", false);
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.attn_norm_b = layer_tensor(m, il, "attn_norm", true, "bias");
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.bo = layer_tensor(m, il, "attn_output", true, "bias");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_norm_b = layer_tensor(m, il, "ffn_norm", true, "bias");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        ly.rope_long = rope_long;
+        ly.rope_short = rope_short;
+        m.layers.push(ly);
+    }
+}
+
 // models/glm4.cpp
 fn load_tensors_glm4(m: Model&) {
     m.tok_embd = tensor(m, "token_embd.weight");
@@ -3134,6 +3220,9 @@ fn load(m: Model&, path: const u8[:]) {
         Spark2_5 => load_tensors_spark2_5(m),
         K2Horizon => load_tensors_k2_horizon(m),
         Glm4 => load_tensors_glm4(m),
+        Qwen3moe, Qwen2moe => load_tensors_qwen(m),
+        Olmoe => load_tensors_olmoe(m),
+        Phimoe => load_tensors_phimoe(m),
         Internlm2, Exaone, Ernie4_5, Mistral3 => load_tensors_llama(m),
         Arcee => load_tensors_arcee(m),
         Olmo2, Exaone4 => load_tensors_post_norm(m),

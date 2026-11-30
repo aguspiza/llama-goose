@@ -765,6 +765,13 @@ whose architecture is not ported. dfm-mimir differed there before: the
 port's `simple` offloaded all layers where `llama-simple` passes `-ngl 99`,
 fewer than hrm_text's 129; it takes `-ngl` and 99 now.
 
+The architectures with no model of 4 GB or less in Q4 are ported and
+checked on their tiny model alone, each one's logits the same as
+llama.cpp's: qwen3moe and qwen2moe (qwen3's and qwen2's graphs with
+experts; qwen2moe's weights not normalized and its shared expert times a
+sigmoid gate), olmoe (Q and K normed over all their heads), phimoe (phi3's
+graph with biased norms and experts).
+
 ## Downloads (-hf)
 
 `common/download` asks the Hub for the branch's commit and the file tree,
