@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp
 import std;
 import math;
 import os;
@@ -3384,6 +3384,56 @@ fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/glm4-moe.cpp: optional Q/K norms before the rope (M-RoPE with
+// rope sections), a norm after the attention, experts and shared experts.
+fn build_glm4moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k);
+    let use_mrope = hp.rope_type == ggml::ROPE_TYPE_MROPE;
+    if b.embd_in && !use_mrope { abort("This GGUF does not support multimodal. Please reconvert it."); }
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        if ly.attn_q_norm.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm, il); }
+        if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
+        if use_mrope {
+            q = rope_multi(b, m, q);
+            k = rope_multi(b, m, k);
+        } else {
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.attn_post_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur, false);
+        } else {
+            let routed_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale,
+                                           hp.expert_gating_func, ggml::NONE, ggml::NONE, -1, -1, il);
+            // without shared experts build_ffn has no weights: the activation alone
+            let shared_out = if ly.ffn_up_shexp.p == 0 { ggml::silu(ctx, cur) } else {
+                build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp, ffn_down: ly.ffn_down_shexp, .. }, cur)
+            };
+            cur = ggml::add(ctx, routed_out, shared_out);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/glm4.cpp
 fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -5058,6 +5108,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Spark2_5 => build_spark2_5(b, m, c),
         K2Horizon => build_k2_horizon(b, m, c),
         Glm4 => build_glm4(b, m, c),
+        Glm4moe => build_glm4moe(b, m, c),
         Qwen3moe, Qwen2moe => build_qwen(b, m, c),
         Olmoe => build_olmoe(b, m, c),
         Internlm2, Exaone, Ernie4_5, Mistral3 => build_llama(b, m, c),
