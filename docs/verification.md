@@ -825,7 +825,12 @@ offset), residuals scaled by depth. llama4: chunked attention
 the mask, the free cells and the rows of the sliding-window cache now go
 through one `swa_masked`), its experts weighing their input. Its tiny
 model's chunks are of 8192 positions, more than the test's 84, so the
-chunks' mask is not exercised by it. The accumulation precision some
+chunks' mask is not exercised by it. deepseek2 and mistral4: multi-head latent
+attention, its cache the latent keys alone, the values a view of them
+(`build_attn_inp_k`), each head's value out of the latent after the
+attention (`v_mla`), YaRN's mscale in the scores' scale; deepseek2's own
+mscale (`TAG_DEEPSEEK2_YARN_LOG_MUL_FIX`). The models without MLA
+(`attn_kv_b`) abort as not ported: the tiny models have MLA. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.

@@ -16,6 +16,7 @@ command-r-dense.gguf
 dbrx-moe.gguf
 deci-dense.gguf
 deepseek-moe.gguf
+deepseek2-moe.gguf
 dots1-moe.gguf
 ernie4_5-moe-moe.gguf
 ernie4_5-moe.gguf
@@ -70,6 +71,7 @@ minicpm3-dense.gguf
 minimax-m2-moe.gguf
 mistral3-dense.gguf
 mistral3-moe.gguf
+mistral4-moe.gguf
 mpt-dense.gguf
 muse-glimmer-dense.gguf
 muse-spark-moe.gguf

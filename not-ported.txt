@@ -73,7 +73,6 @@ src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported yet
 src/models/clip.cpp                  not ported yet
 src/models/clover-moe.cpp            not ported yet
-src/models/deepseek2.cpp             not ported yet
 src/models/deepseek2ocr.cpp          not ported yet
 src/models/deepseek32.cpp            not ported yet
 src/models/deepseek4.cpp             not ported yet
@@ -114,7 +113,6 @@ src/models/mimo2.cpp                 not ported yet
 src/models/minimax-01.cpp            not ported yet
 src/models/minimax-m3.cpp            not ported yet
 src/models/mistral-large4.cpp        not ported yet
-src/models/mistral4.cpp              not ported yet
 src/models/modern-bert.cpp           not ported yet
 src/models/moshi.cpp                 not ported yet
 src/models/nemotron-h-moe.cpp        not ported yet
