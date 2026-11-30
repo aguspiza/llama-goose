@@ -95,7 +95,7 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           cmake --build build -j 4 --target llama-simple llama-completion llama-cli llama-server \
             llama-perplexity llama-batched llama-parallel llama-mtmd-cli llama-bench llama-eval-callback \
-            llama-tokenize llama-batched-bench llama-results llama-gguf-split llama-quantize llama-imatrix
+            llama-tokenize llama-batched-bench llama-results llama-gguf-split llama-quantize llama-imatrix \n            llama-export-lora llama-cvector-generator
 
       - name: Build with RPC
         run: |
