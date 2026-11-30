@@ -20,7 +20,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
@@ -52,7 +52,7 @@ enum Arch {
     Olmo, Qwen, Refact, Mpt, Jais, Nemotron, Maincoder, Nanbeige, Bitnet, Chatglm, Mamba,
     Mamba2, FalconH1, GraniteHybrid, Jamba, Plamo2, Rwkv6, Rwkv7, Minicpm3, Qwen2vl, Qwen3vl,
     NemotronH, Afmoe, Gemma3n, Gemma4, T5, Minicpm, Plamo3, Cohere2, PanguEmbed, Limite,
-    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe, Xverse, Orion, Baichuan, Plamo, SeedOss, CommandR, Talkie, Codeshell, Jais2, Falcon, HunyuanVl, Paddleocr, Lfm2moe, Ernie4_5Moe, Dbrx, Grok, Qwen3vlmoe, Deepseek, Dots1, Bailingmoe, Arctic, HunyuanMoe, Cogvlm, Kolibri1, Grovemoe, Flint, MuseGlimmer, ExaoneMoe, Maple, Qwen35moe, Bailingmoe2, Glm4moe, MinimaxM2,
+    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe, Xverse, Orion, Baichuan, Plamo, SeedOss, CommandR, Talkie, Codeshell, Jais2, Falcon, HunyuanVl, Paddleocr, Lfm2moe, Ernie4_5Moe, Dbrx, Grok, Qwen3vlmoe, Deepseek, Dots1, Bailingmoe, Arctic, HunyuanMoe, Cogvlm, Kolibri1, Grovemoe, Flint, MuseGlimmer, ExaoneMoe, Maple, Qwen35moe, Bailingmoe2, Glm4moe, MinimaxM2, Ricursive,
 }
 
 struct HParams {
@@ -90,6 +90,7 @@ struct HParams {
     n_group_experts: u32,        // and the experts per group
     rope_pattern: bool[..512],   // flint: the layers that rope
     swiglu_clamp_exp: f32[..512],    // maple: the experts' SwiGLU limit per layer, 0 none
+    swiglu_clamp: f32[..512],        // ricursive: the feed-forward's
     n_value_expert: u32,         // k2-horizon's MoVA: the value experts,
     n_value_expert_used: u32,    // and how many each token uses
     ssm_d_conv: u32,             // gated delta nets: the convolution's width,
@@ -217,6 +218,7 @@ struct Layer {
     ffn_gate_inp_shexp: ggml::Tensor,  // qwen2moe: the shared expert's sigmoid gate
     ffn_norm_exps: ggml::Tensor,     // arctic: the experts' own norm
     attn_sinks: ggml::Tensor,        // flint: a sink per head
+    attn_vres_lambda: ggml::Tensor,  // ricursive: the values' mix of the embeddings
     ffn_gate_up_exps: ggml::Tensor,  // the experts' gate and up in one tensor
     ffn_gate_chexps: ggml::Tensor,   // grovemoe: the chunk experts
     ffn_down_chexps: ggml::Tensor,
@@ -383,7 +385,7 @@ fn arch_name_of(arch: Arch) -> const u8[:] {
             GraniteMoe => "granitemoe", Smallthinker => "smallthinker",
             Gemma => "gemma", Olmo => "olmo", Qwen => "qwen", Refact => "refact", Mpt => "mpt", Jais => "jais", Nemotron => "nemotron",
             Maincoder => "maincoder", Nanbeige => "nanbeige", Bitnet => "bitnet", Chatglm => "chatglm", Mamba => "mamba", Mamba2 => "mamba2",
-            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", Xverse => "xverse", Orion => "orion", Baichuan => "baichuan", Plamo => "plamo", SeedOss => "seed_oss", CommandR => "command-r", Talkie => "talkie", Codeshell => "codeshell", Jais2 => "jais2", Falcon => "falcon", HunyuanVl => "hunyuan_vl", Paddleocr => "paddleocr", Lfm2moe => "lfm2moe", Ernie4_5Moe => "ernie4_5-moe", Dbrx => "dbrx", Grok => "grok", Qwen3vlmoe => "qwen3vlmoe", Deepseek => "deepseek", Dots1 => "dots1", Bailingmoe => "bailingmoe", Arctic => "arctic", HunyuanMoe => "hunyuan-moe", Cogvlm => "cogvlm", Kolibri1 => "kolibri1", Grovemoe => "grovemoe", Flint => "flint", MuseGlimmer => "muse-glimmer", ExaoneMoe => "exaone-moe", Maple => "maple", Qwen35moe => "qwen35moe", Bailingmoe2 => "bailingmoe2", Glm4moe => "glm4moe", MinimaxM2 => "minimax-m2", _ => "unknown" }
+            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", Xverse => "xverse", Orion => "orion", Baichuan => "baichuan", Plamo => "plamo", SeedOss => "seed_oss", CommandR => "command-r", Talkie => "talkie", Codeshell => "codeshell", Jais2 => "jais2", Falcon => "falcon", HunyuanVl => "hunyuan_vl", Paddleocr => "paddleocr", Lfm2moe => "lfm2moe", Ernie4_5Moe => "ernie4_5-moe", Dbrx => "dbrx", Grok => "grok", Qwen3vlmoe => "qwen3vlmoe", Deepseek => "deepseek", Dots1 => "dots1", Bailingmoe => "bailingmoe", Arctic => "arctic", HunyuanMoe => "hunyuan-moe", Cogvlm => "cogvlm", Kolibri1 => "kolibri1", Grovemoe => "grovemoe", Flint => "flint", MuseGlimmer => "muse-glimmer", ExaoneMoe => "exaone-moe", Maple => "maple", Qwen35moe => "qwen35moe", Bailingmoe2 => "bailingmoe2", Glm4moe => "glm4moe", MinimaxM2 => "minimax-m2", Ricursive => "ricursive", _ => "unknown" }
 }
 
 // llm_type_name of the type each architecture's load_arch_hparams gives the
@@ -510,6 +512,7 @@ fn type_name(m: Model&) -> const u8[:] {
         Qwen2moe => match nl { 24 => "A2.7B", 28 => "57B.A14B", _ => U },
         Olmoe => if nl == 16 { "A1.7B" } else { U },
         MinimaxM2 => if nl == 62 { "230B.A10B" } else { U },
+        Ricursive => if nl == 80 { "65B" } else { U },
         Phimoe => if nl == 32 { "16x3.8B" } else { U },
         Xverse => match nl { 32 => "7B", 40 => "13B", 80 => "65B", _ => U },
         Orion => if nl == 40 { "14B" } else { U },
@@ -651,6 +654,7 @@ fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "qwen2moe" { return Arch.Qwen2moe; }
     if name == "olmoe" { return Arch.Olmoe; }
     if name == "minimax-m2" { return Arch.MinimaxM2; }
+    if name == "ricursive" { return Arch.Ricursive; }
     if name == "phimoe" { return Arch.Phimoe; }
     if name == "xverse" { return Arch.Xverse; }
     if name == "orion" { return Arch.Orion; }
@@ -932,6 +936,59 @@ fn load_hparams(m: Model&) {
         Phi2, Stablelm => load_hparams_layernorm(m),
         Phi3, Phimoe => load_hparams_phi3(m),
         Xverse, Arctic => load_hparams_rms(m, ggml::ROPE_TYPE_NORMAL),
+        Ricursive => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_f32(m, "embedding_scale", hp.f_embedding_scale, false);
+            hp.swiglu_clamp.clear();
+            for i in hp.n_layer as i64 { hp.swiglu_clamp.push(0.0); }
+            let kc = akey(m, "swiglu_clamp");
+            let ic = gguf::find_key(m.meta, kc);
+            if ic >= 0 {
+                if gguf::get_kv_type(m.meta, ic) == gguf::ARRAY {
+                    guard gguf::get_arr_n(m.meta, ic) == hp.n_layer else { abort(str("key ", kc, " has wrong array length")); }
+                    gguf::get_arr_f32(m.meta, ic, hp.swiglu_clamp);
+                } else {
+                    var v: f32 = 0.0;
+                    get_f32(m, "swiglu_clamp", v);
+                    for i in hp.n_layer as i64 { hp.swiglu_clamp[i] = v; }
+                }
+            }
+            for il in hp.n_layer as i64 {
+                let v = hp.swiglu_clamp[il];
+                if !(v >= 0.0 && v < 1.0 / 0.0) {
+                    abort(str("ricursive: swiglu_clamp for layer ", il, " must be finite and non-negative, got ", v));
+                }
+            }
+            if hp.n_embd_head_k != hp.n_embd_head_v { abort("ricursive: key_length and value_length must be equal"); }
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            if hp.n_swa == 0 { abort("ricursive: sliding_window must be > 0"); }
+            hp.swa_type = Swa.Standard;
+            let kp = akey(m, "attention.sliding_window_pattern");
+            let ip = gguf::find_key(m.meta, kp);
+            if ip >= 0 && gguf::get_kv_type(m.meta, ip) == gguf::ARRAY && gguf::get_arr_n(m.meta, ip) != hp.n_layer {
+                abort(str("ricursive: sliding_window_pattern has ", gguf::get_arr_n(m.meta, ip), " entries, expected ", hp.n_layer));
+            }
+            load_swa_pattern(m, 5);
+            var any = false;
+            for il in hp.n_layer as i64 { if hp.is_swa[il] { any = true; } }
+            if !any { abort("ricursive: no sliding window layer, the model would have no positional encoding"); }
+            var pattern: u32[..512] = [];
+            for il in hp.n_layer as i64 { pattern.push(if hp.is_swa[il] { 1 } else { 0 }); }
+            get_u32_or_arr(m, "attention.rope_pattern", pattern, hp.n_layer, false);
+            hp.rope_pattern.clear();
+            for il in hp.n_layer as i64 {
+                hp.rope_pattern.push(pattern[il] != 0);
+                if hp.rope_pattern[il] != hp.is_swa[il] {
+                    abort(str("ricursive: layer ", il, " has ", if hp.rope_pattern[il] { "RoPE" } else { "no RoPE" }, " but ",
+                              if hp.is_swa[il] { "a sliding window" } else { "no sliding window" }));
+                }
+            }
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            hp.rope_freq_scale_train_swa = hp.rope_freq_scale_train;
+            get_f32(m, "rope.freq_base_swa", hp.rope_freq_base_train_swa, false);
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
         Maple => {
             let hp .= m.hp;
             get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
@@ -3284,6 +3341,41 @@ fn load_tensors_flint(m: Model&) {
     }
 }
 
+// models/ricursive.cpp: Q/K norms, an optional gate on the attention and
+// mix of the embeddings into the values, norms after both halves
+fn load_tensors_ricursive(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.wq = layer_tensor(m, il, "attn_q");
+        ly.wk = layer_tensor(m, il, "attn_k");
+        ly.wv = layer_tensor(m, il, "attn_v");
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.attn_gate = layer_tensor(m, il, "attn_gate", false);
+        ly.attn_vres_lambda = layer_tensor(m, il, "attn_vres_lambda", false);
+        ly.attn_post_norm = layer_tensor(m, il, "post_attention_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_post_norm = layer_tensor(m, il, "post_ffw_norm");
+        m.layers.push(ly);
+    }
+    for il in 1..m.hp.n_layer as i64 {
+        if (m.layers[il].attn_gate.p == 0) != (m.layers[0].attn_gate.p == 0) {
+            abort(str("ricursive: attn_gate must be present in all layers or in none (layers 0 and ", il, " differ)"));
+        }
+        if (m.layers[il].attn_vres_lambda.p == 0) != (m.layers[0].attn_vres_lambda.p == 0) {
+            abort(str("ricursive: attn_vres_lambda must be present in all layers or in none (layers 0 and ", il, " differ)"));
+        }
+    }
+}
+
 // models/maple.cpp: qwen3's layers with experts in each
 fn load_tensors_maple(m: Model&) {
     m.tok_embd = tensor(m, "token_embd.weight");
@@ -4093,6 +4185,7 @@ fn load(m: Model&, path: const u8[:]) {
         Kolibri1 => load_tensors_kolibri1(m),
         Grovemoe => load_tensors_grovemoe(m),
         Maple => load_tensors_maple(m),
+        Ricursive => load_tensors_ricursive(m),
         Flint, ExaoneMoe => load_tensors_flint(m),
         MuseGlimmer => load_tensors_muse_glimmer(m),
         Deepseek, Dots1, Bailingmoe, Bailingmoe2 => load_tensors_deepseek(m),

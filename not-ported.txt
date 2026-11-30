@@ -133,7 +133,6 @@ src/models/pockettts.cpp             not ported yet
 src/models/qwen3next.cpp             not ported yet
 src/models/qwen3tts.cpp              not ported yet
 src/models/qwen4exp.cpp              not ported yet
-src/models/ricursive.cpp             not ported yet
 src/models/rnd1.cpp                  not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
 src/models/sensenova-u1.cpp          not ported yet

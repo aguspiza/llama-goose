@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp
 import std;
 import math;
 import os;
@@ -3045,6 +3045,63 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/ricursive.cpp: the embeddings scaled; sliding windows (roped) and
+// full layers; the values from the norm mixed with the embeddings, a sigmoid
+// gate before the output projection; norms after both halves; a clamped
+// SwiGLU.
+fn build_ricursive(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_tokens = b.n_tokens;
+
+    var inpL = inp_embd(b, m);
+    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    let inp_vres = inpL;
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_in = cur;
+        var q = mm(b, ly.wq, attn_in);
+        var k = mm(b, ly.wk, attn_in);
+        var v_in = attn_in;
+        if ly.attn_vres_lambda.p != 0 {
+            let mix = ggml::sigmoid(ctx, ly.attn_vres_lambda);
+            v_in = ggml::add(ctx, inp_vres, ggml::mul(ctx, ggml::sub(ctx, attn_in, inp_vres), mix));
+        }
+        var v = mm(b, ly.wv, v_in);
+        q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], n_tokens);
+        k = ggml::reshape_3d(ctx, k, n_embd_head, hp.n_head_kv[il], n_tokens);
+        v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], n_tokens);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        }
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if ly.attn_gate.p != 0 { cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, mm(b, ly.attn_gate, attn_in))); }
+        cur = mm(b, ly.wo, cur);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let gate = mm(b, ly.ffn_gate, cur);
+        let up = mm(b, ly.ffn_up, cur);
+        cur = if hp.swiglu_clamp[il] > 0.0 { ggml::swiglu_clamp(ctx, gate, up, hp.swiglu_clamp[il]) } else { ggml::swiglu_split(ctx, gate, up) };
+        cur = mm(b, ly.ffn_down, cur);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/maple.cpp: sliding windows (roped) and full layers, Q/K norms,
 // experts with a clamped SwiGLU.
 fn build_maple(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
@@ -4433,6 +4490,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
+    if a == model::Arch.Ricursive { return hp.rope_pattern[il]; }
     if a == model::Arch.MuseGlimmer { return hp.is_swa[il]; }
     return true;
 }
@@ -5074,6 +5132,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Kolibri1 => build_kolibri1(b, m, c),
         Grovemoe => build_grovemoe(b, m, c),
         Maple => build_maple(b, m, c),
+        Ricursive => build_ricursive(b, m, c),
         Flint, ExaoneMoe => build_flint(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         Plamo => build_plamo(b, m, c),

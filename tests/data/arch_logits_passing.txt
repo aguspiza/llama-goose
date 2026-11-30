@@ -94,6 +94,7 @@ qwen3vl-dense.gguf
 qwen3vlmoe-moe.gguf
 refact-dense.gguf
 refact-moe.gguf
+ricursive-dense.gguf
 seed_oss-dense.gguf
 smallthinker-moe.gguf
 smollm3-dense.gguf
