@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -608,7 +608,7 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     };
     // llm_arch_mmid_down_bf16: the down product's input scaled by a power of
     // two per row so that its F16 sums stay in range (build_amax_src1_f16)
-    let use_amax = hp.arch == model::Arch.Flint || hp.arch == model::Arch.Mistral4;
+    let use_amax = hp.arch == model::Arch.Flint || hp.arch == model::Arch.Mistral4 || hp.arch == model::Arch.Laguna;
     var amax_s = ggml::NONE;
     if use_amax {
         let n = ggml::ne(h, 0);
@@ -3407,6 +3407,59 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/laguna.cpp: qwen3's attention, a softplus gate (per head or per
+// element) on its output before the projection; experts with a selection
+// bias and a shared expert after the leading dense layers.
+fn build_laguna(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il] as i64;
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        var gate = mm(b, ly.attn_gate, cur);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        let rp = rope_params(m, c, il);
+        q = rope_rp(b, m, q, rp);
+        k = rope_rp(b, m, k, rp);
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        gate = ggml::softplus(ctx, gate);
+        let n_tokens = ggml::ne(cur, 1);
+        if ggml::ne(ly.attn_gate, 1) == n_head {
+            cur = ggml::reshape_3d(ctx, cur, n_embd_head, n_head, n_tokens);
+            gate = ggml::reshape_3d(ctx, gate, 1, n_head, n_tokens);
+            cur = ggml::mul(ctx, cur, gate);
+            cur = ggml::reshape_2d(ctx, cur, n_embd_head * n_head, n_tokens);
+        } else {
+            cur = ggml::mul(ctx, cur, gate);
+        }
+        cur = mm(b, ly.wo, cur);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if il >= hp.n_layer_dense_lead {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func);
+            cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                             ffn_down: ly.ffn_down_shexp, .. }, cur));
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/pockettts.cpp: LayerNorms with biases, rope, a GELU FFN without
 // gate; the logits through the embeddings' table.
 fn build_pockettts(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
@@ -5197,6 +5250,13 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     } else if a == model::Arch.Olmo2 {
         rp.freq_base = hp.rope_freq_base_train;
         if swa { rp.freq_scale = 1.0; rp.ext_factor = 0.0; rp.attn_factor = 1.0; }   // without YaRN
+    } else if a == model::Arch.Laguna && swa {
+        // the sliding-window layers: a plain rope, no YaRN
+        rp.n_ctx_orig = hp.n_ctx_train;
+        rp.ext_factor = 0.0;
+        rp.attn_factor = 1.0;
+        rp.beta_fast = 0.0;
+        rp.beta_slow = 0.0;
     } else if a == model::Arch.FalconH1 || a == model::Arch.PanguEmbed {
         rp.factors = ggml::NONE;
     } else if a == model::Arch.Cogvlm {
@@ -5213,6 +5273,12 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
         rp.k_norm = ly.attn_k_norm;
     }
     return rp;
+}
+
+// x roped with its layer's parameters (build_rope, get_rope_params).
+fn rope_rp(b: Build&, m: model::Model&, x: ggml::Tensor, rp: RopeParams) -> ggml::Tensor {
+    return ggml::rope_ext(b.ctx, x, b.inp.pos, rp.factors, rp.n_rot as i32, m.hp.rope_type, rp.n_ctx_orig as i32,
+                          rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
 }
 
 // The rotation of a layer's keys k, [n_embd_k_gqa, n_cells], by each cell's
@@ -5811,6 +5877,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MaionCoder => build_maion_coder(b, m, c),
         Moshi => build_moshi(b, m, c),
         Pockettts => build_pockettts(b, m, c),
+        Laguna => build_laguna(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),

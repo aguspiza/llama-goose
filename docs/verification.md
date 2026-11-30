@@ -851,8 +851,14 @@ FFN without gate, the logits through the embeddings' table (it has no
 head; its audio comes from the mmproj's flow net, not ported).
 nemotron_h_moe: nemotron_h's loader and graph, as llama.cpp reuses them;
 its tiny model has no experts, and the experts of both (and the MTP
-head) still abort as not ported. The accumulation precision some
-weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+head) still abort as not ported. laguna: qwen3's attention with a
+softplus gate per head or per element before the output projection, the
+sliding-window layers roped without YaRN (`get_rope_params`:
+`context::rope_params`, which the cache's shift uses and the graph
+applies with `rope_rp`), experts with a selection bias and a shared
+expert, their down product's input rescaled per row
+(`llm_arch_mmid_down_bf16`). The accumulation precision some weights'
+products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.
 

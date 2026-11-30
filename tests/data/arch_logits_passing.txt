@@ -56,6 +56,7 @@ jamba-dense.gguf
 k2-horizon-dense.gguf
 k2-horizon-moe.gguf
 kolibri1-moe.gguf
+laguna-moe.gguf
 lfm2-dense.gguf
 lfm2moe-moe.gguf
 lfm3-dense.gguf
