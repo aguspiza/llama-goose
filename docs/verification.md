@@ -857,10 +857,13 @@ sliding-window layers roped without YaRN (`get_rope_params`:
 `context::rope_params`, which the cache's shift uses and the graph
 applies with `rope_rp`), experts with a selection bias and a shared
 expert, their down product's input rescaled per row
-(`llm_arch_mmid_down_bf16`). The accumulation precision some weights'
-products get (`llama_prec_policy`: glm4's and jais2's `wo` and
-`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
-every product of those weights rather than at two call sites.
+(`llm_arch_mmid_down_bf16`). mellum: qwen3's attention, the
+sliding-window layers roped without YaRN, experts alone with the down
+product's input rescaled per row; its NextN layers are neither loaded
+nor run. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 
