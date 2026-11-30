@@ -47,6 +47,7 @@ hrm_text-dense.gguf
 hunyuan-dense-dense.gguf
 hunyuan-moe-moe.gguf
 hunyuan_vl-dense.gguf
+hy_v3-moe.gguf
 internlm2-dense.gguf
 jais-dense.gguf
 jais2-dense.gguf
