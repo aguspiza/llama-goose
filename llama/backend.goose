@@ -24,6 +24,9 @@ extern fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmu
                        n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                        unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
                        bufs: ggml::Buffer[:], host_bytes: i64&, output: ggml::Tensor&) -> bool = "lg_load_weights";
+// The weights load_weights placed: bufs, the buffers over the mapping, the
+// memory locked and the mapping, given back.
+extern fn free_weights(bufs: ggml::Buffer[:]) = "lg_free_weights";
 // llama_prefetch_rows: the pages of these rows of t read ahead (a lazy tensor's).
 extern fn prefetch_rows(t: ggml::Tensor, rows: const i32[:]) = "lg_prefetch_rows";
 extern fn default_threads() -> i32 = "lg_default_threads";

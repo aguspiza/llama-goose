@@ -14,11 +14,15 @@ void * lg_map_file(const char * path, size_t * size, bool prefetch, size_t lazy_
 void lg_prefetch(const void ** addr, const size_t * size, size_t n);
 // Gives back the pages of [first, last) of a mapping (POSIX; Windows keeps them).
 void lg_unmap_fragment(void * addr, size_t size, size_t first, size_t last);
+// The mapping given back (~llama_mmap), what lg_unmap_fragment left of it.
+void lg_unmap_file(void * addr, size_t size);
 
 // Memory locked from addr, grown a page at a time (llama_mlock); after a
 // failure, with a warning, it locks no more.
 typedef struct { void * addr; size_t size; bool failed; } lg_mlock;
 void lg_mlock_grow(lg_mlock * m, size_t target);
+// ~llama_mlock: what m locked, unlocked.
+void lg_mlock_release(lg_mlock * m);
 
 // A file read with direct I/O (llama_file's): reads of `alignment`-aligned
 // offsets, lengths and addresses. NULL, with a warning, when the system

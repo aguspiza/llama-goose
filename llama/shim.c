@@ -123,9 +123,15 @@ static int lg_buft_name_cmp(const void * a, const void * b) {
                   ggml_backend_buft_name(*(ggml_backend_buffer_type_t const *) b));
 }
 
-// The model's mapping, kept while the process runs.
+// The model's mapping, kept until lg_free_weights; the buffers over it, and
+// the memory locked (llama_model's mappings and mlock_bufs, mlock_mmaps).
 static void * lg_map;
 static size_t lg_map_size;
+static ggml_backend_buffer_t * lg_mapped;
+static int64_t lg_n_mapped;
+#define LG_MAX_LOCKS 16
+static lg_mlock * lg_locks[LG_MAX_LOCKS];
+static int lg_n_locks;
 
 // a tensor's group when it is the lazy one, and when no one reads it
 #define LG_LAZY (-1)
@@ -400,6 +406,7 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         if (ok && use_mlock && use_mmap) {
             map_lock = (lg_mlock *) calloc(1, sizeof *map_lock);
             map_lock->addr = lg_map;
+            lg_locks[lg_n_locks++] = map_lock;
         }
     }
 
@@ -453,6 +460,7 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
             lg_mlock * lock = (lg_mlock *) calloc(1, sizeof *lock);
             lock->addr = ggml_backend_buffer_get_base(buf);
             lg_mlock_grow(lock, size[b]);
+            if (lg_n_locks < LG_MAX_LOCKS) { lg_locks[lg_n_locks++] = lock; }
         }
         shown_name[n_shown] = ggml_backend_buft_name(bufts[b]);
         shown_size[n_shown++] = size[b];
@@ -572,7 +580,35 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     free(pick);
     free(group);
     free(offs);
+    lg_mapped = mapped;
+    lg_n_mapped = n_mapped;
     return ok;
+}
+
+// ~llama_model: the weights' buffers (bufs, null-ended), those over the
+// mapping, the memory locked and the mapping, so that another model can be
+// loaded.
+void lg_free_weights(lg_buffers bufs) {
+    for (int64_t k = 0; k < bufs.len && bufs.data[k]; k++) {
+        ggml_backend_buffer_free(bufs.data[k]);
+        bufs.data[k] = NULL;
+    }
+    for (int64_t k = 0; k < lg_n_mapped; k++) {
+        ggml_backend_buffer_free(lg_mapped[k]);
+    }
+    free(lg_mapped);
+    lg_mapped = NULL;
+    lg_n_mapped = 0;
+    for (int k = 0; k < lg_n_locks; k++) {
+        lg_mlock_release(lg_locks[k]);
+        free(lg_locks[k]);
+    }
+    lg_n_locks = 0;
+    if (lg_map) {
+        lg_unmap_file(lg_map, lg_map_size);
+        lg_map = NULL;
+        lg_map_size = 0;
+    }
 }
 
 // common_cpu_get_num_math's answer on MinGW and on systems it has no special

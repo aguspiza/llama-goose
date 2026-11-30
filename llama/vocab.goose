@@ -87,8 +87,12 @@ var normalizer_lowercase = true;
 var normalizer_strip_accents = true;
 var metaspace_prepend_scheme = Metaspace.Never;
 
-// The tokens: token i's text is text_buf[text_end[i - 1]..text_end[i]].
+// The tokens: token i's text is text_buf[text_end[i - 1]..text_end[i]],
+// token 0's from text_base. A vocabulary loaded after another (a second
+// model) is appended: the tables' keys point into the first's texts, which
+// the buffer therefore keeps (as merges_buf keeps earlier merges).
 var text_buf: u8[>..];
+var text_base = 0;
 var text_end: i64[>..];
 var scores: f32[>..];
 var attrs: i32[>..];
@@ -113,7 +117,7 @@ var bpe_byte_encode = true;
 fn n_tokens() -> i64 { text_end.len }
 
 fn token_text(id: i64) -> const u8[:] {
-    let start = if id == 0 { 0 } else { text_end[id - 1] };
+    let start = if id == 0 { text_base } else { text_end[id - 1] };
     return text_buf[start..text_end[id]];
 }
 
@@ -292,11 +296,11 @@ fn array_key(ctx: gguf::Ctx, key: const u8[:], t: i32) -> i64 {
 fn read_merges(ctx: gguf::Ctx, merges_id: i64) {
     let n = gguf::get_arr_n(ctx, merges_id);
     var ends: i64[>..] = [];
+    var start = merges_buf.len;
     for i in n {
         gguf::get_arr_str(ctx, merges_id, i, merges_buf);
         ends.push(merges_buf.len);
     }
-    var start = 0;
     for e, i in ends {
         let word = merges_buf[start..e];
         // llama.cpp splits at the first space after the first character; a
@@ -309,7 +313,73 @@ fn read_merges(ctx: gguf::Ctx, merges_id: i64) {
 }
 
 // Reads the vocabulary from a model's metadata.
+// Every global back to its first value: a vocabulary loaded after another
+// (a second model) starts from llama_vocab's defaults, as a new one does.
+fn reset() {
+    tokenizer_model.clear();
+    tokenizer_pre.clear();
+    vtype = Type.Spm;
+    pre_type = Pre.Default;
+    n_token_types = 0;
+    max_token_len = 0;
+    special_bos_id = 1;
+    special_eos_id = 2;
+    special_eot_id = TOKEN_NULL;
+    special_eom_id = TOKEN_NULL;
+    special_unk_id = 0;
+    special_sep_id = TOKEN_NULL;
+    special_pad_id = TOKEN_NULL;
+    special_mask_id = TOKEN_NULL;
+    linefeed_id = 13;
+    special_fim_pre_id = TOKEN_NULL;
+    special_fim_suf_id = TOKEN_NULL;
+    special_fim_mid_id = TOKEN_NULL;
+    special_fim_pad_id = TOKEN_NULL;
+    special_fim_rep_id = TOKEN_NULL;
+    special_fim_sep_id = TOKEN_NULL;
+    add_space_prefix = false;
+    add_bos = false;
+    add_eos = false;
+    add_sep = false;
+    dna_auto_tags = false;
+    ignore_merges = false;
+    clean_spaces = false;
+    remove_extra_whitespaces = false;
+    escape_whitespaces = true;
+    treat_whitespace_as_suffix = false;
+    normalizer_nfc = false;
+    normalizer_lowercase = true;
+    normalizer_strip_accents = true;
+    metaspace_prepend_scheme = Metaspace.Never;
+    clear(token_to_id);
+    clear(bpe_ranks);
+    text_base = text_buf.len;
+    text_end.clear();
+    scores.clear();
+    attrs.clear();
+    eog_ids.clear();
+    suppress_tokens.clear();
+    precompiled_charsmap.clear();
+    cache_special_tokens.clear();
+    piece_buf.clear();
+    piece_end.clear();
+    bpe_regexes = PRE_REGEXES_0;
+    bpe_byte_encode = true;
+    clear(ugm_child);
+    ugm_value.clear();
+    clear(ugm_ud_child);
+    ugm_ud_nodes = 0;
+    ugm_unknown_score = 0.0;
+    clear(rwkv_child);
+    rwkv_value.clear();
+    plamo_bytes.clear();
+    clear(plamo_to_suffix_id);
+    plamo_table.clear();
+    plamo_suffix_buf.clear();
+}
+
 fn load(ctx: gguf::Ctx) {
+    reset();
     // the vocab type
     if !get_str(ctx, "tokenizer.ggml.model", tokenizer_model) { abort("key not found in model: tokenizer.ggml.model"); }
     get_str(ctx, "tokenizer.ggml.pre", tokenizer_pre);

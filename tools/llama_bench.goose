@@ -1428,7 +1428,7 @@ fn main() {
 
         // the same model between tests when possible
         if !loaded || !equal_mparams(x, prev) {
-            if loaded { die("loading a second model (another -m, -ngl, -ncmoe, -lm, -lzm, --repack, -ot) is not supported by this port yet"); }
+            if loaded { model::free(m); }
             apply_mparams(x);
             model::load(m, list_get(models, x.model));
             model_type.clear();

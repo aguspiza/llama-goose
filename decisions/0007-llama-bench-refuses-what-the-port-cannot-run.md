@@ -13,7 +13,7 @@ attention (`-fa 0`), the cache off the GPU (`-nkvo 1`), ops not offloaded
 `-sm tensor`, `-mg`, `-ts`, `-dev`), CPU affinity and polling (`-C`,
 `--cpu-strict`, `--poll`), NUMA, priorities, `--fit-target`, `-hf`, and
 loading a second model (another `-m`, `-ngl`, `-ncmoe`, `-lm`, `-lzm`,
-`--repack` or `-ot`), since the port frees no model yet. Its table prints
+`--repack` or `-ot`) until the port could free a model. Its table prints
 each test's parameters next to its speed.
 
 ## Decision
@@ -40,5 +40,7 @@ the progress lines still say "(cached)" where llama.cpp's do.
 ## Consequences
 
 Each such parameter becomes supported by removing its line from
-`unsupported()` once the port does it. Freeing a model (its buffers, the
-mappings of `llama/load.c`, the vocabulary's globals) is the next of them.
+`unsupported()` once the port does it. Loading another model was the first:
+`model::free` gives back the weights, the mapping and the locked memory, and
+the vocabulary starts again from its defaults (keeping the earlier texts its
+tables pointed into).

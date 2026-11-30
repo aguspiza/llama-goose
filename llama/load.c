@@ -96,6 +96,15 @@ void * lg_map_file(const char * path, size_t * size, bool prefetch, size_t lazy_
 void lg_unmap_fragment(void * addr, size_t size, size_t first, size_t last) {
     (void) addr; (void) size; (void) first; (void) last;
 }
+
+void lg_unmap_file(void * addr, size_t size) {
+    (void) size;
+    if (!UnmapViewOfFile(addr)) {
+        char msg[512];
+        lg_win_err(msg, sizeof msg, GetLastError());
+        fprintf(stderr, "warning: UnmapViewOfFile failed: %s\n", msg);
+    }
+}
 #else
 // page-aligned posix_madvise over [beg, end), clamped to the file
 static void lg_advise(void * addr, size_t size, size_t beg, size_t end, int advice, const char * name) {
@@ -159,6 +168,13 @@ void lg_unmap_fragment(void * addr, size_t size, size_t first, size_t last) {
         return;
     }
     if (munmap((char *) addr + first, last - first)) {
+        fprintf(stderr, "warning: munmap failed: %s\n", strerror(errno));
+    }
+}
+
+// What lg_unmap_fragment left: unmapping pages already given back is no error.
+void lg_unmap_file(void * addr, size_t size) {
+    if (munmap(addr, size)) {
         fprintf(stderr, "warning: munmap failed: %s\n", strerror(errno));
     }
 }
@@ -299,6 +315,25 @@ void lg_mlock_grow(lg_mlock * m, size_t target) {
             m->failed = true;
         }
     }
+}
+
+// ~llama_mlock: what m locked, unlocked.
+void lg_mlock_release(lg_mlock * m) {
+    if (m->size == 0) {
+        return;
+    }
+#ifdef _WIN32
+    if (!VirtualUnlock(m->addr, m->size)) {
+        char msg[512];
+        lg_win_err(msg, sizeof msg, GetLastError());
+        fprintf(stderr, "warning: failed to VirtualUnlock buffer: %s\n", msg);
+    }
+#else
+    if (munlock(m->addr, m->size)) {
+        fprintf(stderr, "warning: failed to munlock buffer: %s\n", strerror(errno));
+    }
+#endif
+    m->size = 0;
 }
 
 //

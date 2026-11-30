@@ -2863,8 +2863,20 @@ fn any_tensor_matches(m: Model&) -> bool {
     return found;
 }
 
+// llama_model_free: the weights, their tensors and metadata, and the model's
+// backends, so that another model can be loaded (into a new Model).
+fn free(m: Model&) {
+    llama::free_weights(m.bufs);
+    if m.gpu >= 0 { ggml::backend_free(m.gpu_backend); }
+    ggml::backend_free(m.backend);
+    ggml::free(m.ctx);
+    gguf::free(m.meta);
+    m = Model { .. };
+}
+
 // Loads a model, and its vocabulary into the vocab module.
 fn load(m: Model&, path: const u8[:]) {
+    used_tensors.clear();
     m.ctx = ggml::Ctx { p: 0 };
     m.meta = gguf::init_with_tensors(path, true, m.ctx);
     guard m.meta.p != 0 else { abort(str("failed to load model from ", path)); }

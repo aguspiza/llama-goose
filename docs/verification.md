@@ -318,7 +318,12 @@ the build's commit and number masked (stderr's `\r\n` read as `\n`):
   negative or non-numeric value, an unknown cache type, device, buffer type
   or format, a bool of 2, a missing value, `--help`, `--list-devices`): the
   same messages, usage, exit code, and the Vulkan lines where llama.cpp
-  prints them (the registry made where llama.cpp first uses it).
+  prints them (the registry made where llama.cpp first uses it);
+- a model loaded again between tests (`model::free`, then `model::load`):
+  `-ngl 0,99,10`, `-m` Qwen3, gemma 3 and LFM2.5 together, `-lm
+  auto,none,mmap`, `--repack 0,1`, `-ot` groups, `-lzm on,off,auto` with
+  `-lm mlock`: the same output; gemma-4 E2B (3 GB) loaded six times in a
+  run, with no memory left behind.
 
 The speed, its defaults (pp512, tg128, five repetitions) on Qwen3 0.6B, two
 runs each: llama.cpp 569.0–576.0 and 63.6–65.2 t/s, the port 568.8–569.2
