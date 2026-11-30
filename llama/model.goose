@@ -1566,6 +1566,65 @@ fn unused_tensors(m: Model&) -> ggml::Tensor[>..] {
     return out;
 }
 
+// The weights' scales: llama_model::load_tensors' pass over every layer for
+// the "<weight>.scale" of the weights it has (and output.scale), then the
+// map of each weight to its scale, which build_lora_mm multiplies the
+// product by (get_w_scale): a scale of shape {1} for a 2D weight, {n_expert}
+// for a 3D one. context::mm applies it.
+let SCALED_WEIGHTS = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv", "attn_gate", "ffn_gate", "ffn_down",
+                      "ffn_up", "ffn_gate_shexp", "ffn_down_shexp", "ffn_up_shexp", "ffn_gate_exps", "ffn_down_exps",
+                      "ffn_up_exps", "ffn_gate_up_exps", "ssm_in", "ssm_out", "ssm_alpha", "ssm_beta"];
+var w_scale_w: i64[>..] = [];     // the scaled weights, sorted,
+var w_scale_s: i64[>..] = [];     // and their scales
+
+fn load_weight_scales(m: Model&) {
+    sort(used_tensors);
+    var found: i64[>..] = [];
+    for il in m.hp.n_layer as i64 {
+        for kind in SCALED_WEIGHTS {
+            let w = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".weight"));
+            guard w.p != 0 && is_used(w) else { continue; }
+            let sc = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".scale"));
+            if sc.p != 0 { found.push(sc.p); }
+        }
+    }
+    if m.output.p != 0 {
+        let sc = ggml::get_tensor(m.ctx, "output.scale");
+        if sc.p != 0 {
+            if m.output.p == m.tok_embd.p { abort("output scales require a separate output weight"); }
+            found.push(sc.p);
+        }
+    }
+    for t in found { used_tensors.push(t); }
+    sort(used_tensors);
+    // the map: every loaded "<base>.scale" whose "<base>.weight" is loaded and fits it
+    w_scale_w.clear();
+    w_scale_s.clear();
+    var name: u8[>..] = [];
+    var pairs: i64[>..] = [];
+    for id in gguf::get_n_tensors(m.meta) {
+        name.clear();
+        gguf::get_tensor_name(m.meta, id, name);
+        guard name.len > 6 && name[name.len - 6..] == ".scale" else { continue; }
+        let sc = ggml::get_tensor(m.ctx, name);
+        let w = ggml::get_tensor(m.ctx, str(name[..name.len - 6], ".weight"));
+        guard sc.p != 0 && w.p != 0 && is_used(sc) && is_used(w) else { continue; }
+        guard ggml::ne(w, 3) == 1 && ggml::nelements(sc) == ggml::ne(w, 2) && ggml::ne(sc, 0) == ggml::ne(w, 2) else { continue; }
+        pairs.push(w.p);
+        pairs.push(sc.p);
+    }
+    var order: i64[>..] = [];
+    for k in pairs.len / 2 { order.push(k); }
+    sort(order) { a, b => pairs[2 * a] < pairs[2 * b] };
+    for k in order { w_scale_w.push(pairs[2 * k]); w_scale_s.push(pairs[2 * k + 1]); }
+}
+
+// The scale of weight w (get_w_scale), or NONE.
+fn w_scale(w: ggml::Tensor) -> ggml::Tensor {
+    let at = lower_bound(w_scale_w) { it < w.p };
+    return if at < w_scale_w.len && w_scale_w[at] == w.p { ggml::Tensor { p: w_scale_s[at] } } else { ggml::NONE };
+}
+
 fn layer_tensor(m: Model&, il: i64, name: const u8[:], required: bool = true, suffix: const u8[:] = "weight") -> ggml::Tensor {
     return tensor(m, str("blk.", il, ".", name, ".", suffix), required);
 }
@@ -2963,6 +3022,7 @@ fn load(m: Model&, path: const u8[:]) {
         Openelm => load_tensors_openelm(m),
         _ => abort("unknown architecture"),
     }
+    load_weight_scales(m);
 
     m.backend = ggml::backend_cpu_init();
     llama::set_quiet(if llama::quiet { 1 } else { 0 });

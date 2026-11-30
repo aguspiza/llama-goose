@@ -728,6 +728,15 @@ tensors and settings only where the real models it was checked with have
 them. The list of passing models starts empty and grows as each
 architecture takes them.
 
+The first node apart, by the traces of both sides (`EXTRACT_TRACE=1` and
+`LLAMA_GOOSE_TRACE_NODES=1`, on a CPU scheduler), was the weights' scale:
+llama.cpp loads the `.scale` of every weight its load_tensors names, if the
+file has one, and `build_lora_mm` multiplies the product by it
+(`get_w_scale`). The port now does the same (`model::load_weight_scales`,
+`context::mm`): 45 of the 52 tiny models of ported architectures give
+llama.cpp's logits, and the real models' text is unchanged (greedy, a
+3000-byte prompt, 9 models of the regression list).
+
 ## Downloads (-hf)
 
 `common/download` asks the Hub for the branch's commit and the file tree,
