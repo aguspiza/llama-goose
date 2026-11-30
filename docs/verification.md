@@ -848,11 +848,13 @@ attending to the same window through the one cache (`llama_kv_cache`
 with `n_swa`, not the iSWA pair), the logits of the input-only tokens
 past the head's -inf. pockettts: LayerNorms with biases, rope, a GELU
 FFN without gate, the logits through the embeddings' table (it has no
-head; its audio comes from the mmproj's flow net, not ported). The
-accumulation precision some weights' products get (`llama_prec_policy`:
-glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
-`build_lora_mm` sets it, on every product of those weights rather than
-at two call sites.
+head; its audio comes from the mmproj's flow net, not ported).
+nemotron_h_moe: nemotron_h's loader and graph, as llama.cpp reuses them;
+its tiny model has no experts, and the experts of both (and the MTP
+head) still abort as not ported. The accumulation precision some
+weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
+every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

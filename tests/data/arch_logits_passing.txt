@@ -82,6 +82,7 @@ muse-spark-moe.gguf
 nanbeige-dense.gguf
 nemotron-dense.gguf
 nemotron_h-dense.gguf
+nemotron_h_moe-dense.gguf
 olmo-dense.gguf
 olmo2-dense.gguf
 olmoe-moe.gguf
