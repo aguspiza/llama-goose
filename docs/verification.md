@@ -880,10 +880,19 @@ RMS-normed input; each sublayer's input is a softmax-weighted sum of
 every earlier output (`ggml_dsv4_hc_pre`, now bound). clover_moe:
 qwen3next's gated attention and qwen35's gated delta nets (their l2
 norms with an eps of 1e-6), experts with a gated shared expert when it
-has one. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+has one. bailingmoe3: MLA attention layers (deepseek2's, MROPE when the
+file has rope sections) with a sigmoid gate per head, kimi delta
+attention where a layer has no KV heads (Q, K and V each projected and
+convolved with its slice of the state, a gate per element bounded below,
+the gated delta net), experts with a selection bias and a shared expert;
+the products llama.cpp makes with `ggml_mul_mat` alone skip the weights'
+scales here too. llama.cpp's `build_ffn` clamps every SwiGLU at the
+layer's `swiglu_clamp_shexp` when set: `build_ffn_swiglu` takes that
+limit (`model::get_f32_per_layer` reads it, and maple's
+`swiglu_clamp_exp`). The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

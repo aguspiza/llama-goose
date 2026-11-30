@@ -5,6 +5,7 @@ arctic-moe.gguf
 baichuan-dense.gguf
 bailingmoe-moe.gguf
 bailingmoe2-moe.gguf
+bailingmoe3-moe.gguf
 beam-moe.gguf
 bloom-dense.gguf
 chatglm-dense.gguf
