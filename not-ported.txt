@@ -68,7 +68,6 @@ tools/tuning/main.cpp                  not needed: the Metal backend's kernel tu
 src/models/apertus.cpp               not ported yet
 src/models/arwkv7.cpp                not ported yet
 src/models/bailingmoe3.cpp           not ported yet
-src/models/beam.cpp                  not ported yet
 src/models/bert.cpp                  not ported yet
 src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported yet

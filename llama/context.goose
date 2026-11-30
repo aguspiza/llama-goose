@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp
 import std;
 import math;
 import os;
@@ -3030,6 +3030,75 @@ fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
     return mm(b, m.output, cur);
 }
 
+// models/beam.cpp: the residual sums scaled by the depth (beam_residual_add)
+fn beam_residual_add(b: Build&, h: ggml::Tensor, r: ggml::Tensor, i: i64) -> ggml::Tensor {
+    let fi: f64 = i;
+    let h_scale = (1.0 / sqrt(fi)) as f32;
+    let r_scale = sqrt((fi - 1.0) / fi) as f32;
+    return ggml::add(b.ctx, ggml::scale(b.ctx, h, h_scale), ggml::scale(b.ctx, r, r_scale));
+}
+
+// models/beam.cpp: sliding windows roped, the full layers' queries scaled by
+// the position's temperature; a sigmoid gate with a bias per head; norms
+// after both halves; residuals scaled by depth; dense or expert layers.
+fn build_beam(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_tokens = b.n_tokens;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_inp = cur;
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if hp.is_swa[il] {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        } else {
+            q = ggml::mul(ctx, q, b.inp.attn_scale);
+        }
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        var gate = mm(b, ly.attn_gate, attn_inp);
+        gate = ggml::reshape_3d(ctx, gate, n_embd_head, n_head, n_tokens);
+        gate = ggml::add(ctx, gate, ggml::reshape_3d(ctx, ly.attn_gate_b, 1, n_head, 1));
+        gate = ggml::sigmoid(ctx, gate);
+        gate = ggml::reshape_2d(ctx, gate, n_embd_head * n_head, n_tokens);
+        cur = ggml::mul(ctx, cur, gate);
+        cur = mm(b, ly.wo, cur);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let i_attn = 2 * (il + 1);
+        let ffn_inp = beam_residual_add(b, cur, inpSA, i_attn);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur, false);
+        } else {
+            cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                ggml::NONE, ggml::NONE, -1, -1, il);
+        }
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, beam_residual_add(b, cur, ffn_inp, i_attn + 1), il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = mm(b, m.output, cur);
+    if hp.f_final_logit_softcapping != 0.0 {
+        cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
+        cur = ggml::tanh(ctx, cur);
+        cur = ggml::scale(ctx, cur, hp.f_final_logit_softcapping);
+    }
+    return cur;
+}
+
 // models/muse-spark.cpp: the embeddings normed, muse-glimmer's gated
 // attention with its output normed per head, weighted residuals, experts in
 // a latent space, logits scaled and softcapped.
@@ -5367,6 +5436,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Flint, ExaoneMoe => build_flint(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
+        Beam => build_beam(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
@@ -5552,12 +5622,21 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         ggml::backend_set_f16(b.inp.cross_mask, cmask);
     }
     if b.inp.attn_scale.p != 0 {
-        // llm_graph_input_attn_temp: log(floor(pos / floor_scale) + 1) * scale + 1
+        // llm_graph_input_attn_temp: log(floor((pos + offset) / floor_scale) + 1) * scale + 1,
+        // or (beam) (1 + (pos + offset) / length) ^ scale
         var scales: f32[>..] = [];
         for t in n_tokens {
-            let p: f32 = pos[t];
-            let fl: f32 = floor(p / m.hp.n_attn_temp_floor_scale);
-            scales.push((log(fl as f64 + 1.0) * m.hp.f_attn_temp_scale + 1.0) as f32);
+            if m.hp.attn_temp_pow {
+                let p: f64 = pos[t];
+                let len: f64 = m.hp.n_attn_temp_floor_scale;
+                let off: f64 = m.hp.f_attn_temp_offset;
+                let sc: f64 = m.hp.f_attn_temp_scale;
+                scales.push(exp(sc * log1p((p + off) / len)) as f32);
+            } else {
+                let p: f32 = pos[t];
+                let fl: f32 = floor((p + m.hp.f_attn_temp_offset) / m.hp.n_attn_temp_floor_scale);
+                scales.push((log(fl as f64 + 1.0) * m.hp.f_attn_temp_scale + 1.0) as f32);
+            }
         }
         ggml::backend_set_f32(b.inp.attn_scale, scales);
     }
