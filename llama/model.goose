@@ -2790,7 +2790,10 @@ var cpu_overrides: u8[>..] = [];
 // The GPU the layers go to, as llama_model_load_from_file picks devices: the
 // first GPU, or with none, the first integrated one; -1 when there is
 // neither. Only one device: the layers are not split among several.
+var use_gpu = true;      // false: the CPU alone, as llama.cpp's -dev none
+
 fn gpu_device() -> i64 {
+    guard use_gpu else { return -1; }
     var igpu = -1;
     for i in ggml::dev_count() {
         let t = ggml::dev_type(ggml::dev_get(i));

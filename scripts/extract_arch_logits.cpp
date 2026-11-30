@@ -7,6 +7,9 @@
 //   extract_arch_logits <out.txt> <model.gguf>...
 #include "llama.h"
 #include "common.h"
+#include "ggml-backend.h"
+
+#include <cstdlib>
 
 #include <cstdio>
 #include <cstdint>
@@ -22,6 +25,33 @@ static uint64_t fnv1a(const float * v, size_t n) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+// EXTRACT_TRACE=1: each node's op, shape and sum on stderr, as the port's
+// LLAMA_GOOSE_TRACE_NODES prints them (llama/shim.c), to find the first
+// node that differs.
+static bool trace_node(struct ggml_tensor * t, bool ask, void *) {
+    if (ask) return true;
+    std::vector<uint8_t> data(ggml_nbytes(t) ? ggml_nbytes(t) : 1);
+    ggml_backend_tensor_get(t, data.data(), 0, ggml_nbytes(t));
+    float sum = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++)
+    for (int64_t i2 = 0; i2 < t->ne[2]; i2++)
+    for (int64_t i1 = 0; i1 < t->ne[1]; i1++)
+    for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+        size_t i = i3*t->nb[3] + i2*t->nb[2] + i1*t->nb[1] + i0*t->nb[0];
+        float v;
+        switch (t->type) {
+            case GGML_TYPE_F32: v = *(const float *) &data[i]; break;
+            case GGML_TYPE_F16: v = ggml_fp16_to_fp32(*(const ggml_fp16_t *) &data[i]); break;
+            case GGML_TYPE_I32: v = (float) *(const int32_t *) &data[i]; break;
+            default: return true;
+        }
+        sum += v;
+    }
+    fprintf(stderr, "TRACE %s %lld,%lld,%lld,%lld sum = %f\n", ggml_op_desc(t), (long long) t->ne[0],
+            (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], sum);
+    return true;
 }
 
 static std::string base_name(const std::string & path) {
@@ -56,6 +86,9 @@ int main(int argc, char ** argv) {
         cp.n_threads = 4;
         cp.n_threads_batch = 4;
         cp.n_ubatch = 64;
+        if (getenv("EXTRACT_TRACE")) {
+            cp.cb_eval = trace_node;
+        }
         llama_context * ctx = llama_init_from_model(model, cp);
         if (!ctx) {
             fprintf(out, "%s error context\n", name.c_str());

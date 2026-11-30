@@ -735,7 +735,10 @@ ggml_backend_sched_t lg_sched_new(ggml_backend_t gpu, ggml_backend_t cpu, ggml_b
 ggml_backend_sched_t lg_sched_new_cpu(ggml_backend_t cpu, int64_t graph_size) {
     ggml_backend_t backends[1] = { cpu };
     ggml_backend_buffer_type_t bufts[1] = { ggml_backend_get_default_buffer_type(cpu) };
-    return ggml_backend_sched_new(backends, bufts, 1, (size_t) graph_size, false, true);
+    ggml_backend_sched_t s = ggml_backend_sched_new(backends, bufts, 1, (size_t) graph_size, false, true);
+    const char * trace = getenv("LLAMA_GOOSE_TRACE_NODES");
+    if (trace && *trace && strcmp(trace, "0") != 0) ggml_backend_sched_set_eval_callback(s, lg_trace_node, NULL);
+    return s;
 }
 
 // Whether the i-th device of the registry can load weights from a mapping.

@@ -80,10 +80,13 @@ fn main() {
     }
 
     var m = model::Model { .. };
+    // the CPU alone, as the static build the expected logits come from
+    model::use_gpu = false;
     model::n_gpu_layers = 0;
     model::load(m, path);
     var c = context::Context { n_threads: 4, .. };
     c.n_ubatch = 64;
+    c.cpu_sched = true;    // a scheduler, as llama.cpp's (and LLAMA_GOOSE_TRACE_NODES then traces)
     context::init(c, m, m.hp.n_ctx_train);
     let n_vocab = vocab::n_tokens();
     let n_prompt = 80;
