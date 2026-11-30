@@ -846,10 +846,13 @@ latent space (`ffn_latent_down`, `ffn_latent_up`) routed on the full
 one. moshi: llama's layers without the FFN's scales, every layer
 attending to the same window through the one cache (`llama_kv_cache`
 with `n_swa`, not the iSWA pair), the logits of the input-only tokens
-past the head's -inf. The accumulation precision some weights' products
-get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
-set in `context::mm`, as `build_lora_mm` sets it, on every product of
-those weights rather than at two call sites.
+past the head's -inf. pockettts: LayerNorms with biases, rope, a GELU
+FFN without gate, the logits through the embeddings' table (it has no
+head; its audio comes from the mmproj's flow net, not ported). The
+accumulation precision some weights' products get (`llama_prec_policy`:
+glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
+`build_lora_mm` sets it, on every product of those weights rather than
+at two call sites.
 
 ## Downloads (-hf)
 

@@ -95,6 +95,7 @@ phimoe-moe.gguf
 plamo-dense.gguf
 plamo2-dense.gguf
 plamo3-dense.gguf
+pockettts-dense.gguf
 qwen-dense.gguf
 qwen2-dense.gguf
 qwen2moe-moe.gguf
