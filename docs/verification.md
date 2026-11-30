@@ -706,6 +706,28 @@ parallel with `-kvu` and with a stream per sequence: the same. The server
 the same. `--fit` (`cmpfit.sh`): Qwen3 `-fitt 29000` 26624 (with `-lm none`
 too) and gemma-3n `-fitt 28000` 32768, as llama-server's.
 
+## Architectures by test-llama-archs' tiny models
+
+llama.cpp's `tests/test-llama-archs.cpp` writes, with `-o <dir>`, a GGUF of
+random weights for each architecture it knows (150, dense and MoE, a few MB
+each), with no tokenizer and every optional tensor and setting its loader
+reads: biases everywhere, the weights' `.scale`, `input_scale`, `k_scale`
+and `v_scale`, `rope_freqs`, the logit softcaps. `scripts/gen-arch-logits.sh`
+builds `scripts/extract_arch_logits.cpp` against a static llama.cpp build
+and writes `tests/data/arch_logits.txt`: for each model, a prompt of 80
+fixed tokens, all of them output (two ubatches of 64, past a sliding
+window of 32), then 4 tokens one at a time, each call's logits hashed.
+`tests/arch_logits` runs a model the same way (4 threads, as there) and
+compares; `scripts/test.sh` runs it on the models of
+`tests/data/arch_logits_passing.txt` when `LLAMA_TINY_MODELS` holds them.
+
+The first run: of the 146 models llama.cpp runs (the 4 diffusion ones it
+does not decode), 83 are of architectures the port has not ported, and the
+52 of ported ones all differ, since the port's graphs take the optional
+tensors and settings only where the real models it was checked with have
+them. The list of passing models starts empty and grows as each
+architecture takes them.
+
 ## Downloads (-hf)
 
 `common/download` asks the Hub for the branch's commit and the file tree,
