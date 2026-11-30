@@ -119,6 +119,11 @@ root struct Params {
     lora_paths: u8[>..] = [],           // export-lora: the adapters, each ended by a NUL,
     lora_scales: f32[>..] = [],         // and their scales
     verbosity: i64 = 3,                 // LOG_LEVEL_INFO
+    cvector_positive_file: u8[>..] = "tools/cvector-generator/positive.txt",
+    cvector_negative_file: u8[>..] = "tools/cvector-generator/negative.txt",
+    n_pca_batch: i64 = 100,
+    n_pca_iterations: i64 = 1000,
+    cvector_mean: bool = false,         // the mean rather than PCA
     n_ctx_checkpoints: i64 = 32,
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
@@ -811,6 +816,15 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 params.lora_paths.push(0);
                 params.lora_scales.push(scale);
             }
+        },
+        PositiveFile => { params.cvector_positive_file.clear(); params.cvector_positive_file.append(v); },
+        NegativeFile => { params.cvector_negative_file.clear(); params.cvector_negative_file.append(v); },
+        PcaBatch => { params.n_pca_batch = n; },
+        PcaIter => { params.n_pca_iterations = n; },
+        Method => {
+            if v == "pca" { params.cvector_mean = false; }
+            else if v == "mean" { params.cvector_mean = true; }
+            else { invalid("invalid value"); }
         },
         Verbose => {
             if ex_cur != Example.ExportLora { invalid("not ported"); }

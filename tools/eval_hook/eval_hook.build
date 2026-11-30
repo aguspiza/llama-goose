@@ -1,0 +1,4 @@
+// The scheduler's eval callback behind eval_hook.goose.
+c_sources = ["eval_hook.c"];
+c_include = ["../../ggml/include"];
+c_flags_cc = ["-O2"];

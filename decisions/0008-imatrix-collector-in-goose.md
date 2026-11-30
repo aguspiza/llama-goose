@@ -26,8 +26,8 @@ shown that bugs live in the C that Goose does not check.
 
 - The collector, the saving and the statistics are Goose
   (`tools/imatrix.goose`). The C is a trampoline of a few lines
-  (`tools/imatrix_hook/imatrix_hook.c`) that ggml calls and that calls the
-  Goose `export fn imatrix_collect`, on the thread that runs the graph.
+  (`tools/eval_hook/eval_hook.c`) that ggml calls and that calls the
+  Goose `export fn eval_hook_node` (the collector), on the thread that runs the graph.
 - Without a GPU, a context made with `cpu_sched` computes through a
   scheduler over the CPU alone, as llama_context does, so that the callback
   is called; other programs keep the graph allocator.

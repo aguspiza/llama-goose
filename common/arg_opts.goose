@@ -45,7 +45,7 @@ enum Opt {
     ModelsDir, ModelsPreset, ModelsMax, ModelsMemoryMargin, ModelsAutoload, Jinja, ReasoningFormat,
     Reasoning, ReasoningEffort, ReasoningBudget, ReasoningBudgetMessage, ReasoningPreserve,
     ChatTemplate, ChatTemplateFile, SkipChatParsing, PrefillAssistant, SlotPromptSimilarity,
-    LoraInitWithoutApply, SleepIdleSeconds, SimpleIo, LogDisable, LogFile, LogJsonl, LogPromptsDir,
+    LoraInitWithoutApply, SleepIdleSeconds, SimpleIo, PositiveFile, NegativeFile, PcaBatch, PcaIter, Method, LogDisable, LogFile, LogJsonl, LogPromptsDir,
     LogColors, Verbose, Offline, Verbosity, LogPrefix, LogTimestamps, SpecDraftHf, SpecDraftThreads,
     SpecDraftThreadsBatch, SpecDraftCpuMask, SpecDraftCpuRange, SpecDraftCpuStrict, SpecDraftPrio,
     SpecDraftPoll, SpecDraftCpuMaskBatch, SpecDraftCpuStrictBatch, SpecDraftPrioBatch,
@@ -1135,6 +1135,29 @@ fn add_options(ex: Example) {
     }
     if add(Opt.SimpleIo, Kind.Void, "--simple-io", "", "", "", "", EX_COMPLETION | EX_CLI, 0, 0) {
         h("use basic IO for better compatibility in subprocesses and limited consoles");
+    }
+    if add(Opt.PositiveFile, Kind.Str, "--positive-file", "", "FNAME", "", "", EX_CVECTOR_GENERATOR, 0, 0) {
+        h("positive prompts file, one prompt per line (default: '");
+        h(params.cvector_positive_file);
+        h("')");
+    }
+    if add(Opt.NegativeFile, Kind.Str, "--negative-file", "", "FNAME", "", "", EX_CVECTOR_GENERATOR, 0, 0) {
+        h("negative prompts file, one prompt per line (default: '");
+        h(params.cvector_negative_file);
+        h("')");
+    }
+    if add(Opt.PcaBatch, Kind.Int, "--pca-batch", "", "N", "", "", EX_CVECTOR_GENERATOR, 0, 0) {
+        h("batch size used for PCA. Larger batch runs faster, but uses more memory (default: ");
+        hi(params.n_pca_batch);
+        h(")");
+    }
+    if add(Opt.PcaIter, Kind.Int, "--pca-iter", "", "N", "", "", EX_CVECTOR_GENERATOR, 0, 0) {
+        h("number of iterations used for PCA (default: ");
+        hi(params.n_pca_iterations);
+        h(")");
+    }
+    if add(Opt.Method, Kind.Str, "--method", "", "{pca, mean}", "", "", EX_CVECTOR_GENERATOR, 0, 0) {
+        h("dimensionality reduction method to be used (default: pca)");
     }
     if add(Opt.BenchOutputFormat, Kind.Str, "--output-format", "", "{md,jsonl}", "", "", EX_BENCH, 0, 0) {
         h("output format for batched-bench results (default: md)");

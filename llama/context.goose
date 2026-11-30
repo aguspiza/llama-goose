@@ -312,6 +312,13 @@ fn trace(b: Build&, name: const u8[:], t: ggml::Tensor) {
     b.traced.push(t);
 }
 
+// cb(cur, "l_out", il): the layer's output named as llama.cpp names it, for
+// an eval callback that looks for it (llama-cvector-generator's)
+fn l_out(b: Build&, t: ggml::Tensor, il: i64) -> ggml::Tensor {
+    ggml::set_name(t, str("l_out-", il));
+    return t;
+}
+
 fn print_traced(b: Build&) {
     for t in b.traced {
         var vals: f32[>..] = [];
@@ -757,7 +764,7 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpCA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_t5(b, ly.ffn_up, ly.ffn_gate, ly.ffn_down, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -804,7 +811,7 @@ fn build_t5_enc(b: Build&, m: model::Model&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm_enc, il);
         cur = build_ffn_t5(b, ly.ffn_up_enc, ly.ffn_gate_enc, ly.ffn_down_enc, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     return build_norm_rms(b, m, inpL, m.output_norm_enc, -1);
 }
@@ -984,7 +991,7 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
-        inpL = ggml::add(ctx, cur, sa_out);
+        inpL = l_out(b, ggml::add(ctx, cur, sa_out), il);
     }
 
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -1024,7 +1031,7 @@ fn build_phi2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         ffn = ggml::gelu(ctx, ffn);
         ffn = add_bias(b, ggml::mul_mat(ctx, ly.ffn_down, ffn), ly.ffn_down_b);
         cur = ggml::add(ctx, cur, ffn);
-        inpL = ggml::add(ctx, cur, inpL);
+        inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::add(ctx, ggml::mul_mat(ctx, m.output, cur), m.output_b);
@@ -1057,7 +1064,7 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         // SwiGLU over the two halves of up
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
-        inpL = ggml::add(ctx, residual, cur);
+        inpL = l_out(b, ggml::add(ctx, residual, cur), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return add_bias(b, ggml::mul_mat(ctx, m.output, cur), m.output_b);
@@ -1090,7 +1097,7 @@ fn build_stablelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         // without its own norm the feed-forward reads the attention's normed input
         cur = if ly.ffn_norm.p != 0 { build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il) } else { inpSA };
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1141,7 +1148,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
             cur = build_ffn_swiglu(b, ly, cur);
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     let logits = ggml::mul_mat(ctx, m.output, cur);
@@ -1192,14 +1199,14 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_norm_ln(b, m, inpL, ly.ffn_norm, ly.ffn_norm_b, il);
             cur = build_ffn_gelu(b, ly, cur);
             cur = ggml::add(ctx, cur, inpL);
-            inpL = ggml::add(ctx, cur, attn_out);
+            inpL = l_out(b, ggml::add(ctx, cur, attn_out), il);
         } else {
             let ffn_inp = ggml::add(ctx, cur, inpL);
             cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il);
             cur = if hp.arch == model::Arch.Jais { build_ffn_swiglu(b, ly, cur) }
                   else if hp.arch == model::Arch.Nemotron { build_ffn_relu_sqr(b, ly, cur) }
                   else { build_ffn_gelu(b, ly, cur) };
-            inpL = ggml::add(ctx, cur, ffn_inp);
+            inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         }
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
@@ -1251,7 +1258,7 @@ fn build_bitnet(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::swiglu_split(ctx, gate, up);
         cur = build_norm_rms(b, m, cur, ly.ffn_sub_norm, il);
         cur = mul_mat_s(b, ly.ffn_down, cur, ly.ffn_down_s);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.tok_embd, cur);
@@ -1280,7 +1287,7 @@ fn build_chatglm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1312,7 +1319,7 @@ fn build_gemma(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
-        inpL = ggml::add(ctx, cur, sa_out);
+        inpL = l_out(b, ggml::add(ctx, cur, sa_out), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1346,7 +1353,7 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = norm(ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = norm(inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1377,7 +1384,7 @@ fn build_openelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, residual, cur);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1414,7 +1421,7 @@ fn build_smallthinker(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_moe_ffn(b, m, ly, cur, Ffn.Relu, true, hp.expert_weights_scale, hp.expert_gating_func, probs);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1446,7 +1453,7 @@ fn build_arcee(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = ggml::sqr(ctx, ggml::relu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         cur = ggml::mul_mat(ctx, ly.ffn_down, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1508,7 +1515,7 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_ffn_swiglu(b, ly, ffn_inp);
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1541,7 +1548,7 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -1580,7 +1587,7 @@ fn build_gemma2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let gate = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
-        inpL = ggml::add(ctx, cur, sa_out);
+        inpL = l_out(b, ggml::add(ctx, cur, sa_out), il);
     }
 
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -1622,7 +1629,7 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         if il == 0 { trace(b, "l_out-0", inpL); }
         // nanbeige: the output norm between loops of its layers
         if hp.n_loops > 1 && (il + 1) % hp.n_layer_phys == 0 && il + 1 < n_layer && !hp.skip_loop_final_norm {
@@ -1667,7 +1674,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         if il < hp.n_deepstack_layers {
             let ds = ggml::view_2d(ctx, inp_embd, n_embd, b.n_tokens, ggml::nb(inp_embd, 1), (il + 1) * n_embd * 4);
             inpL = ggml::add(ctx, inpL, ds);
@@ -1833,7 +1840,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             }
             cur = build_norm_rms(b, m, inpSA, ly.ffn_norm, il);
             cur = build_ffn_swiglu(b, ly, cur);
-            inpL = ggml::add(ctx, cur, inpSA);
+            inpL = l_out(b, ggml::add(ctx, cur, inpSA), il);
             continue;
         }
         if hp.is_recr[il] {
@@ -1865,7 +1872,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_ffn_swiglu(b, ly, cur);
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
-        inpL = ggml::add(ctx, ffn_inp, cur);
+        inpL = l_out(b, ggml::add(ctx, ffn_inp, cur), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
@@ -1933,7 +1940,7 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
         cur = ggml::scale(ctx, cur, scale_res);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     let n_embd_f: f32 = hp.n_embd;
@@ -2155,7 +2162,7 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         if !rwkv7 && hp.rescale_every_n_layers != 0 && (il + 1) % hp.rescale_every_n_layers == 0 {
             cur = ggml::scale(ctx, cur, 0.5);
         }
-        inpL = cur;
+        inpL = l_out(b, cur, il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2257,7 +2264,7 @@ fn build_plamo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
-        inpL = ggml::add(ctx, cur, residual);
+        inpL = ggml::add(ctx, cur, residual);    // no l_out: llama.cpp's plamo2 names none
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2283,7 +2290,8 @@ fn build_nemotron_h(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let q, k, v = build_qkv(b, m, ly, cur, il);
             cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         } else {
-            cur = build_ffn_relu_sqr(b, ly, cur);
+            // llama.cpp names the feed-forward's output l_out, in these layers alone (build_ffn_layer)
+            cur = l_out(b, build_ffn_relu_sqr(b, ly, cur), il);
         }
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -2326,7 +2334,7 @@ fn build_plamo3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
-        inpL = ggml::add(ctx, cur, residual);
+        inpL = l_out(b, ggml::add(ctx, cur, residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2361,7 +2369,7 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let attn_out = cur;
         cur = build_ffn_swiglu(b, ly, ffn_inp);
         cur = ggml::add(ctx, cur, inpL);
-        inpL = ggml::add(ctx, cur, attn_out);
+        inpL = l_out(b, ggml::add(ctx, cur, attn_out), il);
     }
     var cur = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
@@ -2393,7 +2401,7 @@ fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2486,7 +2494,7 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = cur;
         cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, ggml::mul(ctx, ffn_inp, ly.ffn_resid_scale), cur);
+        inpL = l_out(b, ggml::add(ctx, ggml::mul(ctx, ffn_inp, ly.ffn_resid_scale), cur), il);
     }
     var cur = build_norm_rms(b, m, inpL, ggml::NONE, -1);
     cur = ggml::mul_mat(ctx, m.output, cur);
@@ -2528,7 +2536,7 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = cur;
             cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
             cur = build_ffn_swiglu(b, ly, cur);
-            cur = ggml::add(ctx, cur, inpSA);
+            cur = l_out(b, ggml::add(ctx, cur, inpSA), s);
         }
         return build_norm_rms(b, m, cur, ggml::NONE, -1);
     }
@@ -2584,7 +2592,7 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let up = ggml::mul_mat(ctx, ly.ffn_up, cur);
         let gate_ffn = ggml::mul_mat(ctx, ly.ffn_gate, cur);
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::geglu_split(ctx, gate_ffn, up));
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2632,7 +2640,7 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = group_rms_norm(ffn_inp, ly.ffn_norm);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = group_rms_norm(inpL, m.output_norm);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2671,7 +2679,7 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::mul_mat(ctx, ly.ffn_down, ggml::swiglu(ctx, ggml::mul_mat(ctx, ly.ffn_up, cur)));
         apply_prec(m, cur, ly.ffn_down);
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2722,7 +2730,7 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_ffn_swiglu(b, ly, cur);
         }
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
-        inpL = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -2890,7 +2898,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
                                            ggml::row_size(ty, n_embd * n_tokens), n_embd * n_tokens * ggml::element_size(corrected));
             corrected = ggml::concat(ctx, slice_first, ggml::add(ctx, slice_rest, first_prediction), 2);
         }
-        inpL = corrected;
+        inpL = l_out(b, corrected, il);
     }
 
     // the AltUp inputs merged back into one
@@ -3081,7 +3089,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::add(ctx, pe_in, cur);
         }
         if ly.out_scale.p != 0 { cur = ggml::mul(ctx, cur, ly.out_scale); }
-        inpL = cur;
+        inpL = l_out(b, cur, il);
     }
     if prune {
         inpL = ggml::get_rows(ctx, inpL, b.inp.prune_keep);
@@ -3115,7 +3123,7 @@ fn build_mamba(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
         }
-        inpL = ggml::add(ctx, cur, inpL);
+        inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -3265,7 +3273,7 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_residual = cur;
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         cur = build_ffn_swiglu(b, ly, cur);
-        inpL = ggml::add(ctx, cur, ffn_residual);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -3335,7 +3343,7 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, prev, cur);
         let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
-        cur = ggml::add(ctx, cur, build_ffn_swiglu(b, ly, ffn_norm_out));
+        cur = l_out(b, ggml::add(ctx, cur, build_ffn_swiglu(b, ly, ffn_norm_out)), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
@@ -3384,7 +3392,7 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         var ffn_out = build_ffn_swiglu(b, ly, ffn_norm_out);
         if ly.ffn_post_norm.p != 0 { ffn_out = build_norm_rms(b, m, ffn_out, ly.ffn_post_norm, il); }
-        cur = ggml::add(ctx, cur, ffn_out);
+        cur = l_out(b, ggml::add(ctx, cur, ffn_out), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);

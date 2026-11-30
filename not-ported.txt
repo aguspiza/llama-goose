@@ -57,9 +57,6 @@ tools/mtmd/debug/mtmd-debug.cpp      llama-mtmd-debug: not ported yet
 tools/mtmd/deprecation-warning.cpp   the old programs' names: not needed
 
 # programs
-tools/cvector-generator/cvector-generator.cpp  not ported yet
-tools/cvector-generator/mean.hpp       not ported yet
-tools/cvector-generator/pca.hpp        not ported yet
 tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common/fit)
 tools/fit-params/main.cpp              not ported yet
 tools/tts/tts.cpp                      not ported yet

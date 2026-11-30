@@ -340,7 +340,7 @@ way, so it prints no such line (the file is the same).
 
 `tools/imatrix` is llama.cpp's `llama-imatrix`. The scheduler's eval
 callback hands each matrix product to a Goose collector (an `export fn`,
-called by the few lines of `tools/imatrix_hook`), which adds the squares
+called by the few lines of `tools/eval_hook`), which adds the squares
 and the values of its input into per-tensor sums, per expert for
 `MUL_MAT_ID`, and saves the file when a count of rows crosses a chunk, in
 the middle of a graph as llama.cpp does. Without a GPU the context computes
@@ -379,6 +379,37 @@ compared, as for the other programs):
 A perplexity printed with all its digits (MiniCPM 2B's, over 10^100) can
 differ in its last ones: llama.cpp adds its threads' partial sums in the
 order they finish, the port adds the rows in order.
+
+## tools/cvector_generator
+
+`tools/cvector_generator` is llama.cpp's `llama-cvector-generator`. Each
+prompt pair is decoded and the scheduler's eval callback (`tools/eval_hook`,
+as llama-imatrix's, making nothing on a data stack) keeps the layers'
+outputs, the nodes llama.cpp names `l_out`: the port's graphs now name them
+too, where each architecture's llama.cpp graph does (the layer's output; a
+feed-forward layer's alone in nemotron_h; none in plamo2). Their
+differences, without the rows with no value above 1e-6, give each layer's
+direction by their mean or by PCA: power iteration in a ggml graph on the
+CPU, from a random start drawn as libstdc++'s `std::default_random_engine`
+and `uniform_real_distribution<float>` draw it (the same values as a g++
+build for the same seed), seeded with `time(0)` at each layer.
+
+Against the workflow's `llama-cvector-generator`, each in its own directory
+with the default prompt files, `-c 512`:
+- `--method mean`: the same file and stdout on 57 of the 66 models of the
+  regression list; the others stop in both (the layer count's assertion on
+  dfm-mimir, gemma-4, Nemotron 3 and plamo-2, a full ggml context on
+  RWKV 6 and 7 and gemma-3n where the port stops at the layer count, PLM
+  and flan-t5), with exit code 3 there and 1 here;
+- PCA (`--pca-iter 100 --pca-batch 20`, both run at once): the layers whose
+  PCA starts in the same second on both sides give the same direction (20,
+  13 and 11 of Qwen3's 27 in three runs), the others another start, often
+  the same direction with the sign flipped; the rest of the output is the
+  same. The seed is the clock, so llama.cpp's own runs differ as well;
+- the errors: an unknown `--method`, PCA iterations not a multiple of the
+  batch, a missing prompt file; prompt files of different lengths (the
+  same file; llama.cpp prints six values of an empty tensor, from memory it
+  never wrote). `-h` differs in the program's path alone.
 
 ## tools/export_lora
 

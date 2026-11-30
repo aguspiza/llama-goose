@@ -30,7 +30,7 @@ import common.arg;
 import common.fit;
 import common.number;
 import common.imatrix_loader;
-import imatrix_hook from "./imatrix_hook";
+import eval_hook from "./eval_hook";
 
 let INT_MAX: i64 = 2147483647;
 
@@ -407,7 +407,7 @@ var cb_wname: u8[>..] = [];
 var cb_msg: u8[>..] = [];
 
 // IMatrixCollector::collect_imatrix, the scheduler's callback for each node.
-export "imatrix_collect" fn collect(tp: i64, ask: bool) -> bool {
+export "eval_hook_node" fn collect(tp: i64, ask: bool) -> bool {
     let t = ggml::Tensor { p: tp };
     let kind = ggml::mul_mat_kind(t);
     // when ask is true, the scheduler wants to know if we are interested in data from this tensor
@@ -1840,7 +1840,7 @@ fn main() {
     context::init(c, m, fit::n_ctx(c, m, p.n_ctx));
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
-    imatrix_hook::set(c.sched);
+    eval_hook::set(c.sched);
     let n_ctx_train = m.hp.n_ctx_train as i64;
     if p.n_ctx > n_ctx_train {
         log_wrn(str("main: model was trained on only ", n_ctx_train, " context tokens (", p.n_ctx, " specified)\n"));

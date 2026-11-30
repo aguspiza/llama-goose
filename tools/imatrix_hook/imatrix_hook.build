@@ -1,4 +1,0 @@
-// The scheduler's eval callback behind imatrix_hook.goose.
-c_sources = ["imatrix_hook.c"];
-c_include = ["../../ggml/include"];
-c_flags_cc = ["-O2"];
