@@ -99,6 +99,7 @@ in part.
 | `tools/mtmd_cli` | `llama-mtmd-cli` | a prompt and its images (`--mmproj`, `--image`), one turn |
 | `tools/batched_bench` | `llama-batched-bench` | prompts of `-npp` tokens and `-ntg` generated, for `-npl` sequences at once (`-pps`, `-tgs`, `-kvu`), a table or JSON lines |
 | `tools/results` | `llama-results` | the logits of every token of a prompt to a GGUF file (`-o`), or compared with one by their NMSE (`--check`) |
+| `tools/gguf_split` | `llama-gguf-split` | a GGUF file split by tensors or by size, or its splits merged back (`--merge`, `--delete-splits`), `--dry-run` |
 | `tools/tokenize` | `llama-tokenize` | a prompt's tokens and their pieces, or their ids (`--ids`), from `-p`, `-f` or `--stdin`; the vocabulary alone is loaded |
 
 ## Quick start

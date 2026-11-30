@@ -14,6 +14,13 @@ extern fn init_empty() -> Ctx = "gguf_init_empty";
 extern fn set_val_str(ctx: Ctx, key: const u8[:], val: const u8[:]) = "lg_gguf_set_val_str";
 extern fn add_tensor(ctx: Ctx, t: ggml::Tensor) = "gguf_add_tensor";
 extern fn write_to_file(ctx: Ctx, path: const u8[:], only_meta: bool) -> bool = "lg_gguf_write_to_file";
+extern fn set_val_u16(ctx: Ctx, key: const u8[:], val: u16) = "lg_gguf_set_val_u16";
+extern fn set_val_i32(ctx: Ctx, key: const u8[:], val: i32) = "lg_gguf_set_val_i32";
+// every key and value of src set in ctx too
+extern fn set_kv(ctx: Ctx, src: Ctx) = "gguf_set_kv";
+extern fn get_meta_size(ctx: Ctx) -> i64 = "gguf_get_meta_size";
+// the metadata as written to a file, into dst (get_meta_size bytes)
+extern fn get_meta_data(ctx: Ctx, dst: u8[:]) = "lg_gguf_get_meta_data";
 extern fn get_key(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_key";
 extern fn get_val_str(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_val_str";
 extern fn get_arr_str(ctx: Ctx, id: i64, i: i64, out: u8[>..]&) = "lg_gguf_get_arr_str";

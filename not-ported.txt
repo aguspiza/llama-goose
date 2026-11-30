@@ -5,7 +5,6 @@
 # The C API: the port's programs call llama/ directly.
 include/llama.h            the C API
 include/llama-cpp.h        the C API
-src/llama.cpp              the C API
 src/llama-ext.h            the C API's staging part
 
 # src/
@@ -67,7 +66,6 @@ tools/cvector-generator/pca.hpp        not ported yet
 tools/export-lora/export-lora.cpp      not ported yet
 tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common/fit)
 tools/fit-params/main.cpp              not ported yet
-tools/gguf-split/gguf-split.cpp        not ported yet
 tools/imatrix/imatrix.cpp              not ported yet
 tools/llama-bench/llama-bench.cpp      not ported yet
 tools/llama-bench/main.cpp             not ported yet

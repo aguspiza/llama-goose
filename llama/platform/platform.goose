@@ -3,3 +3,13 @@ namespace platform;
 
 // The bits of a wchar_t: 16 on Windows, 32 elsewhere.
 extern fn wchar_bits() -> i64 = "lg_wchar_bits";
+
+// Files read and written in pieces (platform.c), for files too big to hold
+// at once. A file is 0 when it cannot be opened; paths are UTF-8.
+extern fn file_open(path: const u8[:], mode: const u8[:]) -> u64 = "lg_file_open";
+extern fn file_close(f: u64) = "lg_file_close";
+extern fn file_seek(f: u64, offset: i64) -> bool = "lg_file_seek";
+extern fn file_write(f: u64, src: const u8[:]) -> bool = "lg_file_write";
+// len bytes of src from offset written to dst (only read if dst is 0): 0 if
+// done, 1 if a read failed, 2 if a write did
+extern fn file_copy(src: u64, offset: i64, len: i64, dst: u64) -> i64 = "lg_file_copy";

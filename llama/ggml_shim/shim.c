@@ -95,6 +95,19 @@ bool lg_gguf_write_to_file(const struct gguf_context * ctx, lg_bytes path, bool 
     return gguf_write_to_file(ctx, lg_cstr(path), only_meta);
 }
 
+void lg_gguf_set_val_u16(struct gguf_context * ctx, lg_bytes key, uint16_t val) {
+    gguf_set_val_u16(ctx, lg_cstr(key), val);
+}
+
+void lg_gguf_set_val_i32(struct gguf_context * ctx, lg_bytes key, int32_t val) {
+    gguf_set_val_i32(ctx, lg_cstr(key), val);
+}
+
+// The metadata as gguf_write_to_file writes it, into dst (gguf_get_meta_size bytes).
+void lg_gguf_get_meta_data(const struct gguf_context * ctx, lg_bytes dst) {
+    gguf_get_meta_data(ctx, dst.data);
+}
+
 // The bytes of src copied into the data of t, a tensor of a context that
 // holds its data (no_alloc false), from its first byte.
 void lg_tensor_set_data(struct ggml_tensor * t, lg_bytes src) {

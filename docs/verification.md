@@ -285,6 +285,25 @@ sequence, 93-97 against 99-104 with four). Measured the same way on
 runs vary by; its GPU time per graph is the same (16.9 against 16.6 ms,
 `GGML_VK_PERF_LOGGER`). Where the rest goes is still to be found.
 
+## tools/gguf_split
+
+`tools/gguf_split` is llama.cpp's `llama-gguf-split`: a GGUF file split into
+files of at most `--split-max-tensors` tensors or `--split-max-size` bytes
+(the metadata in the first, `--no-tensor-first-split` leaving it without
+tensors), or a split's files merged back into one (`--merge`, deleting each
+after it is copied with `--delete-splits`); `--dry-run` prints the plan.
+The tensors are copied in pieces of 64 MiB (`llama/platform`), not read
+whole. Against the workflow's `llama-gguf-split`, the same arguments, 23
+cases each on Qwen3 0.6B and granite 3.1 2B: splitting by tensors and by
+size, with no tensors first, a dry run, a 1M limit (226 files); merging,
+dry, with `--delete-splits`, onto an existing file, with a file that is not
+of the set, a truncated one, a missing one, a file that is not a split, a
+name that is not the first split's; and the argument errors. The files are
+identical byte for byte (the merge cut short by the truncated split too),
+and so are stdout, stderr (llama.cpp's `\r\n` read as `\n`, as
+`scripts/compare-completion.sh` reads them) and the exit codes. `--version`
+prints the port's line, as the other programs do.
+
 ## tools/results
 
 `tools/results` is llama.cpp's `llama-results`: the prompt is decoded with
