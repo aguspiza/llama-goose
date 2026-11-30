@@ -796,7 +796,9 @@ sinks (`ggml_flash_attn_ext_add_sinks`, and `ggml_soft_max_add_sinks`
 without flash attention), rope on the layers of its pattern. muse-glimmer:
 a sigmoid gate on the attention's output and norms after both halves. exaone-moe:
 flint's graph without sinks, with rope factors. maple: the experts' SwiGLU
-clamped (`ggml_swiglu_clamp`, its `swiglu_clamp_exp`). The accumulation precision some
+clamped (`ggml_swiglu_clamp`, its `swiglu_clamp_exp`). qwen35moe: the experts'
+gate and up in one tensor (`ffn_gate_up_exps`), a shared expert behind a
+sigmoid gate. bailingmoe2: dots1's graph with a fused QKV. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.

@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp
 import std;
 import math;
 import os;
@@ -562,11 +562,22 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     ggml::build_forward_expand(b.gf, weights);
 
     let x = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
-    let up = mm_id(b, ly.ffn_up_exps, x, selected);                             // [n_ff, n_expert_used, n_tokens]
-    let has_gate = ly.ffn_gate_exps.p != 0;
-    var h = if has_gate { mm_id(b, ly.ffn_gate_exps, x, selected) } else { up };
-    // the experts' SwiGLU clamped at a limit (swiglu_clamp_exp): fused for maple
-    let limit: f32 = if il >= 0 && il < hp.swiglu_clamp_exp.len { hp.swiglu_clamp_exp[il] } else { 0.0 };
+    var up = ggml::NONE;                                                        // [n_ff, n_expert_used, n_tokens]
+    var h = ggml::NONE;
+    if ly.ffn_gate_up_exps.p != 0 {
+        // gate and up in one product, then their halves
+        let gate_up = mm_id(b, ly.ffn_gate_up_exps, x, selected);
+        let n_ff = ggml::ne(gate_up, 0) / 2;
+        h = ggml::view_3d(ctx, gate_up, n_ff, ggml::ne(gate_up, 1), ggml::ne(gate_up, 2), ggml::nb(gate_up, 1), ggml::nb(gate_up, 2), 0);
+        up = ggml::view_3d(ctx, gate_up, n_ff, ggml::ne(gate_up, 1), ggml::ne(gate_up, 2), ggml::nb(gate_up, 1), ggml::nb(gate_up, 2),
+                           n_ff * ggml::nb(gate_up, 0));
+    } else {
+        up = mm_id(b, ly.ffn_up_exps, x, selected);
+        h = if ly.ffn_gate_exps.p != 0 { mm_id(b, ly.ffn_gate_exps, x, selected) } else { up };
+    }
+    let has_gate = ly.ffn_gate_exps.p != 0 || ly.ffn_gate_up_exps.p != 0;
+    // the experts' SwiGLU clamped at a limit (swiglu_clamp_exp, with separate gate and up): fused for maple
+    let limit: f32 = if il >= 0 && il < hp.swiglu_clamp_exp.len && ly.ffn_gate_exps.p != 0 { hp.swiglu_clamp_exp[il] } else { 0.0 };
     h = match op {
         Silu => if has_gate && limit > 1e-6 {
                     if hp.arch == model::Arch.Maple { ggml::swiglu_clamp(ctx, h, up, limit) }
@@ -1787,7 +1798,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             // qwen3moe, qwen2moe, dots1: the experts (qwen2moe's weights not
             // normalized, dots1's as its settings say), and qwen2moe's
             // shared expert times a sigmoid gate, dots1's as it is
-            let dots1 = hp.arch == model::Arch.Dots1;
+            let dots1 = hp.arch == model::Arch.Dots1 || hp.arch == model::Arch.Bailingmoe2;
             let norm_w = if dots1 { hp.expert_weights_norm } else { hp.arch != model::Arch.Qwen2moe };
             var moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, norm_w, hp.expert_weights_scale,
                                         if dots1 { hp.expert_gating_func } else { model::Gating.Softmax });
@@ -3997,8 +4008,20 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, cur, inpSA);
         let ffn_residual = cur;
+        let qwen35moe = hp.arch == model::Arch.Qwen35moe;
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
-        cur = build_ffn_swiglu(b, ly, cur);
+        if qwen35moe {
+            // the experts, and the shared expert times its sigmoid gate
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            var shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                           ffn_down: ly.ffn_down_shexp, .. }, cur);
+            let shared_gate = ggml::sigmoid(ctx, mm(b, ly.ffn_gate_inp_shexp, cur));
+            shexp = ggml::mul(ctx, shexp, shared_gate);
+            cur = ggml::add(ctx, moe_out, shexp);
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
         inpL = l_out(b, ggml::add(ctx, cur, ffn_residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -4987,7 +5010,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Ernie4_5Moe => build_ernie4_5_moe(b, m, c),
         Lfm3 => build_lfm3(b, m, c),
         Qwen2, Qwen3 => build_qwen(b, m, c),
-        Qwen35 => build_qwen35(b, m, c),
+        Qwen35, Qwen35moe => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
         Phi3, Phimoe => build_phi3(b, m, c),
@@ -5021,7 +5044,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Plamo2 => build_plamo2(b, m, c),
         Rwkv6, Rwkv7 => build_rwkv(b, m, c),
         Minicpm3 => build_minicpm3(b, m, c),
-        Qwen2vl, Qwen3vl, Qwen3vlmoe, Dots1 => build_qwen(b, m, c),
+        Qwen2vl, Qwen3vl, Qwen3vlmoe, Dots1, Bailingmoe2 => build_qwen(b, m, c),
         NemotronH => build_nemotron_h(b, m, c),
         Afmoe => build_afmoe(b, m, c),
         Gemma3n => build_gemma3n(b, m, c),

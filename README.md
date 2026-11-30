@@ -24,7 +24,7 @@ Follows llama.cpp `dfdfca22b` (2026-11-24), ggml 1.0.0.
 | Server speed, four requests at once | 130 tokens/s | 138 tokens/s |
 | Build system | `goose build` and one shell script | CMake |
 | Backends | CPU | CPU, CUDA, Vulkan, Metal, ... |
-| Architectures | 98 (33 checked on their tiny model alone) | more than a hundred |
+| Architectures | 100 (35 checked on their tiny model alone) | more than a hundred |
 | Platforms checked | Windows, MinGW-w64 gcc | Windows, Linux, macOS, Android, ... |
 
 Where the figures come from: [Numbers](#numbers).
@@ -61,7 +61,7 @@ in part.
 |---|---|
 | 🟡 GPU | Vulkan's backend builds in (see [Building](#building)), and the models run on it on one device, all their layers offloaded or some (`-ngl`, by default all of them, as llama.cpp's; the rest stay on the CPU). Not several GPUs, nor the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
-| 🟡 Architectures | 98 are ported: 65 checked with a real model, 33 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
+| 🟡 Architectures | 100 are ported: 65 checked with a real model, 35 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |
 | 🟡 Multimodal | Images through the SigLIP encoder, with the projectors of gemma3 and idefics3 (SmolVLM), in `tools/mtmd_cli`, the server (`--mmproj`: `image_url` parts and `multimodal_data`) and the cli (`--image`, `/image`). Not the other 70 encoders of `mtmd` (Qwen-VL, LLaVA, InternVL, ...), audio, video, nor images from http URLs. |
 | ❌ Adapters and state | LoRA adapters, control vectors, saving and loading a context's state (session and prompt cache files). |
@@ -308,6 +308,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | arctic | a dense feed-forward and, beside it, experts on the layer's input |
 | baichuan | llama's layers; rope only on the 7B, ALiBi on the 13B |
 | bailingmoe | llama's layers, experts and shared experts in every layer |
+| bailingmoe2 | dots1's graph with a fused QKV |
 | codeshell | LayerNorms and biases, rope, GELU |
 | cogvlm | the text's weights or the visual expert's, a plain rope, every token's logits |
 | command-r | cohere2's layers, every one roped; Q/K norms on the larger models |
@@ -333,6 +334,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | phimoe | phi3's layers with biased norms, experts |
 | plamo | attention and feed-forward side by side on one norm |
 | qwen2moe | experts, a shared expert with a sigmoid gate |
+| qwen35moe | qwen35's layers, experts (gate and up merged) and a gated shared expert |
 | qwen3moe | experts |
 | qwen3vlmoe | qwen3vl's graph with experts |
 | seed_oss | llama's layers |
@@ -348,7 +350,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
   apertus, mellum, the 7B and larger dense models (deci,
   chameleon, ...) and the
   large mixtures of experts (deepseek2 and later,
-  qwen35moe, qwen3next, openai-moe, glm4-moe, llama4,
+  qwen3next, openai-moe, glm4-moe, llama4,
   minimax, kimi, step35, laguna, ...).
   Their graphs reuse much of what is ported (experts, MLA-like attention,
   YaRN).

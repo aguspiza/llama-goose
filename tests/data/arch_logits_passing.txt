@@ -4,6 +4,7 @@ arcee-dense.gguf
 arctic-moe.gguf
 baichuan-dense.gguf
 bailingmoe-moe.gguf
+bailingmoe2-moe.gguf
 bloom-dense.gguf
 chatglm-dense.gguf
 codeshell-dense.gguf
@@ -85,6 +86,7 @@ qwen2moe-moe.gguf
 qwen2vl-dense.gguf
 qwen3-dense.gguf
 qwen35-dense.gguf
+qwen35moe-moe.gguf
 qwen3moe-moe.gguf
 qwen3vl-dense.gguf
 qwen3vlmoe-moe.gguf

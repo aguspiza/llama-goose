@@ -67,7 +67,6 @@ tools/tuning/main.cpp                  not needed: the Metal backend's kernel tu
 # architectures not ported yet (README.md: Architectures)
 src/models/apertus.cpp               not ported yet
 src/models/arwkv7.cpp                not ported yet
-src/models/bailingmoe2.cpp           not ported yet
 src/models/bailingmoe3.cpp           not ported yet
 src/models/beam.cpp                  not ported yet
 src/models/bert.cpp                  not ported yet
@@ -133,7 +132,6 @@ src/models/nomic-bert.cpp            not ported yet
 src/models/openai-moe.cpp            not ported yet
 src/models/plm.cpp                   not ported yet
 src/models/pockettts.cpp             not ported yet
-src/models/qwen35moe.cpp             not ported yet
 src/models/qwen3next.cpp             not ported yet
 src/models/qwen3tts.cpp              not ported yet
 src/models/qwen4exp.cpp              not ported yet
