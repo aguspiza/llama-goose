@@ -33,6 +33,23 @@ var n_layer_nextn: i64 = 0;
 var is_legacy = false;
 var has_metadata = false;
 
+// Empty, for the next file.
+fn reset() {
+    names.clear();
+    sums.clear();
+    counts.clear();
+    acts.clear();
+    stats.clear();
+    entries.clear();
+    datasets.clear();
+    stats_schema.clear();
+    chunk_count = 0;
+    chunk_size = 0;
+    n_layer_nextn = 0;
+    is_legacy = false;
+    has_metadata = false;
+}
+
 fn entry_name(e: Entry) -> const u8[:] { names[e.name_from..e.name_to] }
 fn entry_sums(e: Entry) -> const f32[:] { sums[e.sums_from..e.sums_to] }
 fn entry_counts(e: Entry) -> const i64[:] { counts[e.counts_from..e.counts_to] }

@@ -35,7 +35,8 @@ enum Opt {
     NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
     Fit, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
-    HfRepo, HfFile, HfToken, Junk, Output, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
+    HfRepo, HfFile, HfToken, Junk, Output, OutputFrequency, ImatOutputFormat, SaveFrequency, ProcessOutput,
+    Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -258,6 +259,9 @@ fn add_options(ex: Example) {
     }
     if add(Opt.SystemPromptFile, Kind.Str, "-sysf --system-prompt-file", "", "FNAME", "", "", EX_COMPLETION | EX_CLI | EX_DIFFUSION, 0, 0) {
         h("a file containing the system prompt (default: none)");
+    }
+    if add(Opt.InFile, Kind.Str, "--in-file", "", "FNAME", "", "", EX_IMATRIX, 0, 0) {
+        h("an input file (use comma-separated values to specify multiple files)");
     }
     if add(Opt.BinaryFile, Kind.Str, "-bf --binary-file", "", "FNAME", "", "", EX_COMMON, EX_SERVER, 0) {
         h("binary file containing the prompt (default: none)");
@@ -799,6 +803,51 @@ fn add_options(ex: Example) {
         h("output file (default: '");
         h(params.out_file);
         h("')");
+    }
+    if add(Opt.OutputFrequency, Kind.Int, "-ofreq --output-frequency", "", "N", "", "", EX_IMATRIX, 0, 0) {
+        h("output the imatrix every N iterations (default: ");
+        hi(params.n_out_freq);
+        h(")");
+    }
+    if add(Opt.ImatOutputFormat, Kind.Str, "--output-format", "", "{gguf,dat}", "", "", EX_IMATRIX, 0, 0) {
+        h("output format for imatrix file (default: ");
+        h(if params.imat_dat > 0 { "dat" } else { "gguf" });
+        h(")");
+    }
+    if add(Opt.SaveFrequency, Kind.Int, "--save-frequency", "", "N", "", "", EX_IMATRIX, 0, 0) {
+        h("save an imatrix copy every N iterations (default: ");
+        hi(params.n_save_freq);
+        h(")");
+    }
+    if add(Opt.ProcessOutput, Kind.Void, "--process-output", "", "", "", "", EX_IMATRIX, 0, 0) {
+        h("collect data for the output tensor (default: ");
+        h(if params.process_output { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.Nextn, Kind.Void, "--nextn", "", "", "", "", EX_IMATRIX, 0, 0) {
+        h("collect data for MTP/NextN layers (default: ");
+        h(if params.load_mtp { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.Ppl, Kind.Bool, "--ppl", "--no-ppl", "", "", "", EX_IMATRIX, 0, 0) {
+        h("whether to compute perplexity (default: ");
+        h(if params.compute_ppl { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.FromChunk, Kind.Int, "--chunk --from-chunk", "", "N", "", "", EX_IMATRIX, 0, 0) {
+        h("start processing the input from chunk N (default: ");
+        hi(params.i_chunk);
+        h(")");
+    }
+    if add(Opt.ShowStatistics, Kind.Void, "--show-statistics", "", "", "", "", EX_IMATRIX, 0, 0) {
+        h("show imatrix statistics and then exit (default: ");
+        h(if params.show_statistics { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.ParseSpecial, Kind.Void, "--parse-special", "", "", "", "", EX_IMATRIX, 0, 0) {
+        h("parse special tokens (chat, tool, etc) (default: ");
+        h(if params.parse_special { "true" } else { "false" });
+        h(")");
     }
     if add(Opt.Ids, Kind.Void, "--ids", "", "", "", "", EX_TOKENIZE, 0, 0) {
         h("only print the token IDs, in a Python-parseable list form like [1, 2, 3] (default: ");

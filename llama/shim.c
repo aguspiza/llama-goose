@@ -729,6 +729,15 @@ ggml_backend_sched_t lg_sched_new(ggml_backend_t gpu, ggml_backend_t cpu, ggml_b
     return s;
 }
 
+// A scheduler over the CPU's backend alone, as llama_context makes it
+// without a GPU: for a program that sets an eval callback (llama-imatrix's),
+// which the graph allocator the port uses there does not call.
+ggml_backend_sched_t lg_sched_new_cpu(ggml_backend_t cpu, int64_t graph_size) {
+    ggml_backend_t backends[1] = { cpu };
+    ggml_backend_buffer_type_t bufts[1] = { ggml_backend_get_default_buffer_type(cpu) };
+    return ggml_backend_sched_new(backends, bufts, 1, (size_t) graph_size, false, true);
+}
+
 // Whether the i-th device of the registry can load weights from a mapping.
 bool lg_dev_mmap_support(int64_t i) {
     struct ggml_backend_dev_props props;

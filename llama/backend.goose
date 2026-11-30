@@ -45,5 +45,7 @@ extern fn gallocr_measure(g: ggml::Gallocr, graph: ggml::Graph) -> i64 = "lg_gal
 extern fn dev_mmap_support(i: i64) -> bool = "lg_dev_mmap_support";
 // a scheduler over a GPU's backend and the CPU's, with their compute buffer types
 extern fn sched_new(gpu: ggml::Backend, cpu: ggml::Backend, gpu_buft: ggml::Buft, cpu_buft: ggml::Buft, graph_size: i64) -> ggml::Sched = "lg_sched_new";
+// a scheduler over the CPU's backend alone (for an eval callback)
+extern fn sched_new_cpu(cpu: ggml::Backend, graph_size: i64) -> ggml::Sched = "lg_sched_new_cpu";
 // whether a backend runs flash attention over a shared K/V's rows (ggml_flash_attn_ext_rows)
 extern fn supports_fa_rows(b: ggml::Backend, hs_k: i64, hs_v: i64) -> bool = "lg_supports_fa_rows";

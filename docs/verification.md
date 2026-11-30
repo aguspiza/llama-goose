@@ -66,6 +66,13 @@ list (not PLM and flan-t5, as below), perplexity's, batched's and parallel's on
 Qwen3, mtmd_cli's on SmolVLM and gemma-3 4B, and the server's 29 requests
 on Qwen3 and the image cases on SmolVLM.
 
+The files the options read (`-f`, `--grammar-file`, `--json-schema-file`,
+`--chat-template-file`) are read as llama.cpp's `std::ifstream` reads them,
+in text mode on Windows: each `\r\n` as `\n`, nothing from a Ctrl+Z on.
+Read byte for byte, a text with `\r\n` line ends gave other tokens, and
+perplexity printed 57.7282 for its first chunk of 128 tokens where
+llama-perplexity printed 57.4986; it prints 57.4986 now.
+
 The differences, all known:
 
 - The options of what is not ported (LoRA, control vectors, speculative
@@ -328,6 +335,52 @@ One difference is known: with `--override-kv`, llama.cpp's loader prints
 `validate_override: Using metadata override ...` for each overridden key it
 reads while it loads the hyperparameters; the port reads none of them that
 way, so it prints no such line (the file is the same).
+
+## tools/imatrix
+
+`tools/imatrix` is llama.cpp's `llama-imatrix`. The scheduler's eval
+callback hands each matrix product to a Goose collector (an `export fn`,
+called by the few lines of `tools/imatrix_hook`), which adds the squares
+and the values of its input into per-tensor sums, per expert for
+`MUL_MAT_ID`, and saves the file when a count of rows crosses a chunk, in
+the middle of a graph as llama.cpp does. Without a GPU the context computes
+through a scheduler over the CPU alone, so that the callback is called.
+The sums are kept in the order of libstdc++'s `std::unordered_map`, whose
+walk sets the order of the warnings ([ADR 0008](../decisions/0008-imatrix-collector-in-goose.md)).
+Several chunks go in one batch, one sequence each, as llama.cpp packs them
+(`-b` over `-c`); a recurrent model or T5 holds one sequence in the port,
+so for them it stops and asks for `-b` at most `-c`. The NextN layers
+(`--nextn` on a model with them, `--model-draft`) are not ported.
+
+Against the workflow's `llama-imatrix`, the same arguments, each in its own
+directory, every file they write is identical byte for byte, and so are
+stdout (the ETA, a time, masked) and the tool's own lines on stderr (the
+loader's and `common_log`'s other lines, with their timestamps, are not
+compared, as for the other programs):
+- Qwen3 0.6B: `-c 128` with 16 chunks per batch and with one (`-b 128`),
+  `-c 256 -b 128` (two batches per chunk), `-ub 64`, `--chunk 2`,
+  `--parse-special`, `--process-output`, `--no-ppl`, `--output-format dat`,
+  `-ofreq 2 --save-frequency 2` (the copies, one saved halfway through a
+  ubatch), `--in-file` merged into a new run, and files combined without a
+  prompt (GGUF with `.dat`, two GGUF, to `.dat`); `--show-statistics` of a
+  GGUF and of a `.dat`; `-h`; the errors (no file, no prompt, a bad format,
+  too few tokens, `-c 0`);
+- granite 3.1 1B-A400M and SmallThinker 4B-A0.6B (experts): the same files,
+  GGUF and `.dat`, and the same warnings of partial data, in the same order;
+- the 66 models of the regression list, `-c 128 --chunks 2` (16 chunks
+  per batch, on the GPU): 52 the same; the 9 recurrent and hybrid ones
+  (mamba, mamba2, RWKV 6 and 7, Falcon-H1, Jamba, granite 4.0-H, plamo-2,
+  Nemotron 3) the same with `-b 128`, which the port asks them for;
+  gemma-3n and gemma-4 the same with `-b 128`, but not with several
+  sequences per batch, where the port's values differ from llama.cpp's (a
+  bug of the port's streams with those models, next to fix); MiniCPM 2B
+  the same file, with a perplexity that differs past its 14th digit (below);
+  PLM and flan-t5 stop in both (flan-t5 at the same assertion, with exit
+  code 3 there and 1 here).
+
+A perplexity printed with all its digits (MiniCPM 2B's, over 10^100) can
+differ in its last ones: llama.cpp adds its threads' partial sums in the
+order they finish, the port adds the rows in order.
 
 ## tools/llama_bench
 

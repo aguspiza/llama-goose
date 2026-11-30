@@ -14,6 +14,8 @@ extern fn init_empty() -> Ctx = "gguf_init_empty";
 extern fn set_val_str(ctx: Ctx, key: const u8[:], val: const u8[:]) = "lg_gguf_set_val_str";
 extern fn add_tensor(ctx: Ctx, t: ggml::Tensor) = "gguf_add_tensor";
 extern fn write_to_file(ctx: Ctx, path: const u8[:], only_meta: bool) -> bool = "lg_gguf_write_to_file";
+// the strings of strs, each ended by a NUL, as an array
+extern fn set_arr_str(ctx: Ctx, key: const u8[:], strs: const u8[:]) = "lg_gguf_set_arr_str";
 extern fn set_val_u16(ctx: Ctx, key: const u8[:], val: u16) = "lg_gguf_set_val_u16";
 extern fn set_val_i32(ctx: Ctx, key: const u8[:], val: i32) = "lg_gguf_set_val_i32";
 extern fn set_val_u32(ctx: Ctx, key: const u8[:], val: u32) = "lg_gguf_set_val_u32";

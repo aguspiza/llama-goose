@@ -63,7 +63,6 @@ tools/cvector-generator/pca.hpp        not ported yet
 tools/export-lora/export-lora.cpp      not ported yet
 tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common/fit)
 tools/fit-params/main.cpp              not ported yet
-tools/imatrix/imatrix.cpp              not ported yet
 tools/rpc/rpc-server.cpp               the RPC backend: not ported yet
 tools/tts/tts.cpp                      not ported yet
 tools/tuning/bench.cpp                 not ported yet

@@ -10,11 +10,12 @@ extern fn c_fmt_fixed(out: u8[:], v: f64) -> i64 = "jinja_fmt_fixed";
 extern fn c_fmt_exp(out: u8[:], prec: i64, v: f64) -> i64 = "jinja_fmt_exp";
 extern fn c_fmt_f(out: u8[:], width: i64, prec: i64, v: f64) -> i64 = "common_fmt_f";
 
-// v as printf's %W.Pf writes it, appended to out.
+// v as printf's %W.Pf writes it, appended to out: every digit of a large v
+// (up to 309 before the point).
 fn fmt_f(out: u8[>..]&, width: i64, prec: i64, v: f64) {
-    var buf: u8[64] = [0; 64];
+    var buf: u8[512] = [0; 512];
     let n = c_fmt_f(buf[..], width, prec, v);
-    out.append(buf[..min(n, 63)]);
+    out.append(buf[..min(n, 511)]);
 }
 extern fn c_strtod(s: const u8[:], used: i64&) -> f64 = "jinja_strtod";
 extern fn c_stoi(s: const u8[:], base: i64, ok: i64&) -> i64 = "jinja_stoi";

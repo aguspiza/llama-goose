@@ -107,6 +107,15 @@ root struct Params {
     tokenize_stdin: bool = false,       // tokenize: the prompt from stdin
     tokenize_no_bos: bool = false,      // tokenize: no BOS even if the model adds one
     tokenize_show_count: bool = false,  // tokenize: the number of tokens too
+    in_files: u8[>..] = [],             // imatrix: the --in-file files, each ended by a NUL
+    n_out_freq: i64 = 10,               // imatrix: save every N chunks,
+    n_save_freq: i64 = 0,               // a copy every N chunks,
+    imat_dat: i64 = 0,                  // as .dat (1), GGUF (-1), or GGUF warning of another suffix (0)
+    process_output: bool = false,       // imatrix: collect the output tensor too,
+    load_mtp: bool = false,             // and the NextN layers
+    compute_ppl: bool = true,
+    i_chunk: i64 = 0,                   // imatrix: the chunks skipped
+    show_statistics: bool = false,
     n_ctx_checkpoints: i64 = 32,
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
@@ -447,9 +456,23 @@ fn stoul(v: const u8[:]) -> u64 {
 fn is_finite(f: f32) -> bool { f == f && f - f == 0.0 }
 
 // read_file, as a handler reads it.
+// On Windows the std::ifstream of a handler reads in text mode: each \r\n
+// as \n, and nothing from the first Ctrl+Z (0x1A) on.
 fn read_into(path: const u8[:], out: u8[>..]&) {
     out.clear();
     if !read_file(path, out) { runtime(str("error: failed to open file '", path, "'\n")); }
+    guard DIR_SEP == '\\' else { return; }
+    var n = 0;
+    var i = 0;
+    while i < out.len {
+        let c = out[i];
+        if c == 0x1A { break; }
+        if c == '\r' && i + 1 < out.len && out[i + 1] == '\n' { i++; continue; }
+        out[n] = c;
+        n++;
+        i++;
+    }
+    out.resize(n, 0);
 }
 
 // parse_csv_row: comma-separated fields, a quoted one keeping its commas,
@@ -739,6 +762,32 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         ServerBase => { params.server_base.clear(); params.server_base.append(v); },
         Output => { params.out_file.clear(); params.out_file.append(v); },
+        OutputFrequency => { params.n_out_freq = n; },
+        ImatOutputFormat => {
+            if v == "gguf" { params.imat_dat = -1; }
+            else if v == "dat" { params.imat_dat = 1; }
+            else { invalid("invalid output format"); }
+        },
+        SaveFrequency => { params.n_save_freq = n; },
+        ProcessOutput => { params.process_output = true; },
+        Nextn => { params.load_mtp = true; },
+        Ppl => { params.compute_ppl = b; },
+        FromChunk => { params.i_chunk = n; },
+        ShowStatistics => { params.show_statistics = true; },
+        ParseSpecial => { params.parse_special = true; },
+        InFile => {
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                if ch != 0 { continue; }
+                let item = items[start..k];
+                if !file_exists(item) { runtime(str("error: failed to open file '", item, "'\n")); }
+                params.in_files.append(item);
+                params.in_files.push(0);
+                start = k + 1;
+            }
+        },
         Host => {
             var hosts: u8[>..] = [];
             add_csv_row(v, hosts, false);

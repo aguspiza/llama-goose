@@ -70,7 +70,7 @@ in part.
 | 🟡 `llama-server` | Not embeddings, rerank, infill, token probabilities (`n_probs`, `logprobs`), the prompt cache in RAM (`--cache-ram`), the web UI, the Anthropic and Responses APIs, nor the endpoints [Programs](#programs) does not name. |
 | 🟡 `llama-completion`, `llama-cli` | Not prompt cache files; the cli has no audio or video. |
 | 🟡 `common/` | The argument parser takes all of llama.cpp's options, but those of what is not ported (LoRA, speculative decoding, devices, ...) fail as an invalid value; it reads no config files (`config.ini`) and no remote presets. Downloads with `-hf` are ported (see [Quick start](#quick-start)), but not from a plain URL (`-mu`) or Docker, nor the cache's lock files. `--fit` is ported for the host memory (there are no devices). So are the flags of where and how the weights are loaded: `-lm` (mmap, mlock, direct I/O), `-lzm`, `--repack`/`-nr`, and `-ot`, `-cmoe`, `-ncmoe`, which with the CPU alone move nothing. |
-| ❌ Other programs | `llama-embedding`, `llama-tts`, `llama-imatrix` and the rest of llama.cpp's tools and examples. |
+| ❌ Other programs | `llama-embedding`, `llama-tts` and the rest of llama.cpp's tools and examples. |
 
 ## What is ported
 
@@ -102,6 +102,7 @@ in part.
 | `tools/gguf_split` | `llama-gguf-split` | a GGUF file split by tensors or by size, or its splits merged back (`--merge`, `--delete-splits`), `--dry-run` |
 | `tools/llama_bench` | `llama-bench` | prompt and generation speed for every combination of the parameters, at a depth (`-d`); markdown, CSV, JSON, JSON lines or SQL; what the port cannot run yet (other KV cache types, `-fa 0`, several devices) is refused ([ADR 0007](decisions/0007-llama-bench-refuses-what-the-port-cannot-run.md)) |
 | `tools/quantize` | `llama-quantize` | a model to another file type (Q4_K_M, IQ4_XS, F16, ...), with an importance matrix (GGUF or `.dat`), `--pure`, `--tensor-type`, `--prune-layers`, `--override-kv`, `--dry-run`; not the search for a target size (`--target-bpw`, `--target-size`) |
+| `tools/imatrix` | `llama-imatrix` | the importance matrix of a model over a text, GGUF (with each tensor's statistics) or `.dat`, saved every `-ofreq` chunks and copied every `--save-frequency`; merged with earlier files (`--in-file`); `--show-statistics`; not the NextN layers (`--nextn` on a model that has them, `--model-draft`); a recurrent model or T5 takes one sequence per batch (`-b` at most `-c`) ([ADR 0008](decisions/0008-imatrix-collector-in-goose.md)) |
 | `tools/tokenize` | `llama-tokenize` | a prompt's tokens and their pieces, or their ids (`--ids`), from `-p`, `-f` or `--stdin`; the vocabulary alone is loaded |
 
 ## Quick start

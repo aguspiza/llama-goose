@@ -15,6 +15,9 @@ extern fn set_name(t: Tensor, name: const u8[:]) = "lg_set_name";
 extern fn tensor_set_data(t: Tensor, src: const u8[:]) = "lg_tensor_set_data";
 extern fn ne(t: Tensor, i: i32) -> i64 = "lg_tensor_ne";
 extern fn nb(t: Tensor, i: i32) -> i64 = "lg_tensor_nb";
+extern fn src(t: Tensor, i: i32) -> Tensor = "lg_tensor_src";
+// 1 for a matrix product (MUL_MAT), 2 for one of experts (MUL_MAT_ID), else 0
+extern fn mul_mat_kind(t: Tensor) -> i32 = "lg_tensor_mul_mat";
 extern fn tensor_type(t: Tensor) -> i32 = "lg_tensor_type";
 extern fn allocated(t: Tensor) -> bool = "lg_tensor_allocated";
 extern fn gallocr_new(b: Backend) -> Gallocr = "lg_gallocr_new";
@@ -35,5 +38,6 @@ extern fn backend_set_f16(t: Tensor, src: const f32[:]) = "lg_backend_tensor_set
 // dst.len floats from element `offset` on.
 extern fn backend_get_f32(t: Tensor, dst: f32[:], offset: i64) = "lg_backend_tensor_get_f32";
 // dst.len (src.len) bytes from byte `offset` on.
+extern fn backend_get_i32(t: Tensor, dst: i32[:], offset: i64) = "lg_backend_tensor_get_i32";
 extern fn backend_get_bytes(t: Tensor, dst: u8[:], offset: i64) = "lg_backend_tensor_get_bytes";
 extern fn backend_set_bytes(t: Tensor, src: const u8[:], offset: i64) = "lg_backend_tensor_set_bytes";

@@ -190,6 +190,28 @@ struct ggml_tensor * lg_get_tensor(struct ggml_context * ctx, lg_bytes name) {
 void lg_tensor_name(const struct ggml_tensor * t, gs_rref out) { lg_append_cstr(out, t->name); }
 void lg_set_name(struct ggml_tensor * t, lg_bytes name) { ggml_set_name(t, lg_cstr(name)); }
 int64_t lg_tensor_nb(const struct ggml_tensor * t, int32_t i) { return (int64_t) t->nb[i]; }
+struct ggml_tensor * lg_tensor_src(const struct ggml_tensor * t, int32_t i) { return t->src[i]; }
+// 1 for a matrix product (GGML_OP_MUL_MAT), 2 for one of experts (MUL_MAT_ID), else 0.
+int32_t lg_tensor_mul_mat(const struct ggml_tensor * t) {
+    return t->op == GGML_OP_MUL_MAT ? 1 : t->op == GGML_OP_MUL_MAT_ID ? 2 : 0;
+}
+
+// gguf_set_arr_str of the strings in strs, each ended by a NUL.
+void lg_gguf_set_arr_str(struct gguf_context * ctx, lg_bytes key, lg_bytes strs) {
+    const char * s = (const char *) strs.data;
+    size_t n = 0;
+    for (int64_t i = 0; i < strs.len; i++) n += s[i] == 0;
+    const char ** list = (const char **) malloc((n ? n : 1) * sizeof(char *));
+    size_t k = 0;
+    for (int64_t i = 0; i < strs.len; i++) {
+        if (i == 0 || s[i - 1] == 0) list[k++] = s + i;
+    }
+    char * kz = (char *) malloc((size_t) key.len + 1);
+    memcpy(kz, key.data, (size_t) key.len); kz[key.len] = 0;
+    gguf_set_arr_str(ctx, kz, list, n);
+    free(kz);
+    free(list);
+}
 
 // Reads the data of every tensor in ctx from a GGUF file: at the file's data
 // offset plus the tensor's own. False if the file cannot be read.
@@ -257,6 +279,10 @@ void lg_backend_tensor_set_f16(struct ggml_tensor * t, lg_f32s src) {
 
 void lg_backend_tensor_get_f32(const struct ggml_tensor * t, lg_f32s dst, int64_t offset) {
     ggml_backend_tensor_get(t, dst.data, (size_t) offset * sizeof(float), (size_t) dst.len * sizeof(float));
+}
+
+void lg_backend_tensor_get_i32(const struct ggml_tensor * t, lg_i32s dst, int64_t offset) {
+    ggml_backend_tensor_get(t, dst.data, (size_t) offset * sizeof(int32_t), (size_t) dst.len * sizeof(int32_t));
 }
 
 void lg_backend_tensor_get_bytes(const struct ggml_tensor * t, lg_bytes dst, int64_t offset) {

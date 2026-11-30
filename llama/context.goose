@@ -55,6 +55,8 @@ struct Context {
     n_enc: i64,
     galloc: ggml::Gallocr,
     sched: ggml::Sched,          // with the model offloaded: the GPU's and the CPU's backends, instead of galloc
+    cpu_sched: bool = false,     // without a GPU, a scheduler over the CPU alone instead of galloc, for
+                                 // an eval callback (sched_set_eval_callback) the program sets on it
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
 }
 
@@ -134,7 +136,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         c.fused_kv_rows = m.i_gpu_start >= n_layer || llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k, m.hp.n_embd_head_v);
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
-        c.galloc = ggml::gallocr_new(m.backend);
+        if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, MAX_NODES); } else { c.galloc = ggml::gallocr_new(m.backend); }
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     c.n_past = 0;
@@ -580,8 +582,15 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let n_cells = if own_swa { c.n_swa_cells } else { c.n_ctx_seq };     // a stream's
     let kv_idxs = if own_swa { b.inp.kv_idxs_swa } else { b.inp.kv_idxs };
     if src == il {
-        ggml::build_forward_expand(b.gf, v_cur);
-        ggml::build_forward_expand(b.gf, k_cur);
+        // in llama.cpp's order: k after v (for the rope's fusion with its store), but k first
+        // with a sliding-window cache (build_attn_iswa_impl)
+        if c.n_swa_cells > 0 {
+            ggml::build_forward_expand(b.gf, k_cur);
+            ggml::build_forward_expand(b.gf, v_cur);
+        } else {
+            ggml::build_forward_expand(b.gf, v_cur);
+            ggml::build_forward_expand(b.gf, k_cur);
+        }
         // heads and their values merged into rows; k and v may be views of a fused QKV (cpy_k, cpy_v)
         let k_rows = ggml::view_2d(ctx, k_cur, n_embd_k, b.n_tokens, ggml::nb(k_cur, 2), 0);
         let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, b.n_tokens, ggml::nb(v_cur, 2), 0);
@@ -4113,6 +4122,7 @@ fn compute_graph(c: Context&, m: model::Model&, g: ggml::Graph) -> bool {
 fn on_sched(b: Build&, c: Context&, m: model::Model&) {
     guard c.sched.p != 0 else { return; }
     ggml::sched_reset(c.sched);
+    guard m.gpu >= 0 else { return; }   // the CPU's scheduler: every node on the CPU
     b.sched = c.sched;
     b.norm_on_dev = b.n_tokens < 32 || m.n_gpu_layers > m.hp.n_layer;
 }
