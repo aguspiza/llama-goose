@@ -92,6 +92,7 @@ extern fn gelu_quick(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu_quick";
 extern fn geglu_quick_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_quick_split";
 extern fn swiglu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_swiglu";
 extern fn swiglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_swiglu_split";
+extern fn swiglu_clamp(ctx: Ctx, a: Tensor, b: Tensor, limit: f32) -> Tensor = "ggml_swiglu_clamp";
 extern fn soft_max(ctx: Ctx, a: Tensor) -> Tensor = "ggml_soft_max";
 extern fn soft_max_ext(ctx: Ctx, a: Tensor, mask: Tensor, scale: f32, max_bias: f32) -> Tensor = "ggml_soft_max_ext";
 extern fn reshape_1d(ctx: Ctx, a: Tensor, ne0: i64) -> Tensor = "ggml_reshape_1d";
@@ -144,6 +145,9 @@ extern fn rope_ext_inplace(ctx: Ctx, a: Tensor, pos: Tensor, freqs: Tensor, n_di
 extern fn rope_set_offset(a: Tensor, n_offs: i32) -> Tensor = "ggml_rope_set_offset";
 extern fn flash_attn_ext(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor,
                          scale: f32, max_bias: f32, logit_softcap: f32) -> Tensor = "ggml_flash_attn_ext";
+// a learned sink per head, in the softmax's denominator
+extern fn flash_attn_ext_add_sinks(a: Tensor, sinks: Tensor) = "ggml_flash_attn_ext_add_sinks";
+extern fn soft_max_add_sinks(a: Tensor, sinks: Tensor) = "ggml_soft_max_add_sinks";
 // flash_attn_ext where each slice of q attends to its own list of k and v rows (kv_rows: [n_kv, n_slices], -1 for padding)
 extern fn flash_attn_ext_rows(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, kv_rows: Tensor,
                               scale: f32, max_bias: f32, logit_softcap: f32) -> Tensor = "ggml_flash_attn_ext_rows";

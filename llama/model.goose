@@ -18,6 +18,9 @@
 // port-of: src/models/qwen2vl.cpp src/models/qwen3vl.cpp src/models/nemotron-h.cpp src/models/afmoe.cpp src/models/gemma3n.cpp src/models/gemma4.cpp src/models/t5.cpp
 // port-of: src/models/minicpm.cpp src/models/plamo3.cpp src/models/cohere2.cpp src/models/pangu-embed.cpp src/models/limite.cpp src/models/hrm-text.cpp src/models/spark2-5.cpp src/models/k2-horizon.cpp src/models/glm4.cpp
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
+// port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
+// port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
@@ -49,7 +52,7 @@ enum Arch {
     Olmo, Qwen, Refact, Mpt, Jais, Nemotron, Maincoder, Nanbeige, Bitnet, Chatglm, Mamba,
     Mamba2, FalconH1, GraniteHybrid, Jamba, Plamo2, Rwkv6, Rwkv7, Minicpm3, Qwen2vl, Qwen3vl,
     NemotronH, Afmoe, Gemma3n, Gemma4, T5, Minicpm, Plamo3, Cohere2, PanguEmbed, Limite,
-    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe,
+    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe, Xverse, Orion, Baichuan, Plamo, SeedOss, CommandR, Talkie, Codeshell, Jais2, Falcon, HunyuanVl, Paddleocr, Lfm2moe, Ernie4_5Moe, Dbrx, Grok, Qwen3vlmoe, Deepseek, Dots1, Bailingmoe, Arctic, HunyuanMoe, Cogvlm, Kolibri1, Grovemoe, Flint, MuseGlimmer, ExaoneMoe, Maple,
 }
 
 struct HParams {
@@ -80,6 +83,13 @@ struct HParams {
     expert_weights_norm: bool,   // the weights divided by their sum
     n_expert_shared: u32,
     n_layer_dense_lead: u32,     // the first layers without experts
+    n_moe_layer_step: u32,       // ernie4_5-moe: experts in every n-th layer
+    f_attn_out_scale: f32,       // grok: the scores' multiplier before their softcap
+    n_ff_chexp: u32,             // grovemoe: the chunk experts' size,
+    expert_group_scale: f32,     // their output's scale,
+    n_group_experts: u32,        // and the experts per group
+    rope_pattern: bool[..512],   // flint: the layers that rope
+    swiglu_clamp_exp: f32[..512],    // maple: the experts' SwiGLU limit per layer, 0 none
     n_value_expert: u32,         // k2-horizon's MoVA: the value experts,
     n_value_expert_used: u32,    // and how many each token uses
     ssm_d_conv: u32,             // gated delta nets: the convolution's width,
@@ -205,6 +215,16 @@ struct Layer {
     shortconv_in_proj: ggml::Tensor,
     shortconv_out_proj: ggml::Tensor,
     ffn_gate_inp_shexp: ggml::Tensor,  // qwen2moe: the shared expert's sigmoid gate
+    ffn_norm_exps: ggml::Tensor,     // arctic: the experts' own norm
+    attn_sinks: ggml::Tensor,        // flint: a sink per head
+    ffn_gate_chexps: ggml::Tensor,   // grovemoe: the chunk experts
+    ffn_down_chexps: ggml::Tensor,
+    ffn_up_chexps: ggml::Tensor,
+    visexp_attn_wqkv: ggml::Tensor,  // cogvlm: the weights the image embeddings go through
+    visexp_attn_wo: ggml::Tensor,
+    visexp_ffn_gate: ggml::Tensor,
+    visexp_ffn_down: ggml::Tensor,
+    visexp_ffn_up: ggml::Tensor,
     attn_v_gate: ggml::Tensor,       // k2-horizon's MoVA: the value router,
     attn_v_gate_b: ggml::Tensor,     // its bias of the choice,
     attn_v_exps: ggml::Tensor,       // and the value experts
@@ -362,7 +382,7 @@ fn arch_name_of(arch: Arch) -> const u8[:] {
             GraniteMoe => "granitemoe", Smallthinker => "smallthinker",
             Gemma => "gemma", Olmo => "olmo", Qwen => "qwen", Refact => "refact", Mpt => "mpt", Jais => "jais", Nemotron => "nemotron",
             Maincoder => "maincoder", Nanbeige => "nanbeige", Bitnet => "bitnet", Chatglm => "chatglm", Mamba => "mamba", Mamba2 => "mamba2",
-            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", _ => "unknown" }
+            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", Xverse => "xverse", Orion => "orion", Baichuan => "baichuan", Plamo => "plamo", SeedOss => "seed_oss", CommandR => "command-r", Talkie => "talkie", Codeshell => "codeshell", Jais2 => "jais2", Falcon => "falcon", HunyuanVl => "hunyuan_vl", Paddleocr => "paddleocr", Lfm2moe => "lfm2moe", Ernie4_5Moe => "ernie4_5-moe", Dbrx => "dbrx", Grok => "grok", Qwen3vlmoe => "qwen3vlmoe", Deepseek => "deepseek", Dots1 => "dots1", Bailingmoe => "bailingmoe", Arctic => "arctic", HunyuanMoe => "hunyuan-moe", Cogvlm => "cogvlm", Kolibri1 => "kolibri1", Grovemoe => "grovemoe", Flint => "flint", MuseGlimmer => "muse-glimmer", ExaoneMoe => "exaone-moe", Maple => "maple", _ => "unknown" }
 }
 
 // llm_type_name of the type each architecture's load_arch_hparams gives the
@@ -384,6 +404,7 @@ fn type_name(m: Model&) -> const u8[:] {
                 _ => U,
             }
         },
+        Lfm2moe => match nl { 24 => "8B.A1B", 40 => "24B.A2B", _ => U },
         Lfm2 => match nff { 2560 => "230M", 4608 => "350M", 6912 => "700M", 8192 => "1.2B", 10752 => "2.6B", _ => U },
         Lfm3 => if nff == 7680 { "1.7B" } else { U },
         Qwen2 => match nl {
@@ -408,11 +429,11 @@ fn type_name(m: Model&) -> const u8[:] {
         },
         Internlm2 => match nl { 32 => "7B", 48 => "20B", _ => U },
         Exaone => if nl == 32 { "8B" } else { U },
-        Ernie4_5 => match nl { 18 => "0.3B", 28 => "21B.A3B", 54 => "300B.A47B", _ => U },
+        Ernie4_5, Paddleocr, Ernie4_5Moe => match nl { 18 => "0.3B", 28 => "21B.A3B", 54 => "300B.A47B", _ => U },
         Arcee => if nl == 36 { "4B" } else { U },
         Olmo2 => match nl { 16 => "1B", 32 => "7B", 40 => "13B", 64 => "32B", _ => U },
         Exaone4 => match nl { 30 => "1.2B", 64 => "32B", _ => U },
-        HunyuanDense => match ne { 1024 => "0.5B", 2048 => "1.8B", 3072 => "4B", 4096 => "7B", _ => U },
+        HunyuanDense, HunyuanVl => match ne { 1024 => "0.5B", 2048 => "1.8B", 3072 => "4B", 4096 => "7B", _ => U },
         Gpt2 => match nl { 12 => "0.1B", 24 => "0.4B", 36 => "0.8B", 48 => "1.5B", _ => U },
         Starcoder => match nl { 24 => "1B", 36 => "3B", 42 => "7B", 40 => "15B", _ => U },
         Gptneox => match nl {
@@ -483,10 +504,34 @@ fn type_name(m: Model&) -> const u8[:] {
         Spark2_5 => if nl == 28 { "1.7B" } else { U },
         K2Horizon => match nl { 28 => "1B", 36 => match ne { 2560 => "4B", 4096 => "7B", _ => U }, 48 => "36B", 64 => "32B", _ => U },
         Glm4 => match nl { 17 => "1B", 40 => "9B", 61 => "32B", _ => U },
-        Qwen3moe => match nl { 48 => "30B.A3B", 94 => "235B.A22B", _ => U },
+        Qwen3moe, Qwen3vlmoe => match nl { 48 => "30B.A3B", 94 => "235B.A22B", _ => U },
         Qwen2moe => match nl { 24 => "A2.7B", 28 => "57B.A14B", _ => U },
         Olmoe => if nl == 16 { "A1.7B" } else { U },
         Phimoe => if nl == 32 { "16x3.8B" } else { U },
+        Xverse => match nl { 32 => "7B", 40 => "13B", 80 => "65B", _ => U },
+        Orion => if nl == 40 { "14B" } else { U },
+        Baichuan => match nl { 32 => "7B", 40 => "13B", _ => U },
+        Plamo => if nl == 40 { "13B" } else { U },
+        SeedOss => if nl == 64 { "36B" } else { U },
+        CommandR => if nl == 40 { "35B" } else { U },
+        Talkie => if nl == 40 { "13B" } else { U },
+        Codeshell => if nl == 42 { "7B" } else { U },
+        Jais2 => match nl { 32 => "8B", 68 => "70B", _ => U },
+        Falcon => match nl { 32 => "7B", 60 => "40B", _ => U },
+        Dbrx => if nl == 40 { "16x12B" } else { U },
+        Grok => if nl == 64 { "314B" } else { U },
+        Deepseek => match hp.n_ff_exp[0] { 1408 => "16B", 1792 => "20B", _ => U },
+        Dots1 => if nl == 62 { "142B" } else { U },
+        Bailingmoe => match nl { 28 => "16B", 88 => "290B", _ => U },
+        Arctic => if hp.n_expert == 128 && nl == 35 { "10B+128x3.66B" } else { U },
+        HunyuanMoe => if nl == 32 { "A13B" } else { U },
+        Cogvlm => if nl == 32 { "13B" } else { U },
+        Kolibri1 => if nl == 50 { "78B.A3.5B" } else { U },
+        Grovemoe => if nl == 48 { "30B.A3B" } else { U },
+        Flint => U,
+        MuseGlimmer => if nl == 52 { "30B" } else { U },
+        ExaoneMoe => match nl { 32 => "30B.A3B", 48 => "235B.A22B", _ => U },
+        Maple => if nl == 24 { "20B" } else { U },
         // jamba, nanbeige, qwen2vl: none
         _ => U,
     };
@@ -601,6 +646,22 @@ fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "qwen2moe" { return Arch.Qwen2moe; }
     if name == "olmoe" { return Arch.Olmoe; }
     if name == "phimoe" { return Arch.Phimoe; }
+    if name == "xverse" { return Arch.Xverse; }
+    if name == "orion" { return Arch.Orion; }
+    if name == "baichuan" { return Arch.Baichuan; }
+    if name == "plamo" { return Arch.Plamo; }
+    if name == "seed_oss" { return Arch.SeedOss; }
+    if name == "command-r" { return Arch.CommandR; }
+    if name == "talkie" { return Arch.Talkie; }
+    if name == "codeshell" { return Arch.Codeshell; }
+    if name == "jais2" { return Arch.Jais2; }
+    if name == "falcon" { return Arch.Falcon; }
+    if name == "hunyuan_vl" { return Arch.HunyuanVl; }
+    if name == "paddleocr" { return Arch.Paddleocr; }
+    if name == "lfm2moe" { return Arch.Lfm2moe; }
+    if name == "ernie4_5-moe" { return Arch.Ernie4_5Moe; }
+    if name == "dbrx" { return Arch.Dbrx; }
+    if name == "grok" { return Arch.Grok; }
     if name == "qwen35" { return Arch.Qwen35; }
     if name == "gemma2" { return Arch.Gemma2; }
     if name == "phi2" { return Arch.Phi2; }
@@ -646,6 +707,19 @@ fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "minicpm3" { return Arch.Minicpm3; }
     if name == "qwen2vl" { return Arch.Qwen2vl; }
     if name == "qwen3vl" { return Arch.Qwen3vl; }
+    if name == "qwen3vlmoe" { return Arch.Qwen3vlmoe; }
+    if name == "deepseek" { return Arch.Deepseek; }
+    if name == "dots1" { return Arch.Dots1; }
+    if name == "bailingmoe" { return Arch.Bailingmoe; }
+    if name == "arctic" { return Arch.Arctic; }
+    if name == "hunyuan-moe" { return Arch.HunyuanMoe; }
+    if name == "cogvlm" { return Arch.Cogvlm; }
+    if name == "kolibri1" { return Arch.Kolibri1; }
+    if name == "grovemoe" { return Arch.Grovemoe; }
+    if name == "flint" { return Arch.Flint; }
+    if name == "muse-glimmer" { return Arch.MuseGlimmer; }
+    if name == "exaone-moe" { return Arch.ExaoneMoe; }
+    if name == "maple" { return Arch.Maple; }
     if name == "nemotron_h" { return Arch.NemotronH; }
     if name == "afmoe" { return Arch.Afmoe; }
     if name == "gemma3n" { return Arch.Gemma3n; }
@@ -776,19 +850,259 @@ fn load_hparams(m: Model&) {
         Gemma3 => load_hparams_gemma3(m),
         Llama => load_hparams_llama(m),
         Lfm2 => load_hparams_lfm2(m),
+        Grok => {
+            let hp .= m.hp;
+            hp.yarn_beta_fast = 8.0;
+            hp.f_logit_scale = 0.5773502691896257;
+            hp.f_embedding_scale = 78.38367176906169;
+            hp.f_attn_out_scale = 0.08838834764831845;
+            hp.f_attn_logit_softcapping = 30.0;
+            hp.f_final_logit_softcapping = 0.0;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_f32(m, "logit_scale", hp.f_logit_scale, false);
+            get_f32(m, "embedding_scale", hp.f_embedding_scale, false);
+            get_f32(m, "attention.output_scale", hp.f_attn_out_scale, false);
+            get_f32(m, "attn_logit_softcapping", hp.f_attn_logit_softcapping, false);
+            get_f32(m, "final_logit_softcapping", hp.f_final_logit_softcapping, false);
+            get_f32(m, "rope.scaling.yarn_ext_factor", hp.yarn_ext_factor, false);
+            get_f32(m, "rope.scaling.yarn_attn_factor", hp.yarn_attn_factor, false);
+            get_f32(m, "rope.scaling.yarn_beta_fast", hp.yarn_beta_fast, false);
+            get_f32(m, "rope.scaling.yarn_beta_slow", hp.yarn_beta_slow, false);
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Deepseek, Dots1, Bailingmoe => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_u32(m, "leading_dense_block_count", hp.n_layer_dense_lead, false);
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_u32(m, "expert_shared_count", hp.n_expert_shared);
+            get_f32(m, "expert_weights_scale", hp.expert_weights_scale, false);
+            if hp.arch == Arch.Dots1 || hp.arch == Arch.Bailingmoe { vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm); }
+            if hp.arch == Arch.Dots1 {
+                var gating: u32 = 0;
+                get_u32(m, "expert_gating_func", gating, false);
+                hp.expert_gating_func = gating_of(gating);
+            }
+            hp.rope_type = if hp.arch == Arch.Dots1 { ggml::ROPE_TYPE_NEOX } else { ggml::ROPE_TYPE_NORMAL };
+        },
+        Dbrx => {
+            get_f32(m, "attention.layer_norm_epsilon", m.hp.f_norm_eps);
+            get_f32(m, "attention.clamp_kqv", m.hp.f_clamp_kqv);
+            m.hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Ernie4_5Moe => {
+            // ernie4_5's loader
+            if gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { load_rope_sections(m); }
+            get_f32(m, "attention.layer_norm_rms_epsilon", m.hp.f_norm_rms_eps);
+            get_u32(m, "expert_shared_feed_forward_length", m.hp.n_ff_shexp, false);
+            get_u32(m, "interleave_moe_layer_step", m.hp.n_moe_layer_step);
+            get_u32(m, "leading_dense_block_count", m.hp.n_layer_dense_lead, false);
+            m.hp.rope_type = ggml::ROPE_TYPE_NORMAL;
+        },
+        Lfm2moe => {
+            get_u32(m, "shortconv.l_cache", m.hp.n_shortconv_l_cache);
+            get_f32(m, "attention.layer_norm_rms_epsilon", m.hp.f_norm_rms_eps);
+            get_u32(m, "leading_dense_block_count", m.hp.n_layer_dense_lead, false);
+            var gating: u32 = 0;
+            get_u32(m, "expert_gating_func", gating);
+            m.hp.expert_gating_func = gating_of(gating);
+            for il in m.hp.n_layer as i64 { m.hp.is_recr[il] = m.hp.n_head_kv[il] == 0; }
+            m.hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
         Lfm3 => load_hparams_lfm3(m),
         Qwen2, Qwen3 => load_hparams_qwen(m),
         Qwen35 => load_hparams_qwen35(m),
         Gemma2 => load_hparams_gemma2(m),
         Phi2, Stablelm => load_hparams_layernorm(m),
         Phi3, Phimoe => load_hparams_phi3(m),
+        Xverse, Arctic => load_hparams_rms(m, ggml::ROPE_TYPE_NORMAL),
+        Maple => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            let k = akey(m, "attention.sliding_window_pattern");
+            let id = gguf::find_key(m.meta, k);
+            guard id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY else { abort(str("array key not found in model: ", k)); }
+            hp.swa_type = Swa.Standard;
+            load_swa_pattern(m, 0);
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            hp.rope_freq_scale_train_swa = hp.rope_freq_scale_train;
+            get_f32(m, "rope.freq_base_swa", hp.rope_freq_base_train_swa, false);
+            // the limits: one for all layers or one each (get_key_or_arr)
+            let kc = akey(m, "swiglu_clamp_exp");
+            let ic = gguf::find_key(m.meta, kc);
+            guard ic >= 0 else { abort(str("key not found in model: ", kc)); }
+            hp.swiglu_clamp_exp.clear();
+            if gguf::get_kv_type(m.meta, ic) == gguf::ARRAY {
+                guard gguf::get_arr_n(m.meta, ic) == hp.n_layer else { abort(str("key ", kc, " has wrong array length")); }
+                var vals: f32[>..] = [];
+                vals.resize(hp.n_layer as i64, 0.0);
+                gguf::get_arr_f32(m.meta, ic, vals);
+                for v in vals { hp.swiglu_clamp_exp.push(v); }
+            } else {
+                var v: f32 = 0.0;
+                get_f32(m, "swiglu_clamp_exp", v);
+                for i in hp.n_layer as i64 { hp.swiglu_clamp_exp.push(v); }
+            }
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        ExaoneMoe => {
+            let hp .= m.hp;
+            var n_nextn: u32 = 0;
+            if get_u32(m, "nextn_predict_layers", n_nextn, false) && n_nextn > 0 { abort("exaone-moe MTP layers: not ported yet"); }
+            hp.n_swa = 128;
+            hp.swa_type = Swa.Standard;
+            load_swa_pattern(m, 4);
+            hp.rope_pattern.clear();
+            for i in hp.n_layer as i64 { hp.rope_pattern.push(hp.is_swa[i]); }
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            hp.rope_freq_scale_train_swa = hp.rope_freq_scale_train;
+            get_f32(m, "rope.freq_base_swa", hp.rope_freq_base_train_swa, false);
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_u32(m, "expert_shared_count", hp.n_expert_shared, false);
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_u32(m, "expert_shared_feed_forward_length", hp.n_ff_shexp, false);
+            var gating: u32 = 0;
+            get_u32(m, "expert_gating_func", gating);
+            hp.expert_gating_func = gating_of(gating);
+            get_f32(m, "expert_weights_scale", hp.expert_weights_scale, false);
+            vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm);
+            get_u32(m, "leading_dense_block_count", hp.n_layer_dense_lead, false);
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        MuseGlimmer => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            get_f32(m, "final_logit_softcapping", hp.f_final_logit_softcapping, false);
+            get_f32(m, "logit_scale", hp.f_logit_scale);
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            get_f32(m, "rope.freq_base_swa", hp.rope_freq_base_train_swa, false);
+            hp.swa_type = Swa.Standard;
+            load_swa_pattern(m, 4);
+            hp.rope_type = ggml::ROPE_TYPE_NORMAL;
+        },
+        Flint => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_u32(m, "leading_dense_block_count", hp.n_layer_dense_lead);
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_u32(m, "expert_shared_count", hp.n_expert_shared);
+            get_f32(m, "expert_weights_scale", hp.expert_weights_scale, false);
+            if !vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm) {
+                abort(str("key not found in model: ", akey(m, "expert_weights_norm")));
+            }
+            var gating: u32 = 0;
+            get_u32(m, "expert_gating_func", gating);
+            hp.expert_gating_func = gating_of(gating);
+            get_u32(m, "expert_shared_feed_forward_length", hp.n_ff_shexp);
+            // the sliding windows and the layers that rope, each an array
+            for key in ["attention.sliding_window_pattern", "attention.rope_pattern"] {
+                let id = gguf::find_key(m.meta, akey(m, key));
+                guard id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY else { abort(str("array key not found in model: ", akey(m, key))); }
+            }
+            load_swa_pattern(m, 0);
+            {
+                let id = gguf::find_key(m.meta, akey(m, "attention.rope_pattern"));
+                var vals: i32[>..] = [];
+                vals.resize(gguf::get_arr_n(m.meta, id), 0);
+                gguf::get_arr_i32(m.meta, id, vals);
+                hp.rope_pattern.clear();
+                for i in hp.n_layer as i64 { hp.rope_pattern.push(i < vals.len && vals[i] != 0); }
+            }
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            hp.swa_type = Swa.Standard;
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            hp.rope_freq_scale_train_swa = hp.rope_freq_scale_train;
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Grovemoe => {
+            let hp .= m.hp;
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_u32(m, "expert_chunk_feed_forward_length", hp.n_ff_chexp, false);
+            get_f32(m, "expert_group_scale", hp.expert_group_scale);
+            get_u32(m, "experts_per_group", hp.n_group_experts);
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Kolibri1 => {
+            let hp .= m.hp;
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_u32(m, "expert_shared_count", hp.n_expert_shared);
+            get_u32(m, "expert_shared_feed_forward_length", hp.n_ff_shexp);
+            if !vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm) {
+                abort(str("key not found in model: ", akey(m, "expert_weights_norm")));
+            }
+            var gating: u32 = 0;
+            get_u32(m, "expert_gating_func", gating);
+            hp.expert_gating_func = gating_of(gating);
+            get_u32(m, "attention.sliding_window", hp.n_swa);
+            if hp.n_swa == 0 || hp.n_expert_shared != 1 || hp.n_ff_shexp == 0 {
+                abort("Kolibri-1: invalid sliding window or shared expert configuration");
+            }
+            hp.swa_type = Swa.Standard;
+            let k = akey(m, "attention.sliding_window_pattern");
+            let id = gguf::find_key(m.meta, k);
+            guard id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY else { abort(str("array key not found in model: ", k)); }
+            load_swa_pattern(m, 0);
+            hp.rope_freq_base_train_swa = hp.rope_freq_base_train;
+            hp.rope_freq_scale_train_swa = hp.rope_freq_scale_train;
+            hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        HunyuanMoe => {
+            get_u32(m, "expert_shared_feed_forward_length", m.hp.n_ff_shexp, false);
+            load_hparams_rms(m, ggml::ROPE_TYPE_NEOX);
+        },
+        Plamo, SeedOss, Cogvlm => load_hparams_rms(m, ggml::ROPE_TYPE_NEOX),
+        CommandR => {
+            get_f32(m, "logit_scale", m.hp.f_logit_scale, false);
+            get_f32(m, "attention.layer_norm_epsilon", m.hp.f_norm_eps);
+            m.hp.rope_type = ggml::ROPE_TYPE_NORMAL;
+        },
+        Talkie => {
+            load_hparams_rms(m, ggml::ROPE_TYPE_NEOX);
+            get_f32(m, "logit_scale", m.hp.f_logit_scale);
+        },
+        Codeshell, Jais2, Falcon => {
+            get_f32(m, "attention.layer_norm_epsilon", m.hp.f_norm_eps);
+            m.hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Orion => {
+            get_f32(m, "attention.layer_norm_epsilon", m.hp.f_norm_eps);
+            m.hp.rope_type = ggml::ROPE_TYPE_NEOX;
+        },
+        Baichuan => {
+            load_hparams_rms(m, ggml::ROPE_TYPE_NORMAL);
+            // the 13B (40 layers) uses ALiBi; only the 7B (32) ropes (context::has_rope)
+            if m.hp.n_layer == 40 { m.hp.f_max_alibi_bias = 8.0; }
+        },
         Smollm3 => load_hparams_smollm3(m),
         Granite => load_hparams_granite(m),
         Internlm2, Ernie4_5, Arcee => load_hparams_rms(m, ggml::ROPE_TYPE_NORMAL),
         Exaone => load_hparams_rms(m, ggml::ROPE_TYPE_NEOX),
         Olmo2 => load_hparams_olmo2(m),
         Exaone4 => load_hparams_exaone4(m),
-        HunyuanDense => load_hparams_hunyuan_dense(m),
+        HunyuanDense, HunyuanVl => load_hparams_hunyuan_dense(m),
+        Paddleocr => {
+            // ernie4_5's loader, with M-RoPE
+            if gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { load_rope_sections(m); }
+            load_hparams_rms(m, ggml::ROPE_TYPE_MROPE);
+        },
         Gpt2, Starcoder, Gptneox, Starcoder2, Bloom => load_hparams_classic(m),
         Openelm => load_hparams_rms(m, ggml::ROPE_TYPE_NEOX),
         Mistral3 => load_hparams_mistral3(m),
@@ -807,7 +1121,7 @@ fn load_hparams(m: Model&) {
         Plamo2 => load_hparams_plamo2(m),
         Rwkv6, Rwkv7 => load_hparams_rwkv(m),
         Minicpm3 => load_hparams_minicpm3(m),
-        Qwen2vl, Qwen3vl => load_hparams_qwenvl(m),
+        Qwen2vl, Qwen3vl, Qwen3vlmoe => load_hparams_qwenvl(m),
         NemotronH => load_hparams_nemotron_h(m),
         Afmoe => load_hparams_afmoe(m),
         Gemma3n => load_hparams_gemma3n(m),
@@ -932,13 +1246,15 @@ fn load_hparams_exaone4(m: Model&) {
 fn load_hparams_hunyuan_dense(m: Model&) {
     let hp .= m.hp;
     get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
-    // the sections are read (hunyuan-vl's loader) but hunyuan-dense's rope is NEOX
+    // the sections (hunyuan-vl's loader): hunyuan_vl's M-RoPE when they are
+    // set; hunyuan-dense's rope is NEOX all the same
     if gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { load_rope_sections(m); }
     if hp.rope_scaling_alpha > 0.0 {
         let dim: f32 = hp.n_embd_head_k;
         hp.rope_freq_base_train = hp.rope_freq_base_train * pow(hp.rope_scaling_alpha, dim / (dim - 2.0));
     }
-    hp.rope_type = ggml::ROPE_TYPE_NEOX;
+    let use_mrope = hp.rope_sections[0] > 0 && hp.rope_sections[1] > 0;
+    hp.rope_type = if hp.arch == Arch.HunyuanVl && use_mrope { ggml::ROPE_TYPE_MROPE } else { ggml::ROPE_TYPE_NEOX };
 }
 
 // The state space model's sizes (mamba, mamba2 and the hybrids).
@@ -1527,7 +1843,7 @@ fn load_rope_sections(m: Model&) {
 // qwen2vl does not read the norm's epsilon (it stays 0, as in llama.cpp).
 fn load_hparams_qwenvl(m: Model&) {
     let hp .= m.hp;
-    if hp.arch == Arch.Qwen3vl {
+    if hp.arch == Arch.Qwen3vl || hp.arch == Arch.Qwen3vlmoe {
         get_u32(m, "n_deepstack_layers", hp.n_deepstack_layers, false);
         get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
     }
@@ -1714,6 +2030,28 @@ fn load_weight_scales(m: Model&) {
     for k in order { w_scale_w.push(pairs[2 * k]); w_scale_s.push(pairs[2 * k + 1]); }
 }
 
+// llama_prec_policy: the accumulation precision load_tensors gives some
+// weights' products (glm4's and jais2's wo and ffn_down in BF16 or F32,
+// as they have numerical issues with F16 accumulators), which
+// build_lora_mm applies (context::mm). On the CPU it changes nothing.
+var prec_acc_w: i64[>..] = [];     // the weights, sorted
+
+fn load_prec_policy(m: Model&) {
+    prec_acc_w.clear();
+    guard m.hp.arch == Arch.Glm4 || m.hp.arch == Arch.Jais2 else { return; }
+    for ly in m.layers {
+        if ly.wo.p != 0 { prec_acc_w.push(ly.wo.p); }
+        if ly.ffn_down.p != 0 { prec_acc_w.push(ly.ffn_down.p); }
+    }
+    sort(prec_acc_w);
+}
+
+fn apply_prec(res: ggml::Tensor, w: ggml::Tensor) {
+    guard prec_acc_w.len > 0 else { return; }
+    let at = lower_bound(prec_acc_w) { it < w.p };
+    if at < prec_acc_w.len && prec_acc_w[at] == w.p { ggml::prec_set_acc(res, ggml::PREC_BF16); }
+}
+
 // The scale of weight w (get_w_scale), or NONE.
 fn w_scale(w: ggml::Tensor) -> ggml::Tensor {
     let at = lower_bound(w_scale_w) { it < w.p };
@@ -1790,15 +2128,15 @@ fn load_tensors_qwen(m: Model&) {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         load_qkv(m, il, ly);
         ly.wo = layer_tensor(m, il, "attn_output");
-        if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Qwen3vl || m.hp.arch == Arch.Qwen3moe {
+        if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Qwen3vl || m.hp.arch == Arch.Qwen3moe || m.hp.arch == Arch.Qwen3vlmoe {
             ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
             ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
         }
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
-        if m.hp.arch == Arch.Qwen3moe || m.hp.arch == Arch.Qwen2moe {
+        if m.hp.arch == Arch.Qwen3moe || m.hp.arch == Arch.Qwen2moe || m.hp.arch == Arch.Qwen3vlmoe {
             // every layer's feed-forward is the experts; qwen2moe's with a
             // gated shared expert
-            let name = if m.hp.arch == Arch.Qwen3moe { "QWEN3MOE" } else { "QWEN2MOE" };
+            let name = if m.hp.arch == Arch.Qwen2moe { "QWEN2MOE" } else { "QWEN3MOE" };
             ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
             if m.hp.n_expert == 0 { abort(str("n_expert must be > 0 for ", name)); }
             if m.hp.n_expert_used == 0 { abort(str("n_expert_used must be > 0 for ", name)); }
@@ -2032,9 +2370,20 @@ fn load_tensors_hunyuan_dense(m: Model&) {
         ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
         ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
-        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
-        ly.ffn_down = layer_tensor(m, il, "ffn_down");
-        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        if m.hp.arch == Arch.HunyuanMoe {
+            // models/hunyuan-moe.cpp: experts and a shared one in every layer
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+            ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+            ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+        } else {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        }
         m.layers.push(ly);
     }
 }
@@ -2435,6 +2784,11 @@ fn load_tensors_cohere2(m: Model&) {
     m.output = m.tok_embd;
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        // the larger command-r models: Q and K normed per head
+        if m.hp.arch == Arch.CommandR && m.hp.n_layer >= 64 {
+            ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+            ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        }
         load_qkv(m, il, ly);
         ly.wo = layer_tensor(m, il, "attn_output");
         ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
@@ -2633,6 +2987,404 @@ fn load_tensors_phimoe(m: Model&) {
         ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
         ly.rope_long = rope_long;
         ly.rope_short = rope_short;
+        m.layers.push(ly);
+    }
+}
+
+// models/xverse.cpp, orion.cpp, baichuan.cpp, plamo.cpp, seed-oss.cpp:
+// llama's layers with no optional tensor but Q, K and V's biases; orion's
+// norms with biases, plamo's one norm for attention and feed-forward,
+// seed_oss's feed-forward norm named post_attention_norm and its output
+// tied if missing.
+fn load_tensors_plain(m: Model&) {
+    let arch = m.hp.arch;
+    let orion = arch == Arch.Orion;
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    if orion { m.output_norm_b = tensor(m, "output_norm.bias"); }
+    m.output = tensor(m, "output.weight", arch != Arch.SeedOss);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        if orion { ly.attn_norm_b = layer_tensor(m, il, "attn_norm", true, "bias"); }
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        if arch == Arch.SeedOss { ly.ffn_norm = layer_tensor(m, il, "post_attention_norm"); }
+        else if arch != Arch.Plamo { ly.ffn_norm = layer_tensor(m, il, "ffn_norm"); }
+        if orion { ly.ffn_norm_b = layer_tensor(m, il, "ffn_norm", true, "bias"); }
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        m.layers.push(ly);
+    }
+}
+
+// models/talkie.cpp: norms without weights, a scale per head of Q, the
+// embeddings' skip connection into every layer
+fn load_tensors_talkie(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output = tensor(m, "output.weight");
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.out_scale = layer_tensor(m, il, "layer_output_scale");
+        m.layers.push(ly);
+    }
+}
+
+// models/codeshell.cpp, jais2.cpp: LayerNorms and biases everywhere,
+// rope, a feed-forward without gate; codeshell's embeddings are the
+// output's if missing, jais2's output the embeddings
+fn load_tensors_codeshell(m: Model&) {
+    let jais2 = m.hp.arch == Arch.Jais2;
+    m.tok_embd = tensor(m, "token_embd.weight", jais2);
+    if m.tok_embd.p == 0 { m.tok_embd = tensor(m, "output.weight"); }
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output_norm_b = tensor(m, "output_norm.bias");
+    m.output = tensor(m, "output.weight", !jais2);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.attn_norm_b = layer_tensor(m, il, "attn_norm", true, "bias");
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.bo = layer_tensor(m, il, "attn_output", true, "bias");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_norm_b = layer_tensor(m, il, "ffn_norm", true, "bias");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_down_b = layer_tensor(m, il, "ffn_down", true, "bias");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        ly.ffn_up_b = layer_tensor(m, il, "ffn_up", true, "bias");
+        m.layers.push(ly);
+    }
+}
+
+// models/ernie4-5.cpp, as paddleocr and ernie4_5-moe reuse it: llama's
+// layers with an optional output bias, no other; ernie4_5-moe's experts
+fn load_tensors_ernie4_5(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.bo = layer_bias(m, il, "attn_output");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        if m.hp.arch == Arch.Ernie4_5Moe && il >= m.hp.n_layer_dense_lead {
+            // the experts, and a shared one; the graph uses them only in
+            // every n_moe_layer_step-th layer
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", false, "bias");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps", false);
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            if m.hp.n_ff_shexp > 0 {
+                ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+                ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+                ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+            }
+        } else {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        }
+        m.layers.push(ly);
+    }
+}
+
+// models/grok.cpp: GELU experts, an optional dense feed-forward beside
+// them, norms after the attention and the feed-forward
+fn load_tensors_grok(m: Model&) {
+    if m.hp.n_expert == 0 { abort("grok model cannot have zero experts"); }
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_post_norm = layer_tensor(m, il, "attn_output_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate", false);
+        ly.ffn_down = layer_tensor(m, il, "ffn_down", false);
+        ly.ffn_up = layer_tensor(m, il, "ffn_up", false);
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps", false);
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        ly.ffn_post_norm = layer_tensor(m, il, "layer_output_norm", false);
+        if ly.ffn_post_norm.p == 0 { ly.ffn_post_norm = layer_tensor(m, il, "post_ffw_norm"); }
+        m.layers.push(ly);
+    }
+}
+
+// models/deepseek.cpp, dots1.cpp, bailingmoe.cpp: llama's layers, experts
+// and shared ones after the leading dense layers (in every layer for
+// bailingmoe); dots1's Q and K normed, a selection bias
+fn load_tensors_deepseek(m: Model&) {
+    let dots1 = m.hp.arch == Arch.Dots1;
+    let n_dense = if m.hp.arch == Arch.Bailingmoe { 0 } else { m.hp.n_layer_dense_lead as i64 };
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", m.hp.arch != Arch.Deepseek);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        if dots1 {
+            ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+            ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        }
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        if il < n_dense {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        } else {
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            if dots1 { ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", false, "bias"); }
+            if m.hp.n_expert == 0 { abort("n_expert must be > 0"); }
+            if m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0"); }
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+            ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+            ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+        }
+        m.layers.push(ly);
+    }
+}
+
+// models/muse-glimmer.cpp: Q/K norms, a sigmoid gate on the attention's
+// output, norms after the attention and the feed-forward
+fn load_tensors_muse_glimmer(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.attn_post_norm = layer_tensor(m, il, "post_attention_norm");
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.attn_gate = layer_tensor(m, il, "attn_gate");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_post_norm = layer_tensor(m, il, "post_ffw_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        m.layers.push(ly);
+    }
+}
+
+// models/flint.cpp, exaone-moe.cpp: qwen3's attention (flint's with a sink
+// per head, exaone-moe's with rope factors), experts and a shared expert
+// after the leading dense layers
+fn load_tensors_flint(m: Model&) {
+    let flint = m.hp.arch == Arch.Flint;
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    let rope_freqs = if flint { ggml::NONE } else { tensor(m, "rope_freqs.weight", false) };   // one, shared by every layer
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.rope_freqs = rope_freqs;
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        if flint { ly.attn_sinks = layer_tensor(m, il, "attn_sinks"); }
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        if il < m.hp.n_layer_dense_lead {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        } else {
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", false, "bias");
+            if m.hp.n_expert == 0 { abort("n_expert must be > 0"); }
+            if m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0"); }
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+            ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+            ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+        }
+        m.layers.push(ly);
+    }
+}
+
+// models/maple.cpp: qwen3's layers with experts in each
+fn load_tensors_maple(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    if m.hp.n_expert == 0 { abort("n_expert must be > 0 for Maple"); }
+    if m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0 for Maple"); }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        m.layers.push(ly);
+    }
+}
+
+// models/grovemoe.cpp: qwen3's layers, experts and chunk experts
+fn load_tensors_grovemoe(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        ly.ffn_gate_chexps = layer_tensor(m, il, "ffn_gate_chexps");
+        ly.ffn_down_chexps = layer_tensor(m, il, "ffn_down_chexps");
+        ly.ffn_up_chexps = layer_tensor(m, il, "ffn_up_chexps");
+        m.layers.push(ly);
+    }
+}
+
+// models/kolibri1.cpp: norms after the attention and the feed-forward,
+// experts with a selection bias and a shared expert in every layer
+fn load_tensors_kolibri1(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.attn_post_norm = layer_tensor(m, il, "post_attention_norm");
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_post_norm = layer_tensor(m, il, "post_ffw_norm");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", true, "bias");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+        ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+        ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+        m.layers.push(ly);
+    }
+}
+
+// models/cogvlm.cpp: a set of weights for the text and one for the image
+// embeddings (the visual expert)
+fn load_tensors_cogvlm(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    let rope_freqs = tensor(m, "rope_freqs.weight", false);   // one, shared by every layer
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.wqkv = layer_tensor(m, il, "attn_qkv");
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.visexp_attn_wqkv = layer_tensor(m, il, "vis_attn_qkv");
+        ly.visexp_attn_wo = layer_tensor(m, il, "vis_attn_output");
+        ly.rope_freqs = rope_freqs;
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        ly.visexp_ffn_gate = layer_tensor(m, il, "vis_gate");
+        ly.visexp_ffn_down = layer_tensor(m, il, "vis_down");
+        ly.visexp_ffn_up = layer_tensor(m, il, "vis_up");
+        m.layers.push(ly);
+    }
+}
+
+// models/arctic.cpp: a dense feed-forward and, beside it, experts with
+// their own norm
+fn load_tensors_arctic(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        load_qkv(m, il, ly);
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_norm_exps = layer_tensor(m, il, "ffn_norm_exps");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        m.layers.push(ly);
+    }
+}
+
+// models/dbrx.cpp: LayerNorms without bias, fused QKV, experts
+fn load_tensors_dbrx(m: Model&) {
+    if m.hp.n_expert == 0 { abort("DBRX model cannot have zero experts"); }
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.wqkv = layer_tensor(m, il, "attn_qkv");
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.ffn_norm = layer_tensor(m, il, "attn_output_norm");
+        ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+        ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+        ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+        ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+        m.layers.push(ly);
+    }
+}
+
+// models/falcon.cpp: fused QKV, a second attention norm on the 40B,
+// attention and feed-forward side by side
+fn load_tensors_falcon(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output_norm_b = tensor(m, "output_norm.bias");
+    m.output = tensor(m, "output.weight", false);
+    if m.output.p == 0 { m.output = m.tok_embd; }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.attn_norm_b = layer_tensor(m, il, "attn_norm", true, "bias");
+        ly.attn_norm_2 = layer_tensor(m, il, "attn_norm_2", false);
+        ly.attn_norm_2_b = layer_tensor(m, il, "attn_norm_2", false, "bias");
+        ly.wqkv = layer_tensor(m, il, "attn_qkv");
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        ly.ffn_up = layer_tensor(m, il, "ffn_up");
         m.layers.push(ly);
     }
 }
@@ -2941,10 +3693,21 @@ fn load_tensors_lfm2(m: Model&) {
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
-        if tensor(m, str("blk.", il, ".ffn_gate_inp.weight"), false).p != 0 { abort("lfm2 with experts (MoE): not ported yet"); }
-        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
-        ly.ffn_down = layer_tensor(m, il, "ffn_down");
-        ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        if tensor(m, str("blk.", il, ".ffn_gate_inp.weight"), false).p != 0 && m.hp.arch == Arch.Lfm2 {
+            abort("lfm2 with experts (MoE): not ported yet");
+        }
+        if m.hp.arch == Arch.Lfm2moe && il >= m.hp.n_layer_dense_lead {
+            // lfm2moe's layers after the leading dense ones: experts
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", true, "bias");
+        } else {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        }
         if !m.hp.is_recr[il] {
             ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm");
             ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm");
@@ -3182,7 +3945,7 @@ fn load(m: Model&, path: const u8[:]) {
     match m.hp.arch {
         Gemma3 => load_tensors_gemma3(m),
         Llama => load_tensors_llama(m),
-        Lfm2 => load_tensors_lfm2(m),
+        Lfm2, Lfm2moe => load_tensors_lfm2(m),
         Lfm3 => load_tensors_lfm3(m),
         Qwen2, Qwen3 => load_tensors_qwen(m),
         Qwen35 => load_tensors_qwen35(m),
@@ -3206,7 +3969,7 @@ fn load(m: Model&, path: const u8[:]) {
         Plamo2 => load_tensors_plamo2(m),
         Rwkv6, Rwkv7 => load_tensors_rwkv(m),
         Minicpm3 => load_tensors_minicpm3(m),
-        Qwen2vl, Qwen3vl => load_tensors_qwen(m),
+        Qwen2vl, Qwen3vl, Qwen3vlmoe => load_tensors_qwen(m),
         NemotronH => load_tensors_nemotron_h(m),
         Afmoe => load_tensors_afmoe(m),
         Gemma3n => load_tensors_gemma3n(m),
@@ -3223,15 +3986,32 @@ fn load(m: Model&, path: const u8[:]) {
         Qwen3moe, Qwen2moe => load_tensors_qwen(m),
         Olmoe => load_tensors_olmoe(m),
         Phimoe => load_tensors_phimoe(m),
+        Xverse, Orion, Baichuan, Plamo, SeedOss => load_tensors_plain(m),
+        CommandR => load_tensors_cohere2(m),
+        Talkie => load_tensors_talkie(m),
+        Codeshell, Jais2 => load_tensors_codeshell(m),
+        Falcon => load_tensors_falcon(m),
+        Dbrx => load_tensors_dbrx(m),
+        Arctic => load_tensors_arctic(m),
+        Cogvlm => load_tensors_cogvlm(m),
+        Kolibri1 => load_tensors_kolibri1(m),
+        Grovemoe => load_tensors_grovemoe(m),
+        Maple => load_tensors_maple(m),
+        Flint, ExaoneMoe => load_tensors_flint(m),
+        MuseGlimmer => load_tensors_muse_glimmer(m),
+        Deepseek, Dots1, Bailingmoe => load_tensors_deepseek(m),
+        Grok => load_tensors_grok(m),
+        Paddleocr, Ernie4_5Moe => load_tensors_ernie4_5(m),
         Internlm2, Exaone, Ernie4_5, Mistral3 => load_tensors_llama(m),
         Arcee => load_tensors_arcee(m),
         Olmo2, Exaone4 => load_tensors_post_norm(m),
-        HunyuanDense => load_tensors_hunyuan_dense(m),
+        HunyuanDense, HunyuanVl, HunyuanMoe => load_tensors_hunyuan_dense(m),
         Gpt2, Starcoder, Gptneox, Starcoder2, Bloom => load_tensors_classic(m),
         Openelm => load_tensors_openelm(m),
         _ => abort("unknown architecture"),
     }
     load_weight_scales(m);
+    load_prec_policy(m);
 
     m.backend = ggml::backend_cpu_init();
     llama::set_quiet(if llama::quiet { 1 } else { 0 });

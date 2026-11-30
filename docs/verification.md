@@ -770,7 +770,36 @@ checked on their tiny model alone, each one's logits the same as
 llama.cpp's: qwen3moe and qwen2moe (qwen3's and qwen2's graphs with
 experts; qwen2moe's weights not normalized and its shared expert times a
 sigmoid gate), olmoe (Q and K normed over all their heads), phimoe (phi3's
-graph with biased norms and experts).
+graph with biased norms and experts); xverse, orion, baichuan and seed_oss
+on llama's graph (orion's LayerNorms with biases, baichuan's rope only on
+its 7B), plamo (attention and feed-forward side by side), command-r on
+cohere2's graph, talkie and codeshell (on the classic graph, with rope),
+jais2 (the classic graph with a squared ReLU), falcon, and hunyuan_vl on
+hunyuan-dense's graph with M-RoPE, paddleocr on llama's with M-RoPE, lfm2moe on
+lfm2's with experts, ernie4_5-moe (its loader gives experts to every layer
+after the dense ones, its graph uses them in every n-th: the others are
+the activation alone, as llama.cpp's `build_ffn` without weights), dbrx
+on llama's graph with LayerNorms, grok (without flash attention, as
+`llama_init_from_model` turns it off for it). The scores' product without
+flash attention accumulates in BF16, as `build_attn_mha`'s (it was F32). qwen3vlmoe: qwen3vl's
+graph with experts. deepseek: llama's graph with shared experts;
+dots1: qwen3's with deepseek's experts;
+bailingmoe: llama's with shared experts in every layer;
+arctic: a dense feed-forward and experts side by side;
+hunyuan-moe: hunyuan-dense's graph with experts and a shared expert. cogvlm:
+the text's weights or, for embeddings, the visual expert's, with a plain
+rope also when the cache is shifted (its `get_rope_params`). kolibri1: its
+experts chosen outside `build_moe_ffn`, by the router's logits plus a bias.
+grovemoe: its experts, then its chunk experts (one per group of experts)
+on their output, as `build_moe_ffn`'s grovemoe branch picks them. flint: attention
+sinks (`ggml_flash_attn_ext_add_sinks`, and `ggml_soft_max_add_sinks`
+without flash attention), rope on the layers of its pattern. muse-glimmer:
+a sigmoid gate on the attention's output and norms after both halves. exaone-moe:
+flint's graph without sinks, with rope factors. maple: the experts' SwiGLU
+clamped (`ggml_swiglu_clamp`, its `swiglu_clamp_exp`). The accumulation precision some
+weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
+every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

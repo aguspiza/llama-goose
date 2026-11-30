@@ -24,7 +24,7 @@ Follows llama.cpp `dfdfca22b` (2026-11-24), ggml 1.0.0.
 | Server speed, four requests at once | 130 tokens/s | 138 tokens/s |
 | Build system | `goose build` and one shell script | CMake |
 | Backends | CPU | CPU, CUDA, Vulkan, Metal, ... |
-| Architectures | 69 (4 checked on their tiny model alone) | more than a hundred |
+| Architectures | 98 (33 checked on their tiny model alone) | more than a hundred |
 | Platforms checked | Windows, MinGW-w64 gcc | Windows, Linux, macOS, Android, ... |
 
 Where the figures come from: [Numbers](#numbers).
@@ -61,7 +61,7 @@ in part.
 |---|---|
 | 🟡 GPU | Vulkan's backend builds in (see [Building](#building)), and the models run on it on one device, all their layers offloaded or some (`-ngl`, by default all of them, as llama.cpp's; the rest stay on the CPU). Not several GPUs, nor the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
-| 🟡 Architectures | 69 are ported: 65 checked with a real model, 4 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
+| 🟡 Architectures | 98 are ported: 65 checked with a real model, 33 with no model of 4 GB or less in Q4 on the tiny model of llama.cpp's `test-llama-archs` alone. Not yet most of those without a small model (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of every ported architecture give llama.cpp's logits. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |
 | 🟡 Multimodal | Images through the SigLIP encoder, with the projectors of gemma3 and idefics3 (SmolVLM), in `tools/mtmd_cli`, the server (`--mmproj`: `image_url` parts and `multimodal_data`) and the cli (`--image`, `/image`). Not the other 70 encoders of `mtmd` (Qwen-VL, LLaVA, InternVL, ...), audio, video, nor images from http URLs. |
 | ❌ Adapters and state | LoRA adapters, control vectors, saving and loading a context's state (session and prompt cache files). |
@@ -305,23 +305,51 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 
 | Architecture | Notes |
 |---|---|
+| arctic | a dense feed-forward and, beside it, experts on the layer's input |
+| baichuan | llama's layers; rope only on the 7B, ALiBi on the 13B |
+| bailingmoe | llama's layers, experts and shared experts in every layer |
+| codeshell | LayerNorms and biases, rope, GELU |
+| cogvlm | the text's weights or the visual expert's, a plain rope, every token's logits |
+| command-r | cohere2's layers, every one roped; Q/K norms on the larger models |
+| dbrx | LayerNorms, fused QKV clamped, experts |
+| deepseek | llama's layers, experts and shared experts after the leading dense ones |
+| dots1 | qwen3's attention, experts with a selection bias and shared experts |
+| ernie4_5-moe | experts every n-th layer after the dense ones, a shared expert |
+| exaone-moe | flint's graph without sinks, with rope factors |
+| falcon | fused QKV; the feed-forward reads the attention's norm |
+| flint | sliding windows, rope by pattern, attention sinks, experts and a shared expert |
+| grok | attention without flash attention, scores softcapped; GELU experts beside a dense feed-forward |
+| grovemoe | qwen3's attention, experts then chunk experts on their output |
+| hunyuan-moe | hunyuan-dense's attention, experts and a shared expert |
+| hunyuan_vl | hunyuan-dense's graph, M-RoPE with rope sections |
+| jais2 | LayerNorms and biases, rope, squared ReLU; wo and ffn_down accumulate in BF16 |
+| kolibri1 | sliding windows with rope, full layers without; experts chosen by a biased router, a shared expert |
+| lfm2moe | lfm2's layers, experts with a selection bias after the leading dense ones |
+| maple | sliding windows, Q/K norms, experts with a clamped SwiGLU |
+| muse-glimmer | sliding windows, a sigmoid gate on the attention, post norms, scaled and softcapped logits |
 | olmoe | experts; Q and K normed over all heads |
+| orion | llama's layers with biased LayerNorms |
+| paddleocr | ernie4_5's layers with an output bias, M-RoPE |
 | phimoe | phi3's layers with biased norms, experts |
+| plamo | attention and feed-forward side by side on one norm |
 | qwen2moe | experts, a shared expert with a sigmoid gate |
 | qwen3moe | experts |
+| qwen3vlmoe | qwen3vl's graph with experts |
+| seed_oss | llama's layers |
+| talkie | norms without weights, the embeddings added to every layer, scaled logits |
+| xverse | llama's layers |
 
 </details>
 
 <details>
 <summary>Not ported yet, and why</summary>
 
-- The ones without a model of 4 GB or less in Q4: lfm2moe (LFM2.5-8B-A1B is
-  5.2 GB), beam/bailingmoe3 (Moon-Beam-8B-A1B, 4.9 GB),
-  apertus, jais2, maple, mellum, the 7B and larger dense models (baichuan,
-  xverse, orion, codeshell, deci, falcon, plamo, chameleon, ...) and the
+- The ones without a model of 4 GB or less in Q4: beam/bailingmoe3 (Moon-Beam-8B-A1B, 4.9 GB),
+  apertus, mellum, the 7B and larger dense models (deci,
+  chameleon, ...) and the
   large mixtures of experts (deepseek2 and later,
-  qwen35moe, qwen3next, openai-moe, glm4-moe, llama4, command-r, dbrx, grok,
-  arctic, minimax, kimi, step35, seed-oss, flint, laguna, kolibri1, ...).
+  qwen35moe, qwen3next, openai-moe, glm4-moe, llama4,
+  minimax, kimi, step35, laguna, ...).
   Their graphs reuse much of what is ported (experts, MLA-like attention,
   YaRN).
 - granite_swa: the only small GGUF (granite-swash-3b-a600m) does not load in

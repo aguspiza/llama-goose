@@ -21,6 +21,9 @@
 // port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
+// port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
+// port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp
 import std;
 import math;
 import os;
@@ -415,6 +418,7 @@ fn rope_factors(m: model::Model&, c: Context&, ly: model::Layer) -> ggml::Tensor
 // the file has one (model::w_scale).
 fn mm(b: Build&, w: ggml::Tensor, cur: ggml::Tensor) -> ggml::Tensor {
     let res = ggml::mul_mat(b.ctx, w, cur);
+    model::apply_prec(res, w);
     let sc = model::w_scale(w);
     return if sc.p != 0 { ggml::mul(b.ctx, res, sc) } else { res };
 }
@@ -495,6 +499,7 @@ enum Ffn { Silu, Gelu, Relu }
 fn mm_id(b: Build&, w: ggml::Tensor, cur: ggml::Tensor, ids: ggml::Tensor) -> ggml::Tensor {
     let ctx = b.ctx;
     let res = ggml::mul_mat_id(ctx, w, cur, ids);
+    model::apply_prec(res, w);
     let w_s = model::w_scale(w);
     guard w_s.p != 0 else { return res; }
     let n_expert = ggml::ne(w_s, 0);
@@ -508,13 +513,17 @@ fn mm_id(b: Build&, w: ggml::Tensor, cur: ggml::Tensor, ids: ggml::Tensor) -> gg
 // weighs their outputs (build_moe_ffn). probs_in: the router's logits, when
 // they come from elsewhere (smallthinker).
 fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, op: Ffn, norm_w: bool,
-                 w_scale: f32, gating: model::Gating, probs_in: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+                 w_scale: f32, gating: model::Gating, probs_in: ggml::Tensor = ggml::NONE,
+                 selected_in: ggml::Tensor = ggml::NONE, n_expert_in: i64 = -1, n_used_in: i64 = -1,
+                 il: i64 = -1) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd = ggml::ne(cur, 0);
     let n_tokens = ggml::ne(cur, 1);
-    let n_expert = hp.n_expert as i64;
-    let n_expert_used = hp.n_expert_used as i64;
+    // the experts, and those used: the model's, or grovemoe's chunk experts
+    let n_expert = if n_expert_in >= 0 { n_expert_in } else { hp.n_expert as i64 };
+    let n_expert_used = if n_used_in >= 0 { n_used_in } else { hp.n_expert_used as i64 };
+    let grove = hp.arch == model::Arch.Grovemoe;
 
     let logits = if probs_in.p != 0 { probs_in } else { mm(b, ly.ffn_gate_inp, cur) };   // [n_expert, n_tokens]
     var probs = match gating {
@@ -524,9 +533,18 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
         _ => { abort(str("expert gating function ", gating, ": not ported yet")); },
     };
     // a bias of the choice only: the weights come from the unbiased probabilities
-    let selection_probs = if ly.ffn_exp_probs_b.p != 0 { ggml::add(ctx, probs, ly.ffn_exp_probs_b) } else { probs };
-    let selected = ggml::argsort_top_k(ctx, selection_probs, n_expert_used as i32);     // [n_expert_used, n_tokens]
-    probs = ggml::reshape_3d(ctx, probs, 1, n_expert, n_tokens);
+    var selection_probs = if ly.ffn_exp_probs_b.p != 0 && selected_in.p == 0 { ggml::add(ctx, probs, ly.ffn_exp_probs_b) } else { probs };
+    if grove { selection_probs = ggml::sigmoid(ctx, logits); }
+    // the experts chosen, or those given (kolibri1)
+    var selected = if selected_in.p != 0 { selected_in } else { ggml::argsort_top_k(ctx, selection_probs, n_expert_used as i32) };
+    if grove && n_expert != hp.n_expert {
+        // grovemoe's chunk experts: an expert's group, the probabilities all the experts'
+        let f_sel = ggml::cast(ctx, selected, ggml::TYPE_F32);
+        selected = ggml::cast(ctx, ggml::scale(ctx, f_sel, 1.0 / hp.n_group_experts), ggml::TYPE_I32);
+        probs = ggml::reshape_3d(ctx, probs, 1, hp.n_expert, n_tokens);
+    } else {
+        probs = ggml::reshape_3d(ctx, probs, 1, n_expert, n_tokens);
+    }
     var weights = ggml::get_rows(ctx, probs, selected);                         // [1, n_expert_used, n_tokens]
     if gating == model::Gating.SoftmaxWeight {
         weights = ggml::reshape_2d(ctx, weights, n_expert_used, n_tokens);
@@ -547,8 +565,17 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     let up = mm_id(b, ly.ffn_up_exps, x, selected);                             // [n_ff, n_expert_used, n_tokens]
     let has_gate = ly.ffn_gate_exps.p != 0;
     var h = if has_gate { mm_id(b, ly.ffn_gate_exps, x, selected) } else { up };
+    // the experts' SwiGLU clamped at a limit (swiglu_clamp_exp): fused for maple
+    let limit: f32 = if il >= 0 && il < hp.swiglu_clamp_exp.len { hp.swiglu_clamp_exp[il] } else { 0.0 };
     h = match op {
-        Silu => if has_gate { ggml::swiglu_split(ctx, h, up) } else { ggml::silu(ctx, h) },
+        Silu => if has_gate && limit > 1e-6 {
+                    if hp.arch == model::Arch.Maple { ggml::swiglu_clamp(ctx, h, up, limit) }
+                    else {
+                        let up_c = ggml::clamp(ctx, up, -limit, limit);
+                        let act = ggml::clamp(ctx, ggml::silu(ctx, h), -1.0 / 0.0, limit);
+                        ggml::mul(ctx, act, up_c)
+                    }
+                } else if has_gate { ggml::swiglu_split(ctx, h, up) } else { ggml::silu(ctx, h) },
         Gelu => if has_gate { ggml::geglu_split(ctx, h, up) } else { ggml::gelu(ctx, h) },
         Relu => if has_gate { ggml::reglu_split(ctx, h, up) } else { ggml::relu(ctx, h) },
     };
@@ -587,26 +614,16 @@ fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor, layer_scales
 // Writes k and v of this batch into the layer's cache, and attends over the
 // first n_kv cells; q, k, v are [head, n_head(_kv), n_tokens].
 fn build_attn(b: Build&, m: model::Model&, c: Context&, il: i64, wo: ggml::Tensor, wo_b: ggml::Tensor,
-              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
-    let cur = mm(b, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale));
-    apply_prec(m, cur, wo);
+              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
+              sinks: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+    let cur = mm(b, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale, ggml::NONE, sinks));
     return add_bias(b, cur, wo_b);
-}
-
-// llama_prec_policy::apply: the accumulation precision load_tensors gives a
-// weight's products. glm4's wo and ffn_down accumulate in BF16 or F32 (it has
-// numerical issues with F16 accumulators); on the CPU it changes nothing.
-fn apply_prec(m: model::Model&, res: ggml::Tensor, w: ggml::Tensor) {
-    guard m.hp.arch == model::Arch.Glm4 else { return; }
-    for ly in m.layers {
-        if w.p == ly.wo.p || w.p == ly.ffn_down.p { ggml::prec_set_acc(res, ggml::PREC_BF16); return; }
-    }
 }
 
 // build_attn before the output projection: the heads' outputs, [head * n_head, n_tokens].
 fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
-             kq_b: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+             kq_b: ggml::Tensor = ggml::NONE, sinks: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -664,10 +681,12 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
     let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
     let mask = if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
-    if kq_b.p != 0 { return build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale); }
+    // grok: no flash attention (llama_init_from_model turns it off)
+    if kq_b.p != 0 || hp.arch == model::Arch.Grok { return build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks); }
     let softcap: f32 = if hp.attn_soft_cap { hp.f_attn_logit_softcapping } else { 0.0 };
     var cur = if rows.p != 0 { ggml::flash_attn_ext_rows(ctx, qp, kp, vp, mask, rows, kq_scale, hp.f_max_alibi_bias, softcap) }
               else { ggml::flash_attn_ext(ctx, qp, kp, vp, mask, kq_scale, hp.f_max_alibi_bias, softcap) };
+    if sinks.p != 0 { ggml::flash_attn_ext_add_sinks(cur, sinks); }
     ggml::prec_set_acc(cur, ggml::PREC_F32);
     cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
     if il == 0 { trace(b, "kqv_out-0", cur); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
@@ -678,11 +697,16 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
 // Attention without flash attention, for a bias of the scores (build_attn_mha);
 // q, k, v: [head, n_tokens or n_kv, n_head]; the result: [head * n_head, n_tokens].
 fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, v: ggml::Tensor,
-                        kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
+                        kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     var kq = ggml::mul_mat(ctx, k, q);
-    ggml::prec_set_acc(kq, ggml::PREC_F32);
+    ggml::prec_set_acc(kq, ggml::PREC_BF16);     // as build_attn_mha
+    if hp.arch == model::Arch.Grok {
+        // the attention output multiplier, then 30 * tanh(kq / 30)
+        kq = ggml::tanh(ctx, ggml::scale(ctx, kq, hp.f_attn_out_scale / hp.f_attn_logit_softcapping));
+        kq = ggml::scale(ctx, kq, hp.f_attn_logit_softcapping);
+    }
     if hp.attn_soft_cap {
         kq = ggml::scale(ctx, kq, 1.0 / hp.f_attn_logit_softcapping);
         kq = ggml::tanh(ctx, kq);
@@ -690,6 +714,7 @@ fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::T
     }
     if kq_b.p != 0 { kq = ggml::add(ctx, kq, kq_b); }
     kq = ggml::soft_max_ext(ctx, kq, mask, kq_scale, hp.f_max_alibi_bias);
+    if sinks.p != 0 { ggml::soft_max_add_sinks(kq, sinks); }
     let vt = ggml::cont(ctx, ggml::transpose(ctx, v));     // the cache's v is not transposed
     let kqv = ggml::mul_mat(ctx, vt, kq);
     let cur = ggml::permute(ctx, kqv, 0, 2, 1, 3);
@@ -1250,7 +1275,7 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let ffn_inp = ggml::add(ctx, cur, inpL);
             cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il);
             cur = if hp.arch == model::Arch.Jais { build_ffn_swiglu(b, ly, cur) }
-                  else if hp.arch == model::Arch.Nemotron { build_ffn_relu_sqr(b, ly, cur) }
+                  else if hp.arch == model::Arch.Nemotron || hp.arch == model::Arch.Jais2 { build_ffn_relu_sqr(b, ly, cur) }
                   else { build_ffn_gelu(b, ly, cur) };
             inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         }
@@ -1584,8 +1609,14 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = rope_factors(m, c, ly);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        if hp.rope_type == ggml::ROPE_TYPE_MROPE {
+            // hunyuan_vl
+            q = rope_multi(b, m, q);
+            k = rope_multi(b, m, k);
+        } else {
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        }
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -1595,7 +1626,15 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
-        cur = build_ffn_swiglu(b, ly, cur);
+        if ly.ffn_gate_inp.p != 0 {
+            // hunyuan-moe: the shared expert first, then the experts
+            let cur_mlp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                             ffn_down: ly.ffn_down_shexp, .. }, cur);
+            let cur_moe = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax);
+            cur = ggml::add(ctx, cur_moe, cur_mlp);
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -1655,16 +1694,28 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_layer = hp.n_layer as i64;
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
 
+    // orion and dbrx: LayerNorms (orion's with biases)
+    let ln = hp.arch == model::Arch.Orion || hp.arch == model::Arch.Dbrx;
+    fn norm(x: ggml::Tensor, w: ggml::Tensor, bias: ggml::Tensor, il: i64) -> ggml::Tensor {
+        return if ln { build_norm_ln(b, m, x, w, bias, il) } else { build_norm_rms(b, m, x, w, il) };
+    }
+
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
-        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var cur = norm(inpL, ly.attn_norm, ly.attn_norm_b, il);
 
         if il == 0 { trace(b, "attn_norm-0", cur); }
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
+        if hp.rope_type == ggml::ROPE_TYPE_MROPE {
+            // paddleocr
+            q = rope_multi(b, m, q);
+            k = rope_multi(b, m, k);
+        } else if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
+        }
         if b.inp.attn_scale.p != 0 { q = ggml::mul(ctx, q, b.inp.attn_scale); }
         if il == 0 { trace(b, "Qcur-0", q); trace(b, "Kcur-0", k); }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
@@ -1675,9 +1726,19 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
-        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
-        cur = if ly.ffn_gate_inp.p != 0 { build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax) }
-              else { build_ffn_swiglu(b, ly, cur) };
+        cur = norm(ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il);
+        if ly.ffn_gate_inp.p != 0 {
+            // deepseek: the weights not normalized, bailingmoe's as its
+            // settings say; the shared experts
+            let norm_w = if hp.arch == model::Arch.Bailingmoe { hp.expert_weights_norm } else { hp.arch != model::Arch.Deepseek };
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, norm_w, hp.expert_weights_scale, model::Gating.Softmax);
+            cur = if ly.ffn_up_shexp.p != 0 {
+                ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                           ffn_down: ly.ffn_down_shexp, .. }, cur))
+            } else { moe_out };
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         if il == 0 { trace(b, "l_out-0", inpL); }
         // nanbeige: the output norm between loops of its layers
@@ -1685,7 +1746,7 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpL = build_norm_rms(b, m, inpL, m.output_norm, il);
         }
     }
-    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    let cur = norm(inpL, m.output_norm, m.output_norm_b, -1);
     return mm(b, m.output, cur);
 }
 
@@ -1723,10 +1784,17 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if ly.ffn_gate_inp.p != 0 {
-            // qwen3moe, qwen2moe: the experts (qwen2moe's weights not
-            // normalized), and qwen2moe's shared expert times a sigmoid gate
-            var moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.arch != model::Arch.Qwen2moe, hp.expert_weights_scale,
-                                        model::Gating.Softmax);
+            // qwen3moe, qwen2moe, dots1: the experts (qwen2moe's weights not
+            // normalized, dots1's as its settings say), and qwen2moe's
+            // shared expert times a sigmoid gate, dots1's as it is
+            let dots1 = hp.arch == model::Arch.Dots1;
+            let norm_w = if dots1 { hp.expert_weights_norm } else { hp.arch != model::Arch.Qwen2moe };
+            var moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, norm_w, hp.expert_weights_scale,
+                                        if dots1 { hp.expert_gating_func } else { model::Gating.Softmax });
+            if dots1 {
+                moe_out = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                                     ffn_down: ly.ffn_down_shexp, .. }, cur));
+            }
             if ly.ffn_gate_inp_shexp.p != 0 {
                 let gate_inp = mm(b, ly.ffn_gate_inp_shexp, cur);
                 let gate = ggml::div(ctx, ggml::silu(ctx, gate_inp), gate_inp);
@@ -2420,7 +2488,10 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ggml::NONE, il);
         var ffn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        if hp.is_swa[il] {
+        // command-r: Q and K normed per head (its larger models), every layer roped
+        if ly.attn_q_norm.p != 0 { q = build_norm_ln(b, m, q, ly.attn_q_norm, ggml::NONE, il); }
+        if ly.attn_k_norm.p != 0 { k = build_norm_ln(b, m, k, ly.attn_k_norm, ggml::NONE, il); }
+        if hp.is_swa[il] || hp.arch == model::Arch.CommandR {
             let factors = rope_factors(m, c, ly);
             q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
             k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
@@ -2787,6 +2858,484 @@ fn k2_horizon_routed_value(b: Build&, m: model::Model&, ly: model::Layer, cur: g
     return out;
 }
 
+// models/talkie.cpp: RMS norms without weights, the embeddings (normed)
+// added to every layer's output times a learned scale, logits scaled.
+fn build_talkie(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_k as i64;
+    assert(n_embd_head == hp.n_embd_head_v && n_embd_head == hp.n_rot);
+
+    var inpL = inp_embd(b, m);
+    inpL = build_norm_rms(b, m, inpL, ggml::NONE, -1);
+    let embd_skip = inpL;
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var inp_skip = embd_skip;
+        var cur = build_norm_rms(b, m, inpL, ggml::NONE, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ggml::NONE, il);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+            inp_skip = ggml::get_rows(ctx, inp_skip, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ggml::NONE, il);
+        cur = build_ffn_swiglu(b, ly, cur);
+        cur = ggml::add(ctx, cur, ffn_inp);
+        cur = ggml::add(ctx, cur, ggml::mul(ctx, inp_skip, ly.out_scale));
+        inpL = l_out(b, cur, il);
+    }
+    let cur = build_norm_rms(b, m, inpL, ggml::NONE, -1);
+    return ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+}
+
+// models/ernie4-5-moe.cpp: experts in every n_moe_layer_step-th layer
+// after the leading dense ones, and a shared expert.
+fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k && n_embd_head == hp.n_rot);
+    assert(hp.n_moe_layer_step > 0);
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let is_moe_layer = il >= hp.n_layer_dense_lead && (il + 1) % hp.n_moe_layer_step == 0;
+        if !is_moe_layer {
+            // a layer loaded with experts but not one of these: build_ffn
+            // without weights, the activation alone
+            cur = if ly.ffn_up.p == 0 { ggml::silu(ctx, cur) } else { build_ffn_swiglu(b, ly, cur, false) };
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax);
+            cur = if hp.n_ff_shexp > 0 {
+                ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                           ffn_down: ly.ffn_down_shexp, .. }, cur))
+            } else { moe_out };
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/muse-glimmer.cpp: the embeddings normed, sliding windows (roped)
+// and full layers, a sigmoid gate before the output projection, norms after
+// the attention and the feed-forward, logits scaled and softcapped.
+fn build_muse_glimmer(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let post_norm_eps: f32 = 1e-8;
+
+    var inpL = inp_embd(b, m);
+    inpL = build_norm_rms(b, m, inpL, ggml::NONE, -1);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_inp = cur;
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        var gate = mm(b, ly.attn_gate, attn_inp);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        }
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        gate = ggml::sigmoid(ctx, gate);
+        cur = ggml::mul(ctx, cur, gate);
+        cur = mm(b, ly.wo, cur);
+        cur = ggml::rms_norm(ctx, cur, post_norm_eps);
+        cur = ggml::mul(ctx, cur, ly.attn_post_norm);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_swiglu(b, ly, cur, false);
+        cur = ggml::rms_norm(ctx, cur, post_norm_eps);
+        cur = ggml::mul(ctx, cur, ly.ffn_post_norm);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    if hp.f_final_logit_softcapping != 0.0 {
+        cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
+        cur = ggml::tanh(ctx, cur);
+        cur = ggml::scale(ctx, cur, hp.f_final_logit_softcapping);
+    }
+    return cur;
+}
+
+// models/flint.cpp: sliding windows, the layers its pattern says roped
+// (with the global base), a sink per head, experts and a shared expert
+// after the leading dense layers.
+fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            let factors = rope_factors(m, c, ly);
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32), ly.attn_sinks);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func);
+            cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                             ffn_down: ly.ffn_down_shexp, .. }, cur));
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/maple.cpp: sliding windows (roped) and full layers, Q/K norms,
+// experts with a clamped SwiGLU.
+fn build_maple(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_k as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, 1.0, model::Gating.Softmax, ggml::NONE, ggml::NONE, -1, -1, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/grovemoe.cpp: qwen3's attention; the experts, then the chunk
+// experts on their output, scaled and added.
+fn build_grovemoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_chunk_expert = hp.n_expert as i64 / hp.n_group_experts;
+    let n_used = hp.n_expert_used as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let probs = mm(b, ly.ffn_gate_inp, cur);       // [n_expert, n_tokens]
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs);
+        let chunks = model::Layer { ffn_up_exps: ly.ffn_up_chexps, ffn_gate_exps: ly.ffn_gate_chexps,
+                                    ffn_down_exps: ly.ffn_down_chexps, .. };
+        let moe_out = build_moe_ffn(b, m, chunks, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs,
+                                    ggml::NONE, n_chunk_expert, if n_used > n_chunk_expert { n_chunk_expert } else { n_used });
+        cur = ggml::add(ctx, cur, ggml::scale(ctx, moe_out, hp.expert_group_scale));
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/kolibri1.cpp: sliding windows (with rope) and full layers
+// (without), norms after the attention and the feed-forward, the experts
+// chosen by the biased router's logits, a shared expert.
+fn build_kolibri1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var residual = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, residual);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let logits = mm(b, ly.ffn_gate_inp, cur);
+        let selection = ggml::add(ctx, logits, ly.ffn_exp_probs_b);
+        let selected = ggml::argsort_top_k(ctx, selection, hp.n_expert_used as i32);
+        let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm,
+                                    1.0, hp.expert_gating_func, logits, selected);
+        let shared = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                        ffn_down: ly.ffn_down_shexp, .. }, cur);
+        cur = ggml::add(ctx, moe_out, shared);
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/cogvlm.cpp: the text's weights or, for embeddings, the visual
+// expert's; a plain rope (no YaRN, no factors); every token's logits, as
+// its graph does not pick the outputs.
+fn build_cogvlm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd = hp.n_embd as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_tokens = b.n_tokens;
+    let is_text = !b.embd_in;
+    fn rope_plain(x: ggml::Tensor) -> ggml::Tensor {
+        return ggml::rope_ext(ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type, 0, 10000.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+    }
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let wqkv = if is_text { ly.wqkv } else { ly.visexp_attn_wqkv };
+        let wo = if is_text { ly.wo } else { ly.visexp_attn_wo };
+        let inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpSA, ly.attn_norm, il);
+        let qkv = mm(b, wqkv, cur);
+        let es = ggml::element_size(qkv);
+        var q = ggml::view_3d(ctx, qkv, n_embd_head, hp.n_head[il], n_tokens, n_embd_head * 4, ggml::nb(qkv, 1), 0);
+        var k = ggml::view_3d(ctx, qkv, n_embd_head, hp.n_head_kv[il], n_tokens, n_embd_head * 4, ggml::nb(qkv, 1), n_embd * es);
+        let v = ggml::view_3d(ctx, qkv, n_embd_head, hp.n_head_kv[il], n_tokens, n_embd_head * 4, ggml::nb(qkv, 1), 2 * n_embd * es);
+        q = rope_plain(q);
+        k = rope_plain(k);
+        cur = build_attn(b, m, c, il, wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let ffn = if is_text { ly } else { model::Layer { ffn_up: ly.visexp_ffn_up, ffn_gate: ly.visexp_ffn_gate,
+                                                          ffn_down: ly.visexp_ffn_down, .. } };
+        cur = build_ffn_swiglu(b, ffn, cur, false);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/arctic.cpp: the dense feed-forward on the attention's output, the
+// experts on the layer's input, normed apart, both added.
+fn build_arctic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_swiglu(b, ly, cur, false);
+        let ffn_out = ggml::add(ctx, cur, ffn_inp);
+        cur = build_norm_rms(b, m, inpSA, ly.ffn_norm_exps, il);
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_out), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/grok.cpp: embeddings and logits scaled, norms after the attention
+// and the feed-forward, GELU experts averaged with an optional dense
+// feed-forward, a final softcap.
+fn build_grok(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+
+    var inpL = inp_embd(b, m);
+    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Gelu, true, hp.expert_weights_scale, model::Gating.Softmax);
+        if ly.ffn_up.p != 0 {
+            // GELU with a parallel gate (build_ffn, LLM_FFN_GELU, LLM_FFN_PAR)
+            let up = mm(b, ly.ffn_up, cur);
+            let ffn_out = mm(b, ly.ffn_down, ggml::geglu_split(ctx, mm(b, ly.ffn_gate, cur), up));
+            cur = ggml::scale(ctx, ggml::add(ctx, ffn_out, moe_out), (sqrt(2.0) / 2.0) as f32);
+        } else {
+            cur = moe_out;
+        }
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    if hp.f_final_logit_softcapping != 0.0 {
+        cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
+        cur = ggml::tanh(ctx, cur);
+        cur = ggml::scale(ctx, cur, hp.f_final_logit_softcapping);
+    }
+    return cur;
+}
+
+// models/falcon.cpp: the feed-forward reads the attention's norm, not its
+// output; both added to the layer's input.
+fn build_falcon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var attn_norm = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
+        var cur = if ly.attn_norm_2.p != 0 { build_norm_ln(b, m, inpL, ly.attn_norm_2, ly.attn_norm_2_b, il) } else { attn_norm };
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+            attn_norm = ggml::get_rows(ctx, attn_norm, b.inp.out_ids);
+        }
+        let ffn_inp = cur;
+        cur = build_ffn_gelu(b, ly, attn_norm);
+        cur = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
+    }
+    let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
+    return mm(b, m.output, cur);
+}
+
+// models/plamo.cpp: attention and feed-forward side by side, on the same
+// normed input.
+fn build_plamo(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k && n_embd_head == hp.n_rot);
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var sa_inp = cur;
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            sa_inp = ggml::get_rows(ctx, sa_inp, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+        }
+        let sa_out = cur;
+        cur = build_ffn_swiglu(b, ly, sa_inp);
+        cur = ggml::add(ctx, cur, sa_out);
+        inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/olmoe.cpp: Q and K normed over all their heads at once, before
 // the rope; experts with unnormalized weights.
 fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
@@ -2855,7 +3404,6 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = mm(b, ly.ffn_down, ggml::swiglu(ctx, mm(b, ly.ffn_up, cur)));
-        apply_prec(m, cur, ly.ffn_down);
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
@@ -3521,7 +4069,11 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = ggml::add(ctx, prev, cur);
         let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
-        cur = l_out(b, ggml::add(ctx, cur, build_ffn_swiglu(b, ly, ffn_norm_out)), il);
+        // lfm2moe: experts after the leading dense layers (build_lfm_moe_ffn)
+        let ffn_out = if ly.ffn_gate_inp.p != 0 {
+            build_moe_ffn(b, m, ly, ffn_norm_out, Ffn.Silu, true, hp.expert_weights_scale, hp.expert_gating_func)
+        } else { build_ffn_swiglu(b, ly, ffn_norm_out) };
+        cur = l_out(b, ggml::add(ctx, cur, ffn_out), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return mm(b, m.output, cur);
@@ -3801,14 +4353,19 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Cohere2 { return hp.is_swa[il]; }
     if a == model::Arch.Exaone4 { return hp.n_layer != 64 || hp.is_swa[il]; }
     if a == model::Arch.Granite || a == model::Arch.GraniteHybrid { return hp.rope_finetuned; }
+    if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
+    if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
+    if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
+    if a == model::Arch.Maple { return hp.is_swa[il]; }
+    if a == model::Arch.MuseGlimmer { return hp.is_swa[il]; }
     return true;
 }
 
 // A layer's rope, as a K-shift rotates its keys (llama_model::get_rope_params
 // and the architectures' own): the dimensions from n_offs, by the base and
 // scale of its kind of layer; with k_norm, a norm's weight to take off first.
-struct RopeParams { n_rot: i64, n_offs: i64, freq_base: f32, freq_scale: f32, ext_factor: f32, attn_factor: f32,
-                    factors: ggml::Tensor, k_norm: ggml::Tensor }
+struct RopeParams { n_rot: i64, n_offs: i64, n_ctx_orig: i64, freq_base: f32, freq_scale: f32, ext_factor: f32,
+                    attn_factor: f32, beta_fast: f32, beta_slow: f32, factors: ggml::Tensor, k_norm: ggml::Tensor }
 
 fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     let hp .= m.hp;
@@ -3818,14 +4375,17 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
         n_rot: model::rot(hp, il),
         n_offs: if hp.n_lora_kv > 0 { model::head_k(hp, il) - model::rot(hp, il) } else { 0 },
         freq_base: if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
+        n_ctx_orig: hp.n_ctx_orig_yarn,
         freq_scale: if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train },
         ext_factor: hp.yarn_ext_factor,
         attn_factor: hp.yarn_attn_factor,
+        beta_fast: hp.yarn_beta_fast,
+        beta_slow: hp.yarn_beta_slow,
         factors: rope_factors(m, c, ly),
         k_norm: ggml::NONE,
     };
     let a = hp.arch;
-    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite {
+    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe {
         // the sliding-window layers with the global base and scale
         rp.freq_base = hp.rope_freq_base_train;
         rp.freq_scale = hp.rope_freq_scale_train;
@@ -3834,7 +4394,17 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
         if swa { rp.freq_scale = 1.0; rp.ext_factor = 0.0; rp.attn_factor = 1.0; }   // without YaRN
     } else if a == model::Arch.FalconH1 || a == model::Arch.PanguEmbed {
         rp.factors = ggml::NONE;
-    } else if a == model::Arch.HunyuanDense || a == model::Arch.Maincoder {
+    } else if a == model::Arch.Cogvlm {
+        // a plain rope: no YaRN, no factors
+        rp.n_ctx_orig = 0;
+        rp.freq_base = 10000.0;
+        rp.freq_scale = 1.0;
+        rp.ext_factor = 0.0;
+        rp.attn_factor = 1.0;
+        rp.beta_fast = 0.0;
+        rp.beta_slow = 0.0;
+        rp.factors = ggml::NONE;
+    } else if a == model::Arch.HunyuanDense || a == model::Arch.HunyuanMoe || a == model::Arch.Maincoder {
         rp.k_norm = ly.attn_k_norm;
     }
     return rp;
@@ -3854,13 +4424,13 @@ fn rope_shift(ctx: ggml::Ctx, m: model::Model&, c: Context&, k: ggml::Tensor, sh
         let typ = ggml::tensor_type(k);
         let k_rope = ggml::view_3d(ctx, k, rp.n_rot, n_head_kv, n_cells, ggml::row_size(typ, n_embd_head_k),
                                    ggml::row_size(typ, n_embd_k_gqa), ggml::row_size(typ, rp.n_offs));
-        return ggml::rope_ext_inplace(ctx, k_rope, shift, rp.factors, rp.n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
-                                      rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+        return ggml::rope_ext_inplace(ctx, k_rope, shift, rp.factors, rp.n_rot as i32, hp.rope_type, rp.n_ctx_orig as i32,
+                                      rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
     }
     var tmp = ggml::reshape_3d(ctx, ggml::cast(ctx, k, ggml::TYPE_F32), n_embd_head_k, n_head_kv, n_cells);
     tmp = ggml::div(ctx, tmp, rp.k_norm);
-    tmp = ggml::rope_ext(ctx, tmp, shift, rp.factors, rp.n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
-                         rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+    tmp = ggml::rope_ext(ctx, tmp, shift, rp.factors, rp.n_rot as i32, hp.rope_type, rp.n_ctx_orig as i32,
+                         rp.freq_base, rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
     if rp.n_offs > 0 { tmp = ggml::rope_set_offset(tmp, rp.n_offs as i32); }
     tmp = ggml::mul(ctx, tmp, rp.k_norm);
     return ggml::cpy(ctx, tmp, k);
@@ -4413,13 +4983,28 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     let out = match m.hp.arch {
         Gemma3 => build_gemma3(b, m, c),
         Llama => build_llama(b, m, c),
-        Lfm2 => build_lfm2(b, m, c),
+        Lfm2, Lfm2moe => build_lfm2(b, m, c),
+        Ernie4_5Moe => build_ernie4_5_moe(b, m, c),
         Lfm3 => build_lfm3(b, m, c),
         Qwen2, Qwen3 => build_qwen(b, m, c),
         Qwen35 => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
         Phi3, Phimoe => build_phi3(b, m, c),
+        Xverse, Orion, Baichuan, SeedOss, Paddleocr, Dbrx, Deepseek, Bailingmoe => build_llama(b, m, c),
+        Grok => build_grok(b, m, c),
+        Arctic => build_arctic(b, m, c),
+        Cogvlm => build_cogvlm(b, m, c),
+        Kolibri1 => build_kolibri1(b, m, c),
+        Grovemoe => build_grovemoe(b, m, c),
+        Maple => build_maple(b, m, c),
+        Flint, ExaoneMoe => build_flint(b, m, c),
+        MuseGlimmer => build_muse_glimmer(b, m, c),
+        Plamo => build_plamo(b, m, c),
+        CommandR => build_cohere2(b, m, c),
+        Talkie => build_talkie(b, m, c),
+        Codeshell, Jais2 => build_classic(b, m, c),
+        Falcon => build_falcon(b, m, c),
         Stablelm => build_stablelm(b, m, c),
         Smollm3, Granite, GraniteMoe, Minicpm => build_smollm3_granite(b, m, c),
         Smallthinker => build_smallthinker(b, m, c),
@@ -4436,7 +5021,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Plamo2 => build_plamo2(b, m, c),
         Rwkv6, Rwkv7 => build_rwkv(b, m, c),
         Minicpm3 => build_minicpm3(b, m, c),
-        Qwen2vl, Qwen3vl => build_qwen(b, m, c),
+        Qwen2vl, Qwen3vl, Qwen3vlmoe, Dots1 => build_qwen(b, m, c),
         NemotronH => build_nemotron_h(b, m, c),
         Afmoe => build_afmoe(b, m, c),
         Gemma3n => build_gemma3n(b, m, c),
@@ -4455,7 +5040,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Internlm2, Exaone, Ernie4_5, Mistral3 => build_llama(b, m, c),
         Arcee => build_arcee(b, m, c),
         Olmo2, Exaone4 => build_post_norm(b, m, c),
-        HunyuanDense => build_hunyuan_dense(b, m, c),
+        HunyuanDense, HunyuanVl, HunyuanMoe => build_hunyuan_dense(b, m, c),
         Gpt2, Starcoder, Gptneox, Starcoder2, Bloom => build_classic(b, m, c),
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },
