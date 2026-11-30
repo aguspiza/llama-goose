@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp
 import std;
 import math;
 import os;
@@ -492,7 +492,7 @@ fn build_qkv_2d(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor
            add_bias(b, mm(b, ly.wv, cur), ly.bv);
 }
 
-enum Ffn { Silu, Gelu, Relu }
+enum Ffn { Silu, Gelu, Relu, SwigluOai }
 
 // The experts' product (build_lora_mm_id): with the weight's scale, one per
 // expert, picked by the same ids.
@@ -525,7 +525,8 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     let n_expert_used = if n_used_in >= 0 { n_used_in } else { hp.n_expert_used as i64 };
     let grove = hp.arch == model::Arch.Grovemoe;
 
-    let logits = if probs_in.p != 0 { probs_in } else { mm(b, ly.ffn_gate_inp, cur) };   // [n_expert, n_tokens]
+    var logits = if probs_in.p != 0 { probs_in } else { mm(b, ly.ffn_gate_inp, cur) };   // [n_expert, n_tokens]
+    if ly.ffn_gate_inp_b.p != 0 { logits = ggml::add(ctx, logits, ly.ffn_gate_inp_b); }
     var probs = match gating {
         Softmax => ggml::soft_max(ctx, logits),
         Sigmoid => ggml::sigmoid(ctx, logits),
@@ -573,7 +574,9 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
                            n_ff * ggml::nb(gate_up, 0));
     } else {
         up = mm_id(b, ly.ffn_up_exps, x, selected);
+        if ly.ffn_up_exps_b.p != 0 { up = ggml::add_id(ctx, up, ly.ffn_up_exps_b, selected); }
         h = if ly.ffn_gate_exps.p != 0 { mm_id(b, ly.ffn_gate_exps, x, selected) } else { up };
+        if ly.ffn_gate_exps_b.p != 0 { h = ggml::add_id(ctx, h, ly.ffn_gate_exps_b, selected); }
     }
     let has_gate = ly.ffn_gate_exps.p != 0 || ly.ffn_gate_up_exps.p != 0;
     // the experts' SwiGLU clamped at a limit (swiglu_clamp_exp, with separate gate and up): fused for maple
@@ -589,8 +592,28 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
                 } else if has_gate { ggml::swiglu_split(ctx, h, up) } else { ggml::silu(ctx, h) },
         Gelu => if has_gate { ggml::geglu_split(ctx, h, up) } else { ggml::gelu(ctx, h) },
         Relu => if has_gate { ggml::reglu_split(ctx, h, up) } else { ggml::relu(ctx, h) },
+        SwigluOai => ggml::swiglu_oai(ctx, h, up, 1.702, 7.0),
     };
+    // llm_arch_mmid_down_bf16: the down product's input scaled by a power of
+    // two per row so that its F16 sums stay in range (build_amax_src1_f16)
+    let use_amax = hp.arch == model::Arch.Flint;
+    var amax_s = ggml::NONE;
+    if use_amax {
+        let n = ggml::ne(h, 0);
+        let amax = ggml::pool_1d(ctx, ggml::abs(ctx, h), ggml::OP_POOL_MAX, n as i32, n as i32, 0);
+        var e = ggml::scale(ctx, amax, 1.0 / 1024.0);
+        e = ggml::log(ctx, e);
+        e = ggml::scale(ctx, e, 1.4426950408889634);
+        e = ggml::ceil(ctx, e);
+        e = ggml::clamp(ctx, e, 0.0, 127.0);
+        e = ggml::scale(ctx, e, 0.6931471805599453);
+        e = ggml::exp(ctx, e);
+        h = ggml::div(ctx, h, e);
+        amax_s = e;
+    }
     var experts = mm_id(b, ly.ffn_down_exps, h, selected);                    // [n_embd, n_expert_used, n_tokens]
+    if amax_s.p != 0 { experts = ggml::mul(ctx, experts, amax_s); }
+    if ly.ffn_down_exps_b.p != 0 { experts = ggml::add_id(ctx, experts, ly.ffn_down_exps_b, selected); }
     experts = ggml::mul(ctx, experts, weights);
     ggml::build_forward_expand(b.gf, experts);
 
@@ -3045,6 +3068,41 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/openai-moe.cpp: sliding windows and full layers, a sink per head,
+// experts with biases and OpenAI's SwiGLU, weighted by a softmax of the
+// chosen ones.
+fn build_gpt_oss(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_rot = hp.n_rot as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        let swa = hp.is_swa[il];
+        q = rope(b, m, q, if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
+                 if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train });
+        k = rope(b, m, k, if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
+                 if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train });
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_rot as f32), ly.attn_sinks);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.attn_post_norm, il);
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.SwigluOai, false, hp.expert_weights_scale, model::Gating.SoftmaxWeight,
+                            ggml::NONE, ggml::NONE, -1, -1, il);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/granite-swa.cpp: granite's graph with sliding windows, a sink per
 // head, rope on the layers of its pattern (with the global base), experts
 // and a shared expert (SwiGLU over the halves of its up).
@@ -5189,6 +5247,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Maple => build_maple(b, m, c),
         Ricursive => build_ricursive(b, m, c),
         GraniteSwa => build_granite_swa(b, m, c),
+        GptOss => build_gpt_oss(b, m, c),
         Flint, ExaoneMoe => build_flint(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         Plamo => build_plamo(b, m, c),

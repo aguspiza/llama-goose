@@ -803,7 +803,14 @@ the NextN layers not loaded, as glm4's; its `ffn_down_shexp` accumulates in
 BF16 too. minimax-m2: olmoe's graph with a selection bias. ricursive: the
 embeddings mixed into the values, a clamped SwiGLU in the feed-forward.
 granite_swa: granite's graph with sliding windows and attention sinks (its
-only small real GGUF, granite-swash-3b-a600m, does not load in llama.cpp). The accumulation precision some
+only small real GGUF, granite-swash-3b-a600m, does not load in llama.cpp).
+gpt-oss: the experts' biases (`ggml_add_id`) and OpenAI's SwiGLU
+(`ggml_swiglu_oai`), weighted by a softmax of the chosen ones. flint's
+experts' down product now has llama.cpp's rescaling of its input by a
+power of two per row (`build_amax_src1_f16`, for `llm_arch_mmid_down_bf16`):
+without it its logits were the same on the CPU (a power of two scales
+exactly), but the graph had 66 nodes fewer, and with quantized experts the
+input of their product would have been quantized otherwise. The accumulation precision some
 weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
 `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
 every product of those weights rather than at two call sites.

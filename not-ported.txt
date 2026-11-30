@@ -126,7 +126,6 @@ src/models/nemotron-h-moe.cpp        not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
 src/models/nomic-bert.cpp            not ported yet
-src/models/openai-moe.cpp            not ported yet
 src/models/plm.cpp                   not ported yet
 src/models/pockettts.cpp             not ported yet
 src/models/qwen3next.cpp             not ported yet

@@ -28,6 +28,7 @@ gemma3-dense.gguf
 gemma4-dense.gguf
 glm4-dense.gguf
 glm4moe-moe.gguf
+gpt-oss-moe.gguf
 gpt2-dense.gguf
 gptneox-dense.gguf
 granite-dense.gguf
