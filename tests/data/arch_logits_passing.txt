@@ -70,6 +70,7 @@ mistral3-dense.gguf
 mistral3-moe.gguf
 mpt-dense.gguf
 muse-glimmer-dense.gguf
+muse-spark-moe.gguf
 nanbeige-dense.gguf
 nemotron-dense.gguf
 nemotron_h-dense.gguf

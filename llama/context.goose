@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp
 import std;
 import math;
 import os;
@@ -515,7 +515,7 @@ fn mm_id(b: Build&, w: ggml::Tensor, cur: ggml::Tensor, ids: ggml::Tensor) -> gg
 fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, op: Ffn, norm_w: bool,
                  w_scale: f32, gating: model::Gating, probs_in: ggml::Tensor = ggml::NONE,
                  selected_in: ggml::Tensor = ggml::NONE, n_expert_in: i64 = -1, n_used_in: i64 = -1,
-                 il: i64 = -1) -> ggml::Tensor {
+                 il: i64 = -1, post_exp_norm: ggml::Tensor = ggml::NONE, post_exp_norm_eps: f32 = 0.0) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd = ggml::ne(cur, 0);
@@ -614,6 +614,11 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     var experts = mm_id(b, ly.ffn_down_exps, h, selected);                    // [n_embd, n_expert_used, n_tokens]
     if amax_s.p != 0 { experts = ggml::mul(ctx, experts, amax_s); }
     if ly.ffn_down_exps_b.p != 0 { experts = ggml::add_id(ctx, experts, ly.ffn_down_exps_b, selected); }
+    // an expert's output scaled by a norm's weight, then normed, before the router's weights
+    if post_exp_norm.p != 0 {
+        experts = ggml::mul(ctx, experts, post_exp_norm);
+        experts = ggml::rms_norm(ctx, experts, post_exp_norm_eps);
+    }
     experts = ggml::mul(ctx, experts, weights);
     ggml::build_forward_expand(b.gf, experts);
 
@@ -3025,6 +3030,65 @@ fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
     return mm(b, m.output, cur);
 }
 
+// models/muse-spark.cpp: the embeddings normed, muse-glimmer's gated
+// attention with its output normed per head, weighted residuals, experts in
+// a latent space, logits scaled and softcapped.
+fn build_muse_spark(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_tokens = b.n_tokens;
+
+    var inpL = inp_embd(b, m);
+    inpL = build_norm_rms(b, m, inpL, ggml::NONE, -1);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        var gate = mm(b, ly.attn_gate, cur);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+            k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
+        }
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        cur = ggml::reshape_3d(ctx, cur, n_embd_head, hp.n_head[il], n_tokens);
+        cur = ggml::rms_norm(ctx, cur, hp.f_norm_rms_eps);
+        cur = ggml::reshape_2d(ctx, cur, n_embd_head * hp.n_head[il], n_tokens);
+        gate = ggml::sigmoid(ctx, gate);
+        cur = ggml::mul(ctx, cur, gate);
+        cur = mm(b, ly.wo, cur);
+        cur = ggml::rms_norm(ctx, cur, hp.f_post_norm_eps);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, ggml::mul(ctx, inpSA, ly.attn_resid_alpha), ggml::mul(ctx, cur, ly.attn_resid_beta));
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        var moe_inp = mm(b, ly.ffn_latent_down, cur);
+        moe_inp = build_norm_rms(b, m, moe_inp, ly.ffn_pre_exp_norm, il);
+        let router_logits = mm(b, ly.ffn_gate_inp, cur);
+        let moe_out = build_moe_ffn(b, m, ly, moe_inp, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                    router_logits, ggml::NONE, -1, -1, il, ly.ffn_post_exp_norm, hp.f_post_norm_eps);
+        cur = mm(b, ly.ffn_latent_up, moe_out);
+        cur = ggml::mul(ctx, cur, ly.ffn_post_norm);
+        cur = ggml::rms_norm(ctx, cur, hp.f_post_norm_eps);
+        cur = ggml::add(ctx, ggml::mul(ctx, ffn_inp, ly.ffn_resid_alpha), ggml::mul(ctx, cur, ly.ffn_resid_beta));
+        inpL = l_out(b, cur, il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    if hp.f_final_logit_softcapping != 0.0 {
+        cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
+        cur = ggml::tanh(ctx, cur);
+        cur = ggml::scale(ctx, cur, hp.f_final_logit_softcapping);
+    }
+    return cur;
+}
+
 // models/muse-glimmer.cpp: the embeddings normed, sliding windows (roped)
 // and full layers, a sigmoid gate before the output projection, norms after
 // the attention and the feed-forward, logits scaled and softcapped.
@@ -4655,7 +4719,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
     if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa || a == model::Arch.Cohere2moe { return hp.rope_pattern[il]; }
-    if a == model::Arch.MuseGlimmer { return hp.is_swa[il]; }
+    if a == model::Arch.MuseGlimmer || a == model::Arch.MuseSpark { return hp.is_swa[il]; }
     return true;
 }
 
@@ -5302,6 +5366,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         GptOss => build_gpt_oss(b, m, c),
         Flint, ExaoneMoe => build_flint(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
+        MuseSpark => build_muse_spark(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
