@@ -866,10 +866,17 @@ sink per head, the attention's output scaled by `attention.value_scale`,
 a dense FFN where the layer has no router, otherwise experts with a
 selection bias; its NextN layers are neither loaded nor run. qwen3tts:
 qwen3vl's text model, as llama.cpp reuses it (its audio comes from the
-mmproj, not ported). The accumulation precision some weights' products
-get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
-set in `context::mm`, as `build_lora_mm` sets it, on every product of
-those weights rather than at two call sites.
+mmproj, not ported). zaya1: attention and a recurrent state in every
+layer (as falcon-h1): Q and K convolved with the previous tokens' (a
+depthwise then a grouped two-tap convolution, their history in one
+state) plus their heads' means, l2-normed, K by a temperature per head;
+V half the token's and half the previous token's (the other state);
+residuals with scales and biases; a router MLP over the layer's input
+and the previous layer's router state, choosing one expert or none. The
+accumulation precision some weights' products get (`llama_prec_policy`:
+glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
+`build_lora_mm` sets it, on every product of those weights rather than
+at two call sites.
 
 ## Downloads (-hf)
 

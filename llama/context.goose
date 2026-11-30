@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3408,6 +3408,167 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// zaya1's residual: hs * s_hs + res * s_res + b
+fn zaya1_residual_scale(ctx: ggml::Ctx, hs: ggml::Tensor, res: ggml::Tensor, s_hs: ggml::Tensor, s_res: ggml::Tensor,
+                        bias: ggml::Tensor) -> ggml::Tensor {
+    return ggml::add(ctx, ggml::mul(ctx, hs, s_hs), ggml::add(ctx, ggml::mul(ctx, res, s_res), bias));
+}
+
+// zaya1: each group of heads (Q's, K's) convolved over its own and the
+// previous token's, a 2-tap convolution as two products.
+fn zaya1_conv_grouped(ctx: ggml::Ctx, x_in: ggml::Tensor, w: ggml::Tensor, bias: ggml::Tensor) -> ggml::Tensor {
+    let n_embd_head = ggml::ne(w, 0);
+    let n_group = ggml::ne(w, 2);
+    let n_t = ggml::ne(x_in, 1) - 1;
+    let n_seqs = ggml::ne(x_in, 2);
+    assert(ggml::ne(w, 3) == 2);
+    var x = ggml::reshape_4d(ctx, x_in, n_embd_head, n_group, n_t + 1, n_seqs);
+    x = ggml::permute(ctx, x, 0, 2, 1, 3);
+    let x_prev = ggml::view_4d(ctx, x, n_embd_head, n_t, n_group, n_seqs, ggml::nb(x, 1), ggml::nb(x, 2), ggml::nb(x, 3), 0);
+    let x_cur = ggml::view_4d(ctx, x, n_embd_head, n_t, n_group, n_seqs, ggml::nb(x, 1), ggml::nb(x, 2), ggml::nb(x, 3), ggml::nb(x, 1));
+    let w_prev = ggml::view_3d(ctx, w, n_embd_head, n_embd_head, n_group, ggml::nb(w, 1), ggml::nb(w, 2), 0);
+    let w_cur = ggml::view_3d(ctx, w, n_embd_head, n_embd_head, n_group, ggml::nb(w, 1), ggml::nb(w, 2), ggml::nb(w, 3));
+    var y = ggml::add(ctx, ggml::mul_mat(ctx, w_prev, x_prev), ggml::mul_mat(ctx, w_cur, x_cur));
+    y = ggml::add(ctx, ggml::permute(ctx, y, 0, 2, 1, 3), ggml::reshape_2d(ctx, bias, n_embd_head, n_group));
+    return ggml::reshape_3d(ctx, y, n_embd_head * n_group, n_t, n_seqs);
+}
+
+// zaya1's CCA attention (build_cca_block, one sequence): Q and K convolved
+// with the previous tokens' (a depthwise then a grouped convolution, their
+// history in the recurrent state), plus their means; V half the token's,
+// half the previous token's (kept in the other state).
+fn build_zaya1_cca(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_seq_tokens = n_tokens;
+    let n_seqs = 1;
+    let n_embd_head = hp.n_embd_head_k as i64;
+    let n_head = hp.n_head[il] as i64;
+    let n_head_kv = hp.n_head_kv[il] as i64;
+    let n_q = n_embd_head * n_head;
+    let n_qk = hp.n_cca_qk as i64;
+    let n_v_half = model::n_embd_v_gqa(hp, il) / 2;
+    let n_hist = 2 * (hp.ssm_d_conv as i64 - 1);
+
+    let q_proj, k_proj, v_raw = build_qkv_2d(b, m, ly, cur, il);
+    let qk_raw = ggml::concat(ctx, q_proj, k_proj, 0);
+    let es = ggml::element_size(qk_raw);
+    let n_rep = n_head / n_head_kv;
+    let q_raw = ggml::view_4d(ctx, qk_raw, n_embd_head, n_rep, n_head_kv, n_tokens,
+                              n_embd_head * es, n_embd_head * n_rep * es, ggml::nb(qk_raw, 1), 0);
+    let k_raw = ggml::view_4d(ctx, qk_raw, n_embd_head, 1, n_head_kv, n_tokens,
+                              n_embd_head * es, n_embd_head * es, ggml::nb(qk_raw, 1), n_q * es);
+    var q_res = ggml::scale(ctx, ggml::add(ctx, q_raw, k_raw), 0.5);    // [n_embd_head, n_rep, n_head_kv, n_tokens]
+    var k_res = ggml::NONE;
+    for r in n_rep {
+        let q_r = ggml::view_4d(ctx, q_res, n_embd_head, 1, n_head_kv, n_tokens,
+                                ggml::nb(q_res, 1), ggml::nb(q_res, 2), ggml::nb(q_res, 3), r * ggml::nb(q_res, 1));
+        k_res = if k_res.p != 0 { ggml::add(ctx, k_res, q_r) } else { q_r };
+    }
+    k_res = ggml::scale(ctx, k_res, 1.0 / n_rep);
+    q_res = ggml::reshape_3d(ctx, q_res, n_embd_head, n_head, n_tokens);
+    k_res = ggml::reshape_3d(ctx, k_res, n_embd_head, n_head_kv, n_tokens);
+
+    let conv_state = c.r[il];
+    var conv_rs = build_rs(b, conv_state, model::n_embd_r(hp));
+    conv_rs = ggml::reshape_3d(ctx, conv_rs, n_hist, n_qk, n_seqs);
+    var qk = ggml::view_3d(ctx, qk_raw, n_qk, n_seq_tokens, n_seqs, ggml::nb(qk_raw, 1), n_seq_tokens * ggml::nb(qk_raw, 1), 0);
+    qk = ggml::concat(ctx, conv_rs, ggml::transpose(ctx, qk), 0);       // [n_hist + n_seq_tokens, n_qk, n_seqs]
+
+    let v_state = c.s[il];
+    let v_rs = build_rs(b, v_state, model::n_embd_s(hp));
+    let v_del_ext = ggml::concat(ctx, ggml::reshape_3d(ctx, v_rs, n_v_half, 1, n_seqs),
+                                 ggml::view_3d(ctx, v_raw, n_v_half, n_seq_tokens, n_seqs, ggml::nb(v_raw, 1),
+                                               n_seq_tokens * ggml::nb(v_raw, 1), n_v_half * es), 1);    // [n_v_half, n_seq_tokens + 1, n_seqs]
+    // the last n_hist columns and the last delayed value become the states
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
+        ggml::view_3d(ctx, qk, n_hist, n_qk, n_seqs, ggml::nb(qk, 1), ggml::nb(qk, 2), n_seq_tokens * ggml::element_size(qk)),
+        ggml::view_2d(ctx, conv_state, n_hist * n_qk, n_seqs, ggml::nb(conv_state, 1), 0)));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
+        ggml::view_2d(ctx, v_del_ext, n_v_half, n_seqs, ggml::nb(v_del_ext, 2), n_seq_tokens * ggml::nb(v_del_ext, 1)),
+        ggml::view_2d(ctx, v_state, n_v_half, n_seqs, ggml::nb(v_state, 1), 0)));
+
+    var qk_conv = ggml::ssm_conv(ctx, qk, ly.ssm_conv1d);              // [n_qk, n_seq_tokens + 1, n_seqs]
+    qk_conv = ggml::add(ctx, qk_conv, ly.ssm_conv1d_b);
+    qk_conv = zaya1_conv_grouped(ctx, qk_conv, ly.cca_conv_grp, ly.cca_conv_grp_b);
+    qk_conv = ggml::reshape_2d(ctx, qk_conv, n_qk, n_tokens);
+    let esc = ggml::element_size(qk_conv);
+    var q = ggml::view_3d(ctx, qk_conv, n_embd_head, n_head, n_tokens, n_embd_head * esc, ggml::nb(qk_conv, 1), 0);
+    var k = ggml::view_3d(ctx, qk_conv, n_embd_head, n_head_kv, n_tokens, n_embd_head * esc, ggml::nb(qk_conv, 1), n_q * esc);
+    q = ggml::add(ctx, q, q_res);
+    k = ggml::add(ctx, k, k_res);
+    let head_scale = sqrt(n_embd_head as f32);
+    q = ggml::scale(ctx, ggml::l2_norm(ctx, q, 1e-6), head_scale);
+    k = ggml::scale(ctx, ggml::l2_norm(ctx, k, 1e-6), head_scale);
+    k = ggml::mul(ctx, k, ggml::reshape_2d(ctx, ly.cca_temp, 1, n_head_kv));
+    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+
+    let v_prev = ggml::view_3d(ctx, v_del_ext, n_v_half, n_seq_tokens, n_seqs, ggml::nb(v_del_ext, 1), ggml::nb(v_del_ext, 2), 0);
+    let v_cur = ggml::view_3d(ctx, v_raw, n_v_half, n_seq_tokens, n_seqs, ggml::nb(v_raw, 1), n_seq_tokens * ggml::nb(v_raw, 1), 0);
+    var v = ggml::concat(ctx, v_cur, v_prev, 0);
+    v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens);
+    return build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+}
+
+// zaya1's router (build_router_moe): an MLP over the layer's input plus the
+// previous layer's router state, choosing one expert or none (the "skip"
+// logit beating the best expert's).
+fn build_zaya1_moe(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, router_state: ggml::Tensor&, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_expert = hp.n_expert as i64;
+    var r = ggml::add(ctx, mm(b, ly.ffn_gate_inp, cur), ly.ffn_gate_inp_b);
+    if router_state.p != 0 { r = ggml::add(ctx, r, ggml::mul(ctx, router_state, ly.router_eda)); }
+    router_state = r;
+    r = build_norm_rms(b, m, r, ly.router_norm, il);
+    r = ggml::gelu_erf(ctx, ggml::add(ctx, mm(b, ly.router_fc1, r), ly.router_fc1_b));
+    r = ggml::gelu_erf(ctx, ggml::add(ctx, mm(b, ly.router_fc2, r), ly.router_fc2_b));
+    let logits = mm(b, ly.router_out, r);                                   // [n_expert + 1, n_tokens]
+    let probs = ggml::soft_max(ctx, logits);
+    let n_rows = ggml::ne(cur, 1);
+    let scores = ggml::add(ctx, probs, ly.ffn_exp_probs_b);
+    let real = ggml::cont(ctx, ggml::view_2d(ctx, scores, n_expert, n_rows, ggml::nb(scores, 1), 0));
+    let skip = ggml::view_2d(ctx, scores, 1, n_rows, ggml::nb(scores, 1), n_expert * ggml::element_size(scores));
+    let expert = ggml::argsort_top_k(ctx, real, 1);                         // [1, n_rows]
+    let best = ggml::reshape_2d(ctx, ggml::get_rows(ctx, ggml::reshape_3d(ctx, real, 1, n_expert, n_rows), expert), 1, n_rows);
+    let keep = ggml::scale_bias(ctx, ggml::step(ctx, ggml::sub(ctx, skip, best)), -1.0, 1.0);
+    let moe = build_moe_ffn(b, m, model::Layer { ffn_gate_up_exps: ly.ffn_gate_up_exps, ffn_down_exps: ly.ffn_down_exps, .. },
+                            cur, Ffn.Silu, false, 0.0, model::Gating.Softmax, logits, expert, n_expert + 1, -1, il);
+    return ggml::mul(ctx, moe, keep);
+}
+
+// models/zaya1.cpp: the embeddings scaled, CCA attention, residuals with
+// scales and biases, a routed expert per token (or none).
+fn build_zaya1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+
+    var cur = inp_embd(b, m);
+    cur = ggml::mul(ctx, ggml::add(ctx, cur, m.res_scale_in_b), m.res_scale_in);
+    var router_state = ggml::NONE;
+    for il in n_layer {
+        let ly = m.layers[il];
+        var residual = cur;
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        cur = build_zaya1_cca(b, m, c, ly, cur, il);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
+            if router_state.p != 0 { router_state = ggml::get_rows(ctx, router_state, b.inp.out_ids); }
+        }
+        residual = zaya1_residual_scale(ctx, cur, residual, ly.attn_res_hs, ly.attn_resid_scale, ly.attn_resid_scale_b);
+        cur = build_norm_rms(b, m, residual, ly.ffn_norm, il);
+        cur = build_zaya1_moe(b, m, ly, cur, router_state, il);
+        cur = zaya1_residual_scale(ctx, cur, residual, ly.ffn_res_hs, ly.ffn_resid_scale, ly.ffn_resid_scale_b);
+        cur = l_out(b, cur, il);
+    }
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/mimo2.cpp: Q, K and V without their biases (the graph has none),
 // heads of the layer's count, a sink per head, the attention's
 // output scaled; a dense FFN or experts with a selection bias.
@@ -5980,6 +6141,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Laguna => build_laguna(b, m, c),
         Mellum => build_mellum(b, m, c),
         Mimo2 => build_mimo2(b, m, c),
+        Zaya1 => build_zaya1(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),

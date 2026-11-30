@@ -124,3 +124,4 @@ starcoder-dense.gguf
 starcoder2-dense.gguf
 talkie-dense.gguf
 xverse-dense.gguf
+zaya1-moe.gguf
