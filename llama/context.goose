@@ -293,6 +293,7 @@ struct Build {
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
+    t_inp_embd: ggml::Tensor = ggml::NONE,   // the input's rows before any scale (res->t_inp_embd)
     inp: Inputs,
     // with the model offloaded: the scheduler, and whether each layer's norm
     // is set on its layer's device (fewer than 32 tokens or all offloaded)
@@ -464,12 +465,14 @@ fn build_qkv(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, i
 }
 
 // Q, K and V as [head * n_head(_kv), n_tokens], not split into heads
-// (build_qkv with reshape false).
-fn build_qkv_2d(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
+// (build_qkv with reshape false); q_mult: Q's heads that many times as
+// wide (qwen35's query and gate).
+fn build_qkv_2d(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor, il: i64,
+                q_mult: i64 = 1) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
     let ctx = b.ctx;
     if ly.wqkv.p != 0 {
         let hp .= m.hp;
-        let n_embd_q = hp.n_embd_head_k as i64 * hp.n_head[il];
+        let n_embd_q = hp.n_embd_head_k * q_mult * hp.n_head[il];
         let n_embd_k = hp.n_embd_head_k as i64 * hp.n_head_kv[il];
         let n_embd_v = hp.n_embd_head_v as i64 * hp.n_head_kv[il];
         let qkv = add_bias(b, mm(b, ly.wqkv, cur), ly.bqkv);
@@ -485,6 +488,20 @@ fn build_qkv_2d(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor
 }
 
 enum Ffn { Silu, Gelu, Relu }
+
+// The experts' product (build_lora_mm_id): with the weight's scale, one per
+// expert, picked by the same ids.
+fn mm_id(b: Build&, w: ggml::Tensor, cur: ggml::Tensor, ids: ggml::Tensor) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let res = ggml::mul_mat_id(ctx, w, cur, ids);
+    let w_s = model::w_scale(w);
+    guard w_s.p != 0 else { return res; }
+    let n_expert = ggml::ne(w_s, 0);
+    var s = ggml::reshape_3d(ctx, w_s, 1, n_expert, 1);
+    s = ggml::repeat_4d(ctx, s, 1, n_expert, ggml::ne(cur, 2), 1);
+    s = ggml::get_rows(ctx, s, ids);
+    return ggml::mul(ctx, res, s);
+}
 
 // A mixture of experts: the router picks n_expert_used experts per token and
 // weighs their outputs (build_moe_ffn). probs_in: the router's logits, when
@@ -526,15 +543,15 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     ggml::build_forward_expand(b.gf, weights);
 
     let x = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
-    let up = ggml::mul_mat_id(ctx, ly.ffn_up_exps, x, selected);                // [n_ff, n_expert_used, n_tokens]
+    let up = mm_id(b, ly.ffn_up_exps, x, selected);                             // [n_ff, n_expert_used, n_tokens]
     let has_gate = ly.ffn_gate_exps.p != 0;
-    var h = if has_gate { ggml::mul_mat_id(ctx, ly.ffn_gate_exps, x, selected) } else { up };
+    var h = if has_gate { mm_id(b, ly.ffn_gate_exps, x, selected) } else { up };
     h = match op {
         Silu => if has_gate { ggml::swiglu_split(ctx, h, up) } else { ggml::silu(ctx, h) },
         Gelu => if has_gate { ggml::geglu_split(ctx, h, up) } else { ggml::gelu(ctx, h) },
         Relu => if has_gate { ggml::reglu_split(ctx, h, up) } else { ggml::relu(ctx, h) },
     };
-    var experts = ggml::mul_mat_id(ctx, ly.ffn_down_exps, h, selected);       // [n_embd, n_expert_used, n_tokens]
+    var experts = mm_id(b, ly.ffn_down_exps, h, selected);                    // [n_embd, n_expert_used, n_tokens]
     experts = ggml::mul(ctx, experts, weights);
     ggml::build_forward_expand(b.gf, experts);
 
@@ -554,11 +571,16 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
 }
 
 // The SwiGLU feed-forward, gate and up in parallel, with optional biases (build_ffn).
-fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor) -> ggml::Tensor {
+// build_ffn: with the layer's scales (the weights' own where it has none),
+// or, layer_scales false, the weights' own alone (hrm_text gives build_ffn none)
+fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor, layer_scales: bool = true) -> ggml::Tensor {
     let ctx = b.ctx;
-    let up = add_bias(b, mm(b, ly.ffn_up, cur), ly.ffn_up_b);
-    let gate = add_bias(b, mm(b, ly.ffn_gate, cur), ly.ffn_gate_b);
-    return add_bias(b, mm(b, ly.ffn_down, ggml::swiglu_split(ctx, gate, up)), ly.ffn_down_b);
+    let up_s = if layer_scales { ly.ffn_up_s } else { ggml::NONE };
+    let gate_s = if layer_scales { ly.ffn_gate_s } else { ggml::NONE };
+    let down_s = if layer_scales { ly.ffn_down_s } else { ggml::NONE };
+    let up = add_bias(b, mul_mat_s(b, ly.ffn_up, cur, up_s), ly.ffn_up_b);
+    let gate = add_bias(b, mul_mat_s(b, ly.ffn_gate, cur, gate_s), ly.ffn_gate_b);
+    return add_bias(b, mul_mat_s(b, ly.ffn_down, ggml::swiglu_split(ctx, gate, up), down_s), ly.ffn_down_b);
 }
 
 // Writes k and v of this batch into the layer's cache, and attends over the
@@ -939,6 +961,7 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     }
     var cur = ggml::build_forward_select(b.gf, inps, if b.embd_in { 1 } else { 0 });
     if n_embd_inp != n_embd { cur = ggml::view_2d(ctx, cur, n_embd, n_tokens, ggml::nb(cur, 1), 0); }
+    b.t_inp_embd = cur;
     b.tok_scale = tok_scale;
     if tok_scale != 1.0 {
         b.inp.scale_rows = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, 1, n_tokens);
@@ -1123,10 +1146,19 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
     let granite = hp.arch == model::Arch.Granite || hp.arch == model::Arch.GraniteMoe || hp.arch == model::Arch.Minicpm;
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
 
-    var inpL = inp_embd(b, m);
-    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    // with deepstack features the embedding scale is the token rows' only
+    let scale_tok_only = hp.f_embedding_scale != 0.0 && hp.n_deepstack_layers > 0;
+    var inpL = inp_embd(b, m, if scale_tok_only { hp.f_embedding_scale } else { 1.0 });
+    if hp.f_embedding_scale != 0.0 && !scale_tok_only { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    let n_embd = hp.n_embd as i64;
     for il in n_layer {
         let ly = m.layers[il];
+        // granite vision: the feature that targets this layer, the first's being inpL
+        if il > 0 && hp.deepstack_map.len > 0 && hp.deepstack_map[il] >= 0 {
+            let ds = ggml::view_2d(ctx, b.t_inp_embd, n_embd, b.n_tokens, ggml::nb(b.t_inp_embd, 1),
+                                   hp.deepstack_map[il] * n_embd * 4);
+            inpL = ggml::add(ctx, inpL, ds);
+        }
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
@@ -1218,7 +1250,7 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return mm(b, m.output, cur);
+    return add_bias(b, mm(b, m.output, cur), m.output_b);    // gpt2's output.bias
 }
 
 // A GELU feed-forward without gate, with biases (build_ffn, LLM_FFN_GELU, LLM_FFN_SEQ).
@@ -1360,7 +1392,9 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = norm(ffn_inp, ly.ffn_norm, il);
-        cur = build_ffn_swiglu(b, ly, cur);
+        // refact with experts loads them but its graph does not use them:
+        // build_ffn without weights is the activation alone
+        cur = if ly.ffn_up.p == 0 { ggml::silu(ctx, cur) } else { build_ffn_swiglu(b, ly, cur) };
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = norm(inpL, m.output_norm, -1);
@@ -1636,7 +1670,8 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
-        cur = build_ffn_swiglu(b, ly, cur);
+        cur = if ly.ffn_gate_inp.p != 0 { build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax) }
+              else { build_ffn_swiglu(b, ly, cur) };
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
         if il == 0 { trace(b, "l_out-0", inpL); }
         // nanbeige: the output norm between loops of its layers
@@ -1689,7 +1724,8 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return add_bias(b, mm(b, m.output, cur), m.output_b);
+    // qwen2vl loads output.bias but does not add it (models/qwen2vl.cpp)
+    return add_bias(b, mm(b, m.output, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
 }
 
 // A mamba layer (build_mamba_layer, one sequence in the one state slot).
@@ -2539,11 +2575,11 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_kqv(b, m, c, s, q, k, v, kq_scale);
             gate = ggml::sigmoid(ctx, gate);
             cur = ggml::mul(ctx, cur, gate);
-            cur = mm(b, ly.wo, cur);
+            cur = mul_mat_s(b, ly.wo, cur, ly.wo_s);
             cur = ggml::add(ctx, cur, inpSA);
             inpSA = cur;
             cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
-            cur = build_ffn_swiglu(b, ly, cur);
+            cur = build_ffn_swiglu(b, ly, cur, false);
             cur = l_out(b, ggml::add(ctx, cur, inpSA), s);
         }
         return build_norm_rms(b, m, cur, ggml::NONE, -1);
@@ -2633,25 +2669,101 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         let n_head = hp.n_head[il] as i64;
         let n_head_kv = hp.n_head_kv[il] as i64;
+        let is_moe_layer = hp.n_expert > 0 && il >= hp.n_layer_dense_lead;
+        let is_mova_layer = is_moe_layer && hp.n_value_expert > 0;
         var inpSA = inpL;
         var cur = group_rms_norm(inpL, ly.attn_norm);
-        var q = ggml::reshape_3d(ctx, mm(b, ly.wq, cur), n_embd_head, n_head, n_tokens);
-        var k = ggml::reshape_3d(ctx, mm(b, ly.wk, cur), n_embd_head, n_head_kv, n_tokens);
-        let v = ggml::reshape_3d(ctx, mm(b, ly.wv, cur), n_embd_head, n_head_kv, n_tokens);
+        let attn_inp = cur;      // for the output gate
+        var q = mm(b, ly.wq, cur);
+        var k = mm(b, ly.wk, cur);
+        var v = if is_mova_layer { k2_horizon_routed_value(b, m, ly, cur) } else { mm(b, ly.wv, cur) };
+        q = ggml::reshape_3d(ctx, q, n_embd_head, n_head, n_tokens);
+        k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens);
+        v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens);
+        // a per-head RMS norm, a weight for every head
+        if ly.attn_q_norm.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm, il); }
+        if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
+        if ly.attn_gate.p != 0 {
+            // the output gate, before the output projection: softplus with
+            // beta = ln(2), log2(1 + 2^x)
+            cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
+            var gate = mm(b, ly.attn_gate, attn_inp);
+            gate = ggml::scale(ctx, gate, 0.6931471805599453);
+            gate = ggml::softplus(ctx, gate);
+            gate = ggml::scale(ctx, gate, 1.4426950408889634);
+            cur = ggml::mul(ctx, cur, gate);
+            cur = mm(b, ly.wo, cur);
+        } else {
+            cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
+        }
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = group_rms_norm(ffn_inp, ly.ffn_norm);
-        cur = build_ffn_swiglu(b, ly, cur);
+        if is_moe_layer {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func);
+            cur = if ly.ffn_gate_shexp.p != 0 {
+                ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                           ffn_down: ly.ffn_down_shexp, .. }, cur))
+            } else { moe_out };
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = group_rms_norm(inpL, m.output_norm);
     return mm(b, m.output, cur);
+}
+
+// k2-horizon's MoVA: each token's value from n_value_expert_used value
+// experts, V = sum_k w_k * silu(W_k x) (build_routed_value).
+fn k2_horizon_routed_value(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tensor) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd = ggml::ne(cur, 0);
+    let n_tokens = ggml::ne(cur, 1);
+    let n_embd_gqa = ggml::ne(ly.attn_v_exps, 1);
+    let n_values = hp.n_value_expert as i64;
+    let n_used = hp.n_value_expert_used as i64;
+    let logits = mm(b, ly.attn_v_gate, cur);
+    var probs = match hp.expert_gating_func {
+        Softmax => ggml::soft_max(ctx, logits),
+        Sigmoid => ggml::sigmoid(ctx, logits),
+        _ => { abort("unsupported K2 Horizon value-router gating function"); },
+    };
+    // the bias only chooses the experts, not their weights
+    let selection_probs = if ly.attn_v_gate_b.p != 0 { ggml::add(ctx, probs, ly.attn_v_gate_b) } else { probs };
+    let selected = ggml::argsort_top_k(ctx, selection_probs, n_used as i32);
+    probs = ggml::reshape_3d(ctx, probs, 1, n_values, n_tokens);
+    var weights = ggml::get_rows(ctx, probs, selected);
+    if hp.expert_weights_norm {
+        weights = ggml::reshape_2d(ctx, weights, n_used, n_tokens);
+        var sum = ggml::sum_rows(ctx, weights);
+        sum = ggml::clamp(ctx, sum, 6.103515625e-5, 1.0 / 0.0);
+        weights = ggml::div(ctx, weights, sum);
+        weights = ggml::reshape_3d(ctx, weights, 1, n_used, n_tokens);
+    }
+    if hp.expert_weights_scale != 0.0 && hp.expert_weights_scale != 1.0 { weights = ggml::scale(ctx, weights, hp.expert_weights_scale); }
+    var values = mm_id(b, ly.attn_v_exps, ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens), selected);
+    values = ggml::silu(ctx, values);
+    values = ggml::mul(ctx, values, weights);
+    // the chosen experts added up: their views first, then the adds
+    var views: ggml::Tensor[>..] = [];
+    for i in n_used {
+        views.push(ggml::view_3d(ctx, values, n_embd_gqa, 1, n_tokens, ggml::nb(values, 1), ggml::nb(values, 2), i * ggml::nb(values, 1)));
+        ggml::build_forward_expand(b.gf, views[i]);
+    }
+    var out = views[0];
+    for i in 1..n_used {
+        out = ggml::add(ctx, out, views[i]);
+        ggml::build_forward_expand(b.gf, out);
+    }
+    if n_used == 1 { out = ggml::cont(ctx, out); }
+    return out;
 }
 
 // models/glm4.cpp
@@ -3232,9 +3344,9 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     let n_head_kv = hp.n_head_kv[il] as i64;
     let n_tokens = b.n_tokens;
 
-    let q_full = mm(b, ly.wq, cur);
-    var k = mm(b, ly.wk, cur);
-    var v = mm(b, ly.wv, cur);
+    let q_full, k0, v0 = build_qkv_2d(b, m, ly, cur, il, 2);
+    var k = k0;
+    var v = v0;
     let es = ggml::element_size(q_full);
     var q = ggml::view_3d(ctx, q_full, n_embd_head, n_head, n_tokens, es * n_embd_head * 2, es * n_embd_head * 2 * n_head, 0);
     q = build_norm_rms(b, m, q, ly.attn_q_norm, il);

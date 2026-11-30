@@ -61,7 +61,7 @@ in part.
 |---|---|
 | 🟡 GPU | Vulkan's backend builds in (see [Building](#building)), and the models run on it on one device, all their layers offloaded or some (`-ngl`, by default all of them, as llama.cpp's; the rest stay on the CPU). Not several GPUs, nor the other backends: CUDA, Metal, SYCL, OpenCL, ... |
 | 🟡 Platforms | Built and checked on Windows with MinGW-w64 gcc only. `goose build` with MSVC does not find the C headers yet. Linux and macOS have their branches in the code and have not been checked. |
-| 🟡 Architectures | 65 are ported. Not the ones with no model of 4 GB or less in Q4 (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4, nemotron_h and k2-horizon. [The list](#architectures). |
+| 🟡 Architectures | 65 are ported. Not the ones with no model of 4 GB or less in Q4 (the large mixtures of experts, the 7B and larger dense models), nor the experts of gemma4 and nemotron_h. The tiny models of llama.cpp's `test-llama-archs` give llama.cpp's logits for all 67 of the ported architectures it decodes. [The list](#architectures). |
 | ❌ Other kinds of model | Embedding and encoder-only models (the bert family and its WPM tokenizer, t5encoder), diffusion models, audio decoders. |
 | 🟡 Multimodal | Images through the SigLIP encoder, with the projectors of gemma3 and idefics3 (SmolVLM), in `tools/mtmd_cli`, the server (`--mmproj`: `image_url` parts and `multimodal_data`) and the cli (`--image`, `/image`). Not the other 70 encoders of `mtmd` (Qwen-VL, LLaVA, InternVL, ...), audio, video, nor images from http URLs. |
 | ❌ Adapters and state | LoRA adapters, control vectors, saving and loading a context's state (session and prompt cache files). |
@@ -319,9 +319,8 @@ over 4 GB in Q4.
 - Embedding and encoder-only models (bert family, t5encoder, the embedding
   gemmas), diffusion models (dream, llada) and audio decoders: they need
   `llama-embedding` or their own programs, not `llama-simple`.
-- The experts of gemma4 and nemotron_h, k2-horizon's experts, value experts,
-  Q/K norms and output gate, limite with four taps, and the MTP layers some
-  models carry; they abort with "not ported yet".
+- The experts of gemma4 and nemotron_h, limite with four taps, and the MTP
+  layers some models carry; they abort with "not ported yet".
 
 </details>
 

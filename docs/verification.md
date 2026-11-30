@@ -737,6 +737,34 @@ file has one, and `build_lora_mm` multiplies the product by it
 llama.cpp's logits, and the real models' text is unchanged (greedy, a
 3000-byte prompt, 9 models of the regression list).
 
+Then each model apart, by its first node apart, and the variants that
+aborted with "not ported yet", ported as llama.cpp's loaders and graphs do:
+
+- The experts' scales, one per expert (`build_lora_mm_id`, `context::mm_id`):
+  afmoe, minicpm and smallthinker's MoE models.
+- The scales a graph passes for a layer (`build_ffn`'s `ffn_*_s`, the
+  layer's own `.scale`) and where it passes none (hrm_text's FFN); gpt2's
+  output bias; limite's pattern as a UINT32 array.
+- llama and mistral3 with experts (`build_moe_ffn`); refact, which loads
+  them but whose graph calls `build_ffn` with no weights: the activation
+  alone; ernie4_5, which loads its dense FFN even with `expert_count`.
+- granite's deepstack mapping (Granite4 Vision): the token rows alone
+  scaled, a view of the input added before the layers it targets;
+  granitemoe's own loader, with no rope switch and no mapping.
+- k2-horizon's per-head Q/K norms, output gate (softplus in base 2),
+  experts after the leading dense layers and value experts (MoVA).
+- hunyuan-dense and ernie4_5 read rope sections but keep their NEOX and
+  normal rope; qwen35's `attention.recurrent_layers`, and the biases of its
+  attention layers' Q, K and V.
+
+67 tiny models now give llama.cpp's logits: every one of an architecture
+the port has, but the four llama.cpp does not decode (the diffusion
+models). The 68 models of the regression list (`tools/simple` against
+`llama-simple`, three prompts, on the GPU) all write the same text but PLM,
+whose architecture is not ported. dfm-mimir differed there before: the
+port's `simple` offloaded all layers where `llama-simple` passes `-ngl 99`,
+fewer than hrm_text's 129; it takes `-ngl` and 99 now.
+
 ## Downloads (-hf)
 
 `common/download` asks the Hub for the branch's commit and the file tree,

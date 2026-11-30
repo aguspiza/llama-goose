@@ -59,6 +59,7 @@ struct HParams {
     n_head: u32[..512],
     n_head_kv: u32[..512],
     n_ff: u32[..512],
+    n_ff_exp: u32[..512],        // the experts' feed-forward size per layer (k2-horizon)
     is_swa: bool[..512],
     kv_source: i64[..512],       // the layer whose cache layer il reads (itself, or gemma3n's shared ones)
     n_layer_kv_from_start: i64 = -1,
@@ -78,6 +79,8 @@ struct HParams {
     expert_weights_norm: bool,   // the weights divided by their sum
     n_expert_shared: u32,
     n_layer_dense_lead: u32,     // the first layers without experts
+    n_value_expert: u32,         // k2-horizon's MoVA: the value experts,
+    n_value_expert_used: u32,    // and how many each token uses
     ssm_d_conv: u32,             // gated delta nets: the convolution's width,
     ssm_d_inner: u32,            // the values' size,
     ssm_d_state: u32,            // a head's size,
@@ -91,6 +94,7 @@ struct HParams {
     ssm_dt_b_c_rms: bool,        // mamba: dt, B and C RMS-normed (FalconMamba)
     rope_sections: i32[4],
     n_deepstack_layers: u32,     // qwen3vl: image features added to its first layers
+    deepstack_map: i32[..512],   // granite vision: the feature each layer adds, -1 none
     n_embd_head_k: u32,
     n_embd_head_v: u32,
     n_rot: u32,
@@ -199,6 +203,9 @@ struct Layer {
     shortconv_conv: ggml::Tensor,
     shortconv_in_proj: ggml::Tensor,
     shortconv_out_proj: ggml::Tensor,
+    attn_v_gate: ggml::Tensor,       // k2-horizon's MoVA: the value router,
+    attn_v_gate_b: ggml::Tensor,     // its bias of the choice,
+    attn_v_exps: ggml::Tensor,       // and the value experts
     ffn_gate_inp: ggml::Tensor,      // MoE: the router,
     ffn_exp_probs_b: ggml::Tensor,   // a bias of its choice,
     ffn_up_exps: ggml::Tensor,       // the experts,
@@ -841,11 +848,20 @@ fn load_swa_pattern(m: Model&, n_pattern_default: u32, dense_first: bool = false
     let k = akey(m, "attention.sliding_window_pattern");
     let id = gguf::find_key(m.meta, k);
     if id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY {
+        // get_arr: an array of bools or bytes, or of 32-bit integers (test-llama-archs writes those)
         let n = gguf::get_arr_n(m.meta, id);
-        var vals: u8[>..] = [];
-        vals.resize(n, 0);
-        gguf::get_arr_u8(m.meta, id, vals);
-        for i in min(n, m.hp.n_layer) { m.hp.is_swa[i] = vals[i] != 0; }
+        let at = gguf::get_arr_type(m.meta, id);
+        if at == gguf::UINT32 || at == gguf::INT32 {
+            var vals: i32[>..] = [];
+            vals.resize(n, 0);
+            gguf::get_arr_i32(m.meta, id, vals);
+            for i in min(n, m.hp.n_layer) { m.hp.is_swa[i] = vals[i] != 0; }
+        } else {
+            var vals: u8[>..] = [];
+            vals.resize(n, 0);
+            gguf::get_arr_u8(m.meta, id, vals);
+            for i in min(n, m.hp.n_layer) { m.hp.is_swa[i] = vals[i] != 0; }
+        }
         return;
     }
     var n_pattern = n_pattern_default;
@@ -857,9 +873,8 @@ fn load_swa_pattern(m: Model&, n_pattern_default: u32, dense_first: bool = false
 // models/internlm2.cpp, exaone.cpp, ernie4-5.cpp (dense), arcee.cpp.
 fn load_hparams_rms(m: Model&, rope_type: i32) {
     get_f32(m, "attention.layer_norm_rms_epsilon", m.hp.f_norm_rms_eps);
-    if m.hp.arch == Arch.Ernie4_5 && gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 {
-        abort("ernie4_5 with rope sections (VL): not ported yet");
-    }
+    // ernie4_5 reads the sections (paddleocr's) but its rope is a normal one
+    if m.hp.arch == Arch.Ernie4_5 && gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { load_rope_sections(m); }
     m.hp.rope_type = rope_type;
 }
 
@@ -902,7 +917,8 @@ fn load_hparams_exaone4(m: Model&) {
 fn load_hparams_hunyuan_dense(m: Model&) {
     let hp .= m.hp;
     get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
-    if gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { abort("hunyuan with rope sections (M-RoPE): not ported yet"); }
+    // the sections are read (hunyuan-vl's loader) but hunyuan-dense's rope is NEOX
+    if gguf::find_key(m.meta, akey(m, "rope.dimension_sections")) >= 0 { load_rope_sections(m); }
     if hp.rope_scaling_alpha > 0.0 {
         let dim: f32 = hp.n_embd_head_k;
         hp.rope_freq_base_train = hp.rope_freq_base_train * pow(hp.rope_scaling_alpha, dim / (dim - 2.0));
@@ -1180,8 +1196,6 @@ fn load_hparams_mistral3(m: Model&) {
         hp.n_attn_temp_floor_scale = hp.n_ctx_orig_yarn;
         guard hp.n_attn_temp_floor_scale != 0 else { abort("invalid n_ctx_orig_yarn for attention temperature scaling"); }
     }
-    var n_expert: u32 = 0;
-    if get_u32(m, "expert_count", n_expert, false) && n_expert > 0 { abort("mistral3 with experts (MoE): not ported yet"); }
     hp.rope_type = ggml::ROPE_TYPE_NORMAL;
 }
 
@@ -1237,8 +1251,29 @@ fn load_hparams_granite(m: Model&) {
     get_f32(m, "residual_scale", hp.f_residual_scale, false);
     get_f32(m, "embedding_scale", hp.f_embedding_scale, false);
     get_f32(m, "attention.scale", hp.f_attention_scale, false);
-    if gguf::find_key(m.meta, akey(m, "deepstack_mapping")) >= 0 { abort("granite vision deepstack: not ported yet"); }
-    vocab::get_bool(m.meta, akey(m, "rope.scaling.finetuned"), hp.rope_finetuned);
+    // granitemoe (models/granite-moe.cpp) reads no deepstack mapping nor
+    // rope switch: its rope is always on
+    if hp.arch == Arch.Granite {
+        // Granite4 Vision: the deepstack feature each layer adds, and how
+        // many there are (the unique indices)
+        var vals: i32[>..] = [];
+        let id = gguf::find_key(m.meta, akey(m, "deepstack_mapping"));
+        if id >= 0 {
+            let n = gguf::get_arr_n(m.meta, id);
+            guard n <= 512 else { abort(str("array length ", n, " for key ", akey(m, "deepstack_mapping"), " > 512")); }
+            vals.resize(n, 0);
+            gguf::get_arr_i32(m.meta, id, vals);
+        }
+        hp.deepstack_map.clear();
+        for i in 512 { hp.deepstack_map.push(if i < vals.len { vals[i] } else { -1 }); }
+        var unique: i32[>..] = [];
+        for v in vals { if v >= 0 && !contains(unique, v) { unique.push(v); } }
+        hp.n_deepstack_layers = unique.len as u32;
+        for v in unique {
+            if v > unique.len { abort(str("Invalid deepstack index: ", v, " > ", unique.len)); }
+        }
+        vocab::get_bool(m.meta, akey(m, "rope.scaling.finetuned"), hp.rope_finetuned);
+    }
     get_u32(m, "expert_shared_feed_forward_length", hp.n_ff_shexp, false);    // granitemoe's shared expert
     hp.rope_type = ggml::ROPE_TYPE_NORMAL;
 }
@@ -1357,8 +1392,9 @@ fn load_hparams_spark2_5(m: Model&) {
     hp.rope_type = ggml::ROPE_TYPE_NEOX;
 }
 
-// models/k2-horizon.cpp: the dense models without Q/K norms or an output
-// gate (the others, and the MoE and MoVA ones, are not ported yet).
+// models/k2-horizon.cpp: group RMS norms, optional per-head Q/K norms and
+// output gate, experts after the leading dense layers and, in those, the
+// value experts of MoVA.
 fn load_hparams_k2_horizon(m: Model&) {
     let hp .= m.hp;
     get_f32(m, "rope.scaling.yarn_beta_fast", hp.yarn_beta_fast, false);
@@ -1366,10 +1402,29 @@ fn load_hparams_k2_horizon(m: Model&) {
     get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
     get_u32(m, "attention.group_norm_groups", hp.n_norm_groups, false);
     if hp.n_norm_groups == 0 { hp.n_norm_groups = 1; }
-    if hp.n_expert > 0 { abort("k2-horizon with experts: not ported yet"); }
-    var n_value_expert: u32 = 0;
-    get_u32(m, "attention.value_expert_count", n_value_expert, false);
-    if n_value_expert > 0 { abort("k2-horizon with value experts (MoVA): not ported yet"); }
+    if hp.n_expert > 0 {
+        let n = hp.n_layer as i64;
+        hp.n_ff_exp.clear();
+        for i in n { hp.n_ff_exp.push(0); }
+        get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, n);
+        get_u32(m, "leading_dense_block_count", hp.n_layer_dense_lead, false);
+        get_u32(m, "expert_shared_count", hp.n_expert_shared, false);
+        get_u32(m, "expert_shared_feed_forward_length", hp.n_ff_shexp, false);
+        get_f32(m, "expert_weights_scale", hp.expert_weights_scale, false);
+        vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm);
+        var gating: u32 = 0;
+        get_u32(m, "expert_gating_func", gating, false);
+        hp.expert_gating_func = gating_of(gating);
+        if hp.expert_gating_func == Gating.None { hp.expert_gating_func = Gating.Sigmoid; }
+    }
+    // MoVA
+    get_u32(m, "attention.value_expert_count", hp.n_value_expert, false);
+    get_u32(m, "attention.value_expert_used_count", hp.n_value_expert_used, false);
+    if hp.n_value_expert > 0 {
+        assert(hp.n_value_expert <= 512 && hp.n_value_expert_used > 0 && hp.n_value_expert_used <= hp.n_value_expert);
+    } else {
+        assert(hp.n_value_expert_used == 0);
+    }
     hp.rope_type = ggml::ROPE_TYPE_NEOX;
 }
 
@@ -1478,10 +1533,17 @@ fn load_hparams_qwen35(m: Model&) {
     get_u32(m, "ssm.group_count", hp.ssm_n_group);
     var n_nextn: u32 = 0;
     if get_u32(m, "nextn_predict_layers", n_nextn, false) && n_nextn > 0 { abort("qwen35 MTP layers: not ported yet"); }
-    if gguf::find_key(m.meta, akey(m, "attention.recurrent_layers")) >= 0 { abort("qwen35 attention.recurrent_layers: not ported yet"); }
-    var interval: u32 = 4;
-    get_u32(m, "full_attention_interval", interval, false);
-    for il in hp.n_layer as i64 { hp.is_recr[il] = (il + 1) % interval != 0; }
+    // the recurrent (linear attention) layers, given or every one but each
+    // full_attention_interval-th
+    var recr: u32[..512] = [];
+    for il in hp.n_layer as i64 { recr.push(0); }
+    if get_u32_or_arr(m, "attention.recurrent_layers", recr, hp.n_layer, false) {
+        for il in hp.n_layer as i64 { hp.is_recr[il] = recr[il] != 0; }
+    } else {
+        var interval: u32 = 4;
+        get_u32(m, "full_attention_interval", interval, false);
+        for il in hp.n_layer as i64 { hp.is_recr[il] = (il + 1) % interval != 0; }
+    }
     hp.rope_type = ggml::ROPE_TYPE_IMROPE;
 }
 
@@ -1580,6 +1642,24 @@ var w_scale_s: i64[>..] = [];     // and their scales
 fn load_weight_scales(m: Model&) {
     sort(used_tensors);
     var found: i64[>..] = [];
+    // each layer's own fields: "blk.<il>.<weight>.scale" by the layer's index (not the block's, where
+    // layers share blocks, as hrm_text's slots do), when the layer has the weight and no scale yet
+    fn own(il: i64, w: ggml::Tensor, sc: ggml::Tensor&, kind: const u8[:]) {
+        guard w.p != 0 && sc.p == 0 else { return; }
+        sc = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".scale"));
+        if sc.p != 0 { found.push(sc.p); }
+    }
+    for il in m.layers.len {
+        var ly = m.layers[il];
+        own(il, ly.wq, ly.wq_s, "attn_q");
+        own(il, ly.wk, ly.wk_s, "attn_k");
+        own(il, ly.wv, ly.wv_s, "attn_v");
+        own(il, ly.wo, ly.wo_s, "attn_output");
+        own(il, ly.ffn_gate, ly.ffn_gate_s, "ffn_gate");
+        own(il, ly.ffn_down, ly.ffn_down_s, "ffn_down");
+        own(il, ly.ffn_up, ly.ffn_up_s, "ffn_up");
+        m.layers[il] = ly;
+    }
     for il in m.hp.n_layer as i64 {
         for kind in SCALED_WEIGHTS {
             let w = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".weight"));
@@ -1660,7 +1740,15 @@ fn load_tensors_llama(m: Model&) {
         if m.hp.arch != Arch.Ernie4_5 { ly.bo = layer_bias(m, il, "attn_output"); }   // ernie4_5's graph does not add it
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
         ly.rope_freqs = rope_freqs;
-        if tensor(m, str("blk.", il, ".ffn_gate_inp.weight"), false).p != 0 { abort("llama with experts (MoE): not ported yet"); }
+        if m.hp.n_expert > 0 && (m.hp.arch == Arch.Llama || m.hp.arch == Arch.Mistral3) {
+            // the router and the experts (their graphs have no shared expert)
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps", false);
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            m.layers.push(ly);
+            continue;
+        }
         ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
         ly.ffn_down = layer_tensor(m, il, "ffn_down");
         ly.ffn_up = layer_tensor(m, il, "ffn_up");
@@ -1927,6 +2015,7 @@ fn load_tensors_classic(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output_norm_b = tensor(m, "output_norm.bias", arch != Arch.Mpt);
     m.output = tensor(m, "output.weight", arch == Arch.Gptneox || arch == Arch.Jais || arch == Arch.Nemotron);
+    if arch == Arch.Gpt2 { m.output_b = tensor(m, "output.bias", false); }
     if m.output.p == 0 { m.output = m.tok_embd; }
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
@@ -2043,7 +2132,14 @@ fn load_tensors_refact(m: Model&) {
         load_qkv(m, il, ly);
         ly.wo = layer_tensor(m, il, "attn_output");
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
-        if m.hp.n_expert > 0 { abort("refact with experts (MoE): not ported yet"); }
+        if m.hp.n_expert > 0 {
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps", false);
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            m.layers.push(ly);
+            continue;
+        }
         ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
         ly.ffn_down = layer_tensor(m, il, "ffn_down");
         ly.ffn_up = layer_tensor(m, il, "ffn_up");
@@ -2414,19 +2510,43 @@ fn load_tensors_k2_horizon(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output = tensor(m, "output.weight", false);
     if m.output.p == 0 { m.output = m.tok_embd; }
-    for il in m.hp.n_layer as i64 {
+    let hp .= m.hp;
+    for il in hp.n_layer as i64 {
+        let is_moe_layer = hp.n_expert > 0 && il >= hp.n_layer_dense_lead;
+        let is_mova_layer = is_moe_layer && hp.n_value_expert > 0;
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         ly.wq = layer_tensor(m, il, "attn_q");
         ly.wk = layer_tensor(m, il, "attn_k");
-        ly.wv = layer_tensor(m, il, "attn_v");
-        if layer_tensor(m, il, "attn_q_norm", false).p != 0 || layer_tensor(m, il, "attn_gate", false).p != 0 {
-            abort("k2-horizon with Q/K norms or an output gate: not ported yet");
+        // one norm weight per head
+        ly.attn_q_norm = layer_tensor(m, il, "attn_q_norm", false);
+        ly.attn_k_norm = layer_tensor(m, il, "attn_k_norm", false);
+        if is_mova_layer {
+            ly.attn_v_gate = layer_tensor(m, il, "attn_v_gate");
+            ly.attn_v_gate_b = layer_bias(m, il, "attn_v_gate");
+            ly.attn_v_exps = layer_tensor(m, il, "attn_v_exps");
+        } else {
+            ly.wv = layer_tensor(m, il, "attn_v");
         }
         ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_gate = layer_tensor(m, il, "attn_gate", false);
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
-        ly.ffn_up = layer_tensor(m, il, "ffn_up");
-        ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
-        ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        if is_moe_layer {
+            if hp.n_ff_exp[il] == 0 { abort("K2 Horizon MoE layer requires expert_feed_forward_length"); }
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_exp_probs_b = layer_tensor(m, il, "exp_probs_b", false, "bias");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            if hp.n_expert_shared > 0 {
+                ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+                ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+                ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+            }
+        } else {
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+        }
         m.layers.push(ly);
     }
 }
