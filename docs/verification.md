@@ -285,6 +285,45 @@ sequence, 93-97 against 99-104 with four). Measured the same way on
 runs vary by; its GPU time per graph is the same (16.9 against 16.6 ms,
 `GGML_VK_PERF_LOGGER`). Where the rest goes is still to be found.
 
+## tools/llama_bench
+
+`tools/llama_bench` is llama.cpp's `llama-bench`: every combination of the
+parameters given (each a list or a range: `1-64*2`), each test timed `-r`
+times after a warm-up, as a markdown table, CSV, JSON, JSON lines or SQL
+(`-o`, and `-oe` to stderr). The model's description (`llama_model_desc`:
+the architecture, the type each architecture's `load_arch_hparams` gives it,
+the file type, guessed as the loader guesses it), size and parameters are
+the model's own now (`model::desc`, `size`, `n_params`). What the port
+cannot run yet is refused before the test runs
+([ADR 0007](../decisions/0007-llama-bench-refuses-what-the-port-cannot-run.md)),
+and a depth is read again instead of restored from a saved state (not
+timed).
+
+Against the workflow's `llama-bench`, the same arguments, with the times,
+the build's commit and number masked (stderr's `\r\n` read as `\n`):
+- the description, size and parameters of the 68 models of the regression
+  list: the same for 66; flan-t5-small fails in both (llama-bench does not
+  run the encoder), and PLM is an architecture the port does not have (and
+  fails in llama.cpp too);
+- `-p 16 -n 4 -d 0,8 -o jsonl --progress` on the 68 models: the same
+  output and progress lines for 66, the same two failing (minicpm3 and
+  gemma-4 crashed at first: making the second context's thread pool freed
+  the first before the CPU backend paused it, `lg_use_threadpool`, now in
+  the other order);
+- on Qwen3 0.6B, the five formats, `-oe`, `-pg`, a depth, `-b`/`-ub`/`-t`
+  lists, `-fa 1,auto`, every parameter at its default given explicitly,
+  `-dev vulkan0 -ts 1 -ot ...=CPU`, `-ngl 0`: the same output and progress
+  lines;
+- 30 argument errors (ranges with a 0 step, `|` as the operation, a
+  negative or non-numeric value, an unknown cache type, device, buffer type
+  or format, a bool of 2, a missing value, `--help`, `--list-devices`): the
+  same messages, usage, exit code, and the Vulkan lines where llama.cpp
+  prints them (the registry made where llama.cpp first uses it).
+
+The speed, its defaults (pp512, tg128, five repetitions) on Qwen3 0.6B, two
+runs each: llama.cpp 569.0–576.0 and 63.6–65.2 t/s, the port 568.8–569.2
+and 64.3–65.6 t/s.
+
 ## tools/gguf_split
 
 `tools/gguf_split` is llama.cpp's `llama-gguf-split`: a GGUF file split into

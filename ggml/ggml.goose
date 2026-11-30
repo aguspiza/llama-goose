@@ -166,6 +166,7 @@ extern fn dev_init(d: Dev, params: u64) -> Backend = "ggml_backend_dev_init";
 extern fn backend_get_default_buffer_type(b: Backend) -> Buft = "ggml_backend_get_default_buffer_type";
 extern fn dev_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_buffer_type";
 extern fn dev_host_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_host_buffer_type";
+extern fn buft_name(b: Buft) -> u64 = "ggml_backend_buft_name";     // a C string
 extern fn backend_alloc_ctx_tensors_from_buft(ctx: Ctx, buft: Buft) -> Buffer = "ggml_backend_alloc_ctx_tensors_from_buft";
 
 // a scheduler of graphs over several backends (ggml_backend_sched_*)

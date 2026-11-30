@@ -70,7 +70,7 @@ in part.
 | 🟡 `llama-server` | Not embeddings, rerank, infill, token probabilities (`n_probs`, `logprobs`), the prompt cache in RAM (`--cache-ram`), the web UI, the Anthropic and Responses APIs, nor the endpoints [Programs](#programs) does not name. |
 | 🟡 `llama-completion`, `llama-cli` | Not prompt cache files; the cli has no audio or video. |
 | 🟡 `common/` | The argument parser takes all of llama.cpp's options, but those of what is not ported (LoRA, speculative decoding, devices, ...) fail as an invalid value; it reads no config files (`config.ini`) and no remote presets. Downloads with `-hf` are ported (see [Quick start](#quick-start)), but not from a plain URL (`-mu`) or Docker, nor the cache's lock files. `--fit` is ported for the host memory (there are no devices). So are the flags of where and how the weights are loaded: `-lm` (mmap, mlock, direct I/O), `-lzm`, `--repack`/`-nr`, and `-ot`, `-cmoe`, `-ncmoe`, which with the CPU alone move nothing. |
-| ❌ Other programs | `llama-quantize`, `llama-bench`, `llama-embedding`, `llama-tts`, `llama-imatrix` and the rest of llama.cpp's tools and examples. |
+| ❌ Other programs | `llama-quantize`, `llama-embedding`, `llama-tts`, `llama-imatrix` and the rest of llama.cpp's tools and examples. |
 
 ## What is ported
 
@@ -100,6 +100,7 @@ in part.
 | `tools/batched_bench` | `llama-batched-bench` | prompts of `-npp` tokens and `-ntg` generated, for `-npl` sequences at once (`-pps`, `-tgs`, `-kvu`), a table or JSON lines |
 | `tools/results` | `llama-results` | the logits of every token of a prompt to a GGUF file (`-o`), or compared with one by their NMSE (`--check`) |
 | `tools/gguf_split` | `llama-gguf-split` | a GGUF file split by tensors or by size, or its splits merged back (`--merge`, `--delete-splits`), `--dry-run` |
+| `tools/llama_bench` | `llama-bench` | prompt and generation speed for every combination of the parameters, at a depth (`-d`); markdown, CSV, JSON, JSON lines or SQL; what the port cannot run yet (other KV cache types, `-fa 0`, several devices, a second model) is refused ([ADR 0007](decisions/0007-llama-bench-refuses-what-the-port-cannot-run.md)) |
 | `tools/tokenize` | `llama-tokenize` | a prompt's tokens and their pieces, or their ids (`--ids`), from `-p`, `-f` or `--stdin`; the vocabulary alone is loaded |
 
 ## Quick start

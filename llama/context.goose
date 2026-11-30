@@ -160,6 +160,19 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     }
 }
 
+// llama_free: the cache's buffers and the graphs' allocator, so that the
+// program can make another context (a new Context: init fills its arrays).
+fn free(c: Context&) {
+    drop_graph();
+    if c.sched.p != 0 { ggml::sched_free(c.sched); }
+    if c.galloc.p != 0 { ggml::gallocr_free(c.galloc); }
+    if c.kv_buf.p != 0 { ggml::backend_buffer_free(c.kv_buf); }
+    if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_free(c.kv_buf_cpu); }
+    ggml::free(c.kv_ctx);
+    ggml::free(c.kv_ctx_cpu);
+    c = Context { .. };
+}
+
 // The host memory a context like `like` (its sequences, whether unified,
 // its ubatch and outputs) of n_ctx cells would take with the model, as
 // llama.cpp's --fit projects it (common_get_device_memory_data): the weights

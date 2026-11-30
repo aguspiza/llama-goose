@@ -136,6 +136,20 @@ int64_t jinja_strftime(lg_buf out, lg_text fmt, int64_t t) {
     return (int64_t) strftime(out.data, (size_t) out.len, lg_cstr(fmt, f, sizeof f), localtime(&tt));
 }
 
+// strftime(out, fmt, gmtime(t)): the length, 0 when it does not fit or the C
+// library does not know a conversion (msvcrt's has no %F).
+int64_t common_strftime_utc(lg_buf out, lg_text fmt, int64_t t) {
+    char f[512];
+    time_t tt = (time_t) t;
+    if (out.len > 0) out.data[0] = 0;
+    return (int64_t) strftime(out.data, (size_t) out.len, lg_cstr(fmt, f, sizeof f), gmtime(&tt));
+}
+
+// snprintf(out, "%g", v), as an ostream writes a double: the length.
+int64_t common_fmt_g(lg_buf out, double v) {
+    return snprintf(out.data, (size_t) out.len, "%g", v);
+}
+
 // strtof(s) as std::stof reads it: the value, and in used how much was read,
 // -1 when it is out of range (errno ERANGE).
 float arg_stof(lg_text s, int64_t * used) {

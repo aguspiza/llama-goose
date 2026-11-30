@@ -20,6 +20,8 @@ extern fn c_strtod(s: const u8[:], used: i64&) -> f64 = "jinja_strtod";
 extern fn c_stoi(s: const u8[:], base: i64, ok: i64&) -> i64 = "jinja_stoi";
 extern fn c_time() -> i64 = "jinja_time";
 extern fn c_strftime(out: u8[:], fmt: const u8[:], t: i64) -> i64 = "jinja_strftime";
+extern fn c_strftime_utc(out: u8[:], fmt: const u8[:], t: i64) -> i64 = "common_strftime_utc";
+extern fn c_fmt_g(out: u8[:], v: f64) -> i64 = "common_fmt_g";
 
 // value_float_t::as_string: std::to_string's six decimals, less the
 // trailing zeros, but one.

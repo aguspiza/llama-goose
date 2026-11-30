@@ -356,6 +356,205 @@ fn arch_name_of(arch: Arch) -> const u8[:] {
             FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", _ => "unknown" }
 }
 
+// llm_type_name of the type each architecture's load_arch_hparams gives the
+// model, from its layers and sizes ("?B" when it knows none).
+fn type_name(m: Model&) -> const u8[:] {
+    let hp = m.hp;
+    let nl = hp.n_layer;
+    let ne = hp.n_embd;
+    let nff = hp.n_ff[0];
+    let U = "?B";
+    return match hp.arch {
+        Gemma3 => match nl { 18 => "270M", 26 => "1B", 32 => "8B", 34 => "4B", 48 => "12B", 62 => "27B", _ => U },
+        Llama => if hp.n_expert == 8 { match nl { 32 => "8x7B", 56 => "8x22B", _ => U } } else {
+            match nl {
+                16 => "1B", 22 => "1B", 26 => "3B", 28 => "3B", 30 => "256M",
+                32 => { let nv = vocab::n_tokens(); if nv == 49152 { "3B" } else if nv < 40000 { "7B" } else { "8B" } },
+                36 => "8B", 40 => "13B", 48 => "34B", 60 => "30B",
+                80 => if hp.n_head[0] == hp.n_head_kv[0] { "65B" } else { "70B" },
+                _ => U,
+            }
+        },
+        Lfm2 => match nff { 2560 => "230M", 4608 => "350M", 6912 => "700M", 8192 => "1.2B", 10752 => "2.6B", _ => U },
+        Lfm3 => if nff == 7680 { "1.7B" } else { U },
+        Qwen2 => match nl {
+            24 => if ne == 1024 { "0.5B" } else { "1B" }, 28 => if ne == 1536 { "1.5B" } else { "7B" },
+            32 => "7B", 36 => "3B", 40 => if hp.n_head[0] == 20 { "4B" } else { "13B" },
+            48 => "14B", 64 => "32B", 80 => "70B", _ => U,
+        },
+        Qwen3 => match nl {
+            28 => if ne == 1024 { "0.6B" } else { "1.7B" }, 36 => if ne == 2560 { "4B" } else { "8B" },
+            40 => "14B", 64 => "32B", _ => U,
+        },
+        Qwen35 => match nl {
+            24 => if ne == 1024 { "0.8B" } else { "2B" }, 32 => if ne == 2560 { "4B" } else { "9B" }, 64 => "27B", _ => U,
+        },
+        Gemma2 => match nl { 26 => "2B", 42 => "9B", 46 => "27B", _ => U },
+        Phi2 => match nl { 24 => "1B", 32 => "3B", _ => U },
+        Phi3 => match nl { 24 => "1B", 32 => "3B", 40 => "14B", _ => U },
+        Stablelm => match nl { 24 => "1B", 32 => "3B", 40 => "12B", _ => U },
+        Smollm3 => if nl == 36 { "3B" } else { U },
+        Granite => match nl {
+            32 => "3B", 40 => match ne { 2048 => "2B", 2560 => "3B", 4096 => "8B", _ => U }, 64 => "30B", _ => U,
+        },
+        Internlm2 => match nl { 32 => "7B", 48 => "20B", _ => U },
+        Exaone => if nl == 32 { "8B" } else { U },
+        Ernie4_5 => match nl { 18 => "0.3B", 28 => "21B.A3B", 54 => "300B.A47B", _ => U },
+        Arcee => if nl == 36 { "4B" } else { U },
+        Olmo2 => match nl { 16 => "1B", 32 => "7B", 40 => "13B", 64 => "32B", _ => U },
+        Exaone4 => match nl { 30 => "1.2B", 64 => "32B", _ => U },
+        HunyuanDense => match ne { 1024 => "0.5B", 2048 => "1.8B", 3072 => "4B", 4096 => "7B", _ => U },
+        Gpt2 => match nl { 12 => "0.1B", 24 => "0.4B", 36 => "0.8B", 48 => "1.5B", _ => U },
+        Starcoder => match nl { 24 => "1B", 36 => "3B", 42 => "7B", 40 => "15B", _ => U },
+        Gptneox => match nl {
+            6 => match nff { 512 => "14M", 2048 => "70M", _ => U },
+            12 => if nff == 3072 { "160M" } else { U },
+            16 => if nff == 8192 { "1B" } else { U },
+            24 => match nff { 4096 => "410M", 8192 => "1.4B", _ => U },
+            32 => match nff { 10240 => "2.8B", 16384 => "6.9B", _ => U },
+            36 => if nff == 20480 { "12B" } else { U },
+            44 => if nff == 24576 { "20B" } else { U },
+            _ => U,
+        },
+        Starcoder2 => match nl { 30 => "3B", 32 => "7B", 40 => "15B", 52 => "20B", 88 => "34B", _ => U },
+        Bloom => match nl { 24 => "1B", 30 => match ne { 2560 => "3B", 4096 => "7B", _ => U }, _ => U },
+        Openelm => match nl { 16 => "270M", 20 => "450M", 28 => "1B", 36 => "3B", _ => U },
+        Mistral3 => match nl { 26 => "3B", 34 => "8B", 40 => "14B", _ => U },
+        GraniteMoe => match nl { 24 => "1B.A400M", 32 => "3B.A800M", _ => U },
+        Smallthinker => match nl { 32 => "4B", 52 => "20B", _ => U },
+        Gemma => match nl { 18 => "2B", 28 => "7B", _ => U },
+        Olmo => match nl { 22 => "1B", 32 => "7B", 80 => "70B", _ => U },
+        Qwen => match nl { 32 => "7B", 40 => "13B", _ => U },
+        Refact => if nl == 32 { "1B" } else { U },
+        Mpt => match nl { 32 => "7B", 48 => "30B", _ => U },
+        Jais => match nl { 24 => "1.3B", 40 => "13B", _ => U },
+        Nemotron => if nl == 32 { "4B" } else { U },
+        Maincoder => if nl == 32 { "1B" } else { U },
+        Bitnet => if nl == 26 { "3B" } else { U },
+        Chatglm => match nl {
+            28 => if hp.n_head[0] == 16 { "1.5B" } else { "6B" }, 40 => if hp.n_head[0] == 24 { "4B" } else { "9B" }, _ => U,
+        },
+        Mamba => match nl {
+            24 => if ne == 768 { "0.1B" } else { U }, 48 => match ne { 1024 => "0.4B", 1536 => "0.8B", 2048 => "1.5B", _ => U },
+            64 => if ne == 2560 { "3B" } else { U }, _ => U,
+        },
+        Mamba2 => match nl {
+            24 => if ne == 768 { "0.1B" } else { U }, 48 => match ne { 1024 => "0.4B", 1536 => "0.8B", 2048 => "1.5B", _ => U },
+            64 => match ne { 2560 => "3B", 4096 => "7B", _ => U }, _ => U,
+        },
+        FalconH1 => match nl { 36 => "0.5B", 24 => "1.5B", 66 => "1B", 32 => "3B", 44 => "7B", 72 => "34B", _ => U },
+        GraniteHybrid => match ne {
+            768 => "350M", 1536 => if nff == 512 { "7B.A1B" } else { "1B" }, 2048 => "3B", 2560 => "3B", 4096 => "32B.A9B", _ => U,
+        },
+        Plamo2 => match nl { 16 => "1B", 32 => match ne { 2048 => "2B", 4096 => "8B", _ => U }, _ => U },
+        Rwkv6 => match nl { 24 => "1.6B", 32 => match ne { 2560 => "3B", 4096 => "7B", _ => U }, 61 => "14B", 64 => "32B", _ => U },
+        Rwkv7 => match nl {
+            12 => if ne == 768 { "190M" } else { U }, 24 => match ne { 1024 => "450M", 2048 => "1.5B", _ => U },
+            28 => match ne { 1536 => "1.5B", 3584 => "7B", _ => U }, 32 => match ne { 2560 => "2.9B", 4096 => "7B", _ => U },
+            61 => if ne == 4096 { "14B" } else { U }, _ => U,
+        },
+        Minicpm3 => if nl == 62 { "4B" } else { U },
+        Qwen3vl => match nl { 28 => "1.7B", 36 => if ne == 2560 { "4B" } else { "8B" }, 64 => "32B", _ => U },
+        // 88 layers: the same experts in each (the loader takes no other), so not 75B.A9B
+        NemotronH => match nl { 52 => "31B.A3.5B", 56 => "9B", 88 => "120B.A12B", _ => U },
+        Afmoe => match nl { 56 => "6B", 32 => "26B", _ => U },
+        Gemma3n => match nl { 30 => "E2B", 35 => "E4B", _ => U },
+        Gemma4 => match nl { 30 => "26B.A4B", 35 => "E2B", 42 => "E4B", 60 => "31B", _ => U },
+        T5 => match nl {
+            6 => "60M", 8 => "80M", 12 => match nff { 3072 => "220M", 2048 => "250M", _ => U },
+            24 => match nff { 4096 => "770M", 2816 => "780M", 16384 => "3B", 5120 => "3B", 65536 => "11B", 10240 => "11B", _ => U },
+            _ => U,
+        },
+        Minicpm => match nl { 52 => "1B", 40 => "2B", _ => U },
+        Plamo3 => if nl == 24 { "2B" } else { U },
+        Cohere2 => if nl == 32 { "8B" } else { U },
+        PanguEmbed => match nl { 26 => "1B", 34 => "7B", _ => U },
+        Limite => if nl == 48 { "1B" } else { U },
+        HrmText => if ne == 1536 { "1B" } else { U },
+        Spark2_5 => if nl == 28 { "1.7B" } else { U },
+        K2Horizon => match nl { 28 => "1B", 36 => match ne { 2560 => "4B", 4096 => "7B", _ => U }, 48 => "36B", 64 => "32B", _ => U },
+        Glm4 => match nl { 17 => "1B", 40 => "9B", 61 => "32B", _ => U },
+        // jamba, nanbeige, qwen2vl: none
+        _ => U,
+    };
+}
+
+// llama_ftype_name of a llama_ftype, with LLAMA_FTYPE_GUESSED (1024) as "(guessed) "
+fn ftype_name(ft: i64, out: u8[>..]&) {
+    if (ft & 1024) != 0 { out.append("(guessed) "); }
+    out.append(match ft & ~1024 {
+        0 => "all F32", 1 => "F16", 32 => "BF16", 40 => "Q1_0", 41 => "Q2_0", 42 => "F8_E4M3", 2 => "Q4_0", 3 => "Q4_1",
+        8 => "Q5_0", 9 => "Q5_1", 7 => "Q8_0", 38 => "MXFP4 MoE", 39 => "NVFP4", 10 => "Q2_K - Medium", 21 => "Q2_K - Small",
+        11 => "Q3_K - Small", 12 => "Q3_K - Medium", 13 => "Q3_K - Large", 14 => "Q4_K - Small", 15 => "Q4_K - Medium",
+        16 => "Q5_K - Small", 17 => "Q5_K - Medium", 18 => "Q6_K", 36 => "TQ1_0 - 1.69 bpw ternary",
+        37 => "TQ2_0 - 2.06 bpw ternary", 19 => "IQ2_XXS - 2.0625 bpw", 20 => "IQ2_XS - 2.3125 bpw", 28 => "IQ2_S - 2.5 bpw",
+        29 => "IQ2_M - 2.7 bpw", 22 => "IQ3_XS - 3.3 bpw", 23 => "IQ3_XXS - 3.0625 bpw", 24 => "IQ1_S - 1.5625 bpw",
+        31 => "IQ1_M - 1.75 bpw", 25 => "IQ4_NL - 4.5 bpw", 30 => "IQ4_XS - 4.25 bpw", 26 => "IQ3_S - 3.4375 bpw",
+        27 => "IQ3_S mix - 3.66 bpw",
+        _ => "unknown, may not work",
+    });
+}
+
+// The model's llama_ftype: general.file_type, or guessed, as the loader does,
+// from the type most of its tensors have (the first to reach that count, by name).
+fn ftype(m: Model&) -> i64 {
+    let id = gguf::find_key(m.meta, "general.file_type");
+    if id >= 0 { return gguf::get_val_u32(m.meta, id); }
+    // the tensors' names one after another, from[i] where tensor i's starts
+    var names: u8[>..] = [];
+    var from: i64[>..] = [];
+    var ids: i64[>..] = [];
+    for i in gguf::get_n_tensors(m.meta) {
+        from.push(names.len);
+        gguf::get_tensor_name(m.meta, i, names);
+        ids.push(i);
+    }
+    from.push(names.len);
+    sort(ids) { a, b => compare(names[from[a]..from[a + 1]], names[from[b]..from[b + 1]]) < 0 };
+    var n_type: i64[64] = [0; 64];
+    var n_type_max = 0;
+    var type_max = 0;
+    for i in ids {
+        let t: i64 = gguf::get_tensor_type(m.meta, i);
+        n_type[t]++;
+        if n_type_max < n_type[t] { n_type_max = n_type[t]; type_max = t; }
+    }
+    let ft = match type_max {
+        0 => 0, 1 => 1, 30 => 32, 2 => 2, 3 => 3, 6 => 8, 7 => 9, 8 => 7, 10 => 10, 11 => 12, 12 => 15, 13 => 17, 14 => 18,
+        34 => 36, 35 => 37, 16 => 19, 17 => 20, 22 => 28, 18 => 23, 19 => 24, 29 => 31, 20 => 25, 23 => 30, 21 => 26,
+        40 => 39, 41 => 40, 42 => 41, 43 => 42,
+        _ => 0,
+    };
+    return ft | 1024;
+}
+
+// llama_model_desc: "<arch> <type> <ftype>"
+fn desc(m: Model&, out: u8[>..]&) {
+    out.append(arch_name_of(m.hp.arch));
+    out.push(' ');
+    out.append(type_name(m));
+    out.push(' ');
+    ftype_name(ftype(m), out);
+}
+
+// llama_model_size and llama_model_n_params: every tensor of the file
+fn size(m: Model&) -> i64 {
+    var n = 0;
+    for i in gguf::get_n_tensors(m.meta) { n += gguf::get_tensor_size(m.meta, i); }
+    return n;
+}
+
+fn n_params(m: Model&) -> i64 {
+    var n = 0;
+    var name: u8[>..] = [];
+    for i in gguf::get_n_tensors(m.meta) {
+        name.clear();
+        gguf::get_tensor_name(m.meta, i, name);
+        n += ggml::nelements(ggml::get_tensor(m.ctx, name));
+    }
+    return n;
+}
+
 fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "gemma3" { return Arch.Gemma3; }
     if name == "llama" { return Arch.Llama; }
