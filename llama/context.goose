@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3408,6 +3408,66 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/mimo2.cpp: Q, K and V without their biases (the graph has none),
+// heads of the layer's count, a sink per head, the attention's
+// output scaled; a dense FFN or experts with a selection bias.
+fn build_mimo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il] as i64;
+        let n_head_kv = hp.n_head_kv[il] as i64;
+        // the model's head sizes, as llama.cpp's graph (not the layer's)
+        let head_k = hp.n_embd_head_k as i64;
+        let head_v = hp.n_embd_head_v as i64;
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q = ggml::NONE;
+        var k = ggml::NONE;
+        var v = ggml::NONE;
+        if ly.wqkv.p != 0 {
+            let qkv = mm(b, ly.wqkv, cur);
+            let ty = ggml::tensor_type(qkv);
+            let row_k = ggml::row_size(ty, head_k);
+            let row_v = ggml::row_size(ty, head_v);
+            let row_full = ggml::nb(qkv, 1);
+            let k_off = row_k * n_head;
+            let v_off = k_off + row_k * n_head_kv;
+            q = ggml::view_3d(ctx, qkv, head_k, n_head, n_tokens, row_k, row_full, 0);
+            k = ggml::view_3d(ctx, qkv, head_k, n_head_kv, n_tokens, row_k, row_full, k_off);
+            v = ggml::view_3d(ctx, qkv, head_v, n_head_kv, n_tokens, row_v, row_full, v_off);
+        } else {
+            q = ggml::reshape_3d(ctx, mm(b, ly.wq, cur), head_k, n_head, n_tokens);
+            k = ggml::reshape_3d(ctx, mm(b, ly.wk, cur), head_k, n_head_kv, n_tokens);
+            v = ggml::reshape_3d(ctx, mm(b, ly.wv, cur), head_v, n_head_kv, n_tokens);
+        }
+        let rp = rope_params(m, c, il);
+        q = rope_rp(b, m, q, rp);
+        k = rope_rp(b, m, k, rp);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(head_k as f32), ly.attn_sinks);
+        if hp.f_attn_value_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_attn_value_scale); }
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Sigmoid);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/mellum.cpp: qwen3's attention, the sliding-window layers roped
 // without YaRN; experts alone.
 fn build_mellum(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
@@ -5919,6 +5979,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Pockettts => build_pockettts(b, m, c),
         Laguna => build_laguna(b, m, c),
         Mellum => build_mellum(b, m, c),
+        Mimo2 => build_mimo2(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),

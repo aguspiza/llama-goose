@@ -860,10 +860,15 @@ expert, their down product's input rescaled per row
 (`llm_arch_mmid_down_bf16`). mellum: qwen3's attention, the
 sliding-window layers roped without YaRN, experts alone with the down
 product's input rescaled per row; its NextN layers are neither loaded
-nor run. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+nor run. mimo2: Q, K and V without the biases the file may carry (its
+graph adds none), the model's head sizes and the layer's head counts, a
+sink per head, the attention's output scaled by `attention.value_scale`,
+a dense FFN where the layer has no router, otherwise experts with a
+selection bias; its NextN layers are neither loaded nor run. The
+accumulation precision some weights' products get (`llama_prec_policy`:
+glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
+`build_lora_mm` sets it, on every product of those weights rather than
+at two call sites.
 
 ## Downloads (-hf)
 
