@@ -74,7 +74,6 @@ src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported yet
 src/models/clip.cpp                  not ported yet
 src/models/clover-moe.cpp            not ported yet
-src/models/cohere2moe.cpp            not ported yet
 src/models/deepseek2.cpp             not ported yet
 src/models/deepseek2ocr.cpp          not ported yet
 src/models/deepseek32.cpp            not ported yet

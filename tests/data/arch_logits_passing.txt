@@ -10,6 +10,7 @@ chatglm-dense.gguf
 codeshell-dense.gguf
 cogvlm-dense.gguf
 cohere2-dense.gguf
+cohere2moe-moe.gguf
 command-r-dense.gguf
 dbrx-moe.gguf
 deci-dense.gguf

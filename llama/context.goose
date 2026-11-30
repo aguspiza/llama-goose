@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp
 import std;
 import math;
 import os;
@@ -2547,6 +2547,57 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return cur;
 }
 
+// models/cohere2moe.cpp: cohere2's parallel layers (LayerNorm, or RMS when
+// the file gives its epsilon), the feed-forward dense or the experts
+// averaged with the shared experts, logits scaled.
+fn build_cohere2moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k && n_embd_head == hp.n_rot);
+    let ln = hp.f_norm_rms_eps == 0.0;
+    fn norm(x: ggml::Tensor, w: ggml::Tensor, il: i64) -> ggml::Tensor {
+        return if ln { build_norm_ln(b, m, x, w, ggml::NONE, il) } else { build_norm_rms(b, m, x, w, il) };
+    }
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = norm(inpL, ly.attn_norm, il);
+        var ffn_inp = cur;
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        if has_rope(hp, il) {
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        }
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+            ffn_inp = ggml::get_rows(ctx, ffn_inp, b.inp.out_ids);
+        }
+        let attn_out = cur;
+        if ly.ffn_gate_inp.p == 0 {
+            cur = build_ffn_swiglu(b, ly, ffn_inp);
+        } else {
+            cur = build_moe_ffn(b, m, ly, ffn_inp, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                ggml::NONE, ggml::NONE, -1, -1, il);
+            if ly.ffn_up_shexp.p != 0 {
+                let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                               ffn_down: ly.ffn_down_shexp, .. }, ffn_inp);
+                cur = ggml::scale(ctx, ggml::add(ctx, cur, shexp), 0.5);
+            }
+        }
+        cur = ggml::add(ctx, cur, inpL);
+        inpL = l_out(b, ggml::add(ctx, cur, attn_out), il);
+    }
+    var cur = norm(inpL, m.output_norm, -1);
+    cur = mm(b, m.output, cur);
+    if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_logit_scale); }
+    return cur;
+}
+
 // models/pangu-embed.cpp
 fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -4603,7 +4654,7 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
-    if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa { return hp.rope_pattern[il]; }
+    if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa || a == model::Arch.Cohere2moe { return hp.rope_pattern[il]; }
     if a == model::Arch.MuseGlimmer { return hp.is_swa[il]; }
     return true;
 }
@@ -4632,7 +4683,8 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
         k_norm: ggml::NONE,
     };
     let a = hp.arch;
-    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.GraniteSwa {
+    if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.GraniteSwa ||
+       a == model::Arch.Cohere2moe {
         // the sliding-window layers with the global base and scale
         rp.freq_base = hp.rope_freq_base_train;
         rp.freq_scale = hp.rope_freq_scale_train;
@@ -5279,6 +5331,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         T5 => build_t5_dec(b, m, c),
         Plamo3 => build_plamo3(b, m, c),
         Cohere2 => build_cohere2(b, m, c),
+        Cohere2moe => build_cohere2moe(b, m, c),
         PanguEmbed => build_pangu_embed(b, m, c),
         Limite => build_limite(b, m, c),
         HrmText => build_hrm_text(b, m, c),
