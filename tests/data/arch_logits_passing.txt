@@ -109,6 +109,7 @@ qwen35-dense.gguf
 qwen35moe-moe.gguf
 qwen3moe-moe.gguf
 qwen3next-moe.gguf
+qwen3tts-dense.gguf
 qwen3vl-dense.gguf
 qwen3vlmoe-moe.gguf
 refact-dense.gguf

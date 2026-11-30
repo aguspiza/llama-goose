@@ -864,11 +864,12 @@ nor run. mimo2: Q, K and V without the biases the file may carry (its
 graph adds none), the model's head sizes and the layer's head counts, a
 sink per head, the attention's output scaled by `attention.value_scale`,
 a dense FFN where the layer has no router, otherwise experts with a
-selection bias; its NextN layers are neither loaded nor run. The
-accumulation precision some weights' products get (`llama_prec_policy`:
-glm4's and jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
-`build_lora_mm` sets it, on every product of those weights rather than
-at two call sites.
+selection bias; its NextN layers are neither loaded nor run. qwen3tts:
+qwen3vl's text model, as llama.cpp reuses it (its audio comes from the
+mmproj, not ported). The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

@@ -112,7 +112,6 @@ src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
 src/models/nomic-bert.cpp            not ported yet
 src/models/plm.cpp                   not ported yet
-src/models/qwen3tts.cpp              not ported yet
 src/models/qwen4exp.cpp              not ported yet
 src/models/rnd1.cpp                  not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
