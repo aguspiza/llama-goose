@@ -486,6 +486,11 @@ minimax-m3-moe.gguf step0 3211cec4aece7f49 0x1.5941p-2
 minimax-m3-moe.gguf step1 2faed0a8e051ace4 -0x1.0ae76cp-4
 minimax-m3-moe.gguf step2 4c43c98647c41be5 0x1.59f37ep-4
 minimax-m3-moe.gguf step3 0165090791eb27d8 0x1.6cd1bp-2
+minimax-m3-topk4-moe.gguf prompt a9ff311fb87d193b 0x1.505774p-3
+minimax-m3-topk4-moe.gguf step0 548ffb7f961b3658 0x1.5923e6p-2
+minimax-m3-topk4-moe.gguf step1 1fcc07236e1b5095 -0x1.0bb14ap-4
+minimax-m3-topk4-moe.gguf step2 b768ab01d30d7ff3 0x1.59299p-4
+minimax-m3-topk4-moe.gguf step3 d079ec21e96cb33a 0x1.6cc124p-2
 mistral-large4-moe.gguf prompt d71a88fbf815d905 -0x1.6c172p-4
 mistral-large4-moe.gguf step0 598d3e7c619b16bb 0x1.81a0b8p-5
 mistral-large4-moe.gguf step1 7b812623f6663fea -0x1.27719p-4

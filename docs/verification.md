@@ -979,10 +979,23 @@ take the layer's scale, as `build_lora_mm` with `layer.ssm_in_s`; the
 other products the weight's), a depth memory of entries written by the
 attention layers and each pass's end and read by every layer's router,
 latent experts with a shared expert, a continuation head; the output the
-streams' mean. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+streams' mean. minimax-m3: minimax-m2's attention with per-head Q and K
+norms and a partial rope, leading dense layers then routed experts and a
+shared one with swigluoai, and in the layers with an indexer MiniMax
+Sparse Attention (`llama_kv_cache_msa`: the indexer's keys in a cache
+beside the main one): the indexer scores each block of positions (its
+keys gathered by a map from positions to cells), the top k blocks and
+the local ones (a bias) are kept; in a batch by a mask of their cells,
+in a decode by gathering their cells for one flash attention over the
+groups and streams. The inputs (the maps between positions and cells,
+the positions' mask, the bias) are set on the host as
+`llm_graph_input_msa` sets them. Its tiny model keeps every block, so a
+variant keeping 4 (`minimax-m3-topk4-moe.gguf`, from
+`scripts/gen-arch-logits.sh`) checks the selection; both give
+llama.cpp's logits. The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

@@ -12,7 +12,6 @@ src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-io.cpp           saving and loading a context's state: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
 src/llama-kv-cache-dsv4.cpp       DeepSeek V4's cache: not ported yet
-src/llama-kv-cache-msa.cpp        the cache of the MSA models: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
 
 # common/
@@ -90,7 +89,6 @@ src/models/lilicorr.cpp              not ported yet
 src/models/llada-moe.cpp             not ported yet
 src/models/llada.cpp                 not ported yet
 src/models/llama-embed.cpp           not ported yet
-src/models/minimax-m3.cpp            not ported yet
 src/models/modern-bert.cpp           not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
