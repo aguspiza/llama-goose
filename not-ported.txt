@@ -107,7 +107,6 @@ src/models/t5encoder.cpp             not ported yet
 src/models/tiny-voca.cpp             not ported yet
 src/models/vllm-decision2.cpp        not ported yet
 src/models/wavtokenizer-dec.cpp      not ported yet
-src/models/xing4-0.cpp               not ported yet
 
 # vision and audio encoders not ported yet
 tools/mtmd/models/chatterbox-gen.cpp not ported yet

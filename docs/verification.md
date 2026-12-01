@@ -952,7 +952,14 @@ with DSA's indexer in the MLA ones (no rope, no rotation of its keys, a
 cache of its own beside the recurrent states and the MLA cache:
 `llama_memory_hybrid_idx`), the layers without one reusing the last
 mask; its tiny model and a variant keeping 8 cells give llama.cpp's
-logits. The accumulation precision some weights' products get
+logits. xing4_0: deepseek2's MLA attention and experts inside DeepSeek
+V4's manifold-constrained hyper-connections (four streams; each
+sublayer's input their sigmoid-weighted sum, its output written back
+with weights and the streams mixed by a Sinkhorn-normalised matrix),
+with the fused ops llama.cpp resolves on the CPU and Vulkan
+(`ggml_dsv4_hc_pre`, `_comb`, `_post`, now bound); the output the
+streams' mean. The unfused fallback, for a device without those ops, is
+not ported. The accumulation precision some weights' products get
 (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
 in `context::mm`, as `build_lora_mm` sets it, on every product of those
 weights rather than at two call sites.

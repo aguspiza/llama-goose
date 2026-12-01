@@ -140,6 +140,7 @@ stablelm-dense.gguf
 starcoder-dense.gguf
 starcoder2-dense.gguf
 talkie-dense.gguf
+xing4_0-moe.gguf
 xverse-dense.gguf
 zaya1-moe.gguf
 zonos3-moe.gguf

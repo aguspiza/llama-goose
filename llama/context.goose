@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3283,6 +3283,135 @@ fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     let score = ggml::lightning_indexer(ctx, iq, kv, iw, b.inp.mask);
     let n_top_k = min(ggml::ne(score, 0), hp.indexer_top_k);
     return ggml::cont(ctx, ggml::top_k(ctx, score, n_top_k as i32));
+}
+
+// DeepSeek V4's manifold-constrained hyper-connection before a sublayer
+// (xing4_0's build_hc_pre, with the fused ops llama.cpp resolves on the CPU
+// and Vulkan): the mixes from the streams' RMS norm; pre weighs the streams
+// into the sublayer's input, post the output into each stream, comb (by
+// Sinkhorn iterations) the streams into each other.
+fn dsv4_hc_pre(b: Build&, m: model::Model&, x: ggml::Tensor, hc_fn: ggml::Tensor, hc_scale: ggml::Tensor, hc_base: ggml::Tensor,
+               post: ggml::Tensor&, comb: ggml::Tensor&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let hc = hp.hc_mult as i64;
+    let n_embd = hp.n_embd as i64;
+    let nt = ggml::ne(x, 2);
+    let flat = ggml::reshape_2d(ctx, x, hc * n_embd, nt);
+    let flat_norm = ggml::rms_norm(ctx, flat, hp.f_norm_rms_eps);
+    let mixes = ggml::mul_mat(ctx, hc_fn, flat_norm);
+    let ts = ggml::tensor_type(hc_scale);
+    let tb = ggml::tensor_type(hc_base);
+    let tm = ggml::tensor_type(mixes);
+    let scale_pre = ggml::view_1d(ctx, hc_scale, 1, 0);
+    let scale_post = ggml::view_1d(ctx, hc_scale, 1, ggml::row_size(ts, 1));
+    let base_pre = ggml::view_1d(ctx, hc_base, hc, 0);
+    let base_post = ggml::view_1d(ctx, hc_base, hc, ggml::row_size(tb, hc));
+    var pre = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), 0);
+    pre = ggml::add(ctx, ggml::mul(ctx, pre, scale_pre), base_pre);
+    pre = ggml::sigmoid(ctx, pre);
+    var p = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), ggml::row_size(tm, hc));
+    p = ggml::add(ctx, ggml::mul(ctx, p, scale_post), base_post);
+    p = ggml::sigmoid(ctx, p);
+    post = ggml::scale(ctx, p, 2.0);
+    comb = ggml::dsv4_hc_comb(ctx, mixes, hc_scale, hc_base, hp.hc_eps, hp.hc_sinkhorn_iters as i32);
+    return ggml::dsv4_hc_pre(ctx, x, pre);
+}
+
+// after the sublayer (build_hc_post, fused): the streams mixed by comb plus
+// the output weighed by post
+fn dsv4_hc_post(b: Build&, x: ggml::Tensor, residual: ggml::Tensor, post: ggml::Tensor, comb: ggml::Tensor) -> ggml::Tensor {
+    let comb_t = ggml::cont(b.ctx, ggml::permute(b.ctx, comb, 1, 0, 2, 3));
+    return ggml::dsv4_hc_post(b.ctx, x, residual, post, comb_t);
+}
+
+// models/xing4-0.cpp: deepseek2's MLA attention and experts inside DeepSeek
+// V4's manifold-constrained hyper-connections; the output the streams' mean.
+fn build_xing4_0(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let hc = hp.hc_mult as i64;
+    let n_embd = hp.n_embd as i64;
+    let n_embd_head_k = hp.n_embd_head_k_mla as i64;
+    let n_embd_head_qk_rope = hp.n_rot as i64;
+    let n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
+    let kv_lora_rank = hp.n_lora_kv as i64;
+    assert(hp.yarn_ext_factor >= 0.0);
+    let freq_scale = hp.rope_freq_scale_train;
+    let attn_factor_org = hp.yarn_attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
+    let mscale = attn_factor_org * (1.0 + 0.1 * hp.rope_yarn_log_mul * log(1.0 / freq_scale));
+    let kq_scale = 1.0 * mscale * mscale / sqrt(n_embd_head_k as f32);
+
+    let inp = inp_embd(b, m);
+    var inpL = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+    inpL = ggml::repeat_4d(ctx, inpL, n_embd, hc, n_tokens, 1);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il] as i64;
+        var residual = inpL;
+        var post = ggml::NONE;
+        var comb = ggml::NONE;
+        var cur = dsv4_hc_pre(b, m, inpL, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, post, comb);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        var q = ggml::mul_mat(ctx, ly.wq_a, cur);
+        q = build_norm_rms(b, m, q, ly.attn_q_a_norm, il);
+        q = ggml::mul_mat(ctx, ly.wq_b, q);
+        let qt = ggml::tensor_type(q);
+        var q_nope = ggml::view_3d(ctx, q, n_embd_head_qk_nope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k),
+                                   ggml::row_size(qt, n_embd_head_k) * n_head, 0);
+        var q_pe = ggml::view_3d(ctx, q, n_embd_head_qk_rope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k),
+                                 ggml::row_size(qt, n_embd_head_k) * n_head, ggml::row_size(qt, n_embd_head_qk_nope));
+        let kv_cmpr_pe = ggml::mul_mat(ctx, ly.wkv_a_mqa, cur);
+        let kt = ggml::tensor_type(kv_cmpr_pe);
+        var kv_cmpr = ggml::view_2d(ctx, kv_cmpr_pe, kv_lora_rank, n_tokens, ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), 0);
+        var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
+                                 ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope),
+                                 ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(kt, kv_lora_rank));
+        q_pe = rope(b, m, q_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
+        q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+        var q_nope_absorbed = ggml::mul_mat(ctx, ly.wk_b, q_nope);
+        q_nope_absorbed = ggml::permute(ctx, q_nope_absorbed, 0, 2, 1, 3);
+        let qcur = ggml::concat(ctx, q_nope_absorbed, q_pe, 0);
+        kv_cmpr = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
+        let kcur = ggml::concat(ctx, kv_cmpr, k_pe, 0);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, qcur, kcur, kv_cmpr, kq_scale, ggml::NONE, ly.wv_b);
+        if il == n_layer - 1 {
+            // the outputs' rows of everything the hyper-connection carries
+            let ids = b.inp.out_ids;
+            let n_outputs = ggml::ne(ids, 0);
+            cur = ggml::get_rows(ctx, cur, ids);
+            residual = ggml::reshape_3d(ctx, ggml::get_rows(ctx, ggml::reshape_2d(ctx, residual, n_embd * hc, n_tokens), ids), n_embd, hc, n_outputs);
+            post = ggml::get_rows(ctx, post, ids);
+            comb = ggml::reshape_3d(ctx, ggml::get_rows(ctx, ggml::reshape_2d(ctx, comb, hc * hc, n_tokens), ids), hc, hc, n_outputs);
+        }
+        inpL = dsv4_hc_post(b, cur, residual, post, comb);
+        residual = inpL;
+        cur = dsv4_hc_pre(b, m, inpL, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base, post, comb);
+        ggml::build_forward_expand(b.gf, residual);
+        ggml::build_forward_expand(b.gf, post);
+        ggml::build_forward_expand(b.gf, comb);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                             ffn_down: ly.ffn_down_shexp, .. }, cur));
+        }
+        inpL = l_out(b, dsv4_hc_post(b, cur, residual, post, comb), il);
+    }
+    // the streams' mean (xing4_0_hc_mean)
+    let x = inpL;
+    var acc = ggml::view_2d(ctx, x, ggml::ne(x, 0), ggml::ne(x, 2), ggml::nb(x, 2), 0);
+    for s in 1..hc { acc = ggml::add(ctx, acc, ggml::view_2d(ctx, x, ggml::ne(x, 0), ggml::ne(x, 2), ggml::nb(x, 2), s * ggml::nb(x, 1))); }
+    var cur = ggml::scale(ctx, acc, 1.0 / hc);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return ggml::mul_mat(ctx, m.output, cur);
 }
 
 // hy_v4's sum of the streams of x, [n_embd, hc, nt], weighed by w, [hc, nt].
@@ -7324,6 +7453,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MistralLarge4 => build_mistral_large4(b, m, c),
         Dots3note => build_dots3note(b, m, c),
         HyV4 => build_hy_v4(b, m, c),
+        Xing4_0 => build_xing4_0(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
