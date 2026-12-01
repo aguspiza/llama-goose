@@ -90,7 +90,6 @@ src/models/lilicorr.cpp              not ported yet
 src/models/llada-moe.cpp             not ported yet
 src/models/llada.cpp                 not ported yet
 src/models/llama-embed.cpp           not ported yet
-src/models/metis16.cpp               not ported yet
 src/models/minimax-m3.cpp            not ported yet
 src/models/modern-bert.cpp           not ported yet
 src/models/neo-bert.cpp              not ported yet

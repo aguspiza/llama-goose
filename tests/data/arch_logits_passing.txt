@@ -85,6 +85,7 @@ mamba-dense.gguf
 mamba2-dense.gguf
 maple-moe.gguf
 mellum-moe.gguf
+metis16-moe.gguf
 mimo2-moe.gguf
 minicpm-dense.gguf
 minicpm-moe.gguf

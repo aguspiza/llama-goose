@@ -971,10 +971,18 @@ mix of the blocks' inputs, routed experts with SiTU and their weights'
 sum plus 1e-20, the router and the head accumulated in F32 (a list of
 its own in `model::apply_prec`), the logits softcapped and the padded
 vocabulary cut; its batches are not mixed
-(`llm_arch_supports_mixed_batch`). The accumulation precision some
-weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
-`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
-every product of those weights rather than at two call sites.
+(`llm_arch_supports_mixed_batch`). metis16: hc_mult streams mixed over
+passes of the physical layers (attention without rope plus a per-pass
+LoRA of the QKV, or mamba2), each later pass's layers the physical ones'
+weights with their own scales (mamba's `ssm_in` and `ssm_out` products
+take the layer's scale, as `build_lora_mm` with `layer.ssm_in_s`; the
+other products the weight's), a depth memory of entries written by the
+attention layers and each pass's end and read by every layer's router,
+latent experts with a shared expert, a continuation head; the output the
+streams' mean. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 

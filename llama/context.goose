@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -361,6 +361,8 @@ struct Build {
     n_kv: i64,
     n_kv_swa: i64,               // n_kv of the sliding-window layers' cache
     n_stream: i64 = 1,           // the streams of the ubatch, s0 the first: a slice of its tokens each
+    mt_bank_k: ggml::Tensor = ggml::NONE,    // metis16: its depth memory's keys and transposed values so far
+    mt_bank_vt: ggml::Tensor = ggml::NONE,
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
@@ -1975,7 +1977,7 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, 1);
     let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_tokens, 1);
-    let xz = mm(b, ly.ssm_in, x3);       // {2*d_inner, n_tokens, 1}
+    let xz = mul_mat_s(b, ly.ssm_in, x3, ly.ssm_in_s);       // {2*d_inner, n_tokens, 1}
     var x = ggml::view_3d(ctx, xz, d_inner, ggml::ne(xz, 1), ggml::ne(xz, 2), ggml::nb(xz, 1), ggml::nb(xz, 2), 0);
     let z = ggml::view_3d(ctx, xz, d_inner, ggml::ne(xz, 1), ggml::ne(xz, 2), ggml::nb(xz, 1), ggml::nb(xz, 2),
                           d_inner * ggml::element_size(xz));
@@ -2016,7 +2018,7 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     var y = ggml::view_3d(ctx, y_ssm, d_inner, n_tokens, 1, ggml::nb(x, 2), ggml::nb(x, 3), 0);
     y = ggml::add(ctx, y, ggml::mul(ctx, x_in, ly.ssm_d));
     y = ggml::swiglu_split(ctx, ggml::cont(ctx, z), y);
-    let out = mm(b, ly.ssm_out, y);
+    let out = mul_mat_s(b, ly.ssm_out, y, ly.ssm_out_s);
     return ggml::reshape_2d(ctx, out, ggml::ne(out, 0), n_tokens);
 }
 
@@ -2037,7 +2039,7 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
 
     var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
     conv = ggml::reshape_3d(ctx, conv, d_conv - 1, conv_dim, 1);
-    var zxBCdt = mm(b, ly.ssm_in, cur);
+    var zxBCdt = mul_mat_s(b, ly.ssm_in, cur, ly.ssm_in_s);
     zxBCdt = ggml::reshape_3d(ctx, zxBCdt, ggml::ne(zxBCdt, 0), n_tokens, 1);
     let es = ggml::element_size(zxBCdt);
     let z = ggml::view_4d(ctx, zxBCdt, head_dim, n_head, n_tokens, 1, head_dim * ggml::nb(zxBCdt, 0),
@@ -2077,10 +2079,11 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     // grouped RMS norm
     if ly.ssm_norm.p != 0 {
         y = ggml::reshape_4d(ctx, y, d_inner / n_group, n_group, n_tokens, 1);
-        y = build_norm_rms(b, m, y, ly.ssm_norm, il);
+        if hp.ssm_norm_eps > 0.0 { y = ggml::mul(ctx, ggml::rms_norm(ctx, y, hp.ssm_norm_eps), ly.ssm_norm); }
+        else { y = build_norm_rms(b, m, y, ly.ssm_norm, il); }
     }
     y = ggml::reshape_2d(ctx, y, d_inner, n_tokens);
-    return mm(b, ly.ssm_out, y);
+    return mul_mat_s(b, ly.ssm_out, y, ly.ssm_out_s);
 }
 
 // models/falcon-h1.cpp, granite-hybrid.cpp, jamba.cpp
@@ -4232,6 +4235,193 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     o = ggml::reshape_3d(ctx, o, v_head_dim, n_head, n_tokens);
     o = ggml::mul(ctx, o, attn_gate);
     return ggml::mul_mat(ctx, ly.wo, ggml::cont_2d(ctx, o, v_head_dim * n_head, n_tokens));
+}
+
+// metis16's mean of the streams of x, [n_s, n_embd, nt] -> [n_embd, nt]
+fn mt_stream_mean(ctx: ggml::Ctx, x: ggml::Tensor) -> ggml::Tensor {
+    let mean = ggml::mean(ctx, ggml::reshape_2d(ctx, x, ggml::ne(x, 0), ggml::ne(x, 1) * ggml::ne(x, 2)));
+    return ggml::reshape_2d(ctx, mean, ggml::ne(x, 1), ggml::ne(x, 2));
+}
+
+// the streams mixed by pass p's matrix (mixed), and the sublayer's input their read, RMS-normed
+fn mt_hc_read(b: Build&, m: model::Model&, x: ggml::Tensor, mix: ggml::Tensor, read: ggml::Tensor, norm: ggml::Tensor, p: i64,
+              mixed: ggml::Tensor&, il: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_s = ggml::ne(x, 0);
+    let x2 = ggml::reshape_2d(ctx, x, n_s, ggml::ne(x, 1) * ggml::ne(x, 2));
+    let mx = ggml::view_2d(ctx, mix, n_s, n_s, ggml::nb(mix, 1), p * ggml::nb(mix, 2));
+    mixed = ggml::mul_mat(ctx, mx, x2);
+    let r = ggml::reshape_2d(ctx, ggml::view_1d(ctx, read, n_s, p * ggml::nb(read, 1)), n_s, 1);
+    let src = ggml::reshape_2d(ctx, ggml::mul_mat(ctx, r, x2), ggml::ne(x, 1), ggml::ne(x, 2));
+    return build_norm_rms(b, m, src, norm, il);
+}
+
+// the sublayer's output written into the mixed streams with pass p's weights
+fn mt_hc_write(b: Build&, mixed: ggml::Tensor, write: ggml::Tensor, update: ggml::Tensor, p: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_s = ggml::ne(mixed, 0);
+    let w = ggml::reshape_2d(ctx, ggml::view_1d(ctx, write, n_s, p * ggml::nb(write, 1)), 1, n_s);
+    let u = ggml::reshape_2d(ctx, update, 1, ggml::ne(update, 0) * ggml::ne(update, 1));
+    let o = ggml::add(ctx, mixed, ggml::mul_mat(ctx, w, u));
+    return ggml::reshape_3d(ctx, o, n_s, ggml::ne(update, 0), ggml::ne(update, 1));
+}
+
+
+// mem_read: the streams' queries attend over the memory's entries; its
+// projection gated into each stream; the projection's stream mean returned
+fn mt_mem_read(b: Build&, m: model::Model&, x: ggml::Tensor&) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_s = ggml::ne(x, 0);
+    let n_m = m.hp.metis_n_mem as i64;
+    let n_embd = m.hp.n_embd as i64;
+    let n_tokens = b.n_tokens;
+    let x_e = ggml::cont(ctx, ggml::permute(ctx, x, 1, 0, 2, 3));
+    var q = ggml::mul_mat(ctx, m.depth_mem_query, ggml::reshape_2d(ctx, x_e, n_embd, n_s * n_tokens));
+    q = ggml::reshape_3d(ctx, ggml::add(ctx, q, m.depth_mem_query_b), n_m, n_s, n_tokens);
+    var kq = ggml::mul_mat(ctx, b.mt_bank_k, q);
+    let n_m_f: f32 = n_m;
+    kq = ggml::soft_max_ext(ctx, kq, ggml::NONE, 1.0 / sqrt(n_m_f), 0.0);
+    let ret = ggml::mul_mat(ctx, b.mt_bank_vt, kq);
+    var proj = ggml::mul_mat(ctx, m.depth_mem_out, ggml::reshape_2d(ctx, ret, n_m, n_s * n_tokens));
+    proj = ggml::reshape_3d(ctx, ggml::add(ctx, proj, m.depth_mem_out_b), n_embd, n_s, n_tokens);
+    var gate = ggml::sum_rows(ctx, ggml::mul(ctx, x_e, m.depth_mem_stream_gate));
+    gate = ggml::sigmoid(ctx, ggml::add(ctx, gate, ggml::reshape_2d(ctx, m.depth_mem_stream_gate_b, 1, n_s)));
+    let proj_s = ggml::cont(ctx, ggml::permute(ctx, proj, 1, 0, 2, 3));
+    x = ggml::add(ctx, x, ggml::mul(ctx, proj_s, ggml::reshape_3d(ctx, gate, n_s, 1, n_tokens)));
+    return mt_stream_mean(ctx, proj_s);
+}
+
+// mem_write: an entry from the streams' mean and the routing's meta data
+fn mt_mem_write(b: Build&, m: model::Model&, x: ggml::Tensor, summary: ggml::Tensor, entropy: ggml::Tensor, confidence: ggml::Tensor,
+                cont_in: ggml::Tensor, entry: i64) {
+    let ctx = b.ctx;
+    let n_m = m.hp.metis_n_mem as i64;
+    let n_tokens = b.n_tokens;
+    let cont = if cont_in.p != 0 { cont_in } else { ggml::scale(ctx, confidence, 0.0) };
+    let meta = ggml::concat(ctx, ggml::concat(ctx, summary, entropy, 0), ggml::concat(ctx, confidence, cont, 0), 0);
+    var e = ggml::add(ctx, ggml::mul_mat(ctx, m.depth_mem_state_write, mt_stream_mean(ctx, x)), ggml::mul_mat(ctx, m.depth_mem_meta_write, meta));
+    e = ggml::add(ctx, e, ggml::view_1d(ctx, m.depth_mem_entry_bias, n_m, entry * ggml::nb(m.depth_mem_entry_bias, 1)));
+    var k = ggml::add(ctx, ggml::mul_mat(ctx, m.depth_mem_key, e), m.depth_mem_key_b);
+    var v = ggml::add(ctx, ggml::mul_mat(ctx, m.depth_mem_value, e), m.depth_mem_value_b);
+    k = ggml::reshape_3d(ctx, k, n_m, 1, n_tokens);
+    v = ggml::reshape_3d(ctx, v, 1, n_m, n_tokens);
+    b.mt_bank_k = if b.mt_bank_k.p != 0 { ggml::concat(ctx, b.mt_bank_k, k, 1) } else { k };
+    b.mt_bank_vt = if b.mt_bank_vt.p != 0 { ggml::concat(ctx, b.mt_bank_vt, v, 0) } else { v };
+}
+
+fn mt_route_features(b: Build&, m: model::Model&, state: ggml::Tensor, summary: ggml::Tensor, diff: ggml::Tensor, history: ggml::Tensor) -> ggml::Tensor {
+    let ctx = b.ctx;
+    var f = ggml::mul_mat(ctx, m.depth_mem_route_state, state);
+    if summary.p != 0 { f = ggml::add(ctx, f, ggml::mul_mat(ctx, m.depth_mem_route_retr, summary)); }
+    if diff.p != 0 { f = ggml::add(ctx, f, ggml::mul_mat(ctx, m.depth_mem_route_diff, diff)); }
+    if history.p != 0 { f = ggml::add(ctx, f, ggml::mul_mat(ctx, m.depth_mem_route_hist, history)); }
+    return ggml::tanh(ctx, ggml::add(ctx, f, m.depth_mem_route_b));
+}
+
+// models/metis16.cpp: hc_mult streams over passes of the physical layers
+// (attention without rope and a per-pass LoRA, or mamba2), latent experts
+// routed with the depth memory's features; a depth memory written by the
+// attention layers and every pass's end, a continuation head.
+fn build_metis16(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_embd = hp.n_embd as i64;
+    let n_s = hp.hc_mult as i64;
+    let n_p = hp.metis_n_pass as i64;
+    let n_phys = hp.n_layer / n_p;
+    let n_r = hp.metis_n_route as i64;
+    let n_hd = hp.n_embd_head_k as i64;
+    let n_exp = hp.n_expert as i64;
+    let n_used = hp.n_expert_used as i64;
+
+    let inpL = inp_embd(b, m);
+    var x = ggml::repeat_4d(ctx, ggml::reshape_3d(ctx, inpL, 1, n_embd, n_tokens), n_s, n_embd, n_tokens, 1);
+    x = ggml::add(ctx, x, m.stream_embd);
+    var prev_state = mt_stream_mean(ctx, x);
+    var history = ggml::NONE;
+    var cont = ggml::NONE;
+    var n_entry: i64 = 0;
+    for p in n_p {
+        var summ = ggml::NONE;
+        var ent = ggml::NONE;
+        var conf = ggml::NONE;
+        for il_p in n_phys {
+            let il = p * n_phys + il_p;
+            let ly = m.layers[il];
+            let is_attn = !hp.is_recr[il];
+            let writes = is_attn || il_p == n_phys - 1;
+            let retrieved = if b.mt_bank_k.p != 0 { mt_mem_read(b, m, x) } else { ggml::NONE };
+            let feats = mt_route_features(b, m, mt_stream_mean(ctx, x), retrieved, ggml::NONE, history);
+            var mixed = ggml::NONE;
+            var cur = mt_hc_read(b, m, x, ly.hc_attn_mix, ly.hc_attn_read, ly.attn_norm, p, mixed, il);
+            if is_attn {
+                var qkv = mm(b, ly.wqkv, cur);
+                let lora = ggml::mul_mat(ctx, ly.attn_pass_lora_up, ggml::mul_mat(ctx, ly.attn_pass_lora_down, cur));
+                qkv = ggml::add(ctx, qkv, ggml::mul(ctx, lora, ggml::view_1d(ctx, ly.attn_pass_gate, 1, p * ggml::nb(ly.attn_pass_gate, 0))));
+                let n_head = hp.n_head[il] as i64;
+                let n_head_kv = hp.n_head_kv[il] as i64;
+                let es = ggml::element_size(qkv);
+                let q = ggml::cont(ctx, ggml::view_3d(ctx, qkv, n_hd, n_head, n_tokens, n_hd * es, ggml::nb(qkv, 1), 0));
+                let k = ggml::cont(ctx, ggml::view_3d(ctx, qkv, n_hd, n_head_kv, n_tokens, n_hd * es, ggml::nb(qkv, 1), n_hd * n_head * es));
+                let v = ggml::cont(ctx, ggml::view_3d(ctx, qkv, n_hd, n_head_kv, n_tokens, n_hd * es, ggml::nb(qkv, 1), n_hd * (n_head + n_head_kv) * es));
+                cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_hd as f32));
+            } else {
+                cur = build_mamba2_layer(b, m, c, ly, cur, il);
+            }
+            x = mt_hc_write(b, mixed, ly.hc_attn_write, cur, p);
+            cur = mt_hc_read(b, m, x, ly.hc_ffn_mix, ly.hc_ffn_read, ly.ffn_norm, p, mixed, il);
+            // latent experts routed with the memory's features, a shared expert
+            let latent = ggml::mul_mat(ctx, ly.ffn_latent_down, cur);
+            var logits = ggml::mul_mat(ctx, ly.ffn_gate_inp, ggml::concat(ctx, latent, feats, 0));
+            logits = ggml::add(ctx, logits, ly.ffn_gate_inp_b);
+            let selected = ggml::argsort_top_k(ctx, ggml::add(ctx, logits, ly.ffn_exp_probs_b), n_used as i32);
+            let moe_out = build_moe_ffn(b, m, model::Layer { ffn_gate_up_exps: ly.ffn_gate_up_exps, ffn_down_exps: ly.ffn_down_exps, .. },
+                                        latent, Ffn.Silu, false, 0.0, model::Gating.SoftmaxWeight, logits, selected, n_exp, n_used, il_p);
+            let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp, ffn_down: ly.ffn_down_shexp, .. }, latent);
+            cur = ggml::mul_mat(ctx, ly.ffn_latent_up, ggml::add(ctx, moe_out, shexp));
+            let logits3 = ggml::reshape_3d(ctx, logits, 1, n_exp, n_tokens);
+            let weights = ggml::soft_max(ctx, ggml::reshape_2d(ctx, ggml::get_rows(ctx, logits3, selected), n_used, n_tokens));
+            var rows = ggml::get_rows(ctx, ly.ffn_exp_embd, ggml::reshape_1d(ctx, ggml::cont(ctx, selected), n_used * n_tokens));
+            rows = ggml::cont(ctx, ggml::permute(ctx, ggml::reshape_3d(ctx, rows, n_r, n_used, n_tokens), 1, 0, 2, 3));
+            summ = ggml::reshape_2d(ctx, ggml::mul_mat(ctx, rows, ggml::reshape_3d(ctx, weights, n_used, 1, n_tokens)), n_r, n_tokens);
+            if writes {
+                let probs = ggml::soft_max(ctx, logits);
+                ent = ggml::sum_rows(ctx, ggml::mul(ctx, probs, ggml::log(ctx, ggml::clamp(ctx, probs, 1.0e-9, 1.0))));
+                ent = ggml::scale(ctx, ent, -1.0);
+                conf = ggml::get_rows(ctx, ggml::reshape_3d(ctx, probs, 1, n_exp, n_tokens), ggml::reshape_2d(ctx, ggml::argmax(ctx, probs), 1, n_tokens));
+                conf = ggml::reshape_2d(ctx, conf, 1, n_tokens);
+            }
+            x = mt_hc_write(b, mixed, ly.hc_ffn_write, cur, p);
+            history = if history.p != 0 { ggml::add(ctx, ggml::scale(ctx, history, 0.5), ggml::scale(ctx, summ, 0.5)) } else { ggml::scale(ctx, summ, 0.5) };
+            if is_attn {
+                mt_mem_write(b, m, x, summ, ent, conf, cont, n_entry);
+                n_entry++;
+            }
+        }
+        // the pass's end: the continuation head's reading, an entry of the memory
+        let retrieved = mt_mem_read(b, m, x);
+        let state = mt_stream_mean(ctx, x);
+        let diff = ggml::sub(ctx, state, prev_state);
+        let feats = mt_route_features(b, m, state, retrieved, diff, history);
+        var h = ggml::mul_mat(ctx, m.cont_hidden_state, state);
+        h = ggml::add(ctx, h, ggml::mul_mat(ctx, m.cont_hidden_retr, retrieved));
+        h = ggml::add(ctx, h, ggml::mul_mat(ctx, m.cont_hidden_diff, diff));
+        h = ggml::add(ctx, h, ggml::mul_mat(ctx, m.cont_hidden_route, feats));
+        h = ggml::silu(ctx, ggml::add(ctx, h, m.cont_hidden_b));
+        var logit = ggml::add(ctx, ggml::mul_mat(ctx, m.cont_output, h), m.cont_output_b);
+        let scale = ggml::clamp(ctx, ggml::sqrt(ctx, ggml::mean(ctx, ggml::sqr(ctx, state))), 1.0e-6, 1.0 / 0.0);
+        let innov = ggml::sqrt(ctx, ggml::mean(ctx, ggml::sqr(ctx, diff)));
+        logit = ggml::add(ctx, logit, ggml::scale_bias(ctx, ggml::tanh(ctx, ggml::div(ctx, innov, scale)), 1.0, -0.5));
+        cont = ggml::sigmoid(ctx, ggml::clamp(ctx, logit, -hp.metis_cont_limit, hp.metis_cont_limit));
+        mt_mem_write(b, m, x, summ, ent, conf, cont, n_entry);
+        n_entry++;
+        prev_state = state;
+    }
+    var cur = mt_stream_mean(ctx, x);
+    cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return mm(b, m.output, cur);
 }
 
 // llama_kv_cache::set_input_relative_pos: each token's distance to each of
@@ -7655,6 +7845,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         HyV4 => build_hy_v4(b, m, c),
         Xing4_0 => build_xing4_0(b, m, c),
         Inkling2 => build_inkling2(b, m, c),
+        Metis16 => build_metis16(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
