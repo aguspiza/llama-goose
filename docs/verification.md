@@ -937,11 +937,20 @@ window (the iSWA pair of `llama_kv_cache_dsa_iswa`: the indexer's cache
 with the full layers'), the full layers keeping the indexer's top k, K's
 roped part RMS-normed, a sigmoid gate per head before the output
 projection, every layer's rope with the trained scale; its tiny model
-and a variant keeping 8 cells give llama.cpp's logits. The accumulation
-precision some weights' products get (`llama_prec_policy`: glm4's and
-jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
-`build_lora_mm` sets it, on every product of those weights rather than
-at two call sites.
+and a variant keeping 8 cells give llama.cpp's logits. hy_v4:
+independent hyper-connections (`hyper_connection.count` streams, each
+sublayer's input their weighted sum from the streams' RMS norm and its
+output added to each with a weight, the streams mixed into the output),
+MLA attention with a sink per head and a sigmoid gate per value, DSA's
+indexer in the layers `attention.indexer.types` says (its keys not
+rotated: `lid_k_hdmd` is false for it; its rope on the last `n_rot`
+dimensions, `ggml_rope_set_offset`), experts with a fused clamped SwiGLU
+(`ggml_swiglu_clamp`, as maple's); its tiny model and a variant keeping
+8 cells give llama.cpp's logits. The path without an indexer
+(`indexer.top_k` 0) is ported, not checked. The accumulation precision
+some weights' products get (`llama_prec_policy`: glm4's and jais2's `wo`
+and `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it,
+on every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

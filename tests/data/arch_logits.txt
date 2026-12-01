@@ -309,6 +309,11 @@ hy_v4-moe.gguf step0 28f4742aec87b90f 0x1.a6d208p-5
 hy_v4-moe.gguf step1 1faf0edbb571da85 -0x1.217c12p-4
 hy_v4-moe.gguf step2 d13102b6d04309a9 0x1.a0f414p-3
 hy_v4-moe.gguf step3 2d71f3fec8c6f3b1 -0x1.5978eap-4
+hy_v4-topk8-moe.gguf prompt 5fc3a6842577c942 -0x1.22449cp-4
+hy_v4-topk8-moe.gguf step0 383c6b3e367ac8f2 0x1.2b9e14p-5
+hy_v4-topk8-moe.gguf step1 4a6d1e1f0e5d6898 -0x1.1c64p-4
+hy_v4-topk8-moe.gguf step2 d84bd872a2f5a7cf 0x1.9e03b4p-3
+hy_v4-topk8-moe.gguf step3 d999759d735060a0 -0x1.447018p-4
 inkling2-moe.gguf prompt 1293d6b22f056a72 0x1.a7762cp-4
 inkling2-moe.gguf step0 8d4d93848c89376b 0x1.055884p-3
 inkling2-moe.gguf step1 8c4789b3ed1289c7 0x1.ac01p-7
