@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -291,6 +291,12 @@ struct Inputs {
     out_mask: ggml::Tensor,
     out_mask_swa: ggml::Tensor,
     scale_rows: ggml::Tensor = ggml::NONE,   // gemma: each row's scale, the token rows' only (inp_scale_rows)
+    // minimax-01's lightning attention (llm_graph_input_la): the heads' slopes, and
+    // the decays of Q, K and of each pair of tokens, as exponents
+    la_slopes: ggml::Tensor = ggml::NONE,
+    la_q_decay: ggml::Tensor = ggml::NONE,
+    la_k_decay: ggml::Tensor = ggml::NONE,
+    la_diag_decay: ggml::Tensor = ggml::NONE,
 }
 
 // Per graph: what the graph builders read.
@@ -3590,6 +3596,153 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     return ggml::mul_mat(ctx, ly.wo, ggml::cont_2d(ctx, o, v_head_dim * n_head, n_tokens));
 }
 
+// llm_graph_input_la::set_input (one sequence): the ALiBi-like slope of each
+// head, and the decays as exponents, from the positions relative to the
+// ubatch's first.
+fn set_la_inputs(b: Build&, m: model::Model&, pos: const i64[:]) {
+    let n_head = m.hp.n_head[0] as i64;
+    let n_tokens = pos.len;
+    var p0 = pos[0];
+    for p in pos { p0 = min(p0, p); }
+    var slopes: f32[>..] = [];
+    let nh: f32 = n_head;
+    let two: f32 = 2.0;
+    let start = pow(two, -pow(two, -(log2(nh) - 3.0)));
+    let ratio = start;
+    for h in n_head {
+        let hf: f32 = h;
+        slopes.push(start * pow(ratio, hf));
+    }
+    if ggml::allocated(b.inp.la_slopes) { ggml::backend_set_f32(b.inp.la_slopes, slopes); }
+    var q_decay: f32[>..] = [];
+    var k_decay: f32[>..] = [];
+    for i in n_tokens {
+        let pos_rel = pos[i] - p0;
+        for h in n_head {
+            q_decay.push(-slopes[h] * (pos_rel + 1));
+            k_decay.push(-slopes[h] * (n_tokens - pos_rel - 1));
+        }
+    }
+    if ggml::allocated(b.inp.la_q_decay) { ggml::backend_set_f32(b.inp.la_q_decay, q_decay); }
+    if ggml::allocated(b.inp.la_k_decay) { ggml::backend_set_f32(b.inp.la_k_decay, k_decay); }
+    var diag: f32[>..] = [];
+    for h in n_head {
+        for j in n_tokens {
+            for i in n_tokens {
+                let index = (pos[j] - p0) - (pos[i] - p0);
+                diag.push(if index >= 0 { -slopes[h] * index } else { NEG_INF });
+            }
+        }
+    }
+    if ggml::allocated(b.inp.la_diag_decay) { ggml::backend_set_f32(b.inp.la_diag_decay, diag); }
+}
+
+// minimax-01's lightning attention layer (one sequence): Q, K and V from one
+// product through SiLU; the state's contribution decayed, the batch's own
+// causal part with decays per pair of tokens, the new state the old one
+// decayed plus the batch's keys and values; then a norm and a sigmoid gate.
+fn build_lightning_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur_in: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_head = hp.n_head[0] as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_layer = hp.n_layer as i64;
+    let conv_states_all = c.r[il];
+    let conv_state_all = build_rs(b, conv_states_all, model::n_embd_r(hp));
+    ggml::build_forward_expand(b.gf, conv_state_all);
+    let slope_scale = (1.0 - 1.0 * il / (n_layer - 1) + 1e-5) as f32;
+    let slope_rate = ggml::scale(ctx, b.inp.la_slopes, slope_scale);
+    let cur = ggml::reshape_4d(ctx, cur_in, ggml::ne(cur_in, 0), n_tokens, 1, 1);
+    var qkv_all = mm(b, ly.wqkv, cur);
+    qkv_all = ggml::silu(ctx, qkv_all);
+    qkv_all = ggml::reshape_4d(ctx, qkv_all, n_embd_head * 3, n_head, n_tokens, 1);
+    let es = ggml::element_size(qkv_all);
+    let q = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 0);
+    let k = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), es * n_embd_head);
+    let v = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 2 * es * n_embd_head);
+    let la_states_all = c.s[il];
+    let state = build_rs(b, la_states_all, model::n_embd_s(hp));
+    let kv_old = ggml::reshape_4d(ctx, state, n_embd_head, n_embd_head, n_head, 1);
+    let q_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_q_decay, slope_scale));
+    let k_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_k_decay, slope_scale));
+    let diag_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_diag_decay, slope_scale));
+    let q_s = ggml::mul(ctx, q, q_decay);
+    let q_s_trans = ggml::permute(ctx, q_s, 0, 2, 1, 3);
+    let qkv_none_diag = ggml::mul_mat(ctx, kv_old, q_s_trans);
+    let q_trans = ggml::permute(ctx, q, 0, 2, 1, 3);
+    let k_trans = ggml::permute(ctx, k, 0, 2, 1, 3);
+    var qk = ggml::mul_mat(ctx, k_trans, q_trans);
+    qk = ggml::mul(ctx, qk, diag_decay);
+    let v_trans = ggml::cont(ctx, ggml::permute(ctx, v, 1, 2, 0, 3));
+    let qkv_diag = ggml::mul_mat(ctx, v_trans, qk);
+    var qkv = ggml::add(ctx, qkv_none_diag, qkv_diag);
+    ggml::build_forward_expand(b.gf, qkv);
+    let slopes_neg = ggml::scale(ctx, slope_rate, -1.0 * n_tokens);
+    let block_decay = ggml::exp(ctx, slopes_neg);
+    let block_decay_3d = ggml::reshape_3d(ctx, block_decay, 1, 1, n_head);
+    let kv_old_s = ggml::mul(ctx, kv_old, block_decay_3d);
+    let k_after_decay = ggml::mul(ctx, k, k_decay);
+    let k_after_decay_trans = ggml::cont(ctx, ggml::permute(ctx, k_after_decay, 1, 2, 0, 3));
+    let kv_cur = ggml::mul_mat(ctx, k_after_decay_trans, v_trans);
+    let kv_new = ggml::add(ctx, kv_old_s, kv_cur);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, kv_new, ggml::view_1d(ctx, la_states_all, model::n_embd_s(hp), 0)));
+    qkv = ggml::cont(ctx, ggml::permute(ctx, qkv, 0, 2, 1, 3));
+    qkv = ggml::reshape_4d(ctx, qkv, ggml::ne(qkv, 0) * ggml::ne(qkv, 1), ggml::ne(qkv, 2), 1, ggml::ne(qkv, 3));
+    let qkv_norm = build_norm_rms(b, m, qkv, ly.attn_norm_2, il);
+    let g = ggml::sigmoid(ctx, mm(b, ly.attn_gate, cur));
+    var out = mm(b, ly.wo, ggml::mul(ctx, g, qkv_norm));
+    return ggml::reshape_2d(ctx, out, ggml::ne(out, 0), n_tokens);
+}
+
+// models/minimax-01.cpp: attention and lightning attention layers, the
+// residuals the scaled normed inputs; experts alone.
+fn build_minimax_01(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_head = hp.n_head[0] as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+
+    var inpL = inp_embd(b, m);
+    b.inp.la_slopes = ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_head);
+    ggml::set_input(b.inp.la_slopes);
+    b.inp.la_q_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, n_tokens, 1);
+    ggml::set_input(b.inp.la_q_decay);
+    b.inp.la_k_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, n_tokens, 1);
+    ggml::set_input(b.inp.la_k_decay);
+    b.inp.la_diag_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_tokens, n_tokens, n_head, 1);
+    ggml::set_input(b.inp.la_diag_decay);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var residual = cur;
+        if !hp.is_recr[il] {
+            var q, k, v = build_qkv(b, m, ly, cur, il);
+            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        } else {
+            cur = build_lightning_attn(b, m, c, ly, cur, il);
+        }
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
+        }
+        residual = ggml::scale(ctx, residual, hp.f_residual_scale);
+        let ffn_inp = ggml::add(ctx, cur, residual);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        residual = cur;
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax,
+                            ggml::NONE, ggml::NONE, -1, -1, il);
+        residual = ggml::scale(ctx, residual, hp.f_residual_scale);
+        inpL = l_out(b, ggml::add(ctx, cur, residual), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // kimi-k3's SiTU: beta tanh(gate / beta) sigmoid(gate) times, with a linear
 // beta, lb tanh(up / lb).
 fn kimi_k3_situ(ctx: ggml::Ctx, gate: ggml::Tensor, up_in: ggml::Tensor, beta: f32, linear_beta: f32) -> ggml::Tensor {
@@ -6641,6 +6794,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Bailingmoe3 => build_bailingmoe3(b, m, c),
         KimiLinear => build_kimi_linear(b, m, c),
         KimiK3 => build_kimi_k3(b, m, c),
+        Minimax01 => build_minimax_01(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
@@ -6849,6 +7003,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
         ggml::backend_set_f32(b.inp.attn_scale, scales);
     }
+    if b.inp.la_slopes.p != 0 { set_la_inputs(b, m, pos); }
     var mask: f32[>..] = [];
     let alibi = m.hp.f_max_alibi_bias > 0.0;
     let pruned = b.inp.prune_ids.p != 0;

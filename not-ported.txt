@@ -100,7 +100,6 @@ src/models/llada-moe.cpp             not ported yet
 src/models/llada.cpp                 not ported yet
 src/models/llama-embed.cpp           not ported yet
 src/models/metis16.cpp               not ported yet
-src/models/minimax-01.cpp            not ported yet
 src/models/minimax-m3.cpp            not ported yet
 src/models/mistral-large4.cpp        not ported yet
 src/models/modern-bert.cpp           not ported yet

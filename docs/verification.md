@@ -900,10 +900,16 @@ on the attention's output, SiTU feed-forwards (`Ffn.Situ` in
 `build_moe_ffn` too), routed experts in a latent space with a norm, a
 shared expert; every `attn_res.block_size` layers bank their input, and
 each sublayer's input is mixed over the banked ones
-(`ggml_dsv4_hc_pre`). The accumulation precision some weights' products
-get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
-set in `context::mm`, as `build_lora_mm` sets it, on every product of
-those weights rather than at two call sites.
+(`ggml_dsv4_hc_pre`). minimax-01: attention layers and lightning
+attention ones (Q, K and V from one product through SiLU, the state's
+part and the batch's causal part decayed per head, the new state the old
+one decayed plus the batch's, a norm and a sigmoid gate), its slopes and
+decays new graph inputs set on the host as `llm_graph_input_la` does;
+the residuals are the normed inputs scaled by `residual_scale`; experts
+alone. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 
