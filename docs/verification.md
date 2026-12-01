@@ -959,10 +959,22 @@ with weights and the streams mixed by a Sinkhorn-normalised matrix),
 with the fused ops llama.cpp resolves on the CPU and Vulkan
 (`ggml_dsv4_hc_pre`, `_comb`, `_post`, now bound); the output the
 streams' mean. The unfused fallback, for a device without those ops, is
-not ported. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+not ported. inkling2: attention whose scores carry a learned bias per
+relative distance and head (a graph input per cache with each token's
+distance to each cell, as `llama_kv_cache::set_input_relative_pos` sets
+it; the bias added to the cells' mask, a mask per head for flash
+attention; sinks from the input subtracted, a zero sink), Q and K
+l2-clipped, K and V convolved over the previous tokens with the state
+beside the cache (a dynamic part per head in the full layers), the full
+layers' Q scaled by the position's log, each sublayer's input a softmax
+mix of the blocks' inputs, routed experts with SiTU and their weights'
+sum plus 1e-20, the router and the head accumulated in F32 (a list of
+its own in `model::apply_prec`), the logits softcapped and the padded
+vocabulary cut; its batches are not mixed
+(`llm_arch_supports_mixed_batch`). The accumulation precision some
+weights' products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
+every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

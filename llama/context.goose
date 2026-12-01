@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -348,6 +348,9 @@ struct Inputs {
     la_q_decay: ggml::Tensor = ggml::NONE,
     la_k_decay: ggml::Tensor = ggml::NONE,
     la_diag_decay: ggml::Tensor = ggml::NONE,
+    // inkling2 (llm_graph_input_mem_hybrid_iswa_rel): each token's distance to each cell, clipped at the extent
+    rel_pos: ggml::Tensor = ggml::NONE,
+    rel_pos_swa: ggml::Tensor = ggml::NONE,
 }
 
 // Per graph: what the graph builders read.
@@ -623,7 +626,8 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     if norm_w {
         weights = ggml::reshape_2d(ctx, weights, n_expert_used, n_tokens);
         var sum = ggml::sum_rows(ctx, weights);
-        sum = ggml::clamp(ctx, sum, 6.103515625e-5, 1.0 / 0.0);    // no division by zero: the smallest F16
+        if hp.expert_weights_norm_eps > 0.0 { sum = ggml::scale_bias(ctx, sum, 1.0, hp.expert_weights_norm_eps); }
+        else { sum = ggml::clamp(ctx, sum, 6.103515625e-5, 1.0 / 0.0); }    // no division by zero: the smallest F16
         weights = ggml::div(ctx, weights, sum);
         weights = ggml::reshape_3d(ctx, weights, 1, n_expert_used, n_tokens);
     }
@@ -1090,7 +1094,7 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     let n_embd = hp.n_embd as i64;
     let n_embd_inp = n_embd * (1 + hp.n_deepstack_layers as i64);
     let n_tokens = b.n_tokens;
-    let has_mixed = hp.arch != model::Arch.Limite && hp.arch != model::Arch.Cogvlm;      // llm_arch_supports_mixed_batch
+    let has_mixed = hp.arch != model::Arch.Limite && hp.arch != model::Arch.Cogvlm && hp.arch != model::Arch.Inkling2;      // llm_arch_supports_mixed_batch
     b.inp.embd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd_inp, n_tokens);
     ggml::set_input(b.inp.embd);
     var mixed_tokens = ggml::NONE;
@@ -4228,6 +4232,202 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     o = ggml::reshape_3d(ctx, o, v_head_dim, n_head, n_tokens);
     o = ggml::mul(ctx, o, attn_gate);
     return ggml::mul_mat(ctx, ly.wo, ggml::cont_2d(ctx, o, v_head_dim * n_head, n_tokens));
+}
+
+// llama_kv_cache::set_input_relative_pos: each token's distance to each of
+// its stream's cells, the extent where the cell is empty, ahead or further.
+fn set_rel_pos(t: ggml::Tensor, n_kv: i64, extent: i64, pos: const i64[:], n_streams: i64, n_tps: i64, s0: i64, swa: bool) {
+    guard t.p != 0 && ggml::allocated(t) else { return; }
+    var data: i32[>..] = [];
+    for sl in n_streams {
+        let k = if swa { swa_cache(s0 + sl) } else { base_cache(s0 + sl) };
+        let lo = caches[k].lo;
+        for i in n_tps {
+            let p = pos[sl * n_tps + i];
+            for j in n_kv {
+                let cp = cell_pos[lo + j];
+                let distance = if cp < 0 { -1 } else { p - cp };
+                data.push(if distance >= 0 && distance < extent { distance as i32 } else { extent as i32 });
+            }
+        }
+    }
+    ggml::backend_set_i32(t, data);
+}
+
+// the j-th query's mix of ink_mix's result, [n_embd, n_tokens]
+fn ink_pick(b: Build&, mixed: ggml::Tensor, j: i64, n_embd: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let v = ggml::view_3d(ctx, mixed, 1, n_embd, b.n_tokens, ggml::nb(mixed, 1), ggml::nb(mixed, 2), j * ggml::nb(mixed, 0));
+    return ggml::reshape_2d(ctx, ggml::cont(ctx, v), n_embd, b.n_tokens);
+}
+
+// inkling2's Q and K (and relative queries) clip: an l2 norm of the threshold's size
+fn ink_clip(ctx: ggml::Ctx, cur_in: ggml::Tensor, scale: ggml::Tensor, threshold: f32) -> ggml::Tensor {
+    let cur = if scale.p != 0 { ggml::mul(ctx, cur_in, scale) } else { cur_in };
+    return ggml::scale(ctx, ggml::l2_norm(ctx, cur, threshold), threshold);
+}
+
+// inkling2's residual mix: the queries' softmax attention over the RMS-normed
+// inputs of the blocks so far and cur, [n_queries, n_embd, n_tokens].
+fn ink_mix(b: Build&, m: model::Model&, blocks: const ggml::Tensor[:], cur: ggml::Tensor, query: ggml::Tensor) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_embd = m.hp.n_embd as i64;
+    let n_tokens = b.n_tokens;
+    var states = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
+    for blk in blocks { states = ggml::concat(ctx, ggml::reshape_3d(ctx, blk, n_embd, 1, n_tokens), states, 1); }
+    states = ggml::rms_norm(ctx, states, 1e-6);
+    let queries = ggml::repeat(ctx, query, ggml::new_tensor_3d(ctx, ggml::TYPE_F32, n_embd, ggml::ne(query, 1), n_tokens));
+    var scores = ggml::mul_mat(ctx, states, queries);
+    let n_embd_f: f32 = n_embd;
+    scores = ggml::soft_max_ext(ctx, scores, ggml::NONE, 1.0 / sqrt(n_embd_f), 0.0);
+    return ggml::mul_mat(ctx, scores, ggml::cont(ctx, ggml::transpose(ctx, states)));
+}
+
+// inkling2's causal convolution of cur, [channels, n_tokens], over the
+// layer's last l_cache - 1 inputs (its slice of the state at offset
+// channels), with a dynamic part per head (its taps from dynamic); the
+// result a residual scaled down.
+fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Tensor, dynamic_in: ggml::Tensor, state: ggml::Tensor,
+                history: ggml::Tensor, offset: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_conv = m.hp.n_shortconv_l_cache as i64;
+    let n_channels = ggml::ne(cur, 0);
+    let past = ggml::view_3d(ctx, history, n_conv - 1, n_channels, 1, ggml::nb(history, 1), ggml::nb(history, 2), offset * ggml::nb(history, 1));
+    var x = ggml::transpose(ctx, ggml::reshape_3d(ctx, cur, n_channels, n_tokens, 1));
+    x = ggml::concat(ctx, past, x, 0);
+    // build_conv_state_store: the last l_cache - 1 columns into the state's slice
+    let n_cols = n_conv - 1;
+    let last = ggml::view_3d(ctx, x, n_cols, n_channels, 1, ggml::nb(x, 1), ggml::nb(x, 2), ggml::row_size(ggml::tensor_type(x), ggml::ne(x, 0) - n_cols));
+    let cell = ggml::view_2d(ctx, state, n_cols * n_channels, 1, ggml::nb(state, 1), offset * n_cols * ggml::element_size(state));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, cell));
+    var out = ggml::ssm_conv(ctx, x, weight);
+    out = ggml::reshape_2d(ctx, out, n_channels, n_tokens);
+    if dynamic_in.p != 0 {
+        let n_heads = ggml::ne(dynamic_in, 0) / n_conv;
+        let dynamic = ggml::reshape_3d(ctx, dynamic_in, n_conv, n_heads, n_tokens);
+        for lag in n_conv {
+            let tap = ggml::view_3d(ctx, dynamic, 1, n_heads, n_tokens, ggml::nb(dynamic, 1), ggml::nb(dynamic, 2), lag * ggml::nb(dynamic, 0));
+            var window = ggml::view_3d(ctx, x, n_tokens, n_channels, 1, ggml::nb(x, 1), ggml::nb(x, 2), (n_conv - 1 - lag) * ggml::nb(x, 0));
+            window = ggml::cont(ctx, ggml::transpose(ctx, window));
+            window = ggml::reshape_3d(ctx, window, n_channels / n_heads, n_heads, n_tokens);
+            let term = ggml::reshape_2d(ctx, ggml::mul(ctx, window, tap), n_channels, n_tokens);
+            out = ggml::add(ctx, out, term);
+        }
+    }
+    let k: f32 = (if dynamic_in.p != 0 { 2 } else { 1 }) * n_conv + 1;
+    return ggml::scale(ctx, ggml::add(ctx, cur, out), 1.0 / sqrt(k));
+}
+
+// models/inkling2.cpp: attention whose scores carry a learned bias per
+// relative distance and head (sinks from the input subtracted, the softmax
+// with a zero sink), Q and K l2-clipped, K and V convolved over the previous
+// tokens (a dynamic part per head in the full layers), the full layers' Q
+// scaled by the position's log; each sublayer's input a softmax mix of the
+// blocks' inputs; routed experts with SiTU, convolved outputs; the logits
+// softcapped, the padded vocabulary cut.
+fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd = hp.n_embd as i64;
+
+    // the relative positions' inputs, the positions' log scale
+    b.inp.rel_pos = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, b.n_kv, n_tokens);
+    ggml::set_input(b.inp.rel_pos);
+    b.inp.rel_pos_swa = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, b.n_kv_swa, n_tokens);
+    ggml::set_input(b.inp.rel_pos_swa);
+    var tau = ggml::scale_bias(ctx, ggml::cast(ctx, b.inp.pos, ggml::TYPE_F32), 1.0, 1.0);
+    let floor_f: f32 = hp.n_log_scale_floor;
+    tau = ggml::log(ctx, ggml::clamp(ctx, ggml::scale(ctx, tau, 1.0 / floor_f), 1.0, 1.0 / 0.0));
+    tau = ggml::reshape_3d(ctx, ggml::scale_bias(ctx, tau, hp.f_log_scale_alpha, 1.0), 1, 1, n_tokens);
+    var cur = inp_embd(b, m);
+    if !b.embd_in { cur = build_norm_rms(b, m, cur, m.tok_norm, -1); }     // the token rows only
+
+    var blocks: ggml::Tensor[>..] = [];
+    for il in n_layer {
+        let ly = m.layers[il];
+        let swa = hp.is_swa[il];
+        let n_head = hp.n_head[il] as i64;
+        let n_head_kv = hp.n_head_kv[il] as i64;
+        let n_embd_head = model::head_k(hp, il);
+        let n_embd_k_gqa = n_embd_head * n_head_kv;
+        let state = c.r[il];
+        var history = build_rs(b, state, model::n_embd_r(hp));
+        history = ggml::reshape_3d(ctx, history, hp.n_shortconv_l_cache as i64 - 1, hp.n_sconv_channels, 1);
+        let inpSA = cur;
+        var in0 = cur;
+        var in1 = cur;
+        var in2 = cur;
+        if ly.attn_res_query.p != 0 {
+            let mixed = ink_mix(b, m, blocks, cur, ly.attn_res_query);
+            in0 = ink_pick(b, mixed, 0, n_embd);
+            in1 = ink_pick(b, mixed, if swa { 0 } else { 1 }, n_embd);
+            in2 = ink_pick(b, mixed, if swa { 0 } else { 2 }, n_embd);
+        }
+        if swa {
+            in0 = build_norm_rms(b, m, in0, ly.attn_norm, il);
+            in1 = in0;
+            in2 = in0;
+        } else {
+            in0 = build_norm_rms(b, m, in0, ly.attn_q_inp_norm, il);
+            in1 = build_norm_rms(b, m, in1, ly.attn_k_inp_norm, il);
+            in2 = build_norm_rms(b, m, in2, ly.attn_v_inp_norm, il);
+        }
+        var q = mm(b, ly.wq, in0);
+        var k = ink_convolve(b, m, mm(b, ly.wk, in1), ly.attn_k_conv, if swa { ggml::NONE } else { mm(b, ly.attn_k_conv_proj, in1) }, state, history, 0);
+        var v = ink_convolve(b, m, mm(b, ly.wv, in2), ly.attn_v_conv, if swa { ggml::NONE } else { mm(b, ly.attn_v_conv_proj, in2) }, state, history, n_embd_k_gqa);
+        var r = mm(b, ly.attn_rel, in0);
+        q = ink_clip(ctx, ggml::reshape_3d(ctx, q, n_embd_head, n_head, n_tokens), ly.attn_q_clip, hp.f_qk_clip);
+        k = ink_clip(ctx, ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens), ggml::NONE, hp.f_qk_clip);
+        v = ggml::rms_norm(ctx, ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens), hp.f_norm_rms_eps);
+        r = ink_clip(ctx, ggml::reshape_3d(ctx, r, hp.n_relative, n_head, n_tokens), ly.attn_rel_clip, hp.f_relative_clip);
+        if !swa {
+            q = ggml::mul(ctx, q, tau);
+            r = ggml::mul(ctx, r, tau);
+        }
+        let rel_pos = if swa { b.inp.rel_pos_swa } else { b.inp.rel_pos };
+        let base_mask = if swa { b.inp.mask_swa } else { b.inp.mask };
+        let n_stream = ggml::ne(base_mask, 3);
+        let n_kv = ggml::ne(rel_pos, 0);
+        let sinks_in = mm(b, ly.attn_sink_proj, in0);
+        var table = ggml::mul_mat(ctx, ggml::pad_ext(ctx, ly.attn_rel_bias, 0, 1, 0, 0), r);
+        table = ggml::sub(ctx, table, ggml::reshape_3d(ctx, sinks_in, 1, n_head, n_tokens));
+        table = ggml::cont(ctx, ggml::permute(ctx, table, 1, 0, 2, 3));
+        var kq_b = ggml::get_rows(ctx, table, rel_pos);
+        kq_b = ggml::reshape_4d(ctx, kq_b, n_head, n_kv, n_tokens / n_stream, n_stream);
+        kq_b = ggml::cont(ctx, ggml::permute(ctx, kq_b, 2, 0, 1, 3));
+        let sinks = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_head), 0.0);
+        // a mask per head: the cells' mask plus the bias (in F16 for flash attention)
+        var kq_mask = ggml::cast(ctx, base_mask, ggml::TYPE_F32);
+        kq_mask = ggml::add(ctx, kq_b, kq_mask);
+        kq_mask = ggml::cast(ctx, kq_mask, ggml::TYPE_F16);
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32), ggml::NONE, sinks, ggml::NONE, kq_mask);
+        cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, mm(b, ly.attn_gate, in0)));
+        cur = ink_convolve(b, m, mm(b, ly.wo, cur), ly.attn_post_conv, ggml::NONE, state, history, 2 * n_embd_k_gqa);
+        if il % hp.attn_res_block_size == 0 {
+            blocks.push(inpSA);
+        } else {
+            cur = ggml::add(ctx, inpSA, cur);
+        }
+        let ffn_inp = cur;
+        cur = ggml::reshape_2d(ctx, ink_mix(b, m, blocks, cur, ly.ffn_res_query), n_embd, n_tokens);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        cur = build_moe_ffn(b, m, ly, cur, Ffn.Situ, true, hp.expert_weights_scale, model::Gating.Sigmoid,
+                            ggml::NONE, ggml::NONE, -1, -1, il);
+        cur = ink_convolve(b, m, cur, ly.ffn_post_conv, ggml::NONE, state, history, 2 * n_embd_k_gqa + n_embd);
+        cur = l_out(b, ggml::add(ctx, ffn_inp, cur), il);
+    }
+    cur = ggml::reshape_2d(ctx, ink_mix(b, m, blocks, cur, m.output_res_query), n_embd, n_tokens);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+    cur = mm(b, m.output, cur);
+    if hp.f_final_logit_softcapping != 0.0 {
+        let cap = hp.f_final_logit_softcapping;
+        cur = ggml::scale(ctx, ggml::tanh(ctx, ggml::scale(ctx, cur, 1.0 / cap)), cap);
+    }
+    return ggml::cont(ctx, ggml::view_2d(ctx, cur, hp.n_vocab_unpadded, ggml::ne(cur, 1), ggml::nb(cur, 1), 0));
 }
 
 // llm_graph_input_la::set_input (one sequence): the ALiBi-like slope of each
@@ -7454,6 +7654,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Dots3note => build_dots3note(b, m, c),
         HyV4 => build_hy_v4(b, m, c),
         Xing4_0 => build_xing4_0(b, m, c),
+        Inkling2 => build_inkling2(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
@@ -7564,7 +7765,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     let has_swa = m.hp.swa_type != model::Swa.None;
     // unified: each slice of tokens attends to the rows of its sequences' cells
-    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0;
+    // DSA's attention reads the cells with a mask, inkling2's with a bias per cell
+    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 &&
+                   m.hp.arch != model::Arch.Inkling2;
     let n_slices = if use_rows { n_slices_of(seqs) } else { n_ub_streams };
     var rows: i32[>..] = [];
     var rows_swa: i32[>..] = [];
@@ -7698,6 +7901,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
             take_mask_rows(mask, b.n_kv, take, cut);
             ggml::backend_set_f16(b.inp.out_mask, cut);
+        }
+        if b.inp.rel_pos.p != 0 {
+            set_rel_pos(b.inp.rel_pos, b.n_kv, m.hp.n_relative_extent, pos, n_ub_streams, n_tps, s0, false);
+            set_rel_pos(b.inp.rel_pos_swa, b.n_kv_swa, m.hp.n_swa, pos, n_ub_streams, n_tps, s0, true);
         }
         if has_swa {
             mask.clear();

@@ -59,6 +59,7 @@ hunyuan_vl-dense.gguf
 hy_v3-moe.gguf
 hy_v4-moe.gguf
 hy_v4-topk8-moe.gguf
+inkling2-moe.gguf
 internlm2-dense.gguf
 jais-dense.gguf
 jais2-dense.gguf
