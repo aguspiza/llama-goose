@@ -930,6 +930,13 @@ scalable softmaxes of log(pos + 1), the indexer's Q LayerNormed, an
 indexer in the layers `attention.indexer.types` says and the others
 reusing the last top k, the final logits softcapped. Its tiny model
 (rope pattern [1, 1, 0, 0], indexers [1, 0, 1, 1], sources [0, 1, 2, 2])
+and a variant keeping 8 cells give llama.cpp's logits. dots3note: MLA
+attention whose sliding-window layers have their own sizes
+(`kv_lora_rank_swa`, `key_length_mla_swa`, `value_length_mla_swa`) and
+window (the iSWA pair of `llama_kv_cache_dsa_iswa`: the indexer's cache
+with the full layers'), the full layers keeping the indexer's top k, K's
+roped part RMS-normed, a sigmoid gate per head before the output
+projection, every layer's rope with the trained scale; its tiny model
 and a variant keeping 8 cells give llama.cpp's logits. The accumulation
 precision some weights' products get (`llama_prec_policy`: glm4's and
 jais2's `wo` and `ffn_down`) is now set in `context::mm`, as

@@ -133,6 +133,11 @@ dots3note-moe.gguf step0 0d4dc8ac9c9f167f 0x1.9fb79p-5
 dots3note-moe.gguf step1 63897a4953be40e0 -0x1.1ea154p-4
 dots3note-moe.gguf step2 16b8035265118bc5 0x1.a0b2b6p-3
 dots3note-moe.gguf step3 567e261f874b6c5e -0x1.581f8cp-4
+dots3note-topk8-moe.gguf prompt 6542183d87d90796 -0x1.21b05cp-4
+dots3note-topk8-moe.gguf step0 23e03329171878e7 0x1.820f3cp-5
+dots3note-topk8-moe.gguf step1 f3900ba00f90e43c -0x1.112a14p-4
+dots3note-topk8-moe.gguf step2 ed15748e38fc5f3e 0x1.8e8348p-3
+dots3note-topk8-moe.gguf step3 ba015ef2bf32d5dd -0x1.5c9b62p-4
 dream-dense.gguf error decode
 ernie4_5-moe-moe.gguf prompt 35102b5863dc6956 0x1.599868p-3
 ernie4_5-moe-moe.gguf step0 b31b9846ee4133f1 0x1.5cb85ap-2

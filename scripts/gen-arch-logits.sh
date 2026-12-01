@@ -27,5 +27,7 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/glm-dsa-moe.gguf" "$models/glm-
     glm-dsa.attention.indexer.top_k 8
 python3 "$root/scripts/gguf-set-u32.py" "$models/mistral-large4-moe.gguf" "$models/mistral-large4-topk8-moe.gguf" \
     mistral-large4.attention.indexer.top_k 8
+python3 "$root/scripts/gguf-set-u32.py" "$models/dots3note-moe.gguf" "$models/dots3note-topk8-moe.gguf" \
+    dots3note.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"

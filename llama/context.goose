@@ -18,12 +18,12 @@
 // port-of: src/models/gpt2.cpp src/models/starcoder.cpp src/models/gptneox.cpp src/models/starcoder2.cpp src/models/bloom.cpp src/models/openelm.cpp
 // port-of: src/models/arcee.cpp src/models/olmo2.cpp src/models/exaone4.cpp src/models/hunyuan-vl.cpp
 // port-of: src/models/gemma2.cpp src/models/qwen2.cpp src/models/qwen3.cpp src/models/qwen35.cpp src/models/delta-net-base.cpp
-// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
+// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsa-iswa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -3274,6 +3274,87 @@ fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     return ggml::cont(ctx, ggml::top_k(ctx, score, n_top_k as i32));
 }
 
+// models/dots3note.cpp: MLA attention, the sliding-window layers with sizes
+// of their own and their window, the full ones keeping the indexer's top k;
+// K's roped part RMS-normed, a sigmoid gate per head before the output
+// projection; experts with a selection bias and a shared expert.
+fn build_dots3note(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd_head_qk_rope = hp.n_rot as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        let swa = hp.is_swa[il];
+        let n_head = hp.n_head[il] as i64;
+        let kv_lora_rank: i64 = if swa { hp.n_lora_kv_swa } else { hp.n_lora_kv };
+        let n_embd_head_k_mla: i64 = if swa { hp.n_embd_head_k_mla_swa } else { hp.n_embd_head_k_mla };
+        let n_embd_head_v_mla: i64 = if swa { hp.n_embd_head_v_mla_swa } else { hp.n_embd_head_v_mla };
+        let n_embd_head_qk_nope = n_embd_head_k_mla - n_embd_head_qk_rope;
+        let kq_scale = 1.0 / sqrt(n_embd_head_k_mla as f32);
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_inp = cur;
+        let qr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wq_a, cur), ly.attn_q_a_norm, il);
+        var top_k_mask = ggml::NONE;
+        var n_kv_max: i64 = -1;
+        if !swa {
+            let iq = ggml::reshape_3d(ctx, ggml::mul_mat(ctx, ly.indexer_attn_q_b, qr), hp.indexer_head_size, hp.indexer_n_head, n_tokens);
+            let top_k = build_dsa_top_k(b, m, c, ly, cur, iq, il);
+            top_k_mask = build_top_k_mask(b, b.inp.mask, top_k);
+            n_kv_max = ggml::ne(top_k, 0);
+        }
+        let q = ggml::mul_mat(ctx, ly.wq_b, qr);
+        let qt = ggml::tensor_type(q);
+        var q_nope = ggml::view_3d(ctx, q, n_embd_head_qk_nope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k_mla),
+                                   ggml::row_size(qt, n_embd_head_k_mla) * n_head, 0);
+        var q_pe = ggml::view_3d(ctx, q, n_embd_head_qk_rope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k_mla),
+                                 ggml::row_size(qt, n_embd_head_k_mla) * n_head, ggml::row_size(qt, n_embd_head_qk_nope));
+        let kv_cmpr_pe = ggml::mul_mat(ctx, ly.wkv_a_mqa, cur);
+        let kt = ggml::tensor_type(kv_cmpr_pe);
+        var kv_cmpr = ggml::view_2d(ctx, kv_cmpr_pe, kv_lora_rank, n_tokens, ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), 0);
+        var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
+                                 ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope),
+                                 ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(kt, kv_lora_rank));
+        k_pe = build_norm_rms(b, m, k_pe, ly.attn_k_norm, il);
+        let rp = rope_params(m, c, il);
+        q_pe = rope_rp(b, m, q_pe, rp);
+        k_pe = rope_rp(b, m, k_pe, rp);
+        kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
+        q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+        var q_nope_absorbed = ggml::mul_mat(ctx, ly.wk_b, q_nope);
+        q_nope_absorbed = ggml::permute(ctx, q_nope_absorbed, 0, 2, 1, 3);
+        let qcur = ggml::concat(ctx, q_nope_absorbed, q_pe, 0);
+        kv_cmpr = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
+        let kcur = ggml::concat(ctx, kv_cmpr, k_pe, 0);
+        cur = build_kqv(b, m, c, il, qcur, kcur, kv_cmpr, kq_scale, ggml::NONE, ggml::NONE, ly.wv_b, top_k_mask, n_kv_max);
+        let gate = ggml::sigmoid(ctx, mm(b, ly.attn_gate, attn_inp));
+        var attn_3d = ggml::reshape_3d(ctx, cur, n_embd_head_v_mla, n_head, n_tokens);
+        attn_3d = ggml::mul(ctx, attn_3d, ggml::reshape_3d(ctx, gate, 1, n_head, n_tokens));
+        cur = mm(b, ly.wo, ggml::reshape_2d(ctx, attn_3d, n_embd_head_v_mla * n_head, n_tokens));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                        ggml::NONE, ggml::NONE, -1, -1, il);
+            cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                             ffn_down: ly.ffn_down_shexp, .. }, cur));
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return ggml::mul_mat(ctx, m.output, cur);
+}
+
 // models/mistral-large4.cpp: MLA attention (Q without low rank, rope on a
 // pattern of layers, zeros where a layer does not rope, some layers reading
 // another's cache), the queries and the indexer's scaled by scalable
@@ -6400,6 +6481,8 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     } else if a == model::Arch.Olmo2 {
         rp.freq_base = hp.rope_freq_base_train;
         if swa { rp.freq_scale = 1.0; rp.ext_factor = 0.0; rp.attn_factor = 1.0; }   // without YaRN
+    } else if a == model::Arch.Dots3note {
+        rp.freq_scale = hp.rope_freq_scale_train;     // every layer's, the sliding-window ones' too
     } else if a == model::Arch.Mellum && swa {
         // the sliding-window layers without YaRN
         rp.ext_factor = 0.0;
@@ -7048,6 +7131,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Llama4 => build_llama4(b, m, c),
         Deepseek2, Mistral4, Deepseek32, GlmDsa => build_deepseek2(b, m, c),
         MistralLarge4 => build_mistral_large4(b, m, c),
+        Dots3note => build_dots3note(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
