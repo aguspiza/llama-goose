@@ -18,12 +18,12 @@
 // port-of: src/models/gpt2.cpp src/models/starcoder.cpp src/models/gptneox.cpp src/models/starcoder2.cpp src/models/bloom.cpp src/models/openelm.cpp
 // port-of: src/models/arcee.cpp src/models/olmo2.cpp src/models/exaone4.cpp src/models/hunyuan-vl.cpp
 // port-of: src/models/gemma2.cpp src/models/qwen2.cpp src/models/qwen3.cpp src/models/qwen35.cpp src/models/delta-net-base.cpp
-// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsa-iswa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
+// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsa-iswa.cpp src/llama-memory-hybrid-idx.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -122,7 +122,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.s.push(s);
         // llama_kv_cache_dsa's indexer cache: one key per cell, the same cells
         var k_lid = ggml::NONE;
-        if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] {
+        if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] && !m.hp.is_recr[il] {
             k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, m.hp.indexer_head_size, n_stream * c.n_ctx_seq);
             ggml::set_name(k_lid, str("cache_k_l", il));
         }
@@ -3249,7 +3249,8 @@ fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     let n_tokens = b.n_tokens;
     let n_embd_indexer = hp.indexer_head_size as i64;
     let n_indexer_head = hp.indexer_n_head as i64;
-    let use_rope = hp.arch != model::Arch.MistralLarge4 || hp.rope_pattern[il];
+    // kimi-k31's indexer has no rope
+    let use_rope = hp.arch != model::Arch.KimiK31 && (hp.arch != model::Arch.MistralLarge4 || hp.rope_pattern[il]);
     var iq = iq_in;
     var ik = ggml::mul_mat(ctx, ly.indexer_attn_k, cur);
     ik = build_norm_ln(b, m, ik, ly.indexer_k_norm, ly.indexer_k_norm_b, il);
@@ -3994,7 +3995,7 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     let v = kda_causal_conv1d(b, conv_states_all, conv_state_all, 2, v_in, v_w, ly.ssm_v_conv, d_conv, head_dim, n_head);
     var gate = ggml::NONE;
     let a = ggml::reshape_3d(ctx, ly.ssm_a, 1, n_head, 1);
-    if ly.ssm_f_b.p != 0 && hp.arch == model::Arch.KimiK3 && hp.kda_gate_lower_bound > -1.0 / 0.0 {
+    if ly.ssm_f_b.p != 0 && (hp.arch == model::Arch.KimiK3 || hp.arch == model::Arch.KimiK31) && hp.kda_gate_lower_bound > -1.0 / 0.0 {
         // kimi-k3 with a bound: sigmoid(-(f_b(f_a(x)) + dt_b) * A) times the bound
         gate = ggml::mul_mat(ctx, ly.ssm_f_b, ggml::mul_mat(ctx, ly.ssm_f_a, cur));
         gate = ggml::add(ctx, gate, ly.ssm_dt);
@@ -4298,6 +4299,7 @@ fn build_kimi_k3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 
     var inpL = inp_embd(b, m);
     var stack = ggml::NONE;
+    var prev_sel = ggml::NONE;      // kimi-k31: the last indexer's mask
     for il in n_layer {
         let ly = m.layers[il];
         var prefix_sum = inpL;
@@ -4318,9 +4320,13 @@ fn build_kimi_k3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let inp_gate = cur;
             var q = ggml::NONE;
             if ly.wq_a.p != 0 {
-                q = ggml::mul_mat(ctx, ly.wq_a, cur);
-                q = build_norm_rms(b, m, q, ly.attn_q_a_norm, il);
-                q = ggml::mul_mat(ctx, ly.wq_b, q);
+                let qr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wq_a, cur), ly.attn_q_a_norm, il);
+                q = ggml::mul_mat(ctx, ly.wq_b, qr);
+                if hp.indexer_top_k > 0 && hp.indexer_full[il] && ly.indexer_attn_q_b.p != 0 {
+                    // kimi-k31: the cells DSA's indexer keeps, the mask reused by the layers without one
+                    let iq = ggml::reshape_3d(ctx, ggml::mul_mat(ctx, ly.indexer_attn_q_b, qr), hp.indexer_head_size, hp.indexer_n_head, n_tokens);
+                    prev_sel = build_top_k_mask(b, b.inp.mask, build_dsa_top_k(b, m, c, ly, cur, iq, il));
+                }
             } else {
                 q = ggml::mul_mat(ctx, ly.wq, cur);
             }
@@ -4342,7 +4348,14 @@ fn build_kimi_k3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let qcur = ggml::concat(ctx, q_nope_absorbed, q_pe, 0);
             let kv3 = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
             let kcur = ggml::concat(ctx, kv3, k_pe, 0);
-            var o = build_kqv(b, m, c, il, qcur, kcur, kv3, 1.0 / sqrt(n_embd_head_k_mla as f32), ggml::NONE, ggml::NONE, ly.wv_b);
+            var sel = ggml::NONE;
+            var n_sel: i64 = -1;
+            if hp.indexer_top_k > 0 {
+                assert(prev_sel.p != 0);
+                sel = prev_sel;
+                n_sel = min(b.n_kv, hp.indexer_top_k);
+            }
+            var o = build_kqv(b, m, c, il, qcur, kcur, kv3, 1.0 / sqrt(n_embd_head_k_mla as f32), ggml::NONE, ggml::NONE, ly.wv_b, sel, n_sel);
             if ly.attn_gate.p != 0 { o = ggml::mul(ctx, o, ggml::sigmoid(ctx, ggml::mul_mat(ctx, ly.attn_gate, inp_gate))); }
             cur = ggml::mul_mat(ctx, ly.wo, o);
         }
@@ -7301,7 +7314,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Zonos3 => build_zonos3(b, m, c),
         Bailingmoe3 => build_bailingmoe3(b, m, c),
         KimiLinear => build_kimi_linear(b, m, c),
-        KimiK3 => build_kimi_k3(b, m, c),
+        KimiK3, KimiK31 => build_kimi_k3(b, m, c),
         Minimax01 => build_minimax_01(b, m, c),
         MuseGlimmer => build_muse_glimmer(b, m, c),
         MuseSpark => build_muse_spark(b, m, c),

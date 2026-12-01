@@ -66,6 +66,8 @@ jamba-dense.gguf
 k2-horizon-dense.gguf
 k2-horizon-moe.gguf
 kimi-k3-moe.gguf
+kimi-k31-moe.gguf
+kimi-k31-topk8-moe.gguf
 kimi-linear-moe.gguf
 kolibri1-moe.gguf
 laguna-moe.gguf

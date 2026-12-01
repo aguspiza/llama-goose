@@ -13,7 +13,6 @@ src/llama-io.cpp           saving and loading a context's state: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
 src/llama-kv-cache-dsv4.cpp       DeepSeek V4's cache: not ported yet
 src/llama-kv-cache-msa.cpp        the cache of the MSA models: not ported yet
-src/llama-memory-hybrid-idx.cpp   the hybrid memory of the sparse-attention models: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
 
 # common/
@@ -87,7 +86,6 @@ src/models/inkling2-loop.cpp         not ported yet
 src/models/inkling2.cpp              not ported yet
 src/models/jina-bert-v2.cpp          not ported yet
 src/models/jina-bert-v3.cpp          not ported yet
-src/models/kimi-k31.cpp              not ported yet
 src/models/kokoro.cpp                not ported yet
 src/models/lilicorr.cpp              not ported yet
 src/models/llada-moe.cpp             not ported yet

@@ -947,10 +947,15 @@ rotated: `lid_k_hdmd` is false for it; its rope on the last `n_rot`
 dimensions, `ggml_rope_set_offset`), experts with a fused clamped SwiGLU
 (`ggml_swiglu_clamp`, as maple's); its tiny model and a variant keeping
 8 cells give llama.cpp's logits. The path without an indexer
-(`indexer.top_k` 0) is ported, not checked. The accumulation precision
-some weights' products get (`llama_prec_policy`: glm4's and jais2's `wo`
-and `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it,
-on every product of those weights rather than at two call sites.
+(`indexer.top_k` 0) is ported, not checked. kimi-k31: kimi-k3's layers
+with DSA's indexer in the MLA ones (no rope, no rotation of its keys, a
+cache of its own beside the recurrent states and the MLA cache:
+`llama_memory_hybrid_idx`), the layers without one reusing the last
+mask; its tiny model and a variant keeping 8 cells give llama.cpp's
+logits. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 

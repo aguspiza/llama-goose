@@ -359,6 +359,11 @@ kimi-k31-moe.gguf step0 af9e2139f2c0552b 0x1.7f5fd8p-3
 kimi-k31-moe.gguf step1 d8c3198c8d9b1406 -0x1.ef609cp-5
 kimi-k31-moe.gguf step2 f63c020750594a1c 0x1.1580f8p-2
 kimi-k31-moe.gguf step3 737e4b8be3929c51 -0x1.721464p-5
+kimi-k31-topk8-moe.gguf prompt a8293b79f056aea0 -0x1.8934ccp-5
+kimi-k31-topk8-moe.gguf step0 e5bf2b196e046613 -0x1.301b9p-3
+kimi-k31-topk8-moe.gguf step1 3cf865b60f6a2258 -0x1.9eec58p-6
+kimi-k31-topk8-moe.gguf step2 cfc9dacb6cced034 0x1.f06a3cp-4
+kimi-k31-topk8-moe.gguf step3 d4cf533642d1b23d -0x1.6b7d82p-5
 kimi-linear-moe.gguf prompt dd279fc105638810 -0x1.4cea78p-4
 kimi-linear-moe.gguf step0 3063f8aaa3fa075c 0x1.cf5e52p-5
 kimi-linear-moe.gguf step1 6ac8dbc5520d6088 -0x1.fd31acp-5

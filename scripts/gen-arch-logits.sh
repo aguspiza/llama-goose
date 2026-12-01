@@ -31,5 +31,7 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/dots3note-moe.gguf" "$models/do
     dots3note.attention.indexer.top_k 8
 python3 "$root/scripts/gguf-set-u32.py" "$models/hy_v4-moe.gguf" "$models/hy_v4-topk8-moe.gguf" \
     hy_v4.attention.indexer.top_k 8
+python3 "$root/scripts/gguf-set-u32.py" "$models/kimi-k31-moe.gguf" "$models/kimi-k31-topk8-moe.gguf" \
+    kimi-k31.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"
