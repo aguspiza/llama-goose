@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -122,7 +122,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.s.push(s);
         // llama_kv_cache_dsa's indexer cache: one key per cell, the same cells
         var k_lid = ggml::NONE;
-        if m.hp.indexer_top_k > 0 {
+        if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] {
             k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, m.hp.indexer_head_size, n_stream * c.n_ctx_seq);
             ggml::set_name(k_lid, str("cache_k_l", il));
         }
@@ -3148,6 +3148,7 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let kq_scale = 1.0 * mscale * mscale / sqrt(n_embd_head_k as f32);
 
     var inpL = inp_embd(b, m);
+    var prev_top_k = ggml::NONE;
     for il in n_layer {
         let ly = m.layers[il];
         let n_head = hp.n_head[il] as i64;
@@ -3158,11 +3159,13 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var n_kv_max: i64 = -1;
         if ly.wq.p == 0 {
             let qr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wq_a, cur), ly.attn_q_a_norm, il);
-            if ly.indexer_attn_q_b.p != 0 {
-                // deepseek32: the keys the lightning indexer picks, the others masked
-                let top_k = build_dsa_top_k(b, m, c, ly, cur, qr, il);
-                top_k_mask = build_top_k_mask(b, b.inp.mask, top_k);
-                n_kv_max = ggml::ne(top_k, 0);
+            if hp.indexer_top_k > 0 {
+                // deepseek32, glm-dsa: the keys the lightning indexer picks, the others
+                // masked; glm-dsa's layers without an indexer reuse the last one's
+                if hp.indexer_full[il] { prev_top_k = build_dsa_top_k(b, m, c, ly, cur, qr, il); }
+                assert(prev_top_k.p != 0);
+                top_k_mask = build_top_k_mask(b, b.inp.mask, prev_top_k);
+                n_kv_max = ggml::ne(prev_top_k, 0);
             }
             q = ggml::mul_mat(ctx, ly.wq_b, qr);
         } else {
@@ -3210,11 +3213,12 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return ggml::mul_mat(ctx, m.output, cur);
 }
 
-// The indexer's rope (get_rope_params_indexer): NEOX, the trained base and
-// scale, no factors.
+// The indexer's rope (get_rope_params_indexer): NEOX (glm-dsa's NORM), the
+// trained base and scale, no factors.
 fn rope_indexer(b: Build&, m: model::Model&, x: ggml::Tensor) -> ggml::Tensor {
     let hp .= m.hp;
-    return ggml::rope_ext(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, ggml::ROPE_TYPE_NEOX,
+    let typ: i32 = if hp.arch == model::Arch.GlmDsa { ggml::ROPE_TYPE_NORMAL } else { ggml::ROPE_TYPE_NEOX };
+    return ggml::rope_ext(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, typ,
                           hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
                           hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
 }
@@ -6917,7 +6921,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
         Llama4 => build_llama4(b, m, c),
-        Deepseek2, Mistral4, Deepseek32 => build_deepseek2(b, m, c),
+        Deepseek2, Mistral4, Deepseek32, GlmDsa => build_deepseek2(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),

@@ -35,6 +35,8 @@ gemma-dense.gguf
 gemma2-dense.gguf
 gemma3-dense.gguf
 gemma4-dense.gguf
+glm-dsa-moe.gguf
+glm-dsa-topk8-moe.gguf
 glm4-dense.gguf
 glm4moe-moe.gguf
 gpt-oss-moe.gguf

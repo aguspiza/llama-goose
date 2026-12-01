@@ -916,10 +916,15 @@ model's top k keeps every cell, so a variant keeping 8
 (`deepseek32-topk8-moe.gguf`, ADR 0009) checks the selection: both give
 llama.cpp's logits. The fallback for a device without `TOP_K_MASK`
 (`ggml_set_rows` on the mask) is not ported: the CPU and Vulkan have it.
-The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+glm-dsa: deepseek32's graph with the indexer's rope NORM, an indexer
+only in the layers `attention.indexer.types` says (every one before GLM
+5.2, then one every fourth), the others reusing the last top k, sigmoid
+gating by default; its tiny model and a variant keeping 8 cells
+(`glm-dsa-topk8-moe.gguf`) give llama.cpp's logits. Their indexer is in
+every layer, so the reuse is not checked. The accumulation precision
+some weights' products get (`llama_prec_policy`: glm4's and jais2's `wo`
+and `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it,
+on every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

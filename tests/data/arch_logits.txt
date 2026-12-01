@@ -199,6 +199,11 @@ glm-dsa-moe.gguf step0 43384efb5cd9273c 0x1.b28462p-5
 glm-dsa-moe.gguf step1 db1b956cddbc670a -0x1.14dd6ap-4
 glm-dsa-moe.gguf step2 7fe141fb2bc16b72 0x1.a3c01ap-3
 glm-dsa-moe.gguf step3 9f9ac21efab84df1 -0x1.51aefcp-4
+glm-dsa-topk8-moe.gguf prompt dac9ab2c4befc4ab -0x1.1c410ap-4
+glm-dsa-topk8-moe.gguf step0 1cc87cc69fafcd5e 0x1.9c4efcp-5
+glm-dsa-topk8-moe.gguf step1 594862e1bbd1c20c -0x1.71525p-5
+glm-dsa-topk8-moe.gguf step2 0dcd9ca69542fe13 0x1.a30c14p-3
+glm-dsa-topk8-moe.gguf step3 ad1ec6bd945f5c81 -0x1.2c7778p-4
 glm4-dense.gguf prompt 32e66cd551f06d52 0x1.f74e2ep-4
 glm4-dense.gguf step0 0b04443276c177ae 0x1.f2229p-3
 glm4-dense.gguf step1 555fa7093881332c -0x1.27672p-8
