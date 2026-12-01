@@ -19,6 +19,8 @@ dbrx-moe.gguf
 deci-dense.gguf
 deepseek-moe.gguf
 deepseek2-moe.gguf
+deepseek32-moe.gguf
+deepseek32-topk8-moe.gguf
 domynedge-dense.gguf
 dots1-moe.gguf
 ernie4_5-moe-moe.gguf

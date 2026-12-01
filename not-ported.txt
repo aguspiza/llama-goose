@@ -11,7 +11,6 @@ src/llama-ext.h            the C API's staging part
 src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-io.cpp           saving and loading a context's state: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
-src/llama-kv-cache-dsa.cpp        the sparse-attention cache of DeepSeek's models: not ported yet
 src/llama-kv-cache-dsa-iswa.cpp   the same with sliding windows: not ported yet
 src/llama-kv-cache-dsv4.cpp       DeepSeek V4's cache: not ported yet
 src/llama-kv-cache-msa.cpp        the cache of the MSA models: not ported yet
@@ -72,7 +71,6 @@ src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported yet
 src/models/clip.cpp                  not ported yet
 src/models/deepseek2ocr.cpp          not ported yet
-src/models/deepseek32.cpp            not ported yet
 src/models/deepseek4.cpp             not ported yet
 src/models/deepseek41.cpp            not ported yet
 src/models/dflash.cpp                not ported yet

@@ -18,12 +18,12 @@
 // port-of: src/models/gpt2.cpp src/models/starcoder.cpp src/models/gptneox.cpp src/models/starcoder2.cpp src/models/bloom.cpp src/models/openelm.cpp
 // port-of: src/models/arcee.cpp src/models/olmo2.cpp src/models/exaone4.cpp src/models/hunyuan-vl.cpp
 // port-of: src/models/gemma2.cpp src/models/qwen2.cpp src/models/qwen3.cpp src/models/qwen35.cpp src/models/delta-net-base.cpp
-// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
+// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -47,6 +47,8 @@ struct Context {
     v: ggml::Tensor[..512],
     r: ggml::Tensor[..512],      // per recurrent layer: its convolution's state, [n_embd_r, 1], f32
     s: ggml::Tensor[..512],      // and a gated delta net's, [n_embd_s, 1], f32
+    k_lid: ggml::Tensor[..512],  // DSA: per indexer layer its keys, [indexer_head_size, n_ctx], f16, in the cells of k
+    lid_rot: ggml::Tensor,       // and their Hadamard rotation, [n_rot, n_rot], f32
     n_past: i64,                 // sequence 0's next position: its last + 1
     unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
                                  // cells' rows when fused_kv_rows; else each has a stream of its own
@@ -79,8 +81,8 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.n_ctx = c.n_ctx_seq * n_stream;
     }
     let n_layer = m.hp.n_layer as i64;
-    c.kv_ctx = ggml::init(4 * n_layer * ggml::tensor_overhead(), true);
-    c.kv_ctx_cpu = ggml::init(4 * n_layer * ggml::tensor_overhead(), true);
+    c.kv_ctx = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
+    c.kv_ctx_cpu = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
     // llama_kv_cache_iswa: the sliding-window layers keep their own cache, of the
     // cells their windows need, plus a ubatch's, padded to 256
     c.n_swa_cells = 0;
@@ -118,6 +120,54 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.v.push(v);
         c.r.push(r);
         c.s.push(s);
+        // llama_kv_cache_dsa's indexer cache: one key per cell, the same cells
+        var k_lid = ggml::NONE;
+        if m.hp.indexer_top_k > 0 {
+            k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, m.hp.indexer_head_size, n_stream * c.n_ctx_seq);
+            ggml::set_name(k_lid, str("cache_k_l", il));
+        }
+        c.k_lid.push(k_lid);
+    }
+    // the indexer keys' rotation (lid_k_hdmd): 64 doubled while it divides the head
+    c.lid_rot = ggml::NONE;
+    if m.hp.indexer_top_k > 0 {
+        let n = lid_rot_size(m.hp.indexer_head_size);
+        c.lid_rot = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F32, n, n);
+        ggml::set_name(c.lid_rot, "cache_k_rot_l0");
+    }
+}
+
+// The indexer keys' rotation into its tensor (after the cache's buffers are cleared).
+fn set_lid_rot(c: Context&) {
+    guard c.lid_rot.p != 0 else { return; }
+    var rot: f32[>..] = [];
+    gen_hadamard(ggml::ne(c.lid_rot, 0), rot);
+    ggml::backend_set_f32(c.lid_rot, rot);
+}
+
+fn lid_rot_size(head: i64) -> i64 {
+    var n: i64 = 64;
+    while head % (2 * n) == 0 { n *= 2; }
+    return n;
+}
+
+// The orthonormal Walsh-Hadamard matrix of size n (ggml_gen_hadamard).
+fn gen_hadamard(n: i64, data: f32[>..]&) {
+    data.clear();
+    data.resize(n * n, 0.0);
+    let nf: f32 = n;
+    data[0] = (1.0 / sqrt(nf) as f64) as f32;
+    var s: i64 = 1;
+    while s < n {
+        for i in s {
+            for j in s {
+                let val = data[i * n + j];
+                data[(i + s) * n + j] = val;
+                data[i * n + j + s] = val;
+                data[(i + s) * n + j + s] = -val;
+            }
+        }
+        s *= 2;
     }
 }
 
@@ -146,6 +196,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, MAX_NODES); } else { c.galloc = ggml::gallocr_new(m.backend); }
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
+    set_lid_rot(c);
     c.n_past = 0;
     c.rs_has_state = false;
     cell_pos.clear();
@@ -684,8 +735,9 @@ fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor, layer_scales
 // first n_kv cells; q, k, v are [head, n_head(_kv), n_tokens].
 fn build_attn(b: Build&, m: model::Model&, c: Context&, il: i64, wo: ggml::Tensor, wo_b: ggml::Tensor,
               q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
-              sinks: ggml::Tensor = ggml::NONE, v_mla: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
-    let cur = mm(b, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale, ggml::NONE, sinks, v_mla));
+              sinks: ggml::Tensor = ggml::NONE, v_mla: ggml::Tensor = ggml::NONE,
+              mask_in: ggml::Tensor = ggml::NONE, n_kv_max: i64 = -1) -> ggml::Tensor {
+    let cur = mm(b, wo, build_kqv(b, m, c, il, q, k_cur, v_cur, kq_scale, ggml::NONE, sinks, v_mla, mask_in, n_kv_max));
     return add_bias(b, cur, wo_b);
 }
 
@@ -693,7 +745,8 @@ fn build_attn(b: Build&, m: model::Model&, c: Context&, il: i64, wo: ggml::Tenso
 fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
              kq_b: ggml::Tensor = ggml::NONE, sinks: ggml::Tensor = ggml::NONE,
-             v_mla: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+             v_mla: ggml::Tensor = ggml::NONE, mask_in: ggml::Tensor = ggml::NONE,
+             n_kv_max: i64 = -1) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -755,7 +808,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let qp = ggml::permute(ctx, qs, 0, 2, 1, 3);
     let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
     let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
-    let mask = if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
+    // DSA: the mask of the indexer's top k
+    let mask = if mask_in.p != 0 { mask_in } else if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
     // grok: no flash attention (llama_init_from_model turns it off)
     if kq_b.p != 0 || hp.arch == model::Arch.Grok { return build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks); }
     let softcap: f32 = if hp.attn_soft_cap { hp.f_attn_logit_softcapping } else { 0.0 };
@@ -763,6 +817,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
               else { ggml::flash_attn_ext(ctx, qp, kp, vp, mask, kq_scale, hp.f_max_alibi_bias, softcap) };
     if sinks.p != 0 { ggml::flash_attn_ext_add_sinks(cur, sinks); }
     ggml::prec_set_acc(cur, ggml::PREC_F32);
+    if n_kv_max >= 0 { ggml::flash_attn_ext_set_n_kv_max(cur, n_kv_max as i32); }
     if v_mla.p != 0 {
         // MLA: each head's value out of the latent, [n_tokens] in dimension 1 for the product
         cur = ggml::permute(ctx, cur, 0, 2, 1, 3);
@@ -3099,10 +3154,17 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q = ggml::NONE;
+        var top_k_mask = ggml::NONE;
+        var n_kv_max: i64 = -1;
         if ly.wq.p == 0 {
-            q = ggml::mul_mat(ctx, ly.wq_a, cur);
-            q = build_norm_rms(b, m, q, ly.attn_q_a_norm, il);
-            q = ggml::mul_mat(ctx, ly.wq_b, q);
+            let qr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wq_a, cur), ly.attn_q_a_norm, il);
+            if ly.indexer_attn_q_b.p != 0 {
+                // deepseek32: the keys the lightning indexer picks, the others masked
+                let top_k = build_dsa_top_k(b, m, c, ly, cur, qr, il);
+                top_k_mask = build_top_k_mask(b, b.inp.mask, top_k);
+                n_kv_max = ggml::ne(top_k, 0);
+            }
+            q = ggml::mul_mat(ctx, ly.wq_b, qr);
         } else {
             q = ggml::mul_mat(ctx, ly.wq, cur);
         }
@@ -3127,7 +3189,7 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let kcur = ggml::concat(ctx, kv_cmpr, k_pe, 0);
         let vcur = kv_cmpr;
         if b.inp.attn_scale.p != 0 { qcur = ggml::mul(ctx, qcur, b.inp.attn_scale); }
-        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, qcur, kcur, vcur, kq_scale, ggml::NONE, ly.wv_b);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, qcur, kcur, vcur, kq_scale, ggml::NONE, ly.wv_b, top_k_mask, n_kv_max);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
@@ -3146,6 +3208,61 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return ggml::mul_mat(ctx, m.output, cur);
+}
+
+// The indexer's rope (get_rope_params_indexer): NEOX, the trained base and
+// scale, no factors.
+fn rope_indexer(b: Build&, m: model::Model&, x: ggml::Tensor) -> ggml::Tensor {
+    let hp .= m.hp;
+    return ggml::rope_ext(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, ggml::ROPE_TYPE_NEOX,
+                          hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
+                          hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+}
+
+// DSA's lightning indexer (deepseek32's): each token's score of the cells,
+// from its own queries and weights per head against the cells' one key, the
+// top k of them.
+fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, qr: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_embd_indexer = hp.indexer_head_size as i64;
+    let n_indexer_head = hp.indexer_n_head as i64;
+    var iq = ggml::mul_mat(ctx, ly.indexer_attn_q_b, qr);
+    iq = ggml::reshape_3d(ctx, iq, n_embd_indexer, n_indexer_head, n_tokens);
+    iq = rope_indexer(b, m, iq);
+    var ik = ggml::mul_mat(ctx, ly.indexer_attn_k, cur);
+    ik = build_norm_ln(b, m, ik, ly.indexer_k_norm, ly.indexer_k_norm_b, il);
+    ik = ggml::reshape_3d(ctx, ik, n_embd_indexer, 1, n_tokens);
+    ik = rope_indexer(b, m, ik);
+    iq = ggml::mul_mat(ctx, c.lid_rot, iq);
+    ik = ggml::mul_mat(ctx, c.lid_rot, ik);
+    // the keys into the indexer's cache (cpy_k), at the cells of the batch
+    let cache = c.k_lid[il];
+    let k_rows = ggml::view_2d(ctx, ik, n_embd_indexer, n_tokens, ggml::nb(ik, 2), 0);
+    let k_dst = if n_stream > 1 { ggml::reshape_2d(ctx, cache, ggml::ne(cache, 0), ggml::ne(cache, 1)) } else { cache };
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, k_dst, k_rows, b.inp.kv_idxs));
+    var iw = ggml::mul_mat(ctx, ly.indexer_proj, cur);
+    // the cells of the ubatch's streams (get_k)
+    let tk = ggml::tensor_type(cache);
+    let n_cells = c.n_ctx_seq;
+    let kv = ggml::view_4d(ctx, cache, n_embd_indexer, 1, b.n_kv, b.n_stream,
+                           ggml::row_size(tk, n_embd_indexer), ggml::row_size(tk, n_embd_indexer),
+                           ggml::row_size(tk, n_embd_indexer * n_cells), ggml::row_size(tk, n_embd_indexer * n_cells) * b.s0);
+    let ns = ggml::ne(kv, 3);
+    iq = ggml::view_4d(ctx, iq, ggml::ne(iq, 0), ggml::ne(iq, 1), ggml::ne(iq, 2) / ns, ns, ggml::nb(iq, 1), ggml::nb(iq, 2), ggml::nb(iq, 3) / ns, 0);
+    iw = ggml::view_4d(ctx, iw, ggml::ne(iw, 0), ggml::ne(iw, 1) / ns, ggml::ne(iw, 2), ns, ggml::nb(iw, 1), ggml::nb(iw, 2) / ns, ggml::nb(iw, 3) / ns, 0);
+    let scale_w: f32 = 1.0 / sqrt((n_embd_indexer * n_indexer_head) as f32);
+    iw = ggml::scale(ctx, iw, scale_w);
+    let score = ggml::lightning_indexer(ctx, iq, kv, iw, b.inp.mask);
+    let n_top_k = min(ggml::ne(score, 0), hp.indexer_top_k);
+    return ggml::cont(ctx, ggml::top_k(ctx, score, n_top_k as i32));
+}
+
+// The mask with only the top k cells kept (build_fused_top_k_mask).
+fn build_top_k_mask(b: Build&, kq_mask: ggml::Tensor, top_k_in: ggml::Tensor) -> ggml::Tensor {
+    let top_k = ggml::reshape_4d(b.ctx, top_k_in, ggml::ne(top_k_in, 0), ggml::ne(kq_mask, 1), ggml::ne(kq_mask, 2), ggml::ne(kq_mask, 3));
+    return ggml::top_k_mask(b.ctx, kq_mask, top_k, ggml::NONE, ggml::NONE, ggml::NONE);
 }
 
 // models/llama4.cpp: chunked attention layers with rope (and, but the
@@ -5961,6 +6078,7 @@ fn clear(c: Context&) {
     c.rs_has_state = false;
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
+    set_lid_rot(c);     // llama.cpp keeps it in a buffer of its own, not cleared
     c.n_past = 0;
     for i in cell_pos.len { cell_pos[i] = -1; cell_seqs[i] = 0; cell_shift[i] = 0; }
     has_shift = false;
@@ -6799,7 +6917,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MuseSpark => build_muse_spark(b, m, c),
         Beam => build_beam(b, m, c),
         Llama4 => build_llama4(b, m, c),
-        Deepseek2, Mistral4 => build_deepseek2(b, m, c),
+        Deepseek2, Mistral4, Deepseek32 => build_deepseek2(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
@@ -6910,7 +7028,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     let has_swa = m.hp.swa_type != model::Swa.None;
     // unified: each slice of tokens attends to the rows of its sequences' cells
-    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5;
+    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0;
     let n_slices = if use_rows { n_slices_of(seqs) } else { n_ub_streams };
     var rows: i32[>..] = [];
     var rows_swa: i32[>..] = [];

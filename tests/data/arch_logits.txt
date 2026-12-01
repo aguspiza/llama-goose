@@ -103,6 +103,11 @@ deepseek32-moe.gguf step0 43384efb5cd9273c 0x1.b28462p-5
 deepseek32-moe.gguf step1 db1b956cddbc670a -0x1.14dd6ap-4
 deepseek32-moe.gguf step2 7fe141fb2bc16b72 0x1.a3c01ap-3
 deepseek32-moe.gguf step3 9f9ac21efab84df1 -0x1.51aefcp-4
+deepseek32-topk8-moe.gguf prompt 19a1892789220259 -0x1.1c410ap-4
+deepseek32-topk8-moe.gguf step0 cb7d53556480a2d4 0x1.b476bp-5
+deepseek32-topk8-moe.gguf step1 f526ef1752ab1db6 -0x1.bc8d1cp-5
+deepseek32-topk8-moe.gguf step2 178bdaecd2ef9b5c 0x1.924a24p-3
+deepseek32-topk8-moe.gguf step3 2de4ceeb895a0e77 -0x1.59e428p-4
 deepseek4-moe.gguf prompt 69ab01f512cade14 -0x1.3719f8p-3
 deepseek4-moe.gguf step0 5832c53558885468 -0x1.04a68p-8
 deepseek4-moe.gguf step1 8ae5a10eca0a7c8a 0x1.cbdb74p-3

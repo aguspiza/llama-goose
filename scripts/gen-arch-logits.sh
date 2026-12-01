@@ -19,5 +19,9 @@ g++ -O1 -std=c++17 -I"$src/include" -I"$src/ggml/include" -I"$src/common" -I"$sr
     "$build/common/libllama-common.a" "$build/common/libllama-common-base.a" \
     "$build/src/libllama.a" "$build/ggml/src/ggml.a" "$build/ggml/src/ggml-cpu.a" "$build/ggml/src/ggml-base.a" \
     -o "$tmp/extract.exe"
+# variants of the tiny models for what their defaults leave out: DSA's
+# indexer keeping 8 keys of the 84 (its default top k keeps them all)
+python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek32-moe.gguf" "$models/deepseek32-topk8-moe.gguf" \
+    deepseek32.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"

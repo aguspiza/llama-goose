@@ -106,6 +106,9 @@ extern fn soft_max(ctx: Ctx, a: Tensor) -> Tensor = "ggml_soft_max";
 extern fn soft_max_ext(ctx: Ctx, a: Tensor, mask: Tensor, scale: f32, max_bias: f32) -> Tensor = "ggml_soft_max_ext";
 extern fn reshape_1d(ctx: Ctx, a: Tensor, ne0: i64) -> Tensor = "ggml_reshape_1d";
 extern fn argsort_top_k(ctx: Ctx, a: Tensor, k: i32) -> Tensor = "ggml_argsort_top_k";
+extern fn top_k(ctx: Ctx, a: Tensor, k: i32) -> Tensor = "ggml_top_k";
+extern fn top_k_mask(ctx: Ctx, mask: Tensor, top_k: Tensor, score: Tensor, blocks: Tensor, extra: Tensor) -> Tensor = "ggml_top_k_mask";
+extern fn lightning_indexer(ctx: Ctx, q: Tensor, k: Tensor, weights: Tensor, mask: Tensor) -> Tensor = "ggml_lightning_indexer";
 extern fn sum_rows(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sum_rows";
 extern fn clamp(ctx: Ctx, a: Tensor, min: f32, max: f32) -> Tensor = "ggml_clamp";
 extern fn div(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_div";
@@ -156,6 +159,7 @@ extern fn flash_attn_ext(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor
                          scale: f32, max_bias: f32, logit_softcap: f32) -> Tensor = "ggml_flash_attn_ext";
 // a learned sink per head, in the softmax's denominator
 extern fn flash_attn_ext_add_sinks(a: Tensor, sinks: Tensor) = "ggml_flash_attn_ext_add_sinks";
+extern fn flash_attn_ext_set_n_kv_max(a: Tensor, n_kv_max: i32) = "ggml_flash_attn_ext_set_n_kv_max";
 extern fn soft_max_add_sinks(a: Tensor, sinks: Tensor) = "ggml_soft_max_add_sinks";
 // flash_attn_ext where each slice of q attends to its own list of k and v rows (kv_rows: [n_kv, n_slices], -1 for padding)
 extern fn flash_attn_ext_rows(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, kv_rows: Tensor,

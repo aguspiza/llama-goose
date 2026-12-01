@@ -906,7 +906,17 @@ part and the batch's causal part decayed per head, the new state the old
 one decayed plus the batch's, a norm and a sigmoid gate), its slopes and
 decays new graph inputs set on the host as `llm_graph_input_la` does;
 the residuals are the normed inputs scaled by `residual_scale`; experts
-alone. The accumulation precision some weights' products get
+alone. deepseek32: deepseek2's layers with a lightning indexer each: its
+own queries and per-head weights score the cells against one key per
+cell, kept in a cache of its own in the MLA cache's cells and rotated by
+a Walsh-Hadamard matrix (`llama_kv_cache_dsa`, `lid_k_hdmd`), and the
+attention keeps the top k (`ggml_top_k_mask`, the flash attention told
+`n_kv_max`); DSA's graphs read the cells, not unified rows. Its tiny
+model's top k keeps every cell, so a variant keeping 8
+(`deepseek32-topk8-moe.gguf`, ADR 0009) checks the selection: both give
+llama.cpp's logits. The fallback for a device without `TOP_K_MASK`
+(`ggml_set_rows` on the mask) is not ported: the CPU and Vulkan have it.
+The accumulation precision some weights' products get
 (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
 in `context::mm`, as `build_lora_mm` sets it, on every product of those
 weights rather than at two call sites.
