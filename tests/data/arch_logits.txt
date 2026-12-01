@@ -224,6 +224,11 @@ glm5-next-moe.gguf step0 6a53fdcf9c3bcd4d 0x1.99ff36p-5
 glm5-next-moe.gguf step1 67380be87143d00b -0x1.ae2618p-5
 glm5-next-moe.gguf step2 cc824f3d7679b47a 0x1.40802cp-3
 glm5-next-moe.gguf step3 76ccd24bb6efbf9d -0x1.d791f6p-5
+glm5-next-topk8-moe.gguf prompt b967890ad42f0c11 0x1.2bdadp-9
+glm5-next-topk8-moe.gguf step0 7b3d8fc3a4725025 0x1.8d5d9p-4
+glm5-next-topk8-moe.gguf step1 78e23c2275e727c9 -0x1.7c06p-5
+glm5-next-topk8-moe.gguf step2 b9b768ce96371d89 0x1.004b84p-4
+glm5-next-topk8-moe.gguf step3 00fe1a5de0d69827 -0x1.15b5b4p-3
 gpt-oss-moe.gguf prompt 9b4c76cbd3b43ea4 0x1.330b14p-3
 gpt-oss-moe.gguf step0 d2d49a00aa4b17b9 0x1.f80bbep-3
 gpt-oss-moe.gguf step1 a5099fff97cca57d 0x1.57b3f6p-5

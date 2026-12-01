@@ -992,10 +992,26 @@ the positions' mask, the bias) are set on the host as
 `llm_graph_input_msa` sets them. Its tiny model keeps every block, so a
 variant keeping 4 (`minimax-m3-topk4-moe.gguf`, from
 `scripts/gen-arch-logits.sh`) checks the selection; both give
-llama.cpp's logits. The accumulation precision some weights' products
-get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
-set in `context::mm`, as `build_lora_mm` sets it, on every product of
-those weights rather than at two call sites.
+llama.cpp's logits. glm5-next: kimi delta attention layers (kimi-k3's,
+with an output gate from two products and its l2 norm's eps at 1e-6) and
+nope MLA ones inside mHC streams (xing4_0's fused ops, the pre weights
+plus eps), dense layers then DeepSeek's experts, the output the streams'
+mean. Its MLA layers attend to the cells a k-pool DSA indexer keeps
+(`llama_memory_hybrid_idx`'s k-pool): the indexer's cache holds each
+token's key and gate and, in a pool's last row, the pool's key (a
+softmax over the gate plus a position embedding, pooled when the pool
+completes); the lightning indexer scores the pools, and the fused top-k
+mask keeps the top pools' cells and the incomplete tail's. The pools,
+which ones a ubatch pools again (those its tokens fall in, those a
+sequence edit made stale) and the indexer's inputs are set on the host
+as `set_input_kpool` sets them; the layout is grouped again from the
+cells at each ubatch, where llama.cpp extends the one it keeps, with the
+same pools. The tiny model keeps every pool, so a variant keeping 2
+(`glm5-next-topk8-moe.gguf`) checks the selection; both give llama.cpp's
+logits. The accumulation precision some weights' products get
+(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
+in `context::mm`, as `build_lora_mm` sets it, on every product of those
+weights rather than at two call sites.
 
 ## Downloads (-hf)
 

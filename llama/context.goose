@@ -23,7 +23,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -123,7 +123,9 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         // llama_kv_cache_dsa's indexer cache: one key per cell, the same cells
         var k_lid = ggml::NONE;
         if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] && !m.hp.is_recr[il] {
-            k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, m.hp.indexer_head_size, n_stream * c.n_ctx_seq);
+            // a k-pool indexer's rows: the token's parts and the pooled key side by side
+            let n_row = m.hp.indexer_head_size * (if m.hp.indexer_kpool > 0 { m.hp.indexer_kpool_row } else { 1 });
+            k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_row, n_stream * c.n_ctx_seq);
             ggml::set_name(k_lid, str("cache_k_l", il));
         }
         c.k_lid.push(k_lid);
@@ -274,6 +276,9 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
             n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
             embd: false,
             rs_z: 0,
+            // the k-pool's largest: every pool the cache can hold
+            kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
+            kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
         };
         kept_slice_outputs = sh.n_slice_outputs;
         compute = max(compute, build_graph(t, m, sh, false, true));
@@ -358,6 +363,14 @@ struct Inputs {
     msa_pos_slot_i: ggml::Tensor = ggml::NONE,
     msa_pos_slot_f: ggml::Tensor = ggml::NONE,
     msa_cell_blk: ggml::Tensor = ggml::NONE,
+    // glm5-next's k-pool indexer (llm_graph_input_kpool): each pool's pooled row and member cells,
+    // each token's visible pools and incomplete tail, the pools pooled again and their rows
+    kp_pool_cells: ggml::Tensor = ggml::NONE,
+    kp_pool_idxs: ggml::Tensor = ggml::NONE,
+    kp_pool_mask: ggml::Tensor = ggml::NONE,
+    kp_tail_idxs: ggml::Tensor = ggml::NONE,
+    kp_new_pool_idxs: ggml::Tensor = ggml::NONE,
+    kp_new_pool_rep: ggml::Tensor = ggml::NONE,
 }
 
 // Per graph: what the graph builders read.
@@ -371,6 +384,8 @@ struct Build {
     mt_bank_k: ggml::Tensor = ggml::NONE,    // metis16: its depth memory's keys and transposed values so far
     mt_bank_vt: ggml::Tensor = ggml::NONE,
     msa_n_ps: i64 = 0,           // minimax-m3: the positions its sparse attention spans, whole blocks
+    kp_n_pool: i64 = 0,          // glm5-next: the pools the indexer scores, padded, and those pooled again
+    kp_n_new: i64 = 0,
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
@@ -3309,8 +3324,9 @@ fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
 // and Vulkan): the mixes from the streams' RMS norm; pre weighs the streams
 // into the sublayer's input, post the output into each stream, comb (by
 // Sinkhorn iterations) the streams into each other.
+// pre_eps: the pre weights plus hc_eps (glm5-next's)
 fn dsv4_hc_pre(b: Build&, m: model::Model&, x: ggml::Tensor, hc_fn: ggml::Tensor, hc_scale: ggml::Tensor, hc_base: ggml::Tensor,
-               post: ggml::Tensor&, comb: ggml::Tensor&) -> ggml::Tensor {
+               post: ggml::Tensor&, comb: ggml::Tensor&, pre_eps: bool = false) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let hc = hp.hc_mult as i64;
@@ -3329,6 +3345,7 @@ fn dsv4_hc_pre(b: Build&, m: model::Model&, x: ggml::Tensor, hc_fn: ggml::Tensor
     var pre = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), 0);
     pre = ggml::add(ctx, ggml::mul(ctx, pre, scale_pre), base_pre);
     pre = ggml::sigmoid(ctx, pre);
+    if pre_eps { pre = ggml::scale_bias(ctx, pre, 1.0, hp.hc_eps); }
     var p = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), ggml::row_size(tm, hc));
     p = ggml::add(ctx, ggml::mul(ctx, p, scale_post), base_post);
     p = ggml::sigmoid(ctx, p);
@@ -4143,7 +4160,8 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     let v = kda_causal_conv1d(b, conv_states_all, conv_state_all, 2, v_in, v_w, ly.ssm_v_conv, d_conv, head_dim, n_head);
     var gate = ggml::NONE;
     let a = ggml::reshape_3d(ctx, ly.ssm_a, 1, n_head, 1);
-    if ly.ssm_f_b.p != 0 && (hp.arch == model::Arch.KimiK3 || hp.arch == model::Arch.KimiK31) && hp.kda_gate_lower_bound > -1.0 / 0.0 {
+    if ly.ssm_f_b.p != 0 && (hp.arch == model::Arch.KimiK3 || hp.arch == model::Arch.KimiK31 || hp.arch == model::Arch.Glm5Next) &&
+       hp.kda_gate_lower_bound > -1.0 / 0.0 {
         // kimi-k3 with a bound: sigmoid(-(f_b(f_a(x)) + dt_b) * A) times the bound
         gate = ggml::mul_mat(ctx, ly.ssm_f_b, ggml::mul_mat(ctx, ly.ssm_f_a, cur));
         gate = ggml::add(ctx, gate, ly.ssm_dt);
@@ -4169,7 +4187,7 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     beta = ggml::sigmoid(ctx, ggml::reshape_4d(ctx, beta, 1, n_head, n_tokens, 1));
     // build_gdn_l2_norm
     let n_k: f32 = head_dim;
-    let eps = hp.f_norm_rms_eps;
+    let eps: f32 = if hp.arch == model::Arch.Glm5Next { 1e-6 } else { hp.f_norm_rms_eps };
     let q = ggml::scale(ctx, ggml::rms_norm(ctx, q0, eps / n_k), 1.0 / sqrt(n_k));
     let k = ggml::scale(ctx, ggml::rms_norm(ctx, k0, eps / n_k), 1.0 / sqrt(n_k));
     let states_all = c.s[il];
@@ -4776,6 +4794,406 @@ fn msa_positions(c: Context&, m: model::Model&) -> i64 {
     }
     let n_pos = max(256, pad_to(pos_max + 1, 256));
     return pad_to(n_pos, m.hp.indexer_block_size);
+}
+
+// llama_memory_hybrid_idx's k-pool (glm5-next): each sequence's cells sorted
+// by position, the pools of kpool consecutive positions from its first one,
+// which of them the ubatch pools again, and the indexer's inputs from them.
+// The layout is grouped again from the cells at each ubatch: llama.cpp keeps
+// it and extends it, which gives the same pools.
+let KP_CLEAN: i64 = 1 << 62;
+var kp_stale: i64[>..] = [];         // per sequence: the first position an edit made stale, KP_CLEAN none
+var kp_pos: i64[>..] = [];           // the sequences' cells, (position, cell) sorted, one run per sequence
+var kp_cell: i64[>..] = [];
+var kp_seq_lo: i64[..64] = [];       // a sequence's run in kp_pos/kp_cell, its first position, its stream's first row
+var kp_seq_n: i64[..64] = [];
+var kp_seq_min: i64[..64] = [];
+var kp_seq_row0: i64[..64] = [];
+var kp_pools: i64[>..] = [];         // each pool's first member, an index into its sequence's run
+var kp_pool_lo: i64[..64] = [];
+var kp_pool_n: i64[..64] = [];
+var kp_is_new: bool[>..] = [];       // per pool of the layout: pooled again by this ubatch
+var kp_n_new: i64 = 0;
+
+fn kp_pad(n_pool: i64) -> i64 { max(64, pad_to(n_pool + 1, 64)) }
+
+// marks an edit of sequence s from p0 on (mem_idx_stale_set), s < 0 all
+fn kp_mark_stale(s: i64, p0: i64) {
+    while kp_stale.len < 64 { kp_stale.push(KP_CLEAN); }
+    if s < 0 {
+        for i in kp_stale.len { kp_stale[i] = min(kp_stale[i], p0); }
+        return;
+    }
+    kp_stale[s] = min(kp_stale[s], p0);
+}
+
+// mem_idx_stale_pos: an edit at or below the sequence's first position regroups it all
+fn kp_stale_pos(s: i64, p0: i64) -> i64 {
+    let k = base_cache(s);
+    let p_min = cache_pos_min(k, s);
+    return if p0 <= p_min { 0 } else { p0 };
+}
+
+// kpool_layout_update, from scratch
+fn kp_layout(c: Context&, m: model::Model&) {
+    let kpool = m.hp.indexer_kpool as i64;
+    kp_pos.clear();
+    kp_cell.clear();
+    kp_pools.clear();
+    kp_seq_lo.clear();
+    kp_seq_n.clear();
+    kp_seq_min.clear();
+    kp_seq_row0.clear();
+    kp_pool_lo.clear();
+    kp_pool_n.clear();
+    for s in 64 {
+        kp_seq_lo.push(kp_pos.len);
+        kp_pool_lo.push(kp_pools.len);
+        kp_seq_row0.push(0);
+        var n = 0;
+        if s < c.n_seq_max {
+            let k = base_cache(s);
+            let lo = caches[k].lo;
+            let bit: u64 = 1 << s;
+            kp_seq_row0[s] = caches[k].row0;
+            var order: i64[>..] = [];
+            for j in caches[k].size { if cell_pos[lo + j] >= 0 && cell_seqs[lo + j] & bit != 0 { order.push(j); } }
+            sort(order) { a, b => cell_pos[lo + a] < cell_pos[lo + b] || (cell_pos[lo + a] == cell_pos[lo + b] && a < b) };
+            for j in order { kp_pos.push(cell_pos[lo + j]); kp_cell.push(j); }
+            n = order.len;
+        }
+        kp_seq_n.push(n);
+        let a = kp_seq_lo[s];
+        let p_min = if n > 0 { kp_pos[a] } else { 0 };
+        kp_seq_min.push(p_min);
+        // pools start at the first position, kpool consecutive ones each
+        var j = 0;
+        while j + kpool <= n {
+            let p0 = kp_pos[a + j];
+            if (p0 - p_min) % kpool != 0 { j++; continue; }
+            var ok = true;
+            for q in 1..kpool { if kp_pos[a + j + q] != p0 + q { ok = false; break; } }
+            if ok { kp_pools.push(j); j += kpool; } else { j++; }
+        }
+        kp_pool_n.push(kp_pools.len - kp_pool_lo[s]);
+    }
+}
+
+// kpool_build_state: which pools this ubatch pools again (those an edit made
+// stale, those its tokens fall in), once per pooled row; the graph's sizes:
+// the pools of the ubatch's sequences, padded, and the new pools, padded
+fn kp_prepare(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:]) -> i64, i64 {
+    guard m.hp.indexer_kpool > 0 else { return 0, 0; }
+    let kpool = m.hp.indexer_kpool as i64;
+    while kp_stale.len < 64 { kp_stale.push(KP_CLEAN); }
+    kp_layout(c, m);
+    let n_pool_real = kp_pools.len;
+    kp_is_new.clear();
+    for i in n_pool_real { kp_is_new.push(false); }
+    kp_n_new = 0;
+    var marked: bool[>..] = [];
+    for i in n_stream * c.n_ctx_seq { marked.push(false); }
+    fn mark(s: i64, k: i64) {
+        let a = kp_seq_lo[s];
+        let rep = kp_seq_row0[s] + kp_cell[a + kp_pools[kp_pool_lo[s] + k] + kpool - 1];
+        if !marked[rep] {
+            marked[rep] = true;
+            kp_is_new[kp_pool_lo[s] + k] = true;
+            kp_n_new++;
+        }
+    }
+    for s in 64 {
+        let stale = kp_stale[s];
+        guard stale != KP_CLEAN else { continue; }
+        let a = kp_seq_lo[s];
+        for k in kp_pool_n[s] {
+            if kp_pos[a + kp_pools[kp_pool_lo[s] + k] + kpool - 1] >= stale { mark(s, k); }
+        }
+        kp_stale[s] = KP_CLEAN;
+    }
+    var in_ub: u64 = 0;
+    for bits in seqs { in_ub |= bits; }
+    var n_pool_ub = 0;
+    var n_seqs_unq = 0;
+    for s in 64 {
+        if in_ub & (1 << s) != 0 { n_pool_ub += kp_pool_n[s]; n_seqs_unq++; }
+    }
+    for i in pos.len {
+        let p = pos[i];
+        for s in 64 {
+            guard seqs[i] & (1 << s) != 0 else { continue; }
+            let a = kp_seq_lo[s];
+            // the last pool starting at or before p, if p is in it
+            var hit = -1;
+            for k in kp_pool_n[s] {
+                if kp_pos[a + kp_pools[kp_pool_lo[s] + k]] <= p { hit = k; } else { break; }
+            }
+            guard hit >= 0 else { continue; }
+            if p <= kp_pos[a + kp_pools[kp_pool_lo[s] + hit] + kpool - 1] { mark(s, hit); }
+        }
+    }
+    let n_pool_max = c.n_ctx_seq / kpool * c.n_seq_max;
+    let bound = pos.len / kpool + n_seqs_unq;
+    let n_new_g = max(max(kp_n_new, 1), min(min(bound, kp_pad(n_pool_real) - 1), n_pool_max));
+    return kp_pad(n_pool_ub), n_new_g;
+}
+
+// set_input_kpool (positions, not order): each pool's pooled row and member
+// cells, each token's visible pools and incomplete tail, the pools to pool
+// again and the rows they go to
+fn set_kpool_inputs(b: Build&, c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:]) {
+    let kpool = m.hp.indexer_kpool as i64;
+    let n_kv = b.n_kv;
+    let n_tokens = pos.len;
+    let n_pool = b.kp_n_pool;
+    let n_new_g = b.kp_n_new;
+    var in_ub: u64 = 0;
+    for bits in seqs { in_ub |= bits; }
+    let sentinel = n_kv as i32;
+    // a cell of this ubatch, for the padded pools' pooled row
+    var dummy_cell: i64 = 0;
+    {
+        let s = ctz(seqs[0]);
+        let a = kp_seq_lo[s];
+        var found = false;
+        for j in kp_seq_n[s] { if kp_pos[a + j] == pos[0] { dummy_cell = kp_seq_row0[s] + kp_cell[a + j]; found = true; break; } }
+        assert(found);
+    }
+    var pcell: i32[>..] = [];
+    var pidx: i32[>..] = [];
+    var nidx: i32[>..] = [];
+    var nrep: i64[>..] = [];
+    var pool_end: i64[>..] = [];
+    var seq_pool_start: i64[..64] = [];
+    let n_cells = n_stream * c.n_ctx_seq;
+    var is_rep: bool[>..] = [];
+    if n_new_g > kp_n_new { for i in n_cells { is_rep.push(false); } }
+    var ip_all = 0;
+    for s in 64 {
+        seq_pool_start.push(pool_end.len);
+        let a = kp_seq_lo[s];
+        for pi in kp_pool_n[s] {
+            let j = kp_pools[kp_pool_lo[s] + pi];
+            let rep = kp_seq_row0[s] + kp_cell[a + j + kpool - 1];
+            if is_rep.len > 0 { is_rep[rep] = true; }
+            if kp_is_new[ip_all] {
+                for q in kpool { nidx.push((kp_seq_row0[s] + kp_cell[a + j + q]) as i32); }
+                nrep.push(rep);
+            }
+            ip_all++;
+            guard in_ub & (1 << s) != 0 else { continue; }
+            assert(pool_end.len + 1 < n_pool);
+            pcell.push(rep as i32);
+            for q in kpool { pidx.push(kp_cell[a + j + q] as i32); }
+            pool_end.push(kp_pos[a + j + kpool - 1]);
+        }
+    }
+    // the padded new entries: cells no pool reads its pooled row from, one each
+    var pad_cell: i64 = 0;
+    for i in kp_n_new..n_new_g {
+        while pad_cell < n_cells && is_rep[pad_cell] { pad_cell++; }
+        assert(pad_cell < n_cells);
+        for q in kpool { nidx.push(pad_cell as i32); }
+        nrep.push(pad_cell);
+        pad_cell++;
+    }
+    for ip in pool_end.len..n_pool {
+        pcell.push(dummy_cell as i32);
+        for q in kpool { pidx.push(sentinel); }
+    }
+    // a pool is visible when it is of the token's sequence and ends at or before it
+    var mask: f32[>..] = [];
+    for i in n_tokens {
+        let s = ctz(seqs[i]);
+        let p = pos[i];
+        let r = mask.len;
+        for q in n_pool { mask.push(-1.0 / 0.0); }
+        let p0 = seq_pool_start[s];
+        let n_s = if in_ub & (1 << s) != 0 { kp_pool_n[s] } else { 0 };
+        var nv = 0;
+        for q in n_s { if pool_end[p0 + q] <= p { nv++; } else { break; } }
+        for q in nv { mask[r + p0 + q] = 0.0; }
+    }
+    // the incomplete tail's cells, the sentinel where there is none
+    var tidx: i32[>..] = [];
+    for i in n_tokens {
+        let s = ctz(seqs[i]);
+        let p = pos[i];
+        let a = kp_seq_lo[s];
+        let n_tail = (p - kp_seq_min[s] + 1) % kpool;
+        for q in kpool - 1 {
+            var cell = sentinel;
+            if q < n_tail {
+                let pt = p - q;
+                for j in kp_seq_n[s] { if kp_pos[a + j] == pt { cell = kp_cell[a + j] as i32; break; } }
+            }
+            tidx.push(cell);
+        }
+    }
+    ggml::backend_set_i32(b.inp.kp_pool_cells, pcell);
+    ggml::backend_set_i32(b.inp.kp_pool_idxs, pidx);
+    ggml::backend_set_f16(b.inp.kp_pool_mask, mask);
+    ggml::backend_set_i32(b.inp.kp_tail_idxs, tidx);
+    ggml::backend_set_i32(b.inp.kp_new_pool_idxs, nidx);
+    ggml::backend_set_i64(b.inp.kp_new_pool_rep, nrep);
+}
+
+// glm5-next's build_kpool_select: the indexer's per-token key and gate into
+// its cache, the pools this ubatch completes pooled (a softmax over the
+// gate plus a position embedding) into their last member's row, the top
+// pools by the lightning indexer, and the mask keeping their cells and the
+// incomplete tail ([n_kv, n_tokens], the fused top-k mask)
+fn build_kpool_select(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, qr: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_ih = hp.indexer_n_head as i64;
+    let n_idx = hp.indexer_head_size as i64;
+    let kpool = hp.indexer_kpool as i64;
+    let n_pool = b.kp_n_pool;
+    let n_new = b.kp_n_new;
+    var iq = ggml::mul_mat(ctx, ly.indexer_attn_q_b, qr);
+    iq = ggml::reshape_3d(ctx, iq, n_idx, n_ih, n_tokens);
+    var ik = ggml::mul_mat(ctx, ly.indexer_attn_k, cur);
+    ik = build_norm_ln(b, m, ik, ly.indexer_k_norm, ly.indexer_k_norm_b, il);
+    let ig = ggml::mul_mat(ctx, ly.indexer_kpool_gate, cur);
+    // the cache's rows: key | gate | pooled
+    let pzero = ggml::fill(ctx, ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_idx, n_tokens), 0.0);
+    var packed = ggml::concat(ctx, ggml::concat(ctx, ik, ig, 0), pzero, 0);
+    packed = ggml::reshape_3d(ctx, packed, 3 * n_idx, 1, n_tokens);
+    let cache = c.k_lid[il];
+    let rows_in = ggml::view_2d(ctx, packed, 3 * n_idx, n_tokens, ggml::nb(packed, 2), 0);
+    let dst = if n_stream > 1 { ggml::reshape_2d(ctx, cache, ggml::ne(cache, 0), ggml::ne(cache, 1)) } else { cache };
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, dst, rows_in, b.inp.kv_idxs));
+    // kpool_access: the key | gate part of every cell's row, and its pooled part
+    let n_cells = ggml::ne(cache, 1);
+    let tc = ggml::tensor_type(cache);
+    let key_gate = ggml::view_2d(ctx, cache, 2 * n_idx, n_cells, ggml::nb(cache, 1), 0);
+    let pooled_all = ggml::view_2d(ctx, cache, n_idx, n_cells, ggml::nb(cache, 1), ggml::row_size(tc, 2 * n_idx));
+    // the pools this ubatch completes (a dummy when none)
+    var rows = ggml::get_rows(ctx, key_gate, b.inp.kp_new_pool_idxs);
+    rows = ggml::reshape_3d(ctx, rows, 2 * n_idx, kpool, n_new);
+    var pk = ggml::view_3d(ctx, rows, n_idx, kpool, n_new, ggml::nb(rows, 1), ggml::nb(rows, 2), 0);
+    let pg = ggml::view_3d(ctx, rows, n_idx, kpool, n_new, ggml::nb(rows, 1), ggml::nb(rows, 2), ggml::row_size(ggml::tensor_type(rows), n_idx));
+    var logits = ggml::add(ctx, pg, ly.indexer_kpool_ape);
+    logits = ggml::cont(ctx, ggml::permute(ctx, logits, 1, 0, 2, 3));
+    var probs = ggml::soft_max(ctx, ggml::reshape_2d(ctx, logits, kpool, n_idx * n_new));
+    probs = ggml::reshape_3d(ctx, probs, kpool, n_idx, n_new);
+    pk = ggml::cont(ctx, ggml::permute(ctx, pk, 1, 0, 2, 3));
+    var pooled_new = ggml::sum_rows(ctx, ggml::mul(ctx, probs, pk));
+    pooled_new = ggml::reshape_2d(ctx, pooled_new, n_idx, n_new);
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, pooled_all, pooled_new, b.inp.kp_new_pool_rep));
+    var pooled = ggml::get_rows(ctx, pooled_all, b.inp.kp_pool_cells);
+    pooled = ggml::reshape_3d(ctx, pooled, n_idx, 1, n_pool);
+    // the pools' scores, the top ones
+    var weights = ggml::mul_mat(ctx, ly.indexer_proj, cur);
+    let n_w: f32 = n_idx * n_ih;
+    weights = ggml::scale(ctx, weights, 1.0 / sqrt(n_w));
+    let score = ggml::lightning_indexer(ctx, iq, pooled, weights, b.inp.kp_pool_mask);
+    let n_top_pool = min(n_pool, hp.indexer_top_k / kpool);
+    let top_k = ggml::top_k(ctx, score, n_top_pool as i32);
+    let tail = if hp.indexer_kpool_select_tail { b.inp.kp_tail_idxs } else { ggml::NONE };
+    let keep = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F16, b.n_kv), 0.0);
+    return ggml::top_k_mask(ctx, keep, top_k, score, b.inp.kp_pool_idxs, tail);
+}
+
+// models/glm5-next.cpp: kimi delta attention layers (an output gate from
+// two products) and nope MLA ones attending to the cells a k-pool DSA
+// indexer keeps, inside mHC streams; dense layers then DeepSeek's experts;
+// the output the streams' mean.
+fn build_glm5_next(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd = hp.n_embd as i64;
+    let hc = hp.hc_mult as i64;
+    let kpool = hp.indexer_kpool as i64;
+    let n_embd_head_k_mla = hp.n_embd_head_k_mla as i64;
+    let kv_lora_rank = hp.n_lora_kv as i64;
+    let n_nope = n_embd_head_k_mla - hp.n_rot;
+    assert(hp.n_rot == 0);
+    let kq_scale: f32 = 1.0 / sqrt(n_embd_head_k_mla as f32);
+
+    // the k-pool indexer's inputs
+    let n_pool = b.kp_n_pool;
+    b.inp.kp_pool_cells = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pool);
+    b.inp.kp_pool_idxs = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, kpool, n_pool);
+    b.inp.kp_pool_mask = ggml::new_tensor_2d(ctx, ggml::TYPE_F16, n_pool, n_tokens);
+    b.inp.kp_tail_idxs = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, kpool - 1, n_tokens);
+    ggml::set_input(b.inp.kp_pool_cells);
+    ggml::set_input(b.inp.kp_pool_idxs);
+    ggml::set_input(b.inp.kp_pool_mask);
+    ggml::set_input(b.inp.kp_tail_idxs);
+    ggml::build_forward_expand(b.gf, b.inp.kp_pool_cells);
+    ggml::build_forward_expand(b.gf, b.inp.kp_pool_idxs);
+    ggml::build_forward_expand(b.gf, b.inp.kp_pool_mask);
+    ggml::build_forward_expand(b.gf, b.inp.kp_tail_idxs);
+    let n_top_pool = min(n_pool, hp.indexer_top_k / kpool);
+    let n_sel = kpool * n_top_pool + (if hp.indexer_kpool_select_tail { kpool - 1 } else { 0 });
+    b.inp.kp_new_pool_idxs = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, kpool * b.kp_n_new);
+    ggml::set_input(b.inp.kp_new_pool_idxs);
+    b.inp.kp_new_pool_rep = ggml::new_tensor_1d(ctx, ggml::TYPE_I64, b.kp_n_new);
+    ggml::set_input(b.inp.kp_new_pool_rep);
+
+    let inp = inp_embd(b, m);
+    var inpL = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+    inpL = ggml::repeat_4d(ctx, inpL, n_embd, hc, n_tokens, 1);
+    var prev_sel = ggml::NONE;
+    for il in n_layer {
+        let ly = m.layers[il];
+        var residual = inpL;
+        var post = ggml::NONE;
+        var comb = ggml::NONE;
+        var cur = dsv4_hc_pre(b, m, inpL, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, post, comb, true);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        ggml::build_forward_expand(b.gf, cur);
+        if hp.is_recr[il] {
+            cur = build_kda(b, m, c, ly, cur, il);
+        } else {
+            let n_head = hp.n_head[il] as i64;
+            let qr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wq_a, cur), ly.attn_q_a_norm, il);
+            let q = ggml::reshape_3d(ctx, ggml::mul_mat(ctx, ly.wq_b, qr), n_nope, n_head, n_tokens);
+            var kv_cmpr = build_norm_rms(b, m, ggml::mul_mat(ctx, ly.wkv_a_mqa, cur), ly.attn_kv_a_norm, il);
+            kv_cmpr = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
+            var q_absorbed = ggml::mul_mat(ctx, ly.wk_b, ggml::permute(ctx, q, 0, 2, 1, 3));
+            q_absorbed = ggml::permute(ctx, q_absorbed, 0, 2, 1, 3);
+            var sel = prev_sel;
+            if hp.indexer_full[il] {
+                sel = build_kpool_select(b, m, c, ly, cur, qr, il);
+                // the selection in place of the mask, split into the streams of the cache's view
+                sel = ggml::reshape_4d(ctx, sel, ggml::ne(sel, 0), ggml::ne(sel, 1) / b.n_stream, 1, b.n_stream);
+            }
+            assert(sel.p != 0);
+            prev_sel = sel;
+            let o = build_kqv(b, m, c, il, q_absorbed, kv_cmpr, kv_cmpr, kq_scale, ggml::NONE, ggml::NONE, ly.wv_b, sel, n_sel);
+            cur = ggml::mul_mat(ctx, ly.wo, o);
+        }
+        inpL = ggml::dsv4_hc_post(ctx, cur, residual, post, comb);
+        residual = inpL;
+        cur = dsv4_hc_pre(b, m, inpL, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base, post, comb, true);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur, true, hp.swiglu_clamp_shexp[il]);
+        } else {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale,
+                                        hp.expert_gating_func, ggml::NONE, ggml::NONE, -1, -1, il);
+            let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp, ffn_down: ly.ffn_down_shexp, .. },
+                                         cur, true, hp.swiglu_clamp_shexp[il]);
+            cur = ggml::add(ctx, moe_out, shexp);
+        }
+        inpL = l_out(b, ggml::dsv4_hc_post(ctx, cur, residual, post, comb), il);
+    }
+    // the output tokens, then the streams' mean
+    var flat = ggml::reshape_2d(ctx, inpL, n_embd * hc, n_tokens);
+    flat = ggml::get_rows(ctx, flat, b.inp.out_ids);
+    inpL = ggml::reshape_3d(ctx, flat, n_embd, hc, ggml::ne(flat, 1));
+    var acc = ggml::view_2d(ctx, inpL, n_embd, ggml::ne(inpL, 2), ggml::nb(inpL, 2), 0);
+    for s in 1..hc { acc = ggml::add(ctx, acc, ggml::view_2d(ctx, inpL, n_embd, ggml::ne(inpL, 2), ggml::nb(inpL, 2), s * ggml::nb(inpL, 1))); }
+    let hc_f: f32 = hc;
+    var cur = ggml::scale(ctx, acc, 1.0 / hc_f);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return ggml::mul_mat(ctx, m.output, cur);
 }
 
 // llama_kv_cache::set_input_relative_pos: each token's distance to each of
@@ -7352,6 +7770,7 @@ fn clear(c: Context&) {
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
     set_lid_rot(c);     // llama.cpp keeps it in a buffer of its own, not cleared
+    kp_mark_stale(-1, 0);
     c.n_past = 0;
     for i in cell_pos.len { cell_pos[i] = -1; cell_seqs[i] = 0; cell_shift[i] = 0; }
     has_shift = false;
@@ -7382,6 +7801,7 @@ fn cache_rm(k: i64, s: i64, p0: i64, p1: i64) {
 
 // Forgets the positions p0..p1 (p1 < 0: all from p0) of sequence s: llama_memory_seq_rm.
 fn seq_rm(c: Context&, s: i64, p0: i64, p1: i64) {
+    kp_mark_stale(s, kp_stale_pos(s, p0));
     for k in caches.len { cache_rm(k, s, p0, p1); }
     if s == 0 { c.n_past = seq_pos_max(0) + 1; }
 }
@@ -7393,6 +7813,7 @@ fn seq_rm(c: Context&, s: i64, p0: i64, p1: i64) {
 fn seq_cp(c: Context&, src: i64, dst: i64, p0: i64, p1: i64) {
     let from: u64 = 1 << src;
     let to: u64 = 1 << dst;
+    kp_mark_stale(dst, 0);
     if stream_of(src) != stream_of(dst) {
         guard (p0 <= 0 || p0 + 1 >= c.n_ctx_seq) && (p1 <= 0 || p1 + 1 >= c.n_ctx_seq) else {
             abort("seq_cp() is only supported for full KV buffers");
@@ -7446,6 +7867,7 @@ fn can_shift(c: Context&, m: model::Model&) -> bool {
 // starts at the first cell freed, else at the start.
 fn seq_add(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
     guard d != 0 else { return; }
+    kp_mark_stale(s, kp_stale_pos(s, if d < 0 { p0 + d } else { p0 }));
     let bit: u64 = 1 << s;
     let from = max(p0, 0);
     let to = if p1 < 0 { 1 << 62 } else { p1 };
@@ -7478,6 +7900,7 @@ fn seq_add(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
 // new one, as llama_kv_cells::pos_div records it.
 fn seq_div(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
     guard d != 1 else { return; }
+    kp_mark_stale(s, 0);
     let bit: u64 = 1 << s;
     let from = max(p0, 0);
     let to = if p1 < 0 { 1 << 62 } else { p1 };
@@ -8028,7 +8451,9 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                n_slice_outputs: i64,    // gemma4 prunes: the most outputs of a slice
                embd: bool,              // embeddings in place of tokens
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
-               msa_n_ps: i64 = 0 }      // minimax-m3: the positions its sparse attention spans
+               msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
+               kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
+               kp_n_new: i64 = 0 }
 
 // The graph of the last ubatch (llama.cpp's gf_res_prev), kept: a ubatch of
 // the same shape runs it again (llm_graph_result::can_reuse), and so is
@@ -8083,6 +8508,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         n_stream: sh.n_stream,
         s0: sh.s0,
         msa_n_ps: sh.msa_n_ps,
+        kp_n_pool: sh.kp_n_pool,
+        kp_n_new: sh.kp_n_new,
         inp: Inputs {
             tokens: ggml::new_tensor_1d(gctx, ggml::TYPE_I32, n_tokens),
             embd: ggml::NONE,
@@ -8203,6 +8630,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Inkling2 => build_inkling2(b, m, c),
         Metis16 => build_metis16(b, m, c),
         MinimaxM3 => build_minimax_m3(b, m, c),
+        Glm5Next => build_glm5_next(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
@@ -8296,6 +8724,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             }
         }
     }
+    let kp_n_pool, kp_n_new = kp_prepare(c, m, pos, seqs);
     // llama.cpp's get_n_kv: the cells in use, padded to 256, of the fullest stream
     var n_kv = 0;
     var n_kv_swa = 0;
@@ -8335,6 +8764,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         // the one recurrent state is set to zero before its first ubatch (find_slot's rs_z)
         rs_z: if c.rs_has_state { -1 } else { 0 },
         msa_n_ps: msa_positions(c, m),
+        kp_n_pool: kp_n_pool,
+        kp_n_new: kp_n_new,
     };
     c.rs_has_state = true;
     if prune_shared(m.hp) {
@@ -8452,6 +8883,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             ggml::backend_set_f16(b.inp.out_mask, cut);
         }
         if b.inp.msa_pos_mask.p != 0 { set_msa_inputs(b, m, pos, seqs, n_ub_streams, n_tps); }
+        if b.inp.kp_pool_cells.p != 0 { set_kpool_inputs(b, c, m, pos, seqs); }
         if b.inp.rel_pos.p != 0 {
             set_rel_pos(b.inp.rel_pos, b.n_kv, m.hp.n_relative_extent, pos, n_ub_streams, n_tps, s0, false);
             set_rel_pos(b.inp.rel_pos_swa, b.n_kv_swa, m.hp.n_swa, pos, n_ub_streams, n_tps, s0, true);

@@ -41,6 +41,8 @@ glm-dsa-moe.gguf
 glm-dsa-topk8-moe.gguf
 glm4-dense.gguf
 glm4moe-moe.gguf
+glm5-next-moe.gguf
+glm5-next-topk8-moe.gguf
 gpt-oss-moe.gguf
 gpt2-dense.gguf
 gptneox-dense.gguf

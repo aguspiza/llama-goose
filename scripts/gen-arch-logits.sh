@@ -35,5 +35,7 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/kimi-k31-moe.gguf" "$models/kim
     kimi-k31.attention.indexer.top_k 8
 # and minimax-m3's sparse attention keeping 4 blocks of positions (its default keeps them all)
 python3 "$root/scripts/gguf-set-u32.py" "$models/minimax-m3-moe.gguf" "$models/minimax-m3-topk4-moe.gguf"     minimax-m3.attention.indexer.top_k 4
+# and glm5-next's k-pool indexer keeping 2 pools of 4 tokens and the incomplete one
+python3 "$root/scripts/gguf-set-u32.py" "$models/glm5-next-moe.gguf" "$models/glm5-next-topk8-moe.gguf"     glm5-next.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"
