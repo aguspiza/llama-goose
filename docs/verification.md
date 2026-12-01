@@ -921,10 +921,20 @@ only in the layers `attention.indexer.types` says (every one before GLM
 5.2, then one every fourth), the others reusing the last top k, sigmoid
 gating by default; its tiny model and a variant keeping 8 cells
 (`glm-dsa-topk8-moe.gguf`) give llama.cpp's logits. Their indexer is in
-every layer, so the reuse is not checked. The accumulation precision
-some weights' products get (`llama_prec_policy`: glm4's and jais2's `wo`
-and `ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it,
-on every product of those weights rather than at two call sites.
+every layer, so the reuse is not checked. mistral-large4: MLA attention
+with Q without low rank, rope on the layers of `attention.rope_pattern`
+(zeros in place of the roped dimensions elsewhere, the model's rope
+factors), some layers reading another's cache
+(`attention.kv_source_map`), the queries and the indexer's scaled by
+scalable softmaxes of log(pos + 1), the indexer's Q LayerNormed, an
+indexer in the layers `attention.indexer.types` says and the others
+reusing the last top k, the final logits softcapped. Its tiny model
+(rope pattern [1, 1, 0, 0], indexers [1, 0, 1, 1], sources [0, 1, 2, 2])
+and a variant keeping 8 cells give llama.cpp's logits. The accumulation
+precision some weights' products get (`llama_prec_policy`: glm4's and
+jais2's `wo` and `ffn_down`) is now set in `context::mm`, as
+`build_lora_mm` sets it, on every product of those weights rather than
+at two call sites.
 
 ## Downloads (-hf)
 

@@ -84,6 +84,8 @@ minicpm-moe.gguf
 minicpm3-dense.gguf
 minimax-01-moe.gguf
 minimax-m2-moe.gguf
+mistral-large4-moe.gguf
+mistral-large4-topk8-moe.gguf
 mistral3-dense.gguf
 mistral3-moe.gguf
 mistral4-moe.gguf

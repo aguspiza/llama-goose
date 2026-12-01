@@ -20,7 +20,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
@@ -52,7 +52,7 @@ enum Arch {
     Olmo, Qwen, Refact, Mpt, Jais, Nemotron, Maincoder, Nanbeige, Bitnet, Chatglm, Mamba,
     Mamba2, FalconH1, GraniteHybrid, Jamba, Plamo2, Rwkv6, Rwkv7, Minicpm3, Qwen2vl, Qwen3vl,
     NemotronH, Afmoe, Gemma3n, Gemma4, T5, Minicpm, Plamo3, Cohere2, PanguEmbed, Limite,
-    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe, Xverse, Orion, Baichuan, Plamo, SeedOss, CommandR, Talkie, Codeshell, Jais2, Falcon, HunyuanVl, Paddleocr, Lfm2moe, Ernie4_5Moe, Dbrx, Grok, Qwen3vlmoe, Deepseek, Dots1, Bailingmoe, Arctic, HunyuanMoe, Cogvlm, Kolibri1, Grovemoe, Flint, MuseGlimmer, ExaoneMoe, Maple, Qwen35moe, Bailingmoe2, Glm4moe, MinimaxM2, Ricursive, GraniteSwa, GptOss, Deci, Cohere2moe, MuseSpark, Beam, Llama4, Deepseek2, Mistral4, Qwen3next, HyV3, DomynEdge, MaionCoder, Moshi, Pockettts, NemotronHMoe, Laguna, Mellum, Mimo2, Qwen3tts, Zaya1, Zonos3, CloverMoe, Bailingmoe3, KimiLinear, KimiK3, Minimax01, Deepseek32, GlmDsa,
+    HrmText, Spark2_5, K2Horizon, Glm4, Qwen3moe, Qwen2moe, Olmoe, Phimoe, Xverse, Orion, Baichuan, Plamo, SeedOss, CommandR, Talkie, Codeshell, Jais2, Falcon, HunyuanVl, Paddleocr, Lfm2moe, Ernie4_5Moe, Dbrx, Grok, Qwen3vlmoe, Deepseek, Dots1, Bailingmoe, Arctic, HunyuanMoe, Cogvlm, Kolibri1, Grovemoe, Flint, MuseGlimmer, ExaoneMoe, Maple, Qwen35moe, Bailingmoe2, Glm4moe, MinimaxM2, Ricursive, GraniteSwa, GptOss, Deci, Cohere2moe, MuseSpark, Beam, Llama4, Deepseek2, Mistral4, Qwen3next, HyV3, DomynEdge, MaionCoder, Moshi, Pockettts, NemotronHMoe, Laguna, Mellum, Mimo2, Qwen3tts, Zaya1, Zonos3, CloverMoe, Bailingmoe3, KimiLinear, KimiK3, Minimax01, Deepseek32, GlmDsa, MistralLarge4,
 }
 
 struct HParams {
@@ -403,6 +403,12 @@ struct Layer {
     indexer_k_norm: ggml::Tensor,
     indexer_k_norm_b: ggml::Tensor,
     indexer_proj: ggml::Tensor,
+    indexer_q_norm: ggml::Tensor,        // mistral-large4: the indexer's Q norm, its scalable softmax's
+    indexer_q_norm_b: ggml::Tensor,      // scale and bias per head, and the attention's
+    indexer_ssmax_s: ggml::Tensor,
+    indexer_ssmax_b: ggml::Tensor,
+    attn_ssmax_s: ggml::Tensor,
+    attn_ssmax_b: ggml::Tensor,
     ffn_routed_down: ggml::Tensor,       // kimi-k3: the routed experts' latent projections and norm
     ffn_routed_up: ggml::Tensor,
     ffn_routed_norm: ggml::Tensor,
@@ -463,7 +469,7 @@ fn arch_name_of(arch: Arch) -> const u8[:] {
             GraniteMoe => "granitemoe", Smallthinker => "smallthinker",
             Gemma => "gemma", Olmo => "olmo", Qwen => "qwen", Refact => "refact", Mpt => "mpt", Jais => "jais", Nemotron => "nemotron",
             Maincoder => "maincoder", Nanbeige => "nanbeige", Bitnet => "bitnet", Chatglm => "chatglm", Mamba => "mamba", Mamba2 => "mamba2",
-            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", Xverse => "xverse", Orion => "orion", Baichuan => "baichuan", Plamo => "plamo", SeedOss => "seed_oss", CommandR => "command-r", Talkie => "talkie", Codeshell => "codeshell", Jais2 => "jais2", Falcon => "falcon", HunyuanVl => "hunyuan_vl", Paddleocr => "paddleocr", Lfm2moe => "lfm2moe", Ernie4_5Moe => "ernie4_5-moe", Dbrx => "dbrx", Grok => "grok", Qwen3vlmoe => "qwen3vlmoe", Deepseek => "deepseek", Dots1 => "dots1", Bailingmoe => "bailingmoe", Arctic => "arctic", HunyuanMoe => "hunyuan-moe", Cogvlm => "cogvlm", Kolibri1 => "kolibri1", Grovemoe => "grovemoe", Flint => "flint", MuseGlimmer => "muse-glimmer", ExaoneMoe => "exaone-moe", Maple => "maple", Qwen35moe => "qwen35moe", Bailingmoe2 => "bailingmoe2", Glm4moe => "glm4moe", MinimaxM2 => "minimax-m2", Ricursive => "ricursive", GraniteSwa => "granite_swa", GptOss => "gpt-oss", Deci => "deci", Cohere2moe => "cohere2moe", MuseSpark => "muse-spark", Beam => "beam", Llama4 => "llama4", Deepseek2 => "deepseek2", Mistral4 => "mistral4", Qwen3next => "qwen3next", HyV3 => "hy_v3", DomynEdge => "domynedge", MaionCoder => "maion-coder", Moshi => "moshi", Pockettts => "pockettts", NemotronHMoe => "nemotron_h_moe", Laguna => "laguna", Mellum => "mellum", Mimo2 => "mimo2", Qwen3tts => "qwen3tts", Zaya1 => "zaya1", Zonos3 => "zonos3", CloverMoe => "clover_moe", Bailingmoe3 => "bailingmoe3", KimiLinear => "kimi-linear", KimiK3 => "kimi-k3", Minimax01 => "minimax-01", Deepseek32 => "deepseek32", GlmDsa => "glm-dsa", _ => "unknown" }
+            FalconH1 => "falcon-h1", GraniteHybrid => "granitehybrid", Jamba => "jamba", Plamo2 => "plamo2", Rwkv6 => "rwkv6", Rwkv7 => "rwkv7", Minicpm3 => "minicpm3", Qwen2vl => "qwen2vl", Qwen3vl => "qwen3vl", NemotronH => "nemotron_h", Afmoe => "afmoe", Gemma3n => "gemma3n", Gemma4 => "gemma4", T5 => "t5", Minicpm => "minicpm", Plamo3 => "plamo3", Cohere2 => "cohere2", PanguEmbed => "pangu-embedded", Limite => "limite", HrmText => "hrm_text", Spark2_5 => "spark2_5", K2Horizon => "k2-horizon", Glm4 => "glm4", Qwen3moe => "qwen3moe", Qwen2moe => "qwen2moe", Olmoe => "olmoe", Phimoe => "phimoe", Xverse => "xverse", Orion => "orion", Baichuan => "baichuan", Plamo => "plamo", SeedOss => "seed_oss", CommandR => "command-r", Talkie => "talkie", Codeshell => "codeshell", Jais2 => "jais2", Falcon => "falcon", HunyuanVl => "hunyuan_vl", Paddleocr => "paddleocr", Lfm2moe => "lfm2moe", Ernie4_5Moe => "ernie4_5-moe", Dbrx => "dbrx", Grok => "grok", Qwen3vlmoe => "qwen3vlmoe", Deepseek => "deepseek", Dots1 => "dots1", Bailingmoe => "bailingmoe", Arctic => "arctic", HunyuanMoe => "hunyuan-moe", Cogvlm => "cogvlm", Kolibri1 => "kolibri1", Grovemoe => "grovemoe", Flint => "flint", MuseGlimmer => "muse-glimmer", ExaoneMoe => "exaone-moe", Maple => "maple", Qwen35moe => "qwen35moe", Bailingmoe2 => "bailingmoe2", Glm4moe => "glm4moe", MinimaxM2 => "minimax-m2", Ricursive => "ricursive", GraniteSwa => "granite_swa", GptOss => "gpt-oss", Deci => "deci", Cohere2moe => "cohere2moe", MuseSpark => "muse-spark", Beam => "beam", Llama4 => "llama4", Deepseek2 => "deepseek2", Mistral4 => "mistral4", Qwen3next => "qwen3next", HyV3 => "hy_v3", DomynEdge => "domynedge", MaionCoder => "maion-coder", Moshi => "moshi", Pockettts => "pockettts", NemotronHMoe => "nemotron_h_moe", Laguna => "laguna", Mellum => "mellum", Mimo2 => "mimo2", Qwen3tts => "qwen3tts", Zaya1 => "zaya1", Zonos3 => "zonos3", CloverMoe => "clover_moe", Bailingmoe3 => "bailingmoe3", KimiLinear => "kimi-linear", KimiK3 => "kimi-k3", Minimax01 => "minimax-01", Deepseek32 => "deepseek32", GlmDsa => "glm-dsa", MistralLarge4 => "mistral-large4", _ => "unknown" }
 }
 
 // llm_type_name of the type each architecture's load_arch_hparams gives the
@@ -640,6 +646,7 @@ fn type_name(m: Model&) -> const u8[:] {
         Minimax01 => if nl == 80 { "456B" } else { U },
         Deepseek32 => if nl == 61 { "685B.A37B" } else { U },
         GlmDsa => if nl == 78 { "744B.A40B" } else { U },
+        MistralLarge4 => U,
         Bailingmoe3 => match nl { 24 => if ne == 1536 && hp.n_expert == 128 { "7.9B.A1.3B" } else { U },
                                   42 => if ne == 2560 && hp.n_expert == 512 { "124B.A5.1B" } else { U }, _ => U },
         Mimo2 => if nl == 48 { "310B.A15B" } else { U },
@@ -849,6 +856,7 @@ fn arch_from_name(name: const u8[:]) -> Arch {
     if name == "minimax-01" { return Arch.Minimax01; }
     if name == "deepseek32" { return Arch.Deepseek32; }
     if name == "glm-dsa" { return Arch.GlmDsa; }
+    if name == "mistral-large4" { return Arch.MistralLarge4; }
     if name == "qwen3vlmoe" { return Arch.Qwen3vlmoe; }
     if name == "deepseek" { return Arch.Deepseek; }
     if name == "dots1" { return Arch.Dots1; }
@@ -1694,6 +1702,60 @@ fn load_hparams(m: Model&) {
         Rwkv6, Rwkv7 => load_hparams_rwkv(m),
         Minicpm3 => load_hparams_minicpm3(m),
         Qwen2vl, Qwen3vl, Qwen3vlmoe, Qwen3tts => load_hparams_qwenvl(m),
+        MistralLarge4 => {
+            let hp .= m.hp;
+            hp.n_ff_exp.clear();
+            for i in hp.n_layer as i64 { hp.n_ff_exp.push(0); }
+            get_u32_or_arr(m, "expert_feed_forward_length", hp.n_ff_exp, hp.n_layer);
+            get_f32(m, "attention.layer_norm_rms_epsilon", hp.f_norm_rms_eps);
+            get_f32(m, "attention.layer_norm_epsilon", hp.f_norm_eps);     // the indexer's LayerNorms
+            get_u32(m, "expert_shared_count", hp.n_expert_shared);
+            get_u32(m, "leading_dense_block_count", hp.n_layer_dense_lead, false);
+            get_f32(m, "expert_weights_scale", hp.expert_weights_scale, false);
+            vocab::get_bool(m.meta, akey(m, "expert_weights_norm"), hp.expert_weights_norm);
+            var gating: u32 = 0;
+            get_u32(m, "expert_gating_func", gating);
+            hp.expert_gating_func = gating_of(gating);
+            get_u32(m, "attention.q_lora_rank", hp.n_lora_q, false);
+            get_u32(m, "attention.kv_lora_rank", hp.n_lora_kv);
+            get_u32(m, "attention.key_length_mla", hp.n_embd_head_k_mla);
+            get_u32(m, "attention.value_length_mla", hp.n_embd_head_v_mla);
+            get_u32(m, "attention.indexer.head_count", hp.indexer_n_head);
+            get_u32(m, "attention.indexer.key_length", hp.indexer_head_size);
+            get_u32(m, "attention.indexer.top_k", hp.indexer_top_k);
+            let n = hp.n_layer as i64;
+            var types: u32[..512] = [];
+            for il in n { types.push(1); }
+            get_u32_or_arr(m, "attention.indexer.types", types, hp.n_layer, false);
+            hp.indexer_full.clear();
+            for il in n { hp.indexer_full.push(types[il] != 0); }
+            if !hp.indexer_full[0] { abort("the first layer must have a full indexer"); }
+            // the layers that rope (every one by default), and those that read another's cache
+            var pattern: u32[..512] = [];
+            for il in n { pattern.push(1); }
+            get_u32_or_arr(m, "attention.rope_pattern", pattern, hp.n_layer, false);
+            hp.rope_pattern.clear();
+            for il in n { hp.rope_pattern.push(pattern[il] != 0); }
+            var src: u32[..512] = [];
+            for il in n { src.push(il as u32); }
+            get_u32_or_arr(m, "attention.kv_source_map", src, hp.n_layer, false);
+            for il in n { hp.kv_source[il] = src[il]; }
+            for il in n {
+                let s = hp.kv_source[il];
+                if s > il || hp.kv_source[s] != s || hp.rope_pattern[s] != hp.rope_pattern[il] {
+                    abort(str("invalid KV source layer ", s, " for layer ", il));
+                }
+            }
+            hp.f_final_logit_softcapping = 0.0;
+            get_f32(m, "final_logit_softcapping", hp.f_final_logit_softcapping, false);
+            get_f32(m, "rope.scaling.yarn_log_multiplier", hp.rope_yarn_log_mul, false);
+            // the queries' scalable softmax reads the attention temperature: log(pos + 1) + 1
+            hp.n_attn_temp_floor_scale = 1;
+            hp.f_attn_temp_scale = 1.0;
+            hp.f_attn_temp_offset = 0.0;
+            if !is_mla(hp) { abort("MISTRAL_LARGE4 architecture requires MLA"); }
+            hp.rope_type = ggml::ROPE_TYPE_NORMAL;
+        },
         GlmDsa => {
             // the NextN (MTP) layers at the end are not run, nor loaded
             let hp .= m.hp;
@@ -4340,6 +4402,59 @@ fn load_tensors_flint(m: Model&) {
     }
 }
 
+// models/mistral-large4.cpp: MLA attention without low-rank Q, rope on a
+// pattern of layers, some reading another's cache, scalable softmaxes; an
+// indexer in some layers, the others reusing the last one's top k
+fn load_tensors_mistral_large4(m: Model&) {
+    m.tok_embd = tensor(m, "token_embd.weight");
+    m.output_norm = tensor(m, "output_norm.weight");
+    m.output = tensor(m, "output.weight");
+    let rope_freqs = tensor(m, "rope_freqs.weight");    // one, shared by every layer
+    if m.hp.n_expert > 0 && m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0"); }
+    for il in m.hp.n_layer as i64 {
+        var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
+        ly.rope_freqs = rope_freqs;
+        ly.wq = layer_tensor(m, il, "attn_q");
+        if m.hp.kv_source[il] == il {
+            ly.wkv_a_mqa = layer_tensor(m, il, "attn_kv_a_mqa");
+            ly.attn_kv_a_norm = layer_tensor(m, il, "attn_kv_a_norm");
+        }
+        ly.wk_b = layer_tensor(m, il, "attn_k_b");
+        ly.wv_b = layer_tensor(m, il, "attn_v_b");
+        ly.wo = layer_tensor(m, il, "attn_output");
+        ly.attn_ssmax_s = layer_tensor(m, il, "attn_ssmax");
+        ly.attn_ssmax_b = layer_tensor(m, il, "attn_ssmax", true, "bias");
+        if m.hp.indexer_full[il] {
+            ly.indexer_q_norm = layer_tensor(m, il, "indexer.q_norm");
+            ly.indexer_q_norm_b = layer_tensor(m, il, "indexer.q_norm", true, "bias");
+            ly.indexer_attn_q_b = layer_tensor(m, il, "indexer.attn_q_b");
+            ly.indexer_attn_k = layer_tensor(m, il, "indexer.attn_k");
+            ly.indexer_k_norm = layer_tensor(m, il, "indexer.k_norm");
+            ly.indexer_k_norm_b = layer_tensor(m, il, "indexer.k_norm", true, "bias");
+            ly.indexer_proj = layer_tensor(m, il, "indexer.proj");
+            ly.indexer_ssmax_s = layer_tensor(m, il, "indexer.ssmax");
+            ly.indexer_ssmax_b = layer_tensor(m, il, "indexer.ssmax", true, "bias");
+        }
+        ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
+        if il < m.hp.n_layer_dense_lead {
+            ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
+            ly.ffn_down = layer_tensor(m, il, "ffn_down");
+            ly.ffn_up = layer_tensor(m, il, "ffn_up");
+        } else {
+            if m.hp.n_expert == 0 { abort("n_expert must be > 0"); }
+            if m.hp.n_expert_used == 0 { abort("n_expert_used must be > 0"); }
+            ly.ffn_gate_inp = layer_tensor(m, il, "ffn_gate_inp");
+            ly.ffn_gate_exps = layer_tensor(m, il, "ffn_gate_exps");
+            ly.ffn_down_exps = layer_tensor(m, il, "ffn_down_exps");
+            ly.ffn_up_exps = layer_tensor(m, il, "ffn_up_exps");
+            ly.ffn_gate_shexp = layer_tensor(m, il, "ffn_gate_shexp");
+            ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
+            ly.ffn_up_shexp = layer_tensor(m, il, "ffn_up_shexp");
+        }
+        m.layers.push(ly);
+    }
+}
+
 // models/deepseek32.cpp: deepseek2's layers with a lightning indexer each;
 // glm-dsa.cpp: in the layers that have one
 fn load_tensors_deepseek32(m: Model&) {
@@ -5774,6 +5889,7 @@ fn load(m: Model&, path: const u8[:]) {
         KimiK3 => load_tensors_kimi_k3(m),
         Minimax01 => load_tensors_minimax_01(m),
         Deepseek32, GlmDsa => load_tensors_deepseek32(m),
+        MistralLarge4 => load_tensors_mistral_large4(m),
         MuseGlimmer => load_tensors_muse_glimmer(m),
         MuseSpark => load_tensors_muse_spark(m),
         Beam => load_tensors_beam(m),

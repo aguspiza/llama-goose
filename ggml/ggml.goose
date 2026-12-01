@@ -62,6 +62,7 @@ extern fn set_output(t: Tensor) = "ggml_set_output";
 // operations
 extern fn get_rows(ctx: Ctx, a: Tensor, rows: Tensor) -> Tensor = "ggml_get_rows";
 extern fn fill_inplace(ctx: Ctx, a: Tensor, c: f32) -> Tensor = "ggml_fill_inplace";
+extern fn fill(ctx: Ctx, a: Tensor, c: f32) -> Tensor = "ggml_fill";
 extern fn set_rows(ctx: Ctx, dst: Tensor, src: Tensor, rows: Tensor) -> Tensor = "ggml_set_rows";
 extern fn scale(ctx: Ctx, a: Tensor, s: f32) -> Tensor = "ggml_scale";
 extern fn add(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_add";

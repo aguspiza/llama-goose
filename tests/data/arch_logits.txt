@@ -476,6 +476,11 @@ mistral-large4-moe.gguf step0 598d3e7c619b16bb 0x1.81a0b8p-5
 mistral-large4-moe.gguf step1 7b812623f6663fea -0x1.27719p-4
 mistral-large4-moe.gguf step2 228a674dd3de0c7b 0x1.9535dcp-3
 mistral-large4-moe.gguf step3 a1ab1eb2e28879e8 -0x1.60c36ep-4
+mistral-large4-topk8-moe.gguf prompt f68fe726d44a9550 -0x1.6c172p-4
+mistral-large4-topk8-moe.gguf step0 78ecd51250e68536 0x1.3e26fp-5
+mistral-large4-topk8-moe.gguf step1 4904bc439b886989 -0x1.48de86p-3
+mistral-large4-topk8-moe.gguf step2 6cf165d3f40ec411 0x1.ad2a3ap-3
+mistral-large4-topk8-moe.gguf step3 2b7a303e017c159a -0x1.d56096p-5
 mistral3-dense.gguf prompt f0a90563e0846a76 0x1.da342p-3
 mistral3-dense.gguf step0 c8f0000262f045dd 0x1.550e3ap-2
 mistral3-dense.gguf step1 31d72aba35ef7ebb 0x1.dc55fap-4
