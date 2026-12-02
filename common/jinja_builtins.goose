@@ -8,6 +8,7 @@ import .number;
 import .jinja_lexer;
 import .jinja_parser;
 import .jinja_runtime;
+import .utf8;
 
 namespace jinja;
 
@@ -784,7 +785,7 @@ fn ensure_ascii_json(out: u8[>..]&, s: const u8[:]) {
         if c == '\\' { out.push(c); escaped = true; pos++; continue; }
         if c == '"' { out.push(c); in_string = false; pos++; continue; }
         if c < 0x80 { out.push(c); pos++; continue; }
-        let cp, n = utf8_decode(s, pos);
+        let cp, n = utf8::decode(s, pos);
         if n == 0 { out.append("\\ufffd"); pos++; continue; }
         if cp <= 0xFFFF {
             u16_escape(out, cp);
@@ -800,25 +801,6 @@ fn ensure_ascii_json(out: u8[>..]&, s: const u8[:]) {
 fn u16_escape(out: u8[>..]&, v: i64) {
     out.append("\\u");
     for i in 4 { out.push("0123456789abcdef"[(v >> (12 - 4 * i)) & 15]); }
-}
-
-// The code point of the UTF-8 sequence at s[at], and its length; 0 if it
-// is not a whole valid sequence (common_parse_utf8_codepoint).
-fn utf8_decode(s: const u8[:], at: i64) -> i64, i64 {
-    let c = s[at];
-    if (c & 0x80) == 0 { return c, 1; }
-    if (c & 0x40) == 0 { return 0, 0; }
-    var n = 0;
-    var cp = 0;
-    if (c & 0x20) == 0 { n = 2; cp = c & 0x1F; }
-    else if (c & 0x10) == 0 { n = 3; cp = c & 0x0F; }
-    else if (c & 0x08) == 0 { n = 4; cp = c & 0x07; }
-    else { return 0, 0; }
-    for i in 1..n {
-        if at + i >= s.len || (s[at + i] & 0xC0) != 0x80 { return 0, 0; }
-        cp = (cp << 6) | (s[at + i] & 0x3F);
-    }
-    return cp, n;
 }
 
 // select, reject, selectattr, rejectattr.

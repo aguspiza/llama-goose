@@ -1234,6 +1234,13 @@ no checkpoint, but cuts its batch where a checkpoint would go as any other
 step does; the port cut it only in the steps with no image, and the
 different ubatches changed the last bits of the logits.
 
+`/detokenize` with `with_pieces` writes a piece as a string when it is
+whole UTF-8 sequences by their bytes' structure (`is_valid_utf8`, now
+`common/utf8`, which `common_parse_utf8_codepoint`'s readers in the Jinja
+builtins and the JSON schemas share), else as its bytes; it used to take
+nlohmann's stricter reading, which turns overlong forms and surrogates
+into bytes where llama.cpp keeps a string. `tests/utf8` checks both.
+
 ## The console and tracing
 
 Goose programs get their arguments in the Windows code page, where

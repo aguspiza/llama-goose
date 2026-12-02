@@ -41,6 +41,7 @@ import llama.grammar;
 import common from "../common";
 import common.jinja;
 import common.peg;
+import common.utf8;
 import common.console;
 import common.jdoc;
 import common.json_schema;
@@ -2614,7 +2615,7 @@ fn route_tokenize() {
             ki(o, "id", t);
             let p = piece(t, true);
             k(o, "piece");
-            if utf8_valid(p) { jdoc::put_str(o, p); }
+            if utf8::valid(p) { jdoc::put_str(o, p); }
             else {
                 o.push('[');
                 for b in p { ei(o, b); }
@@ -2625,18 +2626,6 @@ fn route_tokenize() {
     }
     o.append("]}");
     respond_json(o);
-}
-
-// is_valid_utf8
-fn utf8_valid(s: const u8[:]) -> bool {
-    var i = 0;
-    while i < s.len {
-        if s[i] < 0x80 { i++; continue; }
-        let n = jdoc::utf8_len(s, i);
-        if n <= 0 { return false; }
-        i += n;
-    }
-    return true;
 }
 
 fn route_detokenize() {

@@ -10,6 +10,7 @@ import std;
 import exception;
 import os;
 import json;
+import .utf8;
 import .number;
 
 namespace json_schema;
@@ -149,25 +150,6 @@ fn json_string(out: u8[>..]&, s: const u8[:]) {
         } else { out.push(c); }
     }
     out.push('"');
-}
-
-// The code point of the UTF-8 sequence at s[at], and its length; 0 if it
-// is not a whole valid one.
-fn utf8_decode(s: const u8[:], at: i64) -> i64, i64 {
-    let c = s[at];
-    if (c & 0x80) == 0 { return c, 1; }
-    if (c & 0x40) == 0 { return 0, 0; }
-    var n = 0;
-    var cp = 0;
-    if (c & 0x20) == 0 { n = 2; cp = c & 0x1F; }
-    else if (c & 0x10) == 0 { n = 3; cp = c & 0x0F; }
-    else if (c & 0x08) == 0 { n = 4; cp = c & 0x07; }
-    else { return 0, 0; }
-    for i in 1..n {
-        if at + i >= s.len || (s[at + i] & 0xC0) != 0x80 { return 0, 0; }
-        cp = (cp << 6) | (s[at + i] & 0x3F);
-    }
-    return cp, n;
 }
 
 //
@@ -1248,7 +1230,7 @@ fn trie_insert(word: const u8[:], index: i32) {
     var cur = 0;
     var pos = 0;
     while pos < word.len {
-        let cp, n = utf8_decode(word, pos);
+        let cp, n = utf8::decode(word, pos);
         if n == 0 { break; }
         cur = trie_child(cur, cp as! u32);
         pos += n;
