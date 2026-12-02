@@ -39,5 +39,7 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/minimax-m3-moe.gguf" "$models/m
 python3 "$root/scripts/gguf-set-u32.py" "$models/glm5-next-moe.gguf" "$models/glm5-next-topk8-moe.gguf"     glm5-next.attention.indexer.top_k 8
 # and qwen4exp's QSA keeping 2 blocks of 4 cells and the incomplete one
 python3 "$root/scripts/gguf-set-u32.py" "$models/qwen4exp-moe.gguf" "$models/qwen4exp-topk8-moe.gguf"     qwen4exp.attention.indexer.top_k 8
+# and deepseek4's indexer keeping 8 of the compressed blocks
+python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek4-moe.gguf" "$models/deepseek4-topk8-moe.gguf"     deepseek4.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"

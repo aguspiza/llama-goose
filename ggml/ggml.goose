@@ -155,6 +155,9 @@ extern fn ssm_scan(ctx: Ctx, s: Tensor, x: Tensor, dt: Tensor, a: Tensor, b: Ten
 extern fn view_1d(ctx: Ctx, a: Tensor, ne0: i64, offset: i64) -> Tensor = "ggml_view_1d";
 extern fn element_size(t: Tensor) -> i64 = "ggml_element_size";
 extern fn permute(ctx: Ctx, a: Tensor, ax0: i32, ax1: i32, ax2: i32, ax3: i32) -> Tensor = "ggml_permute";
+extern fn rope_ext_back(ctx: Ctx, a: Tensor, pos: Tensor, freqs: Tensor, n_dims: i32, mode: i32,
+                        n_ctx_orig: i32, freq_base: f32, freq_scale: f32, ext_factor: f32,
+                        attn_factor: f32, beta_fast: f32, beta_slow: f32) -> Tensor = "ggml_rope_ext_back";
 extern fn rope_ext(ctx: Ctx, a: Tensor, pos: Tensor, freqs: Tensor, n_dims: i32, mode: i32,
                    n_ctx_orig: i32, freq_base: f32, freq_scale: f32, ext_factor: f32,
                    attn_factor: f32, beta_fast: f32, beta_slow: f32) -> Tensor = "ggml_rope_ext";

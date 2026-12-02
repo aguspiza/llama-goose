@@ -18,12 +18,12 @@
 // port-of: src/models/gpt2.cpp src/models/starcoder.cpp src/models/gptneox.cpp src/models/starcoder2.cpp src/models/bloom.cpp src/models/openelm.cpp
 // port-of: src/models/arcee.cpp src/models/olmo2.cpp src/models/exaone4.cpp src/models/hunyuan-vl.cpp
 // port-of: src/models/gemma2.cpp src/models/qwen2.cpp src/models/qwen3.cpp src/models/qwen35.cpp src/models/delta-net-base.cpp
-// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsa-iswa.cpp src/llama-kv-cache-msa.cpp src/llama-memory-hybrid-idx.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
+// port-of: src/llama-kv-cache-iswa.cpp src/llama-kv-cache-dsa.cpp src/llama-kv-cache-dsa-iswa.cpp src/llama-kv-cache-msa.cpp src/llama-kv-cache-dsv4.cpp (no rollback, no coupled sequences) src/llama-memory-hybrid-idx.cpp src/llama-kv-cells.h src/llama-memory.cpp src/llama-memory-hybrid.cpp src/llama-memory-hybrid-iswa.cpp
 // port-of: src/llama-cparams.cpp src/llama-batch.cpp (the ubatches' split) src/models/models.h
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/kolibri1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
 import std;
 import math;
 import os;
@@ -48,6 +48,17 @@ struct Context {
     r: ggml::Tensor[..512],      // per recurrent layer: its convolution's state, [n_embd_r, 1], f32
     s: ggml::Tensor[..512],      // and a gated delta net's, [n_embd_s, 1], f32
     p: ggml::Tensor[..512],      // qwen4exp's PLE layer: its convolution's history, [ple_conv_state, 1], f32
+    // deepseek4 (llama_kv_cache_dsv4): per compressed layer its compressed keys (CSA's or HCA's),
+    // the indexer's, its compressor's state (values and scores) and the indexer compressor's;
+    // the compressed caches' cells per stream
+    ds_ck: ggml::Tensor[..512],
+    ds_lk: ggml::Tensor[..512],
+    ds_skv: ggml::Tensor[..512],
+    ds_ssc: ggml::Tensor[..512],
+    ds_lkv: ggml::Tensor[..512],
+    ds_lsc: ggml::Tensor[..512],
+    ds_csa_cells: i64 = 0,
+    ds_hca_cells: i64 = 0,
     k_lid: ggml::Tensor[..512],  // DSA: per indexer layer its keys, [indexer_head_size, n_ctx], f16, in the cells of k
     lid_rot: ggml::Tensor,       // and their Hadamard rotation, [n_rot, n_rot], f32
     n_past: i64,                 // sequence 0's next position: its last + 1
@@ -104,7 +115,8 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             k = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_k_gqa(m.hp, il), n_cells);
             ggml::set_name(k, str("cache_k_l", il));
             // MLA: the values are a view of the keys
-            if !model::is_mla(m.hp) {
+            // deepseek4's raw cache: keys only, the values the same (dsv4_make_k_only)
+            if !model::is_mla(m.hp) && m.hp.arch != model::Arch.Deepseek4 {
                 v = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_v_gqa(m.hp, il), n_cells);
                 ggml::set_name(v, str("cache_v_l", il));
             }
@@ -127,6 +139,39 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             ggml::set_name(p, str("cache_ple_r_l", il));
         }
         c.p.push(p);
+        // deepseek4's compressed caches and compressor states, per sequence (never unified)
+        var ck = ggml::NONE;
+        var lk = ggml::NONE;
+        var skv = ggml::NONE;
+        var ssc = ggml::NONE;
+        var lkv = ggml::NONE;
+        var lsc = ggml::NONE;
+        if m.hp.arch == model::Arch.Deepseek4 {
+            let ns = c.n_seq_max;
+            let d = m.hp.n_embd_head_k as i64;
+            c.ds_csa_cells = pad_to(max(1, (c.n_ctx_seq + 3) / 4), 256);
+            c.ds_hca_cells = pad_to(max(1, (c.n_ctx_seq + 127) / 128), 256);
+            let ratio = m.hp.compress_ratios[il];
+            if ratio == 4 {
+                let n_idx = m.hp.indexer_head_size as i64;
+                ck = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, d, ns * c.ds_csa_cells);
+                lk = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_idx, ns * c.ds_csa_cells);
+                skv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * d, 8 * ns);
+                ssc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * d, 8 * ns);
+                lkv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * n_idx, 8 * ns);
+                lsc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * n_idx, 8 * ns);
+            } else if ratio == 128 {
+                ck = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, d, ns * c.ds_hca_cells);
+                skv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, 128 * ns);
+                ssc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, 128 * ns);
+            }
+        }
+        c.ds_ck.push(ck);
+        c.ds_lk.push(lk);
+        c.ds_skv.push(skv);
+        c.ds_ssc.push(ssc);
+        c.ds_lkv.push(lkv);
+        c.ds_lsc.push(lsc);
         // llama_kv_cache_dsa's indexer cache: one key per cell, the same cells
         var k_lid = ggml::NONE;
         if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] && !m.hp.is_recr[il] {
@@ -374,6 +419,11 @@ struct Inputs {
     msa_pos_slot_i: ggml::Tensor = ggml::NONE,
     msa_pos_slot_f: ggml::Tensor = ggml::NONE,
     msa_cell_blk: ggml::Tensor = ggml::NONE,
+    // deepseek4's compressed caches (llm_graph_input_dsv4): per plan (csa, hca, lid) its window
+    // positions, persisted rows (sources, destinations), read rows, written rows, block positions, mask
+    ds: ggml::Tensor[24] = [ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE,
+                            ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE,
+                            ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE, ggml::NONE],
     // glm5-next's k-pool indexer (llm_graph_input_kpool): each pool's pooled row and member cells,
     // each token's visible pools and incomplete tail, the pools pooled again and their rows
     kp_pool_cells: ggml::Tensor = ggml::NONE,
@@ -637,6 +687,7 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
         Softmax => ggml::soft_max(ctx, logits),
         Sigmoid => ggml::sigmoid(ctx, logits),
         SoftmaxWeight => logits,
+        SqrtSoftplus => ggml::sqrt(ctx, ggml::softplus(ctx, logits)),
         _ => { abort(str("expert gating function ", gating, ": not ported yet")); },
     };
     // a bias of the choice only: the weights come from the unbiased probabilities
@@ -692,7 +743,8 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     let limit: f32 = if il >= 0 && il < hp.swiglu_clamp_exp.len && ly.ffn_gate_exps.p != 0 { hp.swiglu_clamp_exp[il] } else { 0.0 };
     h = match op {
         Silu => if has_gate && limit > 1e-6 {
-                    if hp.arch == model::Arch.Maple || hp.arch == model::Arch.HyV4 { ggml::swiglu_clamp(ctx, h, up, limit) }
+                    if hp.arch == model::Arch.Maple || hp.arch == model::Arch.HyV4 || hp.arch == model::Arch.Deepseek4 ||
+                       hp.arch == model::Arch.Glm5Next { ggml::swiglu_clamp(ctx, h, up, limit) }
                     else {
                         let up_c = ggml::clamp(ctx, up, -limit, limit);
                         let act = ggml::clamp(ctx, ggml::silu(ctx, h), -1.0 / 0.0, limit);
@@ -754,8 +806,9 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
 // limit: swiglu_clamp_shexp's for the layer (build_ffn clamps up and the
 // gate's SiLU at it), 0 none.
 // oai: swigluoai's activation (LLM_FFN_SWIGLU_OAI_MOE) in place of SwiGLU.
+// fused_clamp: the clamped SwiGLU in one op (ggml_swiglu_clamp), deepseek4's
 fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor, layer_scales: bool = true, limit: f32 = 0.0,
-                    oai: bool = false) -> ggml::Tensor {
+                    oai: bool = false, fused_clamp: bool = false) -> ggml::Tensor {
     let ctx = b.ctx;
     let up_s = if layer_scales { ly.ffn_up_s } else { ggml::NONE };
     let gate_s = if layer_scales { ly.ffn_gate_s } else { ggml::NONE };
@@ -765,6 +818,8 @@ fn build_ffn_swiglu(b: Build&, ly: model::Layer, cur: ggml::Tensor, layer_scales
     var h = ggml::NONE;
     if oai {
         h = ggml::swiglu_oai(ctx, gate, up, 1.702, 7.0);
+    } else if limit > 1e-6 && fused_clamp {
+        h = ggml::swiglu_clamp(ctx, gate, up, limit);
     } else if limit > 1e-6 {
         let up_c = ggml::clamp(ctx, up, -limit, limit);
         let act = ggml::clamp(ctx, ggml::silu(ctx, gate), -1.0 / 0.0, limit);
@@ -5545,6 +5600,452 @@ fn build_qwen4exp(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// llama_kv_cache_dsv4's compressed caches: a plan per ubatch for each of
+// CSA (ratio 4, overlapping windows), HCA (ratio 128) and the indexer's
+// (ratio 4, overlapping): the tokens' window positions, the blocks they
+// complete (their cache rows, first positions and the state rows they
+// read), the state rows each token's compressor values persist into, and
+// how many blocks each token sees (dsv4_build_comp_plan, no rollback)
+root struct DsPlan {
+    state_pos: i32[>..] = [],
+    n_visible: i32[>..] = [],
+    n_kv: i64 = 0,
+    write_idxs: i64[>..] = [],
+    write_pos: i32[>..] = [],
+    read_idxs: i32[>..] = [],
+    persist_src: i32[>..] = [],
+    persist_dst: i32[>..] = [],
+}
+var ds_csa = DsPlan { .. };
+var ds_hca = DsPlan { .. };
+var ds_lid = DsPlan { .. };
+
+fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: i64, kv_size: i64, n_stream_c: i64,
+           pos: const i64[:], seqs: const u64[:], n_tps: i64) {
+    p.state_pos.clear();
+    p.n_visible.clear();
+    p.write_idxs.clear();
+    p.write_pos.clear();
+    p.read_idxs.clear();
+    p.persist_src.clear();
+    p.persist_dst.clear();
+    p.n_kv = 0;
+    let n_tokens = pos.len;
+    let state_rows = state_size * n_stream_c;
+    for i in n_tokens { p.n_visible.push(0); }
+    // a state row's source: the state's, this ubatch's row, or (before the first position) the zero row after them
+    fn source_idx(seq: i64, q: i64) -> i32 {
+        guard q >= 0 else { return (state_rows + n_tokens) as i32; }
+        var found = -1;
+        for i in n_tokens { if ctz(seqs[i]) == seq && pos[i] == q { found = i; } }
+        if found >= 0 { return (state_rows + found) as i32; }
+        let off = if n_stream_c > 1 { seq * state_size } else { 0 };
+        return (off + q % state_size) as i32;
+    }
+    var pr_dst: i64[>..] = [];
+    var pr_src: i64[>..] = [];
+    var pr_pos: i64[>..] = [];
+    var prev_reads: i32[>..] = [];
+    var cur_reads: i32[>..] = [];
+    var writes: i64[..64] = [];
+    for s in 64 { writes.push(0); }
+    for i in n_tokens {
+        let q = pos[i];
+        guard q >= 0 else { continue; }
+        p.state_pos.push((q % ratio) as i32);
+        let n_visible = (q + 1) / ratio;
+        p.n_visible[i] = n_visible as i32;
+        p.n_kv = max(p.n_kv, n_visible);
+        let seq = ctz(seqs[i]);
+        let off = if n_stream_c > 1 { seq * state_size } else { 0 };
+        let state_idx = off + q % state_size;
+        var k = -1;
+        for j in pr_dst.len { if pr_dst[j] == state_idx { k = j; } }
+        if k < 0 { pr_dst.push(state_idx); pr_src.push(i); pr_pos.push(q); }
+        else if q > pr_pos[k] { pr_src[k] = i; pr_pos[k] = q; }
+        guard (q + 1) % ratio == 0 else { continue; }
+        let source_start = q + 1 - ratio;
+        let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
+        p.write_idxs.push(cache_off + q / ratio);
+        p.write_pos.push(source_start as i32);
+        writes[seq]++;
+        if overlap {
+            for j in ratio { prev_reads.push(source_idx(seq, source_start - ratio + j)); }
+            for j in ratio { cur_reads.push(source_idx(seq, source_start + j)); }
+        } else {
+            for j in ratio { p.read_idxs.push(source_idx(seq, source_start + j)); }
+        }
+    }
+    // a dummy block at the last cache row, masked: its source the token's own row
+    fn dummy(seq: i64, i: i64) {
+        let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
+        let src = source_idx(seq, pos[i]);
+        p.write_idxs.push(cache_off + kv_size - 1);
+        p.write_pos.push(0);
+        if overlap {
+            for j in ratio { prev_reads.push(src); }
+            for j in ratio { cur_reads.push(src); }
+        } else {
+            for j in ratio { p.read_idxs.push(src); }
+        }
+    }
+    if pad_blocks && p.state_pos.len > 0 {
+        // each sequence padded to the reserve plan's block count
+        let n_blocks = (max(1, n_tps) + ratio - 1) / ratio;
+        var in_ub: u64 = 0;
+        for bits in seqs { in_ub |= bits; }
+        for s in 64 {
+            guard in_ub & (1 << s) != 0 else { continue; }
+            guard writes[s] < n_blocks else { continue; }
+            if writes[s] + 1 != n_blocks { abort("DSV4 CSA sequence positions are not contiguous"); }
+            var i = 0;
+            while i < n_tokens && (pos[i] < 0 || ctz(seqs[i]) != s) { i++; }
+            dummy(s, i);
+        }
+    }
+    if !pad_blocks && p.state_pos.len > 0 && p.write_idxs.len == 0 {
+        // the compressor's ops kept in the graph when no block completes
+        var i = 0;
+        while i < n_tokens && pos[i] < 0 { i++; }
+        let seq = ctz(seqs[i]);
+        let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
+        let src = source_idx(seq, pos[i]);
+        p.write_idxs.push(cache_off + kv_size - 1);
+        p.write_pos.push(0);
+        for j in ratio { p.read_idxs.push(src); }
+    }
+    if overlap {
+        for x in prev_reads { p.read_idxs.push(x); }
+        for x in cur_reads { p.read_idxs.push(x); }
+    }
+    p.n_kv = max(pad_to(p.n_kv, 256), 256);
+    var order: i64[>..] = [];
+    for j in pr_dst.len { order.push(j); }
+    sort(order) { a, b => pr_dst[a] < pr_dst[b] };
+    for j in order { p.persist_src.push(pr_src[j] as i32); p.persist_dst.push(pr_dst[j] as i32); }
+}
+
+// the three plans of a ubatch (llama_kv_cache_dsv4_context's)
+fn ds_plans(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:], n_tps: i64) {
+    guard m.hp.arch == model::Arch.Deepseek4 else { return; }
+    let ns = c.n_seq_max;
+    ds_plan(ds_csa, 4, true, true, 8, c.ds_csa_cells, ns, pos, seqs, n_tps);
+    ds_plan(ds_hca, 128, false, false, 128, c.ds_hca_cells, ns, pos, seqs, n_tps);
+    ds_plan(ds_lid, 4, true, true, 8, c.ds_csa_cells, ns, pos, seqs, n_tps);
+}
+
+// dsv4_set_comp_inputs: a plan's inputs, kind 0 csa, 1 hca, 2 lid
+fn ds_set_inputs(b: Build&, p: DsPlan&, kind: i64) {
+    let base = kind * 8;
+    fn set32(slot: i64, v: const i32[:]) {
+        let t = b.inp.ds[base + slot];
+        if t.p != 0 && ggml::allocated(t) { ggml::backend_set_i32(t, v); }
+    }
+    set32(0, p.state_pos);
+    set32(1, p.persist_src);
+    set32(2, p.persist_dst);
+    set32(3, p.read_idxs);
+    let tw = b.inp.ds[base + 4];
+    if tw.p != 0 && ggml::allocated(tw) { ggml::backend_set_i64(tw, p.write_idxs); }
+    set32(5, p.write_pos);
+    let tm = b.inp.ds[base + 6];
+    if tm.p != 0 && ggml::allocated(tm) {
+        var mask: f32[>..] = [];
+        for i in p.n_visible.len {
+            for j in ggml::ne(tm, 0) { mask.push(if j < p.n_visible[i] { 0.0 } else { -1.0 / 0.0 }); }
+        }
+        ggml::backend_set_f16(tm, mask);
+    }
+}
+
+// dsv4_build_comp_inputs: a plan's input tensors, none for an empty list
+fn ds_build_inputs(b: Build&, p: DsPlan&, kind: i64) {
+    let ctx = b.ctx;
+    let base = kind * 8;
+    fn input(slot: i64, typ: i32, n: i64) {
+        guard n > 0 else { return; }
+        let t = ggml::new_tensor_1d(ctx, typ, n);
+        ggml::set_input(t);
+        b.inp.ds[base + slot] = t;
+    }
+    input(0, ggml::TYPE_I32, p.state_pos.len);
+    input(1, ggml::TYPE_I32, p.persist_src.len);
+    input(2, ggml::TYPE_I32, p.persist_dst.len);
+    input(3, ggml::TYPE_I32, p.read_idxs.len);
+    input(4, ggml::TYPE_I64, p.write_idxs.len);
+    input(5, ggml::TYPE_I32, p.write_pos.len);
+    let ns = b.n_stream;
+    let t = ggml::new_tensor_4d(ctx, ggml::TYPE_F16, p.n_kv, b.n_tokens / ns, 1, ns);
+    ggml::set_input(t);
+    b.inp.ds[base + 6] = t;
+}
+
+// deepseek4's rope: the compressed layers' with the compression's base and
+// YaRN, the others' plain; on the last n_rot dims (an offset past the
+// rest); back: its inverse (ggml_rope_ext_back)
+fn ds_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, compress: bool, back: bool) -> ggml::Tensor {
+    let hp .= m.hp;
+    let n_rot = hp.n_rot as i64;
+    let nope = ggml::ne(x, 0) - n_rot;
+    let base = if compress { hp.dsv4_compress_rope_base } else { hp.rope_freq_base_train };
+    let fscale = if compress { hp.rope_freq_scale_train } else { 1.0 };
+    let ext = if compress { hp.yarn_ext_factor } else { 0.0 };
+    let attn: f32 = if ext == 0.0 { 1.0 } else { 1.0 / (1.0 + 0.1 * log(1.0 / fscale)) };
+    let bf = if compress { hp.yarn_beta_fast } else { 0.0 };
+    let bs = if compress { hp.yarn_beta_slow } else { 0.0 };
+    let n_orig = if compress { hp.n_ctx_orig_yarn as i32 } else { 0 };
+    let r = if back { ggml::rope_ext_back(b.ctx, x, pos, ggml::NONE, n_rot as i32, hp.rope_type, n_orig, base, fscale, ext, attn, bf, bs) }
+            else { ggml::rope_ext(b.ctx, x, pos, ggml::NONE, n_rot as i32, hp.rope_type, n_orig, base, fscale, ext, attn, bf, bs) };
+    return ggml::rope_set_offset(r, nope as i32);
+}
+
+// build_attn_mha's flash attention with sinks: q [D, H, T], k (and v) [D, 1, n, ns]
+fn ds_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, mask: ggml::Tensor, sinks: ggml::Tensor,
+         n_kv_max: i64, kq_scale: f32) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let ns = ggml::ne(k, 3);
+    let n_tps = ggml::ne(q, 2) / ns;
+    let qs = ggml::view_4d(ctx, q, ggml::ne(q, 0), ggml::ne(q, 1), n_tps, ns, ggml::nb(q, 1), ggml::nb(q, 2), ggml::nb(q, 2) * n_tps, 0);
+    let qp = ggml::permute(ctx, qs, 0, 2, 1, 3);
+    let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
+    var cur = ggml::flash_attn_ext(ctx, qp, kp, kp, mask, kq_scale, m.hp.f_max_alibi_bias, 0.0);
+    ggml::flash_attn_ext_add_sinks(cur, sinks);
+    ggml::prec_set_acc(cur, ggml::PREC_F32);
+    if n_kv_max > 0 { ggml::flash_attn_ext_set_n_kv_max(cur, n_kv_max as i32); }
+    cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
+    ggml::build_forward_expand(b.gf, cur);
+    return cur;
+}
+
+// a compressed cache's view, its first n cells of the ubatch's streams (get_k)
+fn ds_cache_view(b: Build&, cache: ggml::Tensor, n: i64, n_cells: i64) -> ggml::Tensor {
+    let d = ggml::ne(cache, 0);
+    let t = ggml::tensor_type(cache);
+    return ggml::view_4d(b.ctx, cache, d, 1, n, b.n_stream, ggml::row_size(t, d), ggml::row_size(t, d),
+                         ggml::row_size(t, d * n_cells), ggml::row_size(t, d * n_cells) * b.s0);
+}
+
+// build_overlap_compressed_kv_from_state / build_hca_compressed_kv_from_state:
+// each completed block's softmax-weighted sum of its window's values (and,
+// overlapping, the previous window's), normed, rotated to its first position
+fn ds_compress(b: Build&, m: model::Model&, kv_state_in: ggml::Tensor, score_state_in: ggml::Tensor, read_idxs: ggml::Tensor,
+               comp_pos: ggml::Tensor, norm: ggml::Tensor, ratio: i64, n_embd_head: i64, overlap: bool, il: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_blocks = ggml::ne(comp_pos, 0);
+    var values = ggml::NONE;
+    var scores = ggml::NONE;
+    if overlap {
+        // a zero row and a -inf one after the sources, for the first block's previous window
+        fn append_row(t: ggml::Tensor, neg_inf: bool) -> ggml::Tensor {
+            var row = ggml::view_1d(ctx, t, ggml::ne(t, 0), 0);
+            row = ggml::fill(ctx, row, if neg_inf { -1.0 / 0.0 } else { 0.0 });
+            row = ggml::reshape_2d(ctx, row, ggml::ne(t, 0), 1);
+            return ggml::concat(ctx, t, row, 1);
+        }
+        let kv_state = append_row(kv_state_in, false);
+        let score_state = append_row(score_state_in, true);
+        let n_read = ratio * n_blocks;
+        let kv_rows = ggml::get_rows(ctx, kv_state, read_idxs);
+        let score_rows = ggml::get_rows(ctx, score_state, read_idxs);
+        var kv_prev = ggml::cont(ctx, ggml::view_2d(ctx, kv_rows, n_embd_head, n_read, ggml::nb(kv_rows, 1), 0));
+        kv_prev = ggml::reshape_3d(ctx, kv_prev, n_embd_head, ratio, n_blocks);
+        var score_prev = ggml::cont(ctx, ggml::view_2d(ctx, score_rows, n_embd_head, n_read, ggml::nb(score_rows, 1), 0));
+        score_prev = ggml::reshape_3d(ctx, score_prev, n_embd_head, ratio, n_blocks);
+        var kv_cur = ggml::cont(ctx, ggml::view_2d(ctx, kv_rows, n_embd_head, n_read, ggml::nb(kv_rows, 1),
+                                                   n_read * ggml::nb(kv_rows, 1) + ggml::row_size(ggml::tensor_type(kv_rows), n_embd_head)));
+        kv_cur = ggml::reshape_3d(ctx, kv_cur, n_embd_head, ratio, n_blocks);
+        var score_cur = ggml::cont(ctx, ggml::view_2d(ctx, score_rows, n_embd_head, n_read, ggml::nb(score_rows, 1),
+                                                      n_read * ggml::nb(score_rows, 1) + ggml::row_size(ggml::tensor_type(score_rows), n_embd_head)));
+        score_cur = ggml::reshape_3d(ctx, score_cur, n_embd_head, ratio, n_blocks);
+        values = ggml::concat(ctx, kv_prev, kv_cur, 1);
+        scores = ggml::concat(ctx, score_prev, score_cur, 1);
+    } else {
+        values = ggml::reshape_3d(ctx, ggml::get_rows(ctx, kv_state_in, read_idxs), n_embd_head, ratio, n_blocks);
+        scores = ggml::reshape_3d(ctx, ggml::get_rows(ctx, score_state_in, read_idxs), n_embd_head, ratio, n_blocks);
+    }
+    values = ggml::cont(ctx, ggml::permute(ctx, values, 1, 0, 2, 3));
+    scores = ggml::cont(ctx, ggml::permute(ctx, scores, 1, 0, 2, 3));
+    let weights = ggml::soft_max(ctx, scores);
+    var comp = ggml::sum_rows(ctx, ggml::mul(ctx, values, weights));
+    comp = ggml::cont(ctx, ggml::permute(ctx, comp, 1, 0, 2, 3));
+    comp = build_norm_rms(b, m, comp, norm, il);
+    return ds_rope(b, m, comp, comp_pos, true, false);
+}
+
+// a compressor's values and scores of this ubatch's tokens (the scores plus
+// the position-in-window embedding), its blocks compressed into its cache,
+// the values persisted into its state; kind 0 csa, 1 hca, 2 lid
+fn ds_compressor(b: Build&, m: model::Model&, c: Context&, cur: ggml::Tensor, wkv: ggml::Tensor, wgate: ggml::Tensor,
+                 ape: ggml::Tensor, norm: ggml::Tensor, state_kv: ggml::Tensor, state_sc: ggml::Tensor, cache: ggml::Tensor,
+                 kind: i64, ratio: i64, n_embd_head: i64, overlap: bool, rot: ggml::Tensor, il: i64) {
+    let ctx = b.ctx;
+    let base = kind * 8;
+    let kv_new = mm(b, wkv, cur);
+    var score_new = mm(b, wgate, cur);
+    score_new = ggml::add(ctx, score_new, ggml::get_rows(ctx, ape, b.inp.ds[base + 0]));
+    if b.inp.ds[base + 4].p != 0 {
+        let source_kv = ggml::concat(ctx, state_kv, kv_new, 1);
+        let source_sc = ggml::concat(ctx, state_sc, score_new, 1);
+        var comp = ds_compress(b, m, source_kv, source_sc, b.inp.ds[base + 3], b.inp.ds[base + 5], norm, ratio, n_embd_head, overlap, il);
+        if rot.p != 0 { comp = ggml::mul_mat(ctx, rot, comp); }
+        let rows = ggml::view_2d(ctx, comp, n_embd_head, ggml::ne(comp, 2), ggml::nb(comp, 2), 0);
+        ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, cache, rows, b.inp.ds[base + 4]));
+    }
+    let kv_p = ggml::set_rows(ctx, state_kv, ggml::get_rows(ctx, kv_new, b.inp.ds[base + 1]), b.inp.ds[base + 2]);
+    let sc_p = ggml::set_rows(ctx, state_sc, ggml::get_rows(ctx, score_new, b.inp.ds[base + 1]), b.inp.ds[base + 2]);
+    ggml::build_forward_expand(b.gf, kv_p);
+    ggml::build_forward_expand(b.gf, sc_p);
+}
+
+// deepseek4's attention: MQA over the window's raw keys (shared values),
+// plus in a CSA layer the compressed keys DSA's indexer keeps and in a HCA
+// layer all the compressed ones; sinks; the output rotated back, a
+// grouped low-rank output projection
+fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let nt = ggml::ne(cur, 1);
+    let n_head = hp.n_head[il] as i64;
+    let d = hp.n_embd_head_k as i64;
+    let n_groups = hp.dsv4_o_group_count as i64;
+    let o_lora = hp.dsv4_o_lora_rank as i64;
+    let o_group_dim = n_head / n_groups * d;
+    let ratio = hp.compress_ratios[il] as i64;
+    let compress = ratio != 0;
+    let kq_scale: f32 = 1.0 / sqrt(d as f32);
+    var qr = build_norm_rms(b, m, mm(b, ly.wq_a, cur), ly.attn_q_a_norm, il);
+    var q = ggml::reshape_3d(ctx, mm(b, ly.wq_b, qr), d, n_head, nt);
+    q = ggml::rms_norm(ctx, q, hp.f_norm_rms_eps);
+    q = ds_rope(b, m, q, b.inp.pos, compress, false);
+    var kv = build_norm_rms(b, m, mm(b, ly.wkv, cur), ly.attn_kv_a_norm, il);
+    kv = ggml::reshape_3d(ctx, kv, d, 1, nt);
+    kv = ds_rope(b, m, kv, b.inp.pos, compress, false);
+    if ratio == 4 {
+        ds_compressor(b, m, c, cur, ly.attn_comp_wkv, ly.attn_comp_wgate, ly.attn_comp_ape, ly.attn_comp_norm,
+                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 0, 4, d, true, ggml::NONE, il);
+        ds_compressor(b, m, c, cur, ly.indexer_comp_wkv, ly.indexer_comp_wgate, ly.indexer_comp_ape, ly.indexer_comp_norm,
+                      c.ds_lkv[il], c.ds_lsc[il], c.ds_lk[il], 2, 4, hp.indexer_head_size, true, c.lid_rot, il);
+    } else if ratio == 128 {
+        ds_compressor(b, m, c, cur, ly.attn_comp_wkv, ly.attn_comp_wgate, ly.attn_comp_ape, ly.attn_comp_norm,
+                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 1, 128, d, false, ggml::NONE, il);
+    }
+    var top_k = ggml::NONE;
+    if ratio == 4 {
+        // build_lid_top_k: the indexer's queries (rotated) against its compressed keys
+        let n_idx = hp.indexer_head_size as i64;
+        let n_ih = hp.indexer_n_head as i64;
+        var iq = ggml::reshape_3d(ctx, mm(b, ly.indexer_attn_q_b, qr), n_idx, n_ih, nt);
+        iq = ds_rope(b, m, iq, b.inp.pos, true, false);
+        iq = ggml::mul_mat(ctx, c.lid_rot, iq);
+        var iw = mm(b, ly.indexer_proj, cur);
+        let n_w: f32 = n_idx * n_ih;
+        iw = ggml::scale(ctx, iw, 1.0 / sqrt(n_w));
+        let lid_mask = b.inp.ds[2 * 8 + 6];
+        let ik = ds_cache_view(b, c.ds_lk[il], ggml::ne(lid_mask, 0), c.ds_csa_cells);
+        let ns = ggml::ne(ik, 3);
+        iq = ggml::view_4d(ctx, iq, ggml::ne(iq, 0), ggml::ne(iq, 1), ggml::ne(iq, 2) / ns, ns, ggml::nb(iq, 1), ggml::nb(iq, 2), ggml::nb(iq, 3) / ns, 0);
+        iw = ggml::view_4d(ctx, iw, ggml::ne(iw, 0), ggml::ne(iw, 1) / ns, ggml::ne(iw, 2), ns, ggml::nb(iw, 1), ggml::nb(iw, 2) / ns, ggml::nb(iw, 3) / ns, 0);
+        let score = ggml::lightning_indexer(ctx, iq, ik, iw, lid_mask);
+        let n_top = min(ggml::ne(score, 0), hp.indexer_top_k);
+        top_k = ggml::cont(ctx, ggml::top_k(ctx, score, n_top as i32));
+    }
+    // the raw window's keys: this ubatch's into the cache
+    ggml::build_forward_expand(b.gf, q);
+    ggml::build_forward_expand(b.gf, kv);
+    let k_rows = ggml::view_2d(ctx, kv, d, nt, ggml::nb(kv, 2), 0);
+    let k_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.k[il], ggml::ne(c.k[il], 0), ggml::ne(c.k[il], 1)) } else { c.k[il] };
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, k_dst, k_rows, b.inp.kv_idxs_swa));
+    let tk = ggml::tensor_type(c.k[il]);
+    let raw_k = ggml::view_4d(ctx, c.k[il], d, 1, b.n_kv_swa, b.n_stream, ggml::row_size(tk, d), ggml::row_size(tk, d),
+                              ggml::row_size(tk, d * c.n_swa_cells), ggml::row_size(tk, d * c.n_swa_cells) * b.s0);
+    let raw_mask = b.inp.mask_swa;
+    var out = ggml::NONE;
+    if ratio == 4 {
+        let csa_mask_in = b.inp.ds[0 * 8 + 6];
+        let csa_k = ds_cache_view(b, c.ds_ck[il], ggml::ne(csa_mask_in, 0), c.ds_csa_cells);
+        let k_all = ggml::concat(ctx, raw_k, csa_k, 2);
+        let csa_mask = build_top_k_mask(b, csa_mask_in, top_k);
+        let kq_mask = ggml::concat(ctx, raw_mask, csa_mask, 0);
+        let n_kv_max = min(ggml::ne(raw_mask, 0), hp.n_swa) + ggml::ne(top_k, 0);
+        out = ds_fa(b, m, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
+    } else if ratio == 128 {
+        let hca_mask = b.inp.ds[1 * 8 + 6];
+        let hca_k = ds_cache_view(b, c.ds_ck[il], ggml::ne(hca_mask, 0), c.ds_hca_cells);
+        let k_all = ggml::concat(ctx, raw_k, hca_k, 2);
+        out = ds_fa(b, m, q, k_all, ggml::concat(ctx, raw_mask, hca_mask, 0), ly.attn_sinks, 0, kq_scale);
+    } else {
+        out = ds_fa(b, m, q, raw_k, raw_mask, ly.attn_sinks, 0, kq_scale);
+    }
+    out = ggml::reshape_3d(ctx, out, d, n_head, nt);
+    out = ds_rope(b, m, out, b.inp.pos, compress, true);
+    out = ggml::reshape_3d(ctx, out, o_group_dim, n_groups, nt);
+    out = ggml::permute(ctx, out, 0, 2, 1, 3);
+    var oa = ggml::mul_mat(ctx, ly.wo_a, out);
+    oa = ggml::permute(ctx, oa, 0, 2, 1, 3);
+    oa = ggml::cont_2d(ctx, oa, o_lora * n_groups, nt);
+    return mm(b, ly.wo_b, oa);
+}
+
+// models/deepseek4.cpp: mHC streams around MQA attention over a window plus
+// compressed keys (CSA picked by DSA's indexer, or HCA all), routed experts
+// (sqrt-softplus scores) and a shared one; the streams mixed into the head.
+fn build_deepseek4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd = hp.n_embd as i64;
+    let hc = hp.hc_mult as i64;
+    let inp = inp_embd(b, m);
+    ds_build_inputs(b, ds_csa, 0);
+    ds_build_inputs(b, ds_hca, 1);
+    ds_build_inputs(b, ds_lid, 2);
+    ggml::build_forward_expand(b.gf, b.inp.mask_swa);
+    var inpL = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+    inpL = ggml::repeat_4d(ctx, inpL, n_embd, hc, n_tokens, 1);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var residual = inpL;
+        var post = ggml::NONE;
+        var comb = ggml::NONE;
+        var cur = dsv4_hc_pre(b, m, inpL, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, post, comb, true);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        cur = ds_attention(b, m, c, ly, cur, il);
+        inpL = ggml::dsv4_hc_post(ctx, cur, residual, post, comb);
+        residual = inpL;
+        cur = dsv4_hc_pre(b, m, inpL, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base, post, comb, true);
+        ggml::build_forward_expand(b.gf, residual);
+        ggml::build_forward_expand(b.gf, post);
+        ggml::build_forward_expand(b.gf, comb);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale,
+                                    hp.expert_gating_func, ggml::NONE, ggml::NONE, -1, -1, il);
+        let shexp = build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp, ffn_down: ly.ffn_down_shexp, .. },
+                                     cur, true, hp.swiglu_clamp_shexp[il], false, true);
+        cur = ggml::add(ctx, moe_out, shexp);
+        inpL = l_out(b, ggml::dsv4_hc_post(ctx, cur, residual, post, comb), il);
+    }
+    var flat = ggml::reshape_2d(ctx, inpL, n_embd * hc, n_tokens);
+    flat = ggml::get_rows(ctx, flat, b.inp.out_ids);
+    inpL = ggml::reshape_3d(ctx, flat, n_embd, hc, ggml::ne(flat, 1));
+    // build_hc_head: the streams' weights from their norm, their weighted sum (unfused)
+    let flat_norm = ggml::rms_norm(ctx, ggml::reshape_2d(ctx, inpL, hc * n_embd, ggml::ne(inpL, 2)), hp.f_norm_rms_eps);
+    let mixes = ggml::mul_mat(ctx, m.hc_head_fn, flat_norm);
+    var pre = ggml::add(ctx, ggml::mul(ctx, mixes, m.hc_head_scale), m.hc_head_base);
+    pre = ggml::sigmoid(ctx, pre);
+    pre = ggml::scale_bias(ctx, pre, 1.0, hp.hc_eps);
+    let nt = ggml::ne(inpL, 2);
+    var cur = ggml::NONE;
+    for ih in hc {
+        let xh = ggml::view_2d(ctx, inpL, n_embd, nt, ggml::nb(inpL, 2), ih * ggml::nb(inpL, 1));
+        let wh = ggml::view_2d(ctx, pre, 1, nt, ggml::nb(pre, 1), ih * ggml::nb(pre, 0));
+        let term = ggml::mul(ctx, xh, wh);
+        cur = if cur.p != 0 { ggml::add(ctx, cur, term) } else { term };
+    }
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return ggml::mul_mat(ctx, m.output, cur);
+}
+
 // llama_kv_cache::set_input_relative_pos: each token's distance to each of
 // its stream's cells, the extent where the cell is empty, ahead or further.
 fn set_rel_pos(t: ggml::Tensor, n_kv: i64, extent: i64, pos: const i64[:], n_streams: i64, n_tps: i64, s0: i64, swa: bool) {
@@ -8808,7 +9309,12 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
                msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
                kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
-               kp_n_new: i64 = 0 }
+               kp_n_new: i64 = 0,
+               // deepseek4: its plans' sizes that shape the graph (llm_graph_input_dsv4::can_reuse):
+               // the persisted rows, the written blocks and the cells the mask spans, of csa, hca and lid
+               ds_csa_np: i64 = 0, ds_csa_nw: i64 = 0, ds_csa_nkv: i64 = 0,
+               ds_hca_np: i64 = 0, ds_hca_nw: i64 = 0, ds_hca_nkv: i64 = 0,
+               ds_lid_np: i64 = 0, ds_lid_nw: i64 = 0, ds_lid_nkv: i64 = 0 }
 
 // The graph of the last ubatch (llama.cpp's gf_res_prev), kept: a ubatch of
 // the same shape runs it again (llm_graph_result::can_reuse), and so is
@@ -8987,6 +9493,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         MinimaxM3 => build_minimax_m3(b, m, c),
         Glm5Next => build_glm5_next(b, m, c),
         Qwen4exp => build_qwen4exp(b, m, c),
+        Deepseek4 => build_deepseek4(b, m, c),
         Plamo => build_plamo(b, m, c),
         CommandR => build_cohere2(b, m, c),
         Talkie => build_talkie(b, m, c),
@@ -9087,6 +9594,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
     }
     let kp_n_pool, kp_n_new = kp_prepare(c, m, pos, seqs, idxs);
+    ds_plans(c, m, pos, seqs, n_tps);
+    if m.hp.arch == model::Arch.Deepseek4 && c.unified && c.n_seq_max > 1 {
+        abort("deepseek4 with several sequences in one cache: not ported yet");
+    }
     // llama.cpp's get_n_kv: the cells in use, padded to 256, of the fullest stream
     var n_kv = 0;
     var n_kv_swa = 0;
@@ -9128,6 +9639,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         msa_n_ps: msa_positions(c, m),
         kp_n_pool: kp_n_pool,
         kp_n_new: kp_n_new,
+        ds_csa_np: ds_csa.persist_src.len, ds_csa_nw: ds_csa.write_idxs.len, ds_csa_nkv: ds_csa.n_kv,
+        ds_hca_np: ds_hca.persist_src.len, ds_hca_nw: ds_hca.write_idxs.len, ds_hca_nkv: ds_hca.n_kv,
+        ds_lid_np: ds_lid.persist_src.len, ds_lid_nw: ds_lid.write_idxs.len, ds_lid_nkv: ds_lid.n_kv,
     };
     c.rs_has_state = true;
     if prune_shared(m.hp) {
@@ -9247,6 +9761,11 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if b.inp.msa_pos_mask.p != 0 { set_msa_inputs(b, m, pos, seqs, n_ub_streams, n_tps); }
         if b.inp.kp_pool_cells.p != 0 { set_kpool_inputs(b, c, m, pos, seqs); }
         if b.inp.ple_rows.p != 0 { set_ple_inputs(b, m, tokens, pos, seqs); }
+        if m.hp.arch == model::Arch.Deepseek4 {
+            ds_set_inputs(b, ds_csa, 0);
+            ds_set_inputs(b, ds_hca, 1);
+            ds_set_inputs(b, ds_lid, 2);
+        }
         if b.inp.rel_pos.p != 0 {
             set_rel_pos(b.inp.rel_pos, b.n_kv, m.hp.n_relative_extent, pos, n_ub_streams, n_tps, s0, false);
             set_rel_pos(b.inp.rel_pos_swa, b.n_kv_swa, m.hp.n_swa, pos, n_ub_streams, n_tps, s0, true);

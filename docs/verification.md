@@ -1023,10 +1023,26 @@ the token's rank giving its visible blocks and tail), the pooled key the
 members' mean, normed and rotated to the first member's position. The
 tiny model keeps every block, so a variant keeping 2
 (`qwen4exp-topk8-moe.gguf`) checks the selection; both give llama.cpp's
-logits. The accumulation precision some weights' products get
-(`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
-in `context::mm`, as `build_lora_mm` sets it, on every product of those
-weights rather than at two call sites.
+logits. deepseek4: mHC streams (xing4_0's fused ops, the pre weights
+plus eps; the head's mix unfused), MQA attention with sinks over a
+window of raw keys plus, in the CSA layers, the compressed keys DSA's
+indexer keeps (its queries rotated, its keys compressed too) and, in the
+HCA layers, all the compressed ones; the output rotated back and
+projected by groups through a low rank; routed experts scored by
+sqrt(softplus) and a shared one, their clamped SwiGLU fused.
+`llama_kv_cache_dsv4`: the raw keys in the window cache (keys only), the
+compressed caches and the compressors' states per sequence; each
+ubatch's plans (the blocks its tokens complete, the state rows they read
+and persist into, how many blocks each token sees; CSA's and the
+indexer's windows overlapping) built on the host as
+`dsv4_build_comp_plan` builds them, without the rollback snapshots
+(`n_rs_seq` 0) nor tokens of several sequences, and a unified cache with
+several sequences refused. The tiny model keeps every block, so a
+variant keeping 8 (`deepseek4-topk8-moe.gguf`) checks the selection;
+both give llama.cpp's logits. The accumulation precision some weights'
+products get (`llama_prec_policy`: glm4's and jais2's `wo` and
+`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
+every product of those weights rather than at two call sites.
 
 ## Downloads (-hf)
 
