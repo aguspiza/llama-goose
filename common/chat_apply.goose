@@ -15,6 +15,7 @@ import .peg;
 import .chat_peg;
 import .chat_render;
 import .autoparser;
+import .ctype;
 import .chat_parsers;
 
 namespace chat_apply;
@@ -203,7 +204,6 @@ fn tools_json(out: u8[>..]&, tools: const Tool[:]) {
     out.push(']');
 }
 
-fn trim_ws(s: const u8[:]) -> const u8[:] { autoparser::trim_whitespace(s) }
 
 //
 // templates_apply_jinja
@@ -356,8 +356,8 @@ fn apply(ts: Templates, inp: Inputs) -> bool {
         if k > 0 { l_msgs.push(','); }
         var m = inp.messages[k];
         if trim_all {
-            m.content = trim_ws(m.content);
-            m.reasoning = trim_ws(m.reasoning);
+            m.content = ascii::trim(m.content);
+            m.reasoning = ascii::trim(m.reasoning);
         }
         msg_json(l_msgs, m);
     }

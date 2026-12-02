@@ -570,7 +570,6 @@ fn args_target_empty() -> bool {
     return args_buffer.len == 0;
 }
 
-fn trim_trailing(s: const u8[:]) -> const u8[:] { var e = s.len; while e > 0 && ascii::is_space(s[e - 1]) { e--; } return s[..e]; }
 fn trim_one_leading(s: const u8[:]) -> const u8[:] { return if s.len > 0 && ascii::is_space(s[0]) { s[1..] } else { s }; }
 
 // json_brace_depth: the '{' not closed, outside strings.
@@ -669,13 +668,13 @@ fn map_node(n: i64) {
     if tag_name == TOOL_ID && cur != Cur.None {
         var sanitized: u8[>..] = [];
         peg::sanitized_text(n, sanitized);
-        var x = trim_trailing(sanitized);
+        var x = ascii::trim_end(sanitized);
         if x.len >= 2 && x[0] == '"' && x[x.len - 1] == '"' { x = x[1..x.len - 1]; }
         let id = str(x);
         if cur == Cur.Pending { pend_id.clear(); pend_id.append(id); } else { last_id.clear(); last_id.append(id); }
     }
     if tag_name == TOOL_NAME && cur != Cur.None {
-        let nm = str(trim_trailing(text));
+        let nm = str(ascii::trim_end(text));
         if cur == Cur.Pending { pend_name.clear(); pend_name.append(nm); } else { last_name.clear(); last_name.append(nm); }
         // the arguments so far are the tool's now
         if args_buffer.len > 0 {
@@ -691,14 +690,14 @@ fn map_node(n: i64) {
         }
     }
     if tag_name == TOOL_ARGS && cur != Cur.None {
-        let x = trim_trailing(text);
+        let x = ascii::trim_end(text);
         if x.len > 0 && x[0] == '{' { args_target_set(x); }
     }
     if tag_name == TOOL_ARG_OPEN { closing_quote_pending = false; }
     if tag_name == TOOL_ARG_NAME && cur != Cur.None {
         var entry: u8[>..] = [];
         if arg_count > 0 { entry.push(','); }
-        json_schema::json_string(entry, trim_trailing(trim_one_leading(text)));
+        json_schema::json_string(entry, ascii::trim_end(trim_one_leading(text)));
         entry.push(':');
         arg_count++;
         if args_target_empty() { args_target_append("{"); }

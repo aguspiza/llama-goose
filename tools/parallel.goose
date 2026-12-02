@@ -22,6 +22,7 @@ import common.console;
 import common.download;
 import common.fit;
 import common.arg;
+import common.ctype;
 
 let K_SYSTEM = """
 Transcript of a never ending dialog, where the User interacts with an Assistant.
@@ -134,15 +135,6 @@ fn fixed2(v: f64) -> u8[>..] {
     return out;
 }
 
-fn is_ws(c0: u8) -> bool { c0 == ' ' || c0 == '\t' || c0 == '\n' || c0 == '\r' || c0 == 11 || c0 == 12 }
-
-fn trimmed(s: const u8[:]) -> const u8[:] {
-    var a = 0;
-    var b = s.len;
-    while a < b && is_ws(s[a]) { a++; }
-    while b > a && is_ws(s[b - 1]) { b--; }
-    return s[a..b];
-}
 
 fn main() {
     let args = console::utf8_args();
@@ -346,7 +338,7 @@ fn main() {
                     log(str("\x1b[31mClient ", padded(cl.id, 3), ", seq ", padded(cl.seq_id, 3), "/", padded(n_seq, 3),
                             ", prompt ", padded(cl.n_prompt, 4), " t, response ", padded(cl.n_decoded, 4), " t, time ", fixed2(dt),
                             " s, speed ", fixed2((cl.n_prompt + cl.n_decoded) / dt), " t/s, cache miss ", n_cache_miss,
-                            " \x1b[0m \n\nInput:    ", trimmed(K_PROMPTS[cl.input]), "\n\x1b[35mResponse: ", trimmed(cl.response), "\x1b[0m\n\n"));
+                            " \x1b[0m \n\nInput:    ", ascii::trim(K_PROMPTS[cl.input]), "\n\x1b[35mResponse: ", ascii::trim(cl.response), "\x1b[0m\n\n"));
                     n_total_prompt += cl.n_prompt;
                     n_total_gen += cl.n_decoded;
                     cl.seq_id = -1;

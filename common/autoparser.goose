@@ -21,20 +21,8 @@ namespace autoparser;
 //
 
 
-fn trim_whitespace(s: const u8[:]) -> const u8[:] {
-    var a = 0;
-    while a < s.len && ascii::is_space(s[a]) { a++; }
-    if a == s.len { return ""; }
-    var e = s.len - 1;
-    while e > a && ascii::is_space(s[e]) { e--; }
-    return s[a..e + 1];
-}
-
-fn trim_leading_whitespace(s: const u8[:]) -> const u8[:] {
-    var a = 0;
-    while a < s.len && ascii::is_space(s[a]) { a++; }
-    return s[a..];
-}
+fn trim_whitespace(s: const u8[:]) -> const u8[:] { ascii::trim(s) }
+fn trim_leading_whitespace(s: const u8[:]) -> const u8[:] { ascii::trim_start(s) }
 
 fn find_from(s: const u8[:], needle: const u8[:], from: i64) -> i64 {
     if from > s.len { return -1; }
