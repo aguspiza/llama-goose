@@ -210,6 +210,7 @@ extern fn backend_get_default_buffer_type(b: Backend) -> Buft = "ggml_backend_ge
 extern fn dev_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_buffer_type";
 extern fn dev_host_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_host_buffer_type";
 extern fn buft_name(b: Buft) -> u64 = "ggml_backend_buft_name";     // a C string
+extern fn buft_is_host(b: Buft) -> bool = "ggml_backend_buft_is_host";
 extern fn backend_alloc_ctx_tensors_from_buft(ctx: Ctx, buft: Buft) -> Buffer = "ggml_backend_alloc_ctx_tensors_from_buft";
 
 // a scheduler of graphs over several backends (ggml_backend_sched_*)
@@ -227,6 +228,7 @@ extern fn backend_buffer_free(buf: Buffer) = "ggml_backend_buffer_free";
 extern fn backend_tensor_copy(src: Tensor, dst: Tensor) = "ggml_backend_tensor_copy";
 extern fn backend_buffer_get_size(buf: Buffer) -> i64 = "ggml_backend_buffer_get_size";
 extern fn backend_buffer_is_host(buf: Buffer) -> bool = "ggml_backend_buffer_is_host";
+extern fn backend_buffer_get_type(buf: Buffer) -> Buft = "ggml_backend_buffer_get_type";
 extern fn backend_graph_compute(b: Backend, g: Graph) -> i32 = "ggml_backend_graph_compute";
 extern fn gallocr_free(g: Gallocr) = "ggml_gallocr_free";
 extern fn gallocr_alloc_graph(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_alloc_graph";

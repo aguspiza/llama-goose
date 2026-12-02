@@ -50,14 +50,15 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, p.model_path);
     var c = context::Context { .. };
     c.unified = p.kv_unified;
     // enough sequences for every -npl
     c.n_seq_max = if p.n_pl.len == 0 { 1 } else { max(p.n_pl[..]) };
     c.n_ubatch = min(p.n_ubatch, p.n_batch);
     c.n_threads = n_threads;
-    context::init(c, m, fit::n_ctx(c, m, p.n_ctx));
+    let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
+    model::load(m, p.model_path);
+    context::init(c, m, n_ctx);
     let n_vocab = vocab::n_tokens();
     let n_kv_max = c.n_ctx;
     let n_batch = p.n_batch;

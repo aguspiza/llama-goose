@@ -52,8 +52,6 @@ tools/mtmd/debug/mtmd-debug.cpp      llama-mtmd-debug: not ported yet
 tools/mtmd/deprecation-warning.cpp   the old programs' names: not needed
 
 # programs
-tools/fit-params/fit-params.cpp        not ported yet (--fit itself is in common/fit)
-tools/fit-params/main.cpp              not ported yet
 tools/tts/tts.cpp                      not ported yet
 tools/tuning/bench.cpp                 not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
 tools/tuning/fa-vec.cpp                not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend

@@ -739,6 +739,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             else if is_falsey(v) { fit::enabled = false; }
             else { runtime(str("error: unknown value for --fit: '", v, "'\n")); }
         },
+        FitPrint => {
+            if is_truthy(v) { fit::print = true; }
+            else if is_falsey(v) { fit::print = false; }
+            else { runtime(str("error: unknown value for --fit-print: '", v, "'\n")); }
+        },
         FitTarget => { fit_target(v); },
         FitCtx => { fit::min_ctx = n; },
         Alias => {
@@ -783,7 +788,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         FromChunk => { params.i_chunk = n; },
         ShowStatistics => { params.show_statistics = true; },
         ParseSpecial => { params.parse_special = true; },
-        // only export-lora uses LoRA adapters and the verbosity: elsewhere they are not ported
+        // only export-lora uses LoRA adapters, and it and fit-params the verbosity: elsewhere they are not ported
         Lora => {
             if ex_cur != Example.ExportLora { invalid("not ported"); }
             var items: u8[>..] = [];
@@ -826,13 +831,16 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             else if v == "mean" { params.cvector_mean = true; }
             else { invalid("invalid value"); }
         },
+        // and fit-params' trace (-lv 4): the debug logs of -lv 5 and -v are not ported
         Verbose => {
-            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            if ex_cur != Example.ExportLora && ex_cur != Example.FitParams { invalid("not ported"); }
             params.verbosity = 2147483647;
+            fit::trace = true;
         },
         Verbosity => {
-            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            if ex_cur != Example.ExportLora && ex_cur != Example.FitParams { invalid("not ported"); }
             params.verbosity = n;
+            fit::trace = n >= 4;
         },
         InFile => {
             var items: u8[>..] = [];
@@ -894,6 +902,29 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         PrefillAssistant => { params.prefill_assistant = b; },
         Offline => { download::offline = true; },
         ListDevices => { print_devices(); exit(0); },
+        Device => {
+            // parse_device_list: none (the CPU alone), or devices by name; the
+            // port offloads to one, the GPU it picks (model::gpu_device)
+            if v == "none" {
+                model::use_gpu = false;
+            } else {
+                var n = 0;
+                var name: u8[>..] = [];
+                each_split(v, ',') {
+                    var found = -1;
+                    for i in ggml::dev_count() {
+                        let dev = ggml::dev_get(i);
+                        name.clear();
+                        ffi::cstr(ggml::dev_name(dev), name);
+                        if name == it && ggml::dev_type(dev) != ggml::DEV_TYPE_CPU { found = i; }
+                    }
+                    if found < 0 { invalid(str("invalid device: ", it)); }
+                    if found != model::gpu_device() { invalid("not ported"); }
+                    n++;
+                };
+                if n > 1 { invalid("not ported"); }
+            }
+        },
         _ => { invalid("not ported"); },
     }
 }
@@ -940,6 +971,9 @@ var usage_text: u8[>..] = [];
 // common_params_parse: false after printing why the arguments are invalid.
 // Before calling it a program may change params' defaults, which -h shows.
 fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
+    // common_init: ggml's messages as common_log shows them, before the
+    // options (-ngl asks for the devices)
+    llama::set_quiet(if llama::quiet { 1 } else { 0 });
     // per-example defaults
     if ex == Example.Completion { params.use_jinja = false; }
     else if ex == Example.Mtmd { params.use_jinja = false; params.sampling.temp = 0.2; }

@@ -58,11 +58,12 @@ fn main() {
     // common_init_from_params
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, p.model_path);
     var c = context::Context { .. };
     c.n_ubatch = min(p.n_ubatch, p.n_batch);
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
-    context::init(c, m, fit::n_ctx(c, m, p.n_ctx));
+    let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
+    model::load(m, p.model_path);
+    context::init(c, m, n_ctx);
     let n_vocab = vocab::n_tokens();
 
     // get_logits: the prompt with BOS as the vocab adds it, every token an output

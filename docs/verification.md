@@ -31,8 +31,8 @@ has the summary.
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
-| `--fit` (`common/fit`): the context left to the model (no `-c`, as llama.cpp's default) cut to leave `-fitt` MiB of the host memory, projected from the weights, the cache and the compute buffer of llama.cpp's worst-case graphs | ported for the host memory | [below](#--fit) |
-| loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported for the CPU (the overrides have only the `CPU` buffer type to go to) | [below](#loading-the-weights) |
+| `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
+| loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
@@ -630,11 +630,61 @@ and its responses, greedy, are the same as llama-mtmd-cli's with SmolVLM
 
 Without `-c`, completion, parallel, mtmd_cli and the server take the
 model's trained context (for each stream), as llama.cpp's programs do since
-their default became 0, and `common/fit` cuts it when the weights, the
-cache and the compute buffer would leave less than `-fitt` MiB (1024) of the
-host memory's total. The compute buffer is measured on the port's own
-worst-case graphs (a ubatch of 512 tokens over every sequence, and one of a
-token per sequence, over the whole cache), allocating nothing. For it to be
+their default became 0. Before the model is loaded, `common/fit` measures
+it ([ADR 0010](../decisions/0010-fit-measures-before-loading.md)): the
+model loaded with `no_alloc` (each tensor placed as a real load places it,
+in buffers of no memory, nothing read) and a context's cache and compute
+buffers (the scheduler's `reserve_size` of the worst-case graph, a ubatch
+of 512 tokens over every sequence, on each backend), summed by device as
+`llama_get_memory_breakdown` gives them. When they would leave less than
+`-fitt` MiB (1024) of the GPU's free memory (of the host memory's total
+without a GPU), it cuts the context, then picks the GPU's layers from the
+back and, for a MoE model, leaves the experts of its layers in host memory
+first (`-ot`), then moves them in as they fit, the first partial layer
+overflowing its feed forward (attention only), its gate and down, or its
+down. `-c`, `-ngl` or `-ot` given are kept, with llama.cpp's warning.
+`tools/fit_params` prints what it picks, or with `-fitp on` the memory.
+
+`scripts`' comparison (`cmpfitp.sh`, the workflow's `llama-fit-params`
+against `tools/fit_params`, the same arguments, one after the other):
+stdout identical, and stderr too at `-lv 4` (every measure's memory table
+and every step of the search), but for the numbers that follow the free
+memory, which moves by a MiB from one run to the next, and the time taken:
+- Qwen3 0.6B: no arguments (`-c 40960 -ngl -1`), `-fitp on` (Vulkan0 372
+  4480 344, Host 121 0 48), `-fit off`, `-fitt 14700` (the context cut to
+  4096, 16 layers), `-fitt 15200` and `16000` (0 layers), `-c 8192`,
+  `-c 0` (the full context kept, 3 layers), `-np 2` (streams), `-ngl 10`
+  and `-ot blk\.1\.=CPU` (the user's, kept; with `-fitt 14700` the
+  failure), `-fitc 8192`, `-dev Vulkan0`, `-dev Vulkan9` (the error);
+  without the GPU (`-dev none`): `-fitp on` (Host 167 4480 346, CPU_REPACK
+  204), `-fitt 29000` (24064), `-np 2`, `-np 3 -kvu`, `-fitt 31900` and
+  `-c 32768 -fitt 30500` (the failures); `-h` (329 lines);
+- granite 3.1 1B-A400M (MoE), `-c 4096`: `-fitt 15000` (25 layers, the
+  first partial one's up kept: UP), `14700` (its gate too: GATE), `15200`
+  (the dense layers alone, 15 of them), `15450` (none); no `-c` with
+  `-fitt 15000`; `-fitp on`;
+- SmallThinker 4B-A0.6B (MoE), `-c 4096`: `-fitt 14000` and `13300` (the
+  first partial layer's attention alone: ATTN; its up: UP), `14800`.
+
+A model that cannot be read stops the port with its runtime error, as in
+the other programs, where llama.cpp's fit logs it and goes on.
+
+The programs fit before they load, as llama.cpp's do, and then load what
+was picked. With Qwen3 0.6B on the GPU: completion's text the same as
+llama-completion's (`compare-completion.sh`) with no flags, `-ngl 0`,
+`-ngl 10`, `-c 512`, `-fitt 14700` (4096 cells and 16 layers, the same
+model buffers, 256.66 MiB on Vulkan0 and 237.70 in Vulkan_Host) and
+`-fitt 15200`; parallel's with and without `-fitt 14700`; results' logits
+with `-fitt 14700`, NMSE 0. Through the servers' `/props` (`cmpfitv.sh`,
+against the workflow's llama-server): no flags (40960), `-fitt 14700`
+(4096), `-np 2 -fitt 14700`, and without the GPU (`-dev none`) the host
+memory's cases of the table below, `-fitt 29000` (26624), `-np 2` (13312)
+and `-fitt 31900` (4096, with the warning). With a GPU and the output layer
+left on the CPU (`-ngl 0`, or fewer layers than all), a tied output is
+read from the token embeddings in the GPU's host buffer, as llama.cpp
+places it, not from a copy in CPU_REPACK.
+
+For the compute buffer to be
 llama.cpp's to the byte, the port's input embeddings now build the graph as
 llama.cpp's `build_inp_embd` does: the token rows, the embeddings given and
 the mixed batch all in it, one computed (`ggml_build_forward_select`), and

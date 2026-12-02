@@ -546,6 +546,7 @@ struct Model {
     meta: gguf::Ctx,
     ctx: ggml::Ctx,          // the weights' tensors
     bufs: ggml::Buffer[8],   // and the buffers allocated for their data, ending with p == 0
+    buf_sizes: i64[8],       // and the size of each (with no_alloc, what it would take)
     host_weight_bytes: i64 = 0,   // the weights' host memory, as --fit counts it
     gpu_weight_bytes: i64 = 0,    // and the GPU's
     lazy_ple: bool = false,       // per_layer_tok_embd read as it is used (--lazy-mode)
@@ -6966,6 +6967,9 @@ var n_gpu_layers = -1;
 var lazy_mode = LazyMode.Auto;
 var repack = true;
 var cpu_overrides: u8[>..] = [];
+// llama_model_params' no_alloc: the weights placed in buffers of no memory
+// and not read, the model only measured (--fit)
+var no_alloc = false;
 
 // The GPU the layers go to, as llama_model_load_from_file picks devices: the
 // first GPU, or with none, the first integrated one; -1 when there is
@@ -7004,7 +7008,7 @@ fn any_base<B>(name: const u8[:], bases: B) -> bool {
     return false;
 }
 
-fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
+fn offload(m: Model&, over: const bool[:], gpu: ggml::Tensor[>..]&) -> bool {
     let dev = gpu_device();
     guard dev >= 0 else { return false; }
     let n_layer = m.hp.n_layer as i64;
@@ -7033,7 +7037,8 @@ fn offload(m: Model&, gpu: ggml::Tensor[>..]&) -> bool {
         } else {
             il = n_layer;
         }
-        guard il >= 0 && offloaded(il) else { continue; }
+        // a tensor overridden to the CPU goes where the CPU's layers' do
+        guard il >= 0 && offloaded(il) && !over[id] else { continue; }
         let t = ggml::get_tensor(m.ctx, name);
         if t.p != 0 { gpu.push(t); }
     }
@@ -7045,11 +7050,15 @@ fn mode_number(mode: LoadMode) -> i32 {
     match mode { Auto, Mmap => 1, None => 0, Mlock => 2, MmapMlock => 3, Dio => 4 }
 }
 
-// Whether a tensor's name matches one of cpu_overrides (std::regex_search).
-fn any_tensor_matches(m: Model&) -> bool {
+// Which tensors (by their id in the GGUF) a pattern of cpu_overrides
+// matches (std::regex_search): overridden to the CPU, as llama.cpp's loader
+// takes tensor_buft_overrides.
+fn overridden_tensors(m: Model&, found: bool[>..]&) {
     var stack: ecma::Frame[>..<] = [];
     var name: u8[>..] = [];
-    var found = false;
+    found.clear();
+    found.resize(gguf::get_n_tensors(m.meta), false);
+    guard cpu_overrides.len > 0 else { return; }
     each_split(cpu_overrides, ',') {
         let pattern = it;
         var insts: ecma::Inst[>..] = [];
@@ -7062,10 +7071,9 @@ fn any_tensor_matches(m: Model&) -> bool {
             gguf::get_tensor_name(m.meta, id, name);
             let text = unicode::cpts_from_utf8(name);
             let s, e = ecma::search(prog, text, 0, text.len, 0, false, false, stack);
-            if s >= 0 { found = true; }
+            if s >= 0 { found[id] = true; }
         }
     };
-    return found;
 }
 
 // llama_model_free: the weights, their tensors and metadata, and the model's
@@ -7201,7 +7209,9 @@ fn load(m: Model&, path: const u8[:]) {
 
     m.backend = ggml::backend_cpu_init();
     llama::set_quiet(if llama::quiet { 1 } else { 0 });
-    let overridden = cpu_overrides.len > 0 && any_tensor_matches(m);
+    var over: bool[>..] = [];
+    overridden_tensors(m, over);
+    let overridden = contains(over, true);
     let tied = if m.output.p != 0 && m.output.p == m.tok_embd.p { m.tok_embd } else { ggml::NONE };
     var output = m.output;
     // TENSOR_READ_LAZY: gemma4's per-layer embeddings
@@ -7210,14 +7220,14 @@ fn load(m: Model&, path: const u8[:]) {
                  (lazy_mode == LazyMode.On || (lazy_mode == LazyMode.Auto && ggml::nbytes(ple) > 4 * 1024 * 1024 * 1024));
     let lazy = if m.lazy_ple { ple } else { ggml::NONE };
     var gpu_tensors: ggml::Tensor[>..] = [];
-    let output_gpu = offload(m, gpu_tensors);
+    let output_gpu = offload(m, over, gpu_tensors);
     var mode = load_mode;
     // a device that cannot load from a mapping (an iGPU's Vulkan): read, as llama.cpp does
     if m.gpu >= 0 && mode == LoadMode.Auto && !llama::dev_mmap_support(m.gpu) { mode = LoadMode.None; }
     guard llama::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
                              repack, overridden, tied, lazy, unused_tensors(m), m.gpu, gpu_tensors, output_gpu,
-                             m.bufs, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
-    if m.per_layer_tok_embd_s.p != 0 {
+                             no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
+    if m.per_layer_tok_embd_s.p != 0 && !no_alloc {
         var v: f32[>..] = [0.0];
         ggml::backend_get_f32(m.per_layer_tok_embd_s, v, 0);
         m.per_layer_tok_embd_scale = v[0];
@@ -7227,9 +7237,9 @@ fn load(m: Model&, path: const u8[:]) {
         m.gpu_backend = ggml::dev_init(dev, 0);
         m.gpu_buft = ggml::dev_buffer_type(dev);
         m.host_buft = ggml::dev_host_buffer_type(dev);
-        for buf in m.bufs {
+        for buf, k in m.bufs {
             guard buf.p != 0 else { break; }
-            if !ggml::backend_buffer_is_host(buf) { m.gpu_weight_bytes += ggml::backend_buffer_get_size(buf); }
+            if ggml::backend_buffer_get_type(buf).p == m.gpu_buft.p { m.gpu_weight_bytes += m.buf_sizes[k]; }
         }
     }
     if tied.p != 0 { m.output = output; }

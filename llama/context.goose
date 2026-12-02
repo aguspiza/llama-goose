@@ -67,7 +67,7 @@ struct Context {
     fused_kv_rows: bool = true,  // resolved by init: the cache's device runs attention over rows
     n_seq_max: i64 = 1,          // the sequences, and the tokens of a ubatch, that size
     n_outputs_max: i64 = 0,      // the most outputs of a ubatch (cparams.n_outputs_max), 0 for its every
-                                 // token: only for projected_bytes' worst case
+                                 // token: only for measure's worst case
     n_ubatch: i64 = 512,         // the sliding-window layers' cache
     n_swa_cells: i64,            // that cache's cells in a stream, 0 without one
     n_enc: i64,
@@ -236,8 +236,9 @@ fn gen_hadamard(n: i64, data: f32[>..]&) {
     }
 }
 
+// n_ctx 0: the model's trained context (llama_context's default).
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
-    make_cache(c, m, n_ctx);
+    make_cache(c, m, if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 });
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
     llama::use_threadpool(m.backend, c.n_threads);
     drop_graph();
@@ -303,27 +304,47 @@ fn free(c: Context&) {
     c = Context { .. };
 }
 
-// The host memory a context like `like` (its sequences, whether unified,
-// its ubatch and outputs) of n_ctx cells would take with the model, as
-// llama.cpp's --fit projects it (common_get_device_memory_data): the weights
-// in host buffers (with the model offloaded, the GPU's memory: its weights;
-// the compute buffer as the CPU's), the cache, and the compute buffer of the worst-case
-// graphs (graph_reserve: a ubatch of n_ubatch tokens over every sequence,
-// and one of a token per sequence, over the whole cache; a unified cache's
-// rows are all its cells). Nothing is allocated. Before init: it makes the streams.
-// T5's graphs are not measured (they need the encoder's output).
-fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
+// The memory of a model and a context, as llama_get_memory_breakdown gives
+// it with no_alloc and common/fit sums it by device: the weights, the cache
+// and the compute buffers on the GPU, and in host memory (CPU_REPACK's are
+// neither, as llama.cpp's --fit counts them).
+struct Memory {
+    gpu_model: i64 = 0,
+    gpu_context: i64 = 0,
+    gpu_compute: i64 = 0,
+    host_model: i64 = 0,
+    host_context: i64 = 0,
+    host_compute: i64 = 0,
+}
+
+// The memory a context like `like` (its sequences, whether unified, its
+// ubatch and outputs) of n_ctx cells would take with the model, measured as
+// llama_context measures it with no_alloc: the cache, and the compute
+// buffers of its worst-case graph (graph_reserve: a ubatch of n_ubatch
+// tokens over every sequence, over the whole cache; a unified cache's rows
+// are all its cells), on each backend of the scheduler. Nothing is
+// allocated. Before init: it makes the streams. T5's graphs are not
+// measured (they need the encoder's output).
+fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max, .. };
     make_cache(t, m, n_ctx);
-    var kv_bytes = 0;
-    let dummy = llama::dummy_alloc(t.kv_ctx, kv_bytes);
-    t.galloc = ggml::gallocr_new(m.backend);
-    let n_seqs = t.n_seq_max;
-    let use_rows = t.unified && m.hp.arch != model::Arch.T5;
-    var compute = 0;
-    for tg in 2 {
-        guard m.hp.arch != model::Arch.T5 else { break; }
-        let n_tokens = pad_to(if tg == 0 { min(t.n_ctx, t.n_ubatch) } else { n_seqs }, n_seqs);
+    var mem = Memory { gpu_model: m.gpu_weight_bytes, host_model: m.host_weight_bytes };
+    let n_layer = m.hp.n_layer as i64;
+    let cpu_buft = ggml::backend_get_default_buffer_type(m.backend);
+    var dummy = ggml::Buffer { p: 0 };
+    var dummy_cpu = ggml::Buffer { p: 0 };
+    if m.gpu >= 0 {
+        if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
+        if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
+        t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, MAX_NODES);
+    } else {
+        dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
+        t.galloc = ggml::gallocr_new(m.backend);
+    }
+    if m.hp.arch != model::Arch.T5 {
+        let n_seqs = t.n_seq_max;
+        let use_rows = t.unified;
+        let n_tokens = pad_to(min(t.n_ctx, t.n_ubatch), n_seqs);
         let n_outputs = if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
         // a slice for each sequence: of the rows, or a stream each
         let n_slices = n_seqs;
@@ -346,14 +367,23 @@ fn projected_bytes(like: Context&, m: model::Model&, n_ctx: i64) -> i64 {
             kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
         };
         kept_slice_outputs = sh.n_slice_outputs;
-        compute = max(compute, build_graph(t, m, sh, false, true));
+        let compute = build_graph(t, m, sh, false, true);
+        // the scheduler's: the GPU's buffer, and the CPU's, in host memory
+        if t.sched.p != 0 {
+            mem.gpu_compute = measured_sizes[0];
+            mem.host_compute = measured_sizes[1];
+        } else {
+            mem.host_compute = compute;
+        }
     }
     drop_graph();
-    ggml::gallocr_free(t.galloc);
-    ggml::backend_buffer_free(dummy);
+    if t.sched.p != 0 { ggml::sched_free(t.sched); }
+    if t.galloc.p != 0 { ggml::gallocr_free(t.galloc); }
+    if dummy.p != 0 { ggml::backend_buffer_free(dummy); }
+    if dummy_cpu.p != 0 { ggml::backend_buffer_free(dummy_cpu); }
     ggml::free(t.kv_ctx);
     ggml::free(t.kv_ctx_cpu);
-    return (if m.gpu >= 0 { m.gpu_weight_bytes } else { m.host_weight_bytes }) + kv_bytes + compute;
+    return mem;
 }
 
 // The cache's cells (llama_kv_cells), for the one context of a program: the
@@ -9747,6 +9777,10 @@ fn drop_graph() {
     kept = Kept { .. };
 }
 
+// What the scheduler would allocate on each of its backends (the GPU's, the
+// CPU's) for the last graph measured.
+var measured_sizes: i64[2];
+
 // Builds the graph of a ubatch of this shape and allocates its tensors: kept.
 // With measure, allocates nothing and gives the buffer it would take.
 fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false) -> i64 {
@@ -9939,6 +9973,11 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     ggml::set_output(out);
     ggml::build_forward_expand(b.gf, out);
     if measure {
+        if c.sched.p != 0 {
+            llama::sched_reserve_size(c.sched, b.gf, measured_sizes);
+            kept = Kept { b: b, out: out, shape: sh, live: false };
+            return measured_sizes[0] + measured_sizes[1];
+        }
         let size = llama::gallocr_measure(c.galloc, b.gf);
         kept = Kept { b: b, out: out, shape: sh, live: false };
         return size;

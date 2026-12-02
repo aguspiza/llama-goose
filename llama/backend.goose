@@ -18,12 +18,14 @@ namespace llama;
 // than their get_rows (llama.cpp's TENSOR_DUPLICATED). lazy: a tensor read
 // from the mapping as it is used, whatever the mode (p == 0 for none).
 // unused: tensors of ctx no one reads, neither placed nor read (with a
-// warning). bufs gets the buffers allocated, ending with p == 0;
-// host_bytes the CPU buffer type's share, as --fit counts it.
+// warning). bufs gets the buffers allocated, ending with p == 0, and sizes
+// the size of each; host_bytes the host buffer types' share, as --fit counts
+// it. no_alloc: the tensors placed in buffers of no memory, nothing read
+// (llama.cpp's no_alloc, to measure).
 extern fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: const ggml::Tensor[:], matmul_id: const ggml::Tensor[:],
                        n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                        unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
-                       bufs: ggml::Buffer[:], host_bytes: i64&, output: ggml::Tensor&) -> bool = "lg_load_weights";
+                       no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&) -> bool = "lg_load_weights";
 // The weights load_weights placed: bufs, the buffers over the mapping, the
 // memory locked and the mapping, given back.
 extern fn free_weights(bufs: ggml::Buffer[:]) = "lg_free_weights";
@@ -38,8 +40,10 @@ extern fn set_quiet(q: i32) = "lg_set_quiet";
 // given a buffer of no memory (to free) so that graphs that read them can
 // be measured; and the buffer a graph would need.
 extern fn host_memory_total() -> i64 = "lg_host_memory_total";
-extern fn dummy_alloc(ctx: ggml::Ctx, size: i64&) -> ggml::Buffer = "lg_dummy_alloc";
+extern fn dummy_alloc(ctx: ggml::Ctx, buft: ggml::Buft, size: i64&) -> ggml::Buffer = "lg_dummy_alloc";
 extern fn gallocr_measure(g: ggml::Gallocr, graph: ggml::Graph) -> i64 = "lg_gallocr_measure";
+// and the scheduler's, on each of its backends
+extern fn sched_reserve_size(s: ggml::Sched, graph: ggml::Graph, sizes: i64[:]) = "lg_sched_reserve_size";
 
 // whether the i-th device can load weights from a mapping (caps.mmap_support)
 extern fn dev_mmap_support(i: i64) -> bool = "lg_dev_mmap_support";

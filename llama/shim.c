@@ -23,8 +23,23 @@
 //
 
 // Quiet: no log messages from here or from ggml, errors only (what
-// llama_log_set does with a callback that drops the rest).
+// llama_log_set does with a callback that drops the rest). Else ggml's
+// messages but its debug ones, as common_log shows them at its default
+// verbosity (common_init's llama_log_set): a continued message at the
+// level of the one it continues.
 static int lg_quiet = 0;
+static enum ggml_log_level lg_log_last = GGML_LOG_LEVEL_INFO;
+
+static void lg_log_info(enum ggml_log_level level, const char * text, void * user_data) {
+    (void) user_data;
+    if (level == GGML_LOG_LEVEL_CONT) {
+        level = lg_log_last;
+    }
+    lg_log_last = level;
+    if (level != GGML_LOG_LEVEL_DEBUG) {
+        fputs(text, stderr);
+    }
+}
 
 static void lg_log_errors(enum ggml_log_level level, const char * text, void * user_data) {
     (void) user_data;
@@ -35,7 +50,7 @@ static void lg_log_errors(enum ggml_log_level level, const char * text, void * u
 
 void lg_set_quiet(int q) {
     lg_quiet = q;
-    ggml_log_set(q ? lg_log_errors : NULL, NULL);
+    ggml_log_set(q ? lg_log_errors : lg_log_info, NULL);
 }
 
 // Whether a weight in buft can be read by mul_mat (llama.cpp's weight_buft_supported).
@@ -188,6 +203,7 @@ static void lg_place(struct ggml_tensor * t, uint8_t * data, ggml_backend_buffer
 }
 
 typedef struct { int32_t * data; int64_t len; } lg_i32s;
+typedef struct { int64_t * data; int64_t len; } lg_i64s;
 
 // llama_prefetch_rows: the pages of rows of a matrix in host memory read ahead.
 void lg_prefetch_rows(const struct ggml_tensor * t, lg_i32s rows) {
@@ -225,15 +241,16 @@ void lg_prefetch_rows(const struct ggml_tensor * t, lg_i32s rows) {
 // (the input layer's) in its host buffer type, as llama.cpp's CPU buffer
 // list then starts with it; output_gpu: the output layer is offloaded, so a
 // tied output is a copy there. out gets the allocated
-// buffers, null-ended; host_bytes what the CPU buffer type would allocate
-// (llama.cpp's host memory whatever the mode, for --fit).
+// buffers, null-ended, and sizes the size of each; host_bytes what the
+// host buffer types would allocate (llama.cpp's host memory whatever the
+// mode, for --fit). no_alloc: placed but neither allocated nor read.
 bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx, lg_bytes path_b,
                      lg_tensors matmul, lg_tensors matmul_id, int64_t n_ids, int32_t mode, bool repack,
                      bool warn_overrides, struct ggml_tensor * tied, struct ggml_tensor * lazy, lg_tensors unused,
                      int64_t gpu_index, lg_tensors gpu, bool output_gpu,
-                     lg_buffers out, int64_t * host_bytes, struct ggml_tensor ** output) {
+                     bool no_alloc, lg_buffers out, lg_i64s sizes, int64_t * host_bytes, struct ggml_tensor ** output) {
     ggml_backend_buffer_t * bufs = out.data;
-    const int64_t n_bufs = out.len;
+    const int64_t n_bufs = out.len < sizes.len ? out.len : sizes.len;
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
     lg_get_extra_bufts_t get_extra = (lg_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
@@ -341,7 +358,11 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
     int dup_pick = cpu;
     size_t dup_offs = 0;
     if (tied) {
-        for (int b = 0; b < cpu && !output_gpu; b++) {
+        // the output layer's buffer type, picked as a weight of its layer
+        // is: the GPU's when it is offloaded; else the first of the CPU's
+        // list that takes the product, which with a GPU starts with its
+        // host buffer type, as the input layer's does
+        for (int b = 0; b < cpu && !output_gpu && host_b < 0; b++) {
             if (lg_mul_mat_supported(tied, bufts[b], dev)) {
                 dup_pick = b;
                 break;
@@ -349,6 +370,8 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         }
         if (output_gpu) {
             dup_pick = gpu_b;
+        } else if (host_b >= 0) {
+            dup_pick = host_b;
         }
         int tied_pick = cpu;
         i = 0;
@@ -371,6 +394,51 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         if (ggml_backend_buft_is_host(bufts[b])) {
             *host_bytes += (int64_t) size[b];
         }
+    }
+    // the buffers, by the name of their type (llama.cpp's ctx_map order)
+    ggml_backend_buffer_type_t by_name[LG_MAX_BUFTS];
+    memcpy(by_name, bufts, (size_t) n * sizeof by_name[0]);
+    qsort(by_name, (size_t) n, sizeof by_name[0], lg_buft_name_cmp);
+
+    // no_alloc (llama.cpp's memory-fit pass): a buffer of no memory for each
+    // buffer type, given to its tensors so that graphs over them can be
+    // measured, and the size it would take (the lazy tensor's in its type's,
+    // as no mapping is made); nothing read
+    if (no_alloc) {
+        int64_t nb = 0;
+        for (int o = 0; o < n; o++) {
+            int b = 0;
+            while (bufts[b] != by_name[o]) { b++; }
+            const size_t bytes = size[b] + (lazy_i >= 0 && pick[lazy_i] == b ? lazy_size : 0);
+            if (bytes == 0) {
+                continue;
+            }
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(bufts[b], 0);
+            if (!buf) {
+                free(pick);
+                free(offs);
+                return false;
+            }
+            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            i = 0;
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t), i++) {
+                if (pick[i] == b) {
+                    t->buffer = buf;
+                }
+            }
+            if (dup && dup_pick == b) {
+                dup->buffer = buf;
+            }
+            if (!lg_quiet) {
+                fprintf(stderr, "load_tensors: %12s model buffer size = %8.2f MiB\n", ggml_backend_buft_name(bufts[b]), bytes / 1024.0 / 1024.0);
+            }
+            sizes.data[nb] = (int64_t) bytes;
+            bufs[nb++] = buf;
+        }
+        bufs[nb] = NULL;
+        free(pick);
+        free(offs);
+        return true;
     }
 
     char * path = (char *) malloc((size_t) path_b.len + 1);
@@ -410,10 +478,6 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         }
     }
 
-    // the buffers, by the name of their type (llama.cpp's ctx_map order)
-    ggml_backend_buffer_type_t by_name[LG_MAX_BUFTS];
-    memcpy(by_name, bufts, (size_t) n * sizeof by_name[0]);
-    qsort(by_name, (size_t) n, sizeof by_name[0], lg_buft_name_cmp);
     // the buffers over the mapping, kept; each tensor's group: its buffer type, or LG_LAZY
     ggml_backend_buffer_t * mapped = (ggml_backend_buffer_t *) malloc((size_t) (2 * n_tensors + 2) * sizeof(ggml_backend_buffer_t));
     int64_t n_mapped = 0;
@@ -464,6 +528,7 @@ bool lg_load_weights(const struct gguf_context * meta, struct ggml_context * ctx
         }
         shown_name[n_shown] = ggml_backend_buft_name(bufts[b]);
         shown_size[n_shown++] = size[b];
+        sizes.data[nb] = (int64_t) size[b];
         bufs[nb++] = buf;
     }
     // the lazy context comes after the others
@@ -654,11 +719,10 @@ int64_t lg_host_memory_total(void) {
     return (int64_t) total;
 }
 
-// The bytes ctx's tensors would take in a CPU buffer, and a buffer of no
-// memory given to each of them, so that a graph that reads them can be
-// measured (llama.cpp's no_alloc dummy buffers). Gives the buffer, to free.
-ggml_backend_buffer_t lg_dummy_alloc(struct ggml_context * ctx, int64_t * size) {
-    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+// The bytes ctx's tensors would take in a buffer of type buft, and a
+// buffer of no memory given to each of them, so that a graph that reads them
+// can be measured (llama.cpp's no_alloc dummy buffers). Gives the buffer, to free.
+ggml_backend_buffer_t lg_dummy_alloc(struct ggml_context * ctx, ggml_backend_buffer_type_t buft, int64_t * size) {
     *size = (int64_t) ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft);
     ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, 0);
     for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
@@ -672,6 +736,16 @@ int64_t lg_gallocr_measure(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     size_t size = 0;
     ggml_gallocr_reserve_n_size(galloc, graph, NULL, NULL, &size);
     return (int64_t) size;
+}
+
+// The size of the buffer the scheduler would allocate on each of its
+// backends for graph (sizes, in their order), allocating nothing.
+void lg_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * graph, lg_i64s sizes) {
+    size_t s[8] = {0};
+    ggml_backend_sched_reserve_size(sched, graph, s);
+    for (int64_t i = 0; i < sizes.len && i < 8; i++) {
+        sizes.data[i] = (int64_t) s[i];
+    }
 }
 
 // LLAMA_GOOSE_TRACE_NODES: the scheduler's eval callback prints each node's

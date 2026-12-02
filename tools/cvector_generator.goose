@@ -352,12 +352,13 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, p.model_path);
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     var c = context::Context { n_threads: n_threads, .. };
     c.n_ubatch = min(p.n_ubatch, p.n_batch);
     c.cpu_sched = true;
-    context::init(c, m, fit::n_ctx(c, m, p.n_ctx));
+    let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
+    model::load(m, p.model_path);
+    context::init(c, m, n_ctx);
     // pass the callback to the backend scheduler
     eval_hook::set(c.sched);
 

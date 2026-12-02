@@ -109,9 +109,10 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, model_path);
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
-    context::init(c, m, fit::n_ctx(c, m, n_ctx));
+    n_ctx = fit::apply(c, model_path, n_ctx);
+    model::load(m, model_path);
+    context::init(c, m, n_ctx);
     n_ctx = c.n_ctx;
     if ctx_shift && !context::can_shift(c, m) {
         write_stderr("common_init_from_params: KV cache shifting is not supported for this context, disabling KV cache shifting\n");

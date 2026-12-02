@@ -1825,11 +1825,17 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, p.model_path);
     // the port keeps one sequence in a recurrent model's cache, and in T5's
-    if p.n_parallel > 1 && (context::any_recurrent(m) || m.hp.arch == model::Arch.T5) {
-        log_err(str("main: this model's cache holds one sequence here: set '--batch-size' to at most '--ctx-size' (", n_ctx, ")\n"));
-        exit(1);
+    // (the model measured, before the context is fitted to it)
+    if p.n_parallel > 1 {
+        var peek = model::Model { .. };
+        fit::load_measured(peek, p.model_path);
+        let one_seq = context::any_recurrent(peek) || peek.hp.arch == model::Arch.T5;
+        model::free(peek);
+        if one_seq {
+            log_err(str("main: this model's cache holds one sequence here: set '--batch-size' to at most '--ctx-size' (", n_ctx, ")\n"));
+            exit(1);
+        }
     }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var c = context::Context { n_threads: n_threads, .. };
@@ -1837,7 +1843,9 @@ fn main() {
     c.n_seq_max = p.n_parallel;
     c.n_ubatch = min(p.n_ubatch, p.n_batch);
     c.cpu_sched = true;
-    context::init(c, m, fit::n_ctx(c, m, p.n_ctx));
+    let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
+    model::load(m, p.model_path);
+    context::init(c, m, n_ctx_fit);
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
     eval_hook::set(c.sched);

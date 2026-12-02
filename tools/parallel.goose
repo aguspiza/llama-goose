@@ -163,13 +163,14 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, model_path);
     let n_ubatch = min(p.n_ubatch, n_batch);
     var c = context::Context { .. };
     c.unified = kv_unified;
     c.n_seq_max = n_clients + 1;     // and the system prompt's
     c.n_ubatch = n_ubatch;
-    context::init(c, m, fit::n_ctx(c, m, n_ctx));
+    let n_ctx_fit = fit::apply(c, model_path, n_ctx);
+    model::load(m, model_path);
+    context::init(c, m, n_ctx_fit);
     sampler::apply_model_defaults(sp, m.meta);
 
     log("\n\n");

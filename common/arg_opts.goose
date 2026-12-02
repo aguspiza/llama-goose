@@ -33,7 +33,7 @@ enum Opt {
     ImageMinTokens, ImageMaxTokens, MtmdBatchMaxTokens, VideoFps, VideoTimestampInterval,
     VideoFfmpegDir, Rpc, LoadMode, LazyMode, Numa, Device, ListDevices, OverrideTensor, CpuMoe,
     NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
-    Fit, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
+    Fit, FitPrint, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
     HfRepo, HfFile, HfToken, Junk, Output, OutputFrequency, ImatOutputFormat, SaveFrequency, ProcessOutput,
     Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
@@ -729,6 +729,11 @@ fn add_options(ex: Example) {
     if add(Opt.Fit, Kind.Str, "-fit --fit", "", "[on|off]", "", "LLAMA_ARG_FIT", EX_COMMON, 0, 0) {
         h("whether to adjust unset arguments to fit in device memory ('on' or 'off', default: '");
         h(if fit::enabled { "on" } else { "off" });
+        h("')");
+    }
+    if add(Opt.FitPrint, Kind.Str, "-fitp --fit-print", "", "[on|off]", "", "LLAMA_ARG_FIT_ESTIMATE", EX_FIT_PARAMS, 0, 0) {
+        h("print the estimated required memory ('on' or 'off', default: '");
+        h(if fit::print { "on" } else { "off" });
         h("')");
     }
     if add(Opt.FitTarget, Kind.Str, "-fitt --fit-target", "", "MiB0,MiB1,MiB2,...", "", "LLAMA_ARG_FIT_TARGET", EX_COMMON, 0, 0) {

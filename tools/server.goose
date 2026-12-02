@@ -3079,12 +3079,19 @@ fn setup() {
     }
 
     model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, model_path);
     c.n_threads = n_threads;
     c.n_ubatch = min(n_batch, p.n_ubatch);
     // the slots: llama-server's 4 by default, in one cache unified for them; those
-    // of -np, a stream of the cache each unless -kvu
-    if context::any_recurrent(m) || m.hp.arch == model::Arch.T5 {
+    // of -np, a stream of the cache each unless -kvu (the model measured,
+    // before the context is fitted to it)
+    var one_seq = false;
+    {
+        var peek = model::Model { .. };
+        fit::load_measured(peek, model_path);
+        one_seq = context::any_recurrent(peek) || peek.hp.arch == model::Arch.T5;
+        model::free(peek);
+    }
+    if one_seq {
         if n_slots > 1 { write_stderr("warning: this model's cache holds one sequence: one slot\n"); }
         n_slots = 1;
     }
@@ -3097,7 +3104,9 @@ fn setup() {
     c.n_seq_max = n_slots;
     c.n_outputs_max = min(n_slots, n_batch);    // a token of each slot (server_output_limits)
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
-    context::init(c, m, fit::n_ctx(c, m, n_ctx));
+    let n_ctx_fit = fit::apply(c, model_path, n_ctx);
+    model::load(m, model_path);
+    context::init(c, m, n_ctx_fit);
     if mmproj_path.len > 0 {
         mtmd::load_clip(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu);
         if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {

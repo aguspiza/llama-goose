@@ -96,7 +96,7 @@ jobs:
           cmake --build build -j 4 --target llama-simple llama-completion llama-cli llama-server \
             llama-perplexity llama-batched llama-parallel llama-mtmd-cli llama-bench llama-eval-callback \
             llama-tokenize llama-batched-bench llama-results llama-gguf-split llama-quantize llama-imatrix \
-            llama-export-lora llama-cvector-generator
+            llama-export-lora llama-cvector-generator llama-fit-params
 
       - name: Build with RPC
         run: |
