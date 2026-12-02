@@ -696,6 +696,11 @@ qwen4exp-moe.gguf step0 0fe29691c8faf736 0x1.c8e31p-5
 qwen4exp-moe.gguf step1 f55705fa57b1aaf2 -0x1.064d8ap-4
 qwen4exp-moe.gguf step2 bd0448ca3fbc798a 0x1.dccf4p-11
 qwen4exp-moe.gguf step3 e4864de6262d7fa1 -0x1.71769p-5
+qwen4exp-topk8-moe.gguf prompt 715082098d4e6216 -0x1.754ad2p-6
+qwen4exp-topk8-moe.gguf step0 283c196f85de1843 0x1.c8d41ep-5
+qwen4exp-topk8-moe.gguf step1 80754746d3693b06 -0x1.064afp-4
+qwen4exp-topk8-moe.gguf step2 813490cec15f01a7 0x1.d49f8p-11
+qwen4exp-topk8-moe.gguf step3 7af6ffa9659d9300 -0x1.7164p-5
 refact-dense.gguf prompt 7ad068a81d3e9ce0 0x1.59f14ep-3
 refact-dense.gguf step0 962f30fb10a866a1 0x1.5c82dap-2
 refact-dense.gguf step1 0bf1e0f320b30c44 -0x1.12fb14p-4

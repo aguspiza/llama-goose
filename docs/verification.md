@@ -1008,6 +1008,21 @@ as `set_input_kpool` sets them; the layout is grouped again from the
 cells at each ubatch, where llama.cpp extends the one it keeps, with the
 same pools. The tiny model keeps every pool, so a variant keeping 2
 (`glm5-next-topk8-moe.gguf`) checks the selection; both give llama.cpp's
+logits. qwen4exp: hc residual streams mixed by low-rank gates in place
+of the norms (the fused `ggml_dsv4_hc_pre_gated` and `ggml_dsv4_hc_post`
+with the identity mix; the final mixer, unfused, as the output norm),
+PLE n-gram hash embeddings into a linear layer (each token's rows of the
+table hashed on the host from its n-grams, the tokens before it read
+from the cache's cells, which now keep their tokens; the table's scale
+read after the load; a dilated causal convolution with its history in a
+row of its own of the recurrent cache), gated delta nets with a sigmoid
+output gate, qwen35's gated attention without the projections' biases,
+experts and a gated shared one. Its attention layers keep the cells QSA
+picks: glm5-next's k-pool by cell order (blocks of consecutive cells,
+the token's rank giving its visible blocks and tail), the pooled key the
+members' mean, normed and rotated to the first member's position. The
+tiny model keeps every block, so a variant keeping 2
+(`qwen4exp-topk8-moe.gguf`) checks the selection; both give llama.cpp's
 logits. The accumulation precision some weights' products get
 (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now set
 in `context::mm`, as `build_lora_mm` sets it, on every product of those

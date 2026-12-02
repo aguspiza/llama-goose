@@ -135,6 +135,8 @@ qwen3next-moe.gguf
 qwen3tts-dense.gguf
 qwen3vl-dense.gguf
 qwen3vlmoe-moe.gguf
+qwen4exp-moe.gguf
+qwen4exp-topk8-moe.gguf
 refact-dense.gguf
 refact-moe.gguf
 ricursive-dense.gguf

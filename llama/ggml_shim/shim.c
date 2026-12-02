@@ -169,6 +169,10 @@ void lg_gguf_get_arr_f32(const struct gguf_context * ctx, int64_t id, lg_f32s ds
 void lg_gguf_get_arr_u8(const struct gguf_context * ctx, int64_t id, lg_bytes dst) {
     memcpy(dst.data, gguf_get_arr_data(ctx, id), (size_t) dst.len);
 }
+typedef struct { uint64_t * data; int64_t len; } lg_u64s;
+void lg_gguf_get_arr_u64(const struct gguf_context * ctx, int64_t id, lg_u64s dst) {
+    memcpy(dst.data, gguf_get_arr_data(ctx, id), (size_t) dst.len * sizeof(uint64_t));
+}
 
 //
 // backends, buffers, and tensor data

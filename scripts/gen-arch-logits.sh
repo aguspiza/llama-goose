@@ -37,5 +37,7 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/kimi-k31-moe.gguf" "$models/kim
 python3 "$root/scripts/gguf-set-u32.py" "$models/minimax-m3-moe.gguf" "$models/minimax-m3-topk4-moe.gguf"     minimax-m3.attention.indexer.top_k 4
 # and glm5-next's k-pool indexer keeping 2 pools of 4 tokens and the incomplete one
 python3 "$root/scripts/gguf-set-u32.py" "$models/glm5-next-moe.gguf" "$models/glm5-next-topk8-moe.gguf"     glm5-next.attention.indexer.top_k 8
+# and qwen4exp's QSA keeping 2 blocks of 4 cells and the incomplete one
+python3 "$root/scripts/gguf-set-u32.py" "$models/qwen4exp-moe.gguf" "$models/qwen4exp-topk8-moe.gguf"     qwen4exp.attention.indexer.top_k 8
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"

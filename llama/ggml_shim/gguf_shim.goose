@@ -36,6 +36,7 @@ extern fn get_arr_str(ctx: Ctx, id: i64, i: i64, out: u8[>..]&) = "lg_gguf_get_a
 extern fn get_arr_i32(ctx: Ctx, id: i64, dst: i32[:]) = "lg_gguf_get_arr_i32";
 extern fn get_arr_f32(ctx: Ctx, id: i64, dst: f32[:]) = "lg_gguf_get_arr_f32";
 extern fn get_arr_u8(ctx: Ctx, id: i64, dst: u8[:]) = "lg_gguf_get_arr_u8";
+extern fn get_arr_u64(ctx: Ctx, id: i64, dst: u64[:]) = "lg_gguf_get_arr_u64";
 extern fn find_tensor(ctx: Ctx, name: const u8[:]) -> i64 = "lg_gguf_find_tensor";
 extern fn get_tensor_name(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_tensor_name";
 // Reads every tensor of ctx (made by init_with_tensors and allocated in a
