@@ -23,6 +23,8 @@ deepseek32-moe.gguf
 deepseek32-topk8-moe.gguf
 deepseek4-moe.gguf
 deepseek4-topk8-moe.gguf
+deepseek41-moe.gguf
+deepseek41-topk8-moe.gguf
 domynedge-dense.gguf
 dots1-moe.gguf
 dots3note-moe.gguf

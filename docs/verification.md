@@ -1039,10 +1039,24 @@ indexer's windows overlapping) built on the host as
 (`n_rs_seq` 0) nor tokens of several sequences, and a unified cache with
 several sequences refused. The tiny model keeps every block, so a
 variant keeping 8 (`deepseek4-topk8-moe.gguf`) checks the selection;
-both give llama.cpp's logits. The accumulation precision some weights'
-products get (`llama_prec_policy`: glm4's and jais2's `wo` and
-`ffn_down`) is now set in `context::mm`, as `build_lora_mm` sets it, on
-every product of those weights rather than at two call sites.
+both give llama.cpp's logits. deepseek41: deepseek4's attention (no Q
+norm) with V4.1's cache: CSA ratio 2 and HCA ratio 1 without overlap,
+each compressed row the latent and its index key ([kv | index K]),
+written by the kv source layers and read by the layers after them; the
+index source layers' top k (the candidate source picks blocks of rows,
+pinning the newest, and the later sources score inside them) reused by
+the layers after them; for at most 32 queries in one stream the picked
+rows sorted and gathered (one attention stream per query), else masked.
+Engram: qwen4exp's n-gram hash with a set of constants per Engram layer
+and a token map, its rows gated per stream into the streams. Single-pass
+mHC: a sublayer's streams collapsed by the previous sublayer's pre mix,
+the output by the last one; the router in F32. The tiny model keeps
+every row and block, so a variant keeping 8 rows in 2 blocks
+(`deepseek41-topk8-moe.gguf`) checks both selections; both give
+llama.cpp's logits. The accumulation precision some weights' products
+get (`llama_prec_policy`: glm4's and jais2's `wo` and `ffn_down`) is now
+set in `context::mm`, as `build_lora_mm` sets it, on every product of
+those weights rather than at two call sites.
 
 ## Downloads (-hf)
 

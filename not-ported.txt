@@ -67,7 +67,6 @@ src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported yet
 src/models/clip.cpp                  not ported yet
 src/models/deepseek2ocr.cpp          not ported yet
-src/models/deepseek41.cpp            not ported yet
 src/models/dflash.cpp                not ported yet
 src/models/dflash2.cpp               not ported yet
 src/models/dream.cpp                 not ported yet

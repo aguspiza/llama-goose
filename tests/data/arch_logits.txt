@@ -123,6 +123,11 @@ deepseek41-moe.gguf step0 adb8b258ec0c9590 -0x1.916efp-3
 deepseek41-moe.gguf step1 ac7ab7cbcd1f28f5 0x1.909634p-5
 deepseek41-moe.gguf step2 d6c9816063f3194a -0x1.f10f4p-3
 deepseek41-moe.gguf step3 162390d7a9b4f217 -0x1.83777ep-2
+deepseek41-topk8-moe.gguf prompt 2c89b9d42dbed5d9 0x1.007e3cp-4
+deepseek41-topk8-moe.gguf step0 d5292196c78866ba -0x1.8f8878p-3
+deepseek41-topk8-moe.gguf step1 6ec12fefe59b26ac 0x1.4ad56p-6
+deepseek41-topk8-moe.gguf step2 080df9b1501915d1 -0x1.28d324p-2
+deepseek41-topk8-moe.gguf step3 5e47296e119623a2 -0x1.81889p-2
 domynedge-dense.gguf prompt 807d40cc69385cfe 0x1.873c7p-8
 domynedge-dense.gguf step0 f4eaf9a5fa91d037 0x1.0a1c1cp-3
 domynedge-dense.gguf step1 f21888846e57b68a -0x1.023e74p-3

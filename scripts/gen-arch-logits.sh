@@ -41,5 +41,8 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/glm5-next-moe.gguf" "$models/gl
 python3 "$root/scripts/gguf-set-u32.py" "$models/qwen4exp-moe.gguf" "$models/qwen4exp-topk8-moe.gguf"     qwen4exp.attention.indexer.top_k 8
 # and deepseek4's indexer keeping 8 of the compressed blocks
 python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek4-moe.gguf" "$models/deepseek4-topk8-moe.gguf"     deepseek4.attention.indexer.top_k 8
+# and deepseek41's indexer keeping 8 compressed rows inside 2 candidate blocks
+python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek41-moe.gguf" "$tmp/deepseek41-topk8.gguf"     deepseek41.attention.indexer.top_k 8
+python3 "$root/scripts/gguf-set-u32.py" "$tmp/deepseek41-topk8.gguf" "$models/deepseek41-topk8-moe.gguf"     deepseek41.attention.indexer.candidate_top_k_blocks 2
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"
