@@ -43,7 +43,6 @@ let QUANT_DESCS = [" 1.125 bpw quantization", " 2.25 bpw quantization (group 64)
                    "only copy tensors, no quantizing"];
 
 fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-fn upper(c: u8) -> u8 { if c >= 'a' && c <= 'z' { c - 32 } else { c } }
 
 fn striequals(a: const u8[:], b: const u8[:]) -> bool {
     guard a.len == b.len else { return false; }
@@ -53,8 +52,8 @@ fn striequals(a: const u8[:], b: const u8[:]) -> bool {
 
 // try_parse_ftype: a name (any case), or a number that is one's ftype; the option's index
 fn try_parse_ftype(s: const u8[:]) -> i64 {
-    var up: u8[>..] = [];
-    for c in s { up.push(upper(c)); }
+    var up = str(s);
+    to_upper(up);
     for n, i in QUANT_NAMES { if striequals(n, up) { return i; } }
     var ok = 0;
     let v = number::c_stoi(up, 10, ok);
@@ -162,8 +161,8 @@ fn parse_tensor_type(data: const u8[:]) -> bool {
     if sep < 0 { write_stdout(str("\nparse_tensor_type: malformed tensor type '", data, "'\n\n")); return false; }
     if sep == 0 { write_stdout("\nparse_tensor_type: missing tensor name\n\n"); return false; }
     if data.len - sep == 1 { write_stdout("\nparse_tensor_type: missing quantization type\n\n"); return false; }
-    var tn: u8[>..] = [];
-    for c in data[..sep] { tn.push(lower(c)); }
+    var tn = str(data[..sep]);
+    to_lower(tn);
     let t = parse_ggml_type(data[sep + 1..]);
     quant::add_tensor_type(tn, t);
     if t == ggml::TYPE_COUNT {
