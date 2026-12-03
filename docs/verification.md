@@ -738,6 +738,12 @@ projects the same and picks 24064. Through the servers' `/props`
 - The tensors no loader asks for (GLM-OCR's MTP layer, 220 MiB) are neither
   placed nor read, with llama.cpp's warning; the server's `/models` counts
   only the ones loaded.
+- A head the port gives nothing from is loaded as llama.cpp loads it:
+  qwen3's and qwen3vl's classifier (`cls.output.weight`, for rank
+  pooling) and qwen35's embedding projection (`cls.output.weight` and
+  `.bias`). test-llama-archs' qwen35 model has the projection: the GPU's
+  model buffer was 4.90 MiB without it, and is 5.15 MiB with it, as
+  llama-fit-params' 5 MiB (`-fitp on`) shows; the logits are unchanged.
 
 `cmpload.sh` runs llama-completion and tools/completion with the same flags
 and compares the text and the loader's lines (the buffers and their sizes,

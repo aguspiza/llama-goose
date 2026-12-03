@@ -3771,7 +3771,9 @@ fn load_tensors_qwen(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output = tensor(m, "output.weight", false);
     if m.hp.arch == Arch.Qwen2 || m.hp.arch == Arch.Qwen2vl { m.output_b = tensor(m, "output.bias", false); }
-    if m.hp.arch == Arch.Qwen3vl && tensor(m, "cls_out.weight", false).p != 0 { abort("qwen3vl classifier: not ported yet"); }
+    // qwen3's and qwen3vl's classifier, loaded as llama.cpp loads it: only
+    // rank pooling reads it, and the port has no pooling
+    if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Qwen3vl { tensor(m, "cls.output.weight", false); }
     if m.output.p == 0 {
         if m.hp.arch == Arch.Qwen2moe { abort("missing tensor 'output.weight'"); }   // required there
         m.output = m.tok_embd;
@@ -3817,7 +3819,12 @@ fn load_tensors_qwen35(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output = tensor(m, "output.weight", false);
     if m.output.p == 0 { m.output = m.tok_embd; }
-    if tensor(m, "cls_out.weight", false).p != 0 { abort("qwen35 embedding projection: not ported yet"); }
+    // qwen35's embedding projection, loaded as llama.cpp loads it: only the
+    // embeddings read it, and the port gives none
+    if m.hp.arch == Arch.Qwen35 {
+        tensor(m, "cls.output.weight", false);
+        tensor(m, "cls.output.bias", false);
+    }
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         ly.attn_post_norm = layer_tensor(m, il, "post_attention_norm");
