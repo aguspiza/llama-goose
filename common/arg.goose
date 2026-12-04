@@ -74,6 +74,10 @@ root struct Params {
     antiprompt: u8[>..] = [],
     image: u8[>..] = [],             // --image, --audio, --video
     out_file: u8[>..] = [],
+    tts_lang: u8[>..] = [],
+    tts_voice: u8[>..] = [],
+    tts_speaker_file: u8[>..] = [],
+    tts_speaker_text: u8[>..] = [],
     server_base: u8[>..] = [],
     usage: bool = false,
     completion: bool = false,
@@ -775,6 +779,19 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         ServerBase => { params.server_base.clear(); params.server_base.append(v); },
         Output => { params.out_file.clear(); params.out_file.append(v); },
+        // the server's /tts is not ported
+        TtsLang => {
+            if ex_cur != Example.Tts { invalid("not ported"); }
+            params.tts_lang.clear();
+            params.tts_lang.append(v);
+        },
+        TtsVoice => {
+            if ex_cur != Example.Tts { invalid("not ported"); }
+            params.tts_voice.clear();
+            params.tts_voice.append(v);
+        },
+        TtsSpeakerFile => { params.tts_speaker_file.clear(); params.tts_speaker_file.append(v); },
+        TtsSpeakerText => { params.tts_speaker_text.clear(); params.tts_speaker_text.append(v); },
         OutputFrequency => { params.n_out_freq = n; },
         ImatOutputFormat => {
             if v == "gguf" { params.imat_dat = -1; }
@@ -980,6 +997,12 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     else if ex == Example.Server { params.n_parallel = -1; }
     else if ex == Example.Tokenize { params.parse_special = true; }
     else if ex == Example.Results { params.escape = false; }
+    else if ex == Example.Tts {
+        params.out_file.clear();
+        params.out_file.append("output.wav");
+        params.sampling.penalty_repeat = 1.05;
+        params.sampling.penalty_last_n = -1;
+    }
     params.use_color = console::tty_can_use_colors();
     ex_cur = ex;
     text.clear();

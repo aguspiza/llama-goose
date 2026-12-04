@@ -7,6 +7,9 @@ import llama from "../llama";
 import llama.vocab;
 import .image;
 import .clip;
+import .audio;
+import .gen_audio;
+import .helper_gen;
 namespace mtmd;
 
 // mtmd_default_marker

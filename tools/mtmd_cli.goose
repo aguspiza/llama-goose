@@ -155,7 +155,7 @@ fn main() {
                 mtmd::encode_image(clip, img, embd);
                 var pos: i64[>..] = [];
                 for j in k.n { pos.push(n_past + j); }
-                context::decode_embd(c, m, embd, pos, 0, c.n_ubatch, !mtmd::use_non_causal(clip));
+                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, !mtmd::use_non_causal(clip));
                 n_past += k.n;
                 guard !last else { fail("the prompt must end with text"); }
             }

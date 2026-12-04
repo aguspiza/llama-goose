@@ -75,8 +75,13 @@ struct Context {
     sched: ggml::Sched,          // with the model offloaded: the GPU's and the CPU's backends, instead of galloc
     cpu_sched: bool = false,     // without a GPU, a scheduler over the CPU alone instead of galloc, for
                                  // an eval callback (sched_set_eval_callback) the program sets on it
+    embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
+                                 // hidden state (t_embd) kept in embd_out with its logits
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
 }
+
+// With c.embeddings, the hidden states of the last decode's outputs, n_embd each.
+var embd_out: f32[>..] = [];
 
 // llama.cpp pads the context to 256 cells.
 fn pad_to(n: i64, to: i64) -> i64 { (n + to - 1) / to * to }
@@ -326,7 +331,8 @@ struct Memory {
 // allocated. Before init: it makes the streams. T5's graphs are not
 // measured (they need the encoder's output).
 fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
-    var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max, .. };
+    var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max,
+                     embeddings: like.embeddings, .. };
     make_cache(t, m, n_ctx);
     var mem = Memory { gpu_model: m.gpu_weight_bytes, host_model: m.host_weight_bytes };
     let n_layer = m.hp.n_layer as i64;
@@ -494,6 +500,7 @@ struct Build {
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
     t_inp_embd: ggml::Tensor = ggml::NONE,   // the input's rows before any scale (res->t_inp_embd)
+    t_embd: ggml::Tensor = ggml::NONE,       // the output rows' hidden state before the head (res->t_embd)
     inp: Inputs,
     // with the model offloaded: the scheduler, and whether each layer's norm
     // is set on its layer's device (fewer than 32 tokens or all offloaded)
@@ -8962,6 +8969,7 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = l_out(b, ggml::add(ctx, cur, ffn_out), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    b.t_embd = cur;
     return mm(b, m.output, cur);
 }
 
@@ -9597,6 +9605,10 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
         decode_streams(c, m, tokens, pos, seqs, logits, outputs, n_ubatch);
         return;
     }
+    if c.embeddings {
+        decode_all_outputs(c, m, tokens, pos, seqs, logits, outputs, n_ubatch);
+        return;
+    }
     logits.clear();
     var row: f32[>..] = [];
     var outs: i32[>..] = [];
@@ -9612,6 +9624,39 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
         let wanted = outs.len > 0;
         decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
         if wanted { logits.append(row); }
+        start = end;
+    }
+    c.n_past = seq_pos_max(0) + 1;
+}
+
+// decode_seqs with c.embeddings: every token is output (llama_batch_allocr
+// overrides the batch's marks, with its warning), its hidden state kept in
+// embd_out (the last ubatch's); logits gets the rows asked for, as
+// decode_seqs gives them.
+fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
+                      logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64) {
+    let n_marked = if outputs.len > 0 { outputs.len } else { 1 };
+    if n_marked < tokens.len {
+        write_stderr("init: embeddings required but some input tokens were not marked as outputs -> overriding\n");
+    }
+    logits.clear();
+    var row: f32[>..] = [];
+    var outs: i32[>..] = [];
+    var start = 0;
+    var k0 = 0;
+    while start < tokens.len {
+        let end = min(start + n_ubatch, tokens.len);
+        outs.clear();
+        for j in end - start { outs.push(j as i32); }
+        decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
+        let n_vocab = row.len / outs.len;
+        // the rows asked for, or the batch's last token's
+        while k0 < outputs.len && outputs[k0] < end {
+            let j = outputs[k0] - start;
+            logits.append(row[j * n_vocab..(j + 1) * n_vocab]);
+            k0++;
+        }
+        if outputs.len == 0 && end == tokens.len { logits.append(row[(end - start - 1) * n_vocab..]); }
         start = end;
     }
     c.n_past = seq_pos_max(0) + 1;
@@ -9705,8 +9750,8 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
 // embeddings, as mtmd's image chunks): pos.len of them, n_embd each, at
 // positions pos, in sequence s, in ubatches of at most n_ubatch. Not causal:
 // they see each other, all of them (mtmd_decode_use_non_causal), and must fit
-// in one ubatch.
-fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64[:], s: i64,
+// in one ubatch. Writes the last one's logits to logits.
+fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64[:], s: i64, logits: f32[>..]&,
                n_ubatch: i64 = 512, causal: bool = true) {
     let n = pos.len;
     let n_embd = m.hp.n_embd as i64;
@@ -9714,12 +9759,24 @@ fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64
     guard causal || n <= n_ubatch else { abort("decode: non-causal embeddings must fit in one ubatch"); }
     var seqs: u64[>..] = [];
     for _ in n { seqs.push(1 << s); }
+    // with c.embeddings every row is output, the batch's last one marked
+    if c.embeddings && n > 1 {
+        write_stderr("init: embeddings required but some input tokens were not marked as outputs -> overriding\n");
+    }
     var row: f32[>..] = [];
+    var outs: i32[>..] = [];
     var start = 0;
     while start < n {
         let end = min(start + n_ubatch, n);
-        decode_ubatch(c, m, [], pos[start..end], seqs[start..end], [(end - start - 1) as i32], row,
+        outs.clear();
+        if c.embeddings { for j in end - start { outs.push(j as i32); } } else { outs.push((end - start - 1) as i32); }
+        decode_ubatch(c, m, [], pos[start..end], seqs[start..end], outs, row,
                       embd[start * n_embd..end * n_embd], causal);
+        if end == n {
+            let n_vocab = row.len / outs.len;
+            logits.clear();
+            logits.append(row[(outs.len - 1) * n_vocab..]);
+        }
         start = end;
     }
     c.n_past = seq_pos_max(0) + 1;
@@ -9971,6 +10028,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         _ => { abort("decode: unknown architecture"); },
     };
     ggml::set_output(out);
+    if c.embeddings {
+        guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); }
+        ggml::set_output(b.t_embd);
+    }
     ggml::build_forward_expand(b.gf, out);
     if measure {
         if c.sched.p != 0 {
@@ -10225,4 +10286,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     logits.clear();
     logits.resize(ggml::nelements(out), 0.0);
     ggml::backend_get_f32(out, logits, 0);
+    if c.embeddings {
+        embd_out.clear();
+        embd_out.resize(ggml::nelements(b.t_embd), 0.0);
+        ggml::backend_get_f32(b.t_embd, embd_out, 0);
+    }
 }

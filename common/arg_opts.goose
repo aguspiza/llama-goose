@@ -56,7 +56,7 @@ enum Opt {
     SpecNgramSimpleSizeN, SpecNgramSimpleSizeM, SpecNgramSimpleMinHits, SpecNgramMapKSizeN,
     SpecNgramMapKSizeM, SpecNgramMapKMinHits, SpecNgramMapK4vSizeN, SpecNgramMapK4vSizeM,
     SpecNgramMapK4vMinHits, Draft, DraftMin, SpecNgramSizeN, SpecNgramSizeM, SpecNgramMinHits,
-    TtsLang, TtsVoice, EmbdGemmaDefault, FimQwen15bDefault, FimQwen3bDefault, FimQwen7bDefault,
+    TtsLang, TtsVoice, TtsSpeakerFile, TtsSpeakerText, EmbdGemmaDefault, FimQwen15bDefault, FimQwen3bDefault, FimQwen7bDefault,
     FimQwen7bSpec, FimQwen14bSpec, FimQwen30bDefault, GptOss20bDefault, GptOss120bDefault,
     VisionGemma4bDefault, VisionGemma12bDefault, SpecDefault,
 }
@@ -1399,6 +1399,12 @@ fn add_options(ex: Example) {
     }
     if add(Opt.TtsVoice, Kind.Str, "--tts-voice", "", "VOICE", "", "", EX_TTS | EX_SERVER, 0, 0) {
         h("voice for audio generation (model-dependent)\nsee docs/multimodal/tts.md for per-model usage notes");
+    }
+    if add(Opt.TtsSpeakerFile, Kind.Str, "--tts-speaker-file", "", "FNAME", "", "", EX_TTS, 0, 0) {
+        h("speaker file path for audio generation");
+    }
+    if add(Opt.TtsSpeakerText, Kind.Str, "--tts-speaker-text", "", "TEXT", "", "", EX_TTS, 0, 0) {
+        h("transcript of --tts-speaker-file, for models that need it to clone the voice\nsee docs/multimodal/tts.md for per-model usage notes");
     }
     if add(Opt.Check, Kind.Void, "--check", "", "", "", "", EX_RESULTS, 0, 0) {
         h("check rather than generate results (default: ");

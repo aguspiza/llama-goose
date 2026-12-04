@@ -33,6 +33,7 @@ has the summary.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio; not a speaker file, the other speech models, audio input | [below](#toolstts) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
@@ -625,6 +626,44 @@ shuffle). Its embeddings are the same bytes as `MTMD_DEBUG_EMBEDDINGS` dumps,
 and its responses, greedy, are the same as llama-mtmd-cli's with SmolVLM
 256M and gemma-3 4B, on the jpeg of llama.cpp's tests and on images of
 600x600, 600x400 (padded slices) and 1300x900 (a 3x2 grid).
+
+## tools/tts
+
+`tools/tts` is llama-tts with LFM3-Audio: the text through the model's
+`tts` template (a voice, `female` by default, and a language), the prompt
+through the text model in a context that computes embeddings (every token
+an output, as llama.cpp's batch allocator makes them, its hidden state kept
+beside the logits); then, frame after frame, the 12 codebooks sampled by
+MaskGIT in a random order (libstdc++'s `std::shuffle` over `std::mt19937`,
+three passes of the depthformer revealing 4 each, top-k at the model's
+temperature or argmax with `--temp 0`, the repetition penalty), their
+embedding fed back to the text model, and the codes through the codec
+decoder (short convolutions and a sliding-window attention whose state
+carries over from frame to frame) into STFT frames, which the host's
+inverse STFT (mtmd's FFT, in the same order of operations) turns into
+samples, until the end-of-audio code or `-n` frames. The mmproj's audio
+input encoder is not loaded, nor the text model warmed up
+([ADR 0011](../decisions/0011-tts-loads-only-the-generator.md)).
+
+`cmptts.sh` (llama-tts and tools/tts, the same arguments, each in its own
+directory): the WAV files the same bytes, stdout the same, and stderr but
+for the timings, the loader's lines and the warmup's warning. On the CPU
+(`-dev none --no-mmproj-offload` against the CPU build): "Hello world" with
+`--temp 0 -s 42` (15 frames) and sampled (`-s 42`), a sentence sampled with
+`-s 7` (184364 bytes), `--tts-voice Male --tts-lang es` in Spanish, `-n 5`,
+`-t 4`, `--temp 0.7 -c 4096`, a prompt of over 512 tokens (two batches,
+`-n 6`); no `-p`, no `-mm` and an unknown voice (the errors); `-h` (the same
+but for the program's path).
+On the GPU (the defaults: every layer and the mmproj on Vulkan0, against
+the workflow's llama-tts): "Hello world" with `--temp 0` and sampled, the
+sentence with `-s 7`, the Spanish male voice, `--no-mmproj-offload`, the
+Q8_0 model, the long prompt: the same bytes.
+
+With some layers offloaded (`-ngl 10`) the WAV files differ: llama.cpp
+turns flash attention off there (`resolve_fused_ops`: the flash attention
+of a layer left on the CPU is scheduled on the GPU), which the port does not
+do (`-fa 0` is not ported); the sampled codes then part. llama-completion's
+text on the same model with `-ngl 10` is the same as the port's.
 
 ## --fit
 

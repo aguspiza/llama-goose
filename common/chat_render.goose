@@ -3,7 +3,7 @@
 // (strings marked as the user's input), and the output kept in parts, input
 // and not. The JSON is kept as text and read into Jinja values for each
 // render, since a render starts from fresh values.
-// port-of: common/chat.cpp (common_chat_template, direct_apply_impl, generation_prompt_impl, messages_inp_normalizer)
+// port-of: common/chat.cpp (common_chat_template, direct_apply_impl, generation_prompt_impl, messages_inp_normalizer, common_chat_template_render, common_chat_get_tts_prompt)
 import std;
 import exception;
 import .jinja;
@@ -204,6 +204,41 @@ fn direct_apply(t: Template, g: Gen, ov: Override) {
         prompt.append(text);
         prompt_parts.push(PromptPart { end: prompt.len, input: p.input });
     }
+}
+
+// common_chat_get_tts_prompt: text to speak through the model's "tts"
+// template, in a language and a voice ("" for none), into out; false if the
+// template fails, with its message in jinja::err. The variables are none of
+// them marked as input (common_chat_template_render). The text
+// normalization helpers it adds (tts_norm_scan, tts_norm_sub, tts_dict,
+// tts_g2p) are not ported: a template that calls them fails.
+fn tts_prompt(t: Template, text: const u8[:], language: const u8[:], voice: const u8[:], out: u8[>..]&) -> bool {
+    var vars: u8[>..] = [];
+    vars.append("{\"messages\":[{\"role\":\"user\",\"content\":");
+    jinja::json_string(vars, text);
+    vars.append("}],\"language\":");
+    jinja::json_string(vars, language);
+    vars.append(",\"voice\":");
+    jinja::json_string(vars, voice);
+    vars.append("}");
+    var ok = false;
+    fn body() {
+        jinja::reset();
+        let c = jinja::new_ctx();
+        let inp = jinja::from_json(vars, false);
+        for k in jinja::obj_len(inp) {
+            jinja::set_var(c, jinja::sbytes(jinja::obj_key(inp, k)), jinja::obj_value(inp, k));
+        }
+        jinja::set_var(c, "bos_token", jinja::mk_str(bos(t), false));
+        jinja::set_var(c, "eos_token", jinja::mk_str(eos(t), false));
+        let r = jinja::render(t.prog, c);
+        out.clear();
+        let v = jinja::vals[r];
+        for k in v.n { out.append(jinja::part_bytes(jinja::parts[v.a + k])); }
+        ok = true;
+    }
+    exception::try<jinja::Fail>(body);
+    return ok;
 }
 
 // Whether the JSON text is null, or an empty array or object (json::empty).

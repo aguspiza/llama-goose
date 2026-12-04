@@ -2194,7 +2194,8 @@ fn step() {
                     finish(s);
                     break;
                 }
-                context::decode_embd(c, m, embd_of(md), mpos, s, c.n_ubatch, !mtmd::use_non_causal(clip));
+                var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
+                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip));
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
                 slots[s].n_kv += md.n;

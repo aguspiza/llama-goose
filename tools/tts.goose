@@ -1,0 +1,193 @@
+// llama.cpp's tools/tts: text to speech with a text model and the audio
+// generator of its mmproj, into a WAV file.
+//   tts -m backbone.gguf -mm mmproj.gguf -p "text to speak" -o output.wav
+// The arguments are llama-tts's (common/arg; -h lists them). So far
+// LFM3-Audio's generator (mtmd/gen_audio, mtmd/helper_gen); a speaker file
+// is not ported.
+// No -c (or -c 0): the model's context, fitted to the memory with -fit on|off, -fitt MiB, -fitc n: common/fit.
+// port-of: tools/tts/tts.cpp
+import std;
+import os;
+import exception;
+import ggml from "../ggml";
+import ggml_cpu from "../ggml/cpu";
+import ggml_shim from "../llama/ggml_shim";
+import llama from "../llama";
+import platform from "../llama/platform";
+import llama.vocab;
+import llama.model;
+import llama.backend;
+import llama.context;
+import llama.sampler;
+import common from "../common";
+import common.jinja;
+import common.number;
+import common.chat_render;
+import common.download;
+import common.fit;
+import common.console;
+import common.arg;
+import mtmd from "../mtmd";
+import ggml.gguf;
+
+fn fail(msg: const u8[:]) {
+    write_stderr(str(msg, "\n"));
+    exit(1);
+}
+
+fn piece(t: i32) -> u8[>..] {
+    var out: u8[>..] = [];
+    vocab::token_to_piece(t, out, 0, true);
+    return out;
+}
+
+// %.2f
+fn f2(x: f64) -> u8[>..] {
+    var out: u8[>..] = [];
+    number::fmt_f(out, 0, 2, x);
+    return out;
+}
+
+fn main() {
+    let a = console::utf8_args();
+    // print_usage
+    arg::usage_text.append(str("\nexample usage:\n",
+        "\n    ", a[0], " -m backbone.gguf -mm mmproj.gguf -p \"text to speak\" -o output.wav",
+        "\n    ", a[0], " -hf user/model -p \"text to speak\" -o output.wav\n",
+        "\nnote: --tts-lang, --tts-voice and --tts-speaker-file may not be supported in all models",
+        "\n      use -n to limit the output length",
+        "\n      see docs/multimodal/tts.md for per-model usage notes",
+        "\n\n"));
+    if !arg::parse(a, arg::Example.Tts) { exit(1); }
+    let p = arg::params;
+    if p.prompt.len == 0 { fail("no prompt provided, use -p \"text\""); }
+    if p.mmproj_path.len == 0 { fail("no mmproj provided, use --mmproj"); }
+    if p.tts_speaker_file.len > 0 { fail("--tts-speaker-file: not ported yet"); }
+    let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
+    var sp = p.sampling;
+
+    // the backbone, with embeddings so that its hidden states reach the generator
+    var m = model::Model { .. };
+    model::n_gpu_layers = p.n_gpu_layers;
+    var c = context::Context { n_threads: n_threads, n_ubatch: min(p.n_batch, p.n_ubatch), embeddings: true, .. };
+    let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
+    model::load(m, p.model_path);
+    // embeddings need the whole batch in one ubatch (common_init_from_params)
+    var n_batch = p.n_batch;
+    if n_batch > p.n_ubatch {
+        write_stderr(str("embeddings enabled: setting n_batch = n_ubatch = ", p.n_ubatch, "\n"));
+        n_batch = p.n_ubatch;
+    }
+    context::init(c, m, n_ctx_fit);
+    n_batch = min(n_batch, c.n_ctx);     // llama_context's n_batch: at most n_ctx
+    sampler::apply_model_defaults(sp, m.meta);
+    var ch = sampler::Chain { .. };
+    sampler::init(ch, sp);
+
+    // the mmproj: its audio input is not ported (llama.cpp loads it, with its warning)
+    let meta = gguf::init_from_file(p.mmproj_path);
+    guard meta.p != 0 else { fail(str("failed to load mmproj ", p.mmproj_path)); }
+    let has_a = gguf::find_key(meta, "clip.has_audio_encoder");
+    if has_a >= 0 && gguf::get_val_bool(meta, has_a) {
+        write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n");
+        write_stderr("    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
+    }
+    if !mtmd::has_gen_audio(p.mmproj_path) { fail("mmproj does not support audio generation"); }
+    var g = mtmd::GenAudio { .. };
+    mtmd::load_gen_audio(g, p.mmproj_path, n_threads, p.mmproj_use_gpu);
+
+    // a model with predefined voices needs one, the first by default
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    if voice.len == 0 {
+        voice.append(mtmd::gen_voice_name(g, 0));
+        write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+    }
+    if mtmd::gen_find_voice(g, voice).len == 0 {
+        // LOG_ERR, then the names with LOG (stdout)
+        write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+        for i in 2 { write_stdout(str(" ", mtmd::gen_voice_name(g, i))); }
+        write_stdout("\n");
+        exit(1);
+    }
+
+    // a model with a "tts" chat template speaks the prompt rendered from it
+    var tmpl_src: u8[>..] = [];
+    var prompt: u8[>..] = [];
+    if sampler::meta_str(m.meta, "tokenizer.chat_template.tts", tmpl_src) {
+        let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id) } else { str("") };
+        let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id) } else { str("") };
+        var t = chat_render::Template { .. };
+        var parsed = false;
+        fn make_tmpl() {
+            t = chat_render::make_template(tmpl_src, bos, eos);
+            parsed = true;
+        }
+        exception::try<jinja::Fail>(make_tmpl) { f =>
+            write_stderr(str("common_chat_templates_init: failed to parse the tts chat template (ignoring it): ", jinja::err, "\n"));
+        };
+        if parsed && !chat_render::tts_prompt(t, p.prompt, p.tts_lang, voice, prompt) {
+            fail(str("failed to prepare the text to speak: ", jinja::err));
+        }
+    }
+    if prompt.len == 0 { prompt.append(p.prompt); }
+
+    // without --temp the audio frames keep the model default
+    let temp: f32 = if sp.user_set & sampler::USER_TEMP != 0 { sp.temp } else { -1.0 };
+    if !mtmd::gen_set_input(g, prompt, sp.seed, temp, 0) { fail("set_input failed"); }
+
+    // stage 1: the prompt through the backbone
+    let t_prompt_start_us = ggml::time_us();
+    var logits: f32[>..] = [];
+    while mtmd::gen_step_prompt(c, m, n_batch, logits) > 0 {}
+
+    var cands: sampler::Cand[>..] = [];
+    // the token sampled is not used here: speech reads the hidden state
+    fn sample_semantic_code() {
+        let tok = sampler::sample(ch, cands, logits);
+        sampler::accept(ch, tok);
+    }
+    let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
+    var n_frames = 0;
+    sample_semantic_code();
+
+    let t_start_us = ggml::time_us();
+    var t_last_us = t_start_us;
+    let t_gen_start_us = ggml::time_us();
+    // stage 2 and 3: the codes of each frame, and its samples
+    while n_frames < max_new {
+        guard mtmd::gen_step_frame(g, c, m, logits) else { break; }
+        n_frames++;
+        sample_semantic_code();
+        // tts_timings::report
+        let t_now_us = ggml::time_us();
+        if t_now_us - t_last_us >= 2000000 {
+            t_last_us = t_now_us;
+            let t_elapsed_s = (t_now_us - t_start_us) as f64 / 1e6;
+            let nf: f64 = n_frames;
+            let fps = if t_elapsed_s > 0.0 { nf / t_elapsed_s } else { 0.0 };
+            write_stderr(str("frames generated: ", n_frames, ", speed: ", f2(fps), " frames/s\n"));
+        }
+    }
+    let t_gen_s = (ggml::time_us() - t_gen_start_us) as f64 / 1e6;
+
+    let t_wav_start_us = ggml::time_us();
+    var wav: u8[>..] = [];
+    if !mtmd::gen_output_wav(g, wav) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::GEN_SAMPLE_RATE;
+    let n_samples = mtmd::gen_pcm.len;
+    write_stderr(str("generated ", n_frames, " frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
+    let audio_s = n_samples as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}

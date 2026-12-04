@@ -43,8 +43,6 @@ tools/server/server-realtime.cpp    the realtime audio API: not ported yet
 tools/server/server-tools.cpp       the server's built-in tools: not ported yet
 
 # tools/mtmd
-tools/mtmd/mtmd-audio.cpp            audio input: not ported yet
-tools/mtmd/mtmd-helper-gen.cpp       audio generation: not ported yet
 tools/mtmd/mtmd-helper-video-ffmpeg.cpp  video input: not ported yet
 tools/mtmd/mtmd-helper-common.h      the video and audio helpers: not ported yet
 tools/mtmd/mtmd-internal.h           the video and audio helpers: not ported yet
@@ -52,7 +50,6 @@ tools/mtmd/debug/mtmd-debug.cpp      llama-mtmd-debug: not ported yet
 tools/mtmd/deprecation-warning.cpp   the old programs' names: not needed
 
 # programs
-tools/tts/tts.cpp                      not ported yet
 tools/tuning/bench.cpp                 not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
 tools/tuning/fa-vec.cpp                not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
 tools/tuning/main.cpp                  not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
@@ -124,7 +121,6 @@ tools/mtmd/models/internvl.cpp       not ported yet
 tools/mtmd/models/kimik25.cpp        not ported yet
 tools/mtmd/models/kimivl.cpp         not ported yet
 tools/mtmd/models/kokoro.cpp         not ported yet
-tools/mtmd/models/lfm3a-gen.cpp      not ported yet
 tools/mtmd/models/lfm3a.cpp          not ported yet
 tools/mtmd/models/lfm3vl.cpp         not ported yet
 tools/mtmd/models/ling3vl.cpp        not ported yet
