@@ -173,6 +173,13 @@ the same assert, whose message names each build's path) and PLM, which
 llama.cpp does not load. The same text with `-ngl 99`, `-ngl 10` and on
 the CPU alone (67 of 68, PLM the other).
 
+T5's decoder graph is measured and reserved too: before an encode, its
+cross-attention reads an encoder output as long as the training context,
+as llama.cpp's `build_inp_cross_embd` sizes it. flan-t5's breakdown is
+then llama-fit-params' (`Vulkan0 115 6 76`, the host's 7 MiB of compute),
+65 of the 68 models; its text is the same with `-ngl 99`, `-ngl 10`,
+`-fa off` and on the CPU alone.
+
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
 in BF16 or F32, as it has numerical issues with F16 accumulators. On the CPU
@@ -836,8 +843,8 @@ as with llama.cpp (LFM3-Audio's tts, `-fa off`, and `-ngl 10`). The same
 text after it: 67 of the 68 models with `-ngl 99` and on the CPU alone
 with `-fa off`, Qwen3 with `-ngl 10`; parallel, perplexity (CPU and GPU),
 llama-bench (`-fa 0,1`), llama-fit-params and the server (29 requests and
-the sliding-window chats) as before. Not reserved: T5's graphs, which need
-the encoder's output, and minimax-m3's and deepseek4's, whose shapes come
+the sliding-window chats) as before. Not reserved: minimax-m3's and
+deepseek4's graphs, whose shapes come
 from the plans the host makes for each ubatch (their tiny models crashed on
 an empty plan); their buffers grow graph by graph as before.
 

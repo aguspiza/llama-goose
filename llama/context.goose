@@ -384,7 +384,6 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, rows: bool) -> bool
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
     };
-    guard m.hp.arch != model::Arch.T5 else { return true; }
     kept_slice_outputs = sh.n_slice_outputs;
     build_graph(c, m, sh, false, false, true);
     var name_layer: u8[>..] = [];
@@ -444,8 +443,7 @@ struct Memory {
 // buffers of its worst-case graph (graph_reserve: a ubatch of n_ubatch
 // tokens over every sequence, over the whole cache; a unified cache's rows
 // are all its cells), on each backend of the scheduler. Nothing is
-// allocated. Before init: it makes the streams. T5's graphs are not
-// measured (they need the encoder's output).
+// allocated. Before init: it makes the streams.
 fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max,
                      embeddings: like.embeddings, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
@@ -465,17 +463,15 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
         dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
         t.galloc = ggml::gallocr_new(m.backend);
     }
-    if m.hp.arch != model::Arch.T5 {
-        let sh = worst_shape(t, m, false);
-        kept_slice_outputs = sh.n_slice_outputs;
-        let compute = build_graph(t, m, sh, false, true);
-        // the scheduler's: the GPU's buffer, and the CPU's, in host memory
-        if t.sched.p != 0 {
-            mem.gpu_compute = measured_sizes[0];
-            mem.host_compute = measured_sizes[1];
-        } else {
-            mem.host_compute = compute;
-        }
+    let sh = worst_shape(t, m, false);
+    kept_slice_outputs = sh.n_slice_outputs;
+    let compute = build_graph(t, m, sh, false, true);
+    // the scheduler's: the GPU's buffer, and the CPU's, in host memory
+    if t.sched.p != 0 {
+        mem.gpu_compute = measured_sizes[0];
+        mem.host_compute = measured_sizes[1];
+    } else {
+        mem.host_compute = compute;
     }
     drop_graph();
     if t.sched.p != 0 { ggml::sched_free(t.sched); }
@@ -519,13 +515,12 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
 
 // sched_reserve: the compute buffers allocated for the worst case when the
 // context is made (the prompt's graph, the generation's, the prompt's
-// again), so that no graph has to grow them. Not reserved: T5's graphs,
-// which need the encoder's output, and those of minimax-m3 and deepseek4,
-// whose shapes come from plans the host makes for each ubatch (their
-// buffers grow graph by graph).
+// again), so that no graph has to grow them. Not reserved: the graphs of
+// minimax-m3 and deepseek4, whose shapes come from plans the host makes
+// for each ubatch (their buffers grow graph by graph).
 fn reserve(c: Context&, m: model::Model&) {
     let a = m.hp.arch;
-    guard a != model::Arch.T5 && a != model::Arch.MinimaxM3 && a != model::Arch.Deepseek4 && a != model::Arch.Deepseek41 else { return; }
+    guard a != model::Arch.MinimaxM3 && a != model::Arch.Deepseek4 && a != model::Arch.Deepseek41 else { return; }
     for tg in [false, true, false] {
         let sh = worst_shape(c, m, tg);
         kept_slice_outputs = sh.n_slice_outputs;
@@ -10198,10 +10193,14 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     b.inp.s_copy_main = ggml::view_1d(gctx, b.inp.s_copy, 1, 0);
     b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
     if m.hp.arch == model::Arch.T5 {
-        guard c.n_enc > 0 else { abort("llama_encode must be called first"); }
+        // before an encode (a graph measured, reserved or probed) the
+        // encoder's output as long as the training context, as llama.cpp's
+        // build_inp_cross_embd takes it
+        guard c.n_enc > 0 || measure || split_only || reserve else { abort("llama_encode must be called first"); }
+        let n_enc = if c.n_enc > 0 { c.n_enc } else { m.hp.n_ctx_train as i64 };
         b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, b.n_kv, n_tokens);
-        b.inp.cross_embd = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, m.hp.n_embd, c.n_enc);
-        b.inp.cross_mask = ggml::new_tensor_2d(gctx, mask_type, c.n_enc, n_tokens);
+        b.inp.cross_embd = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, m.hp.n_embd, n_enc);
+        b.inp.cross_mask = ggml::new_tensor_2d(gctx, mask_type, n_enc, n_tokens);
         ggml::set_input(b.inp.pos_bucket);
         ggml::set_input(b.inp.cross_embd);
         ggml::set_input(b.inp.cross_mask);
