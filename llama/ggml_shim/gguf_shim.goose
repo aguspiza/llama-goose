@@ -1,6 +1,7 @@
 // The gguf bindings whose C is shim.c.
 import ggml from "../../ggml";
 import ggml.gguf;
+import .ggml_shim;
 namespace gguf;
 
 // Opens a GGUF file's metadata; p == 0 if it cannot be read.
@@ -39,6 +40,30 @@ extern fn get_arr_u8(ctx: Ctx, id: i64, dst: u8[:]) = "lg_gguf_get_arr_u8";
 extern fn get_arr_u64(ctx: Ctx, id: i64, dst: u64[:]) = "lg_gguf_get_arr_u64";
 extern fn find_tensor(ctx: Ctx, name: const u8[:]) -> i64 = "lg_gguf_find_tensor";
 extern fn get_tensor_name(ctx: Ctx, id: i64, out: u8[>..]&) = "lg_gguf_get_tensor_name";
+// A file opened to read tensors from (FILE *, 0 if it cannot be); t's data
+// read from it at offset, into its memory when that is the host's, else
+// through a copy.
+extern fn file_open(path: const u8[:]) -> u64 = "lg_weights_open";
+extern fn file_read_tensor(f: u64, t: ggml::Tensor, offset: i64) -> bool = "lg_weights_read_tensor";
+extern fn file_close(f: u64) = "lg_weights_close";
+
 // Reads every tensor of ctx (made by init_with_tensors and allocated in a
-// backend buffer) from the file; false if it cannot be read.
-extern fn load_tensor_data(meta: Ctx, ctx: ggml::Ctx, path: const u8[:]) -> bool = "lg_load_tensor_data";
+// backend buffer) that the file has, from the file's data offset plus the
+// tensor's own; false if it cannot be read.
+fn load_tensor_data(meta: Ctx, ctx: ggml::Ctx, path: const u8[:]) -> bool {
+    let f = file_open(path);
+    guard f != 0 else { return false; }
+    let data_offset = get_data_offset(meta);
+    var ok = true;
+    var name: u8[>..] = [];
+    var t = ggml::get_first_tensor(ctx);
+    while t.p != 0 && ok {
+        name.clear();
+        ggml::tensor_name(t, name);
+        let id = find_tensor(meta, name);
+        if id >= 0 { ok = file_read_tensor(f, t, data_offset + get_tensor_offset(meta, id)); }
+        t = ggml::get_next_tensor(ctx, t);
+    }
+    file_close(f);
+    return ok;
+}

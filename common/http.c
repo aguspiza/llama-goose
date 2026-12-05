@@ -305,31 +305,11 @@ int64_t common_http_body(http_buf out) {
     return (int64_t) body.len;
 }
 
-// The value of the last response's header name (case-insensitive), into
-// out: its length, or -1 when it has none.
-int64_t common_http_header(http_text name, http_buf out) {
-    for (size_t at = 0; at < headers.len;) {
-        char * line = headers.data + at;
-        char * end = strchr(line, '\n');
-        size_t n = end ? (size_t) (end - line) : headers.len - at;
-        at += n + 1;
-        if (n > (size_t) name.len && line[name.len] == ':') {
-            int same = 1;
-            for (int64_t i = 0; i < name.len && same; i++) {
-                char a = line[i], b = name.data[i];
-                if (a >= 'A' && a <= 'Z') a = (char) (a - 'A' + 'a');
-                if (b >= 'A' && b <= 'Z') b = (char) (b - 'A' + 'a');
-                same = a == b;
-            }
-            if (!same) continue;
-            size_t s = (size_t) name.len + 1, e = n;
-            while (s < e && (line[s] == ' ' || line[s] == '\t')) s++;
-            while (e > s && (line[e - 1] == '\r' || line[e - 1] == ' ' || line[e - 1] == '\t')) e--;
-            if ((int64_t) (e - s) <= out.len) memcpy(out.data, line + s, e - s);
-            return (int64_t) (e - s);
-        }
-    }
-    return -1;
+// The last response's headers ("Name: value" lines), into out: their
+// length (nothing is written when out is too small).
+int64_t common_http_headers(http_buf out) {
+    if ((int64_t) headers.len <= out.len && headers.len > 0) memcpy(out.data, headers.data, headers.len);
+    return (int64_t) headers.len;
 }
 
 // What went wrong in the last request, into out (cut at its size): the length.

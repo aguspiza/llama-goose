@@ -19,7 +19,7 @@ namespace download;
 
 extern fn c_request(url: const u8[:], header_lines: const u8[:], head: i64, path: const u8[:], resume_from: i64, bar: i64) -> i64 = "common_http_request";
 extern fn c_body(out: u8[:]) -> i64 = "common_http_body";
-extern fn c_header(name: const u8[:], out: u8[:]) -> i64 = "common_http_header";
+extern fn c_headers(out: u8[:]) -> i64 = "common_http_headers";
 extern fn c_error(out: u8[:]) -> i64 = "common_http_error";
 extern fn c_file_size(path: const u8[:]) -> i64 = "common_file_size";
 extern fn c_symlink(target: const u8[:], link: const u8[:]) -> i64 = "common_symlink";
@@ -125,14 +125,35 @@ fn last_body() -> u8[>..] {
     return b;
 }
 
+// The value of the last response's header name (case-insensitive), less
+// the blanks around it, and whether it has one.
 fn last_header(name: const u8[:]) -> u8[>..], bool {
+    var hs: u8[>..] = [];
+    let n = c_headers(hs[..]);
+    hs.resize(n, 0);
+    c_headers(hs);
     var v: u8[>..] = [];
-    v.resize(1024, 0);
-    let n = c_header(name, v);
-    guard n >= 0 && n <= 1024 else { v.clear(); return v, false; }
-    v.resize(n, 0);
-    return v, true;
+    var at = 0;
+    while at < hs.len {
+        var e = at;
+        while e < hs.len && hs[e] != '\n' { e++; }
+        let line = hs[at..e];
+        at = e + 1;
+        guard line.len > name.len && line[name.len] == ':' else { continue; }
+        var same = true;
+        for c, i in name { if ascii_lower(line[i]) != ascii_lower(c) { same = false; } }
+        guard same else { continue; }
+        var s = name.len + 1;
+        var t = line.len;
+        while s < t && (line[s] == ' ' || line[s] == '\t') { s++; }
+        while t > s && (line[t - 1] == '\r' || line[t - 1] == ' ' || line[t - 1] == '\t') { t--; }
+        v.append(line[s..t]);
+        return v, true;
+    }
+    return v, false;
 }
+
+fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c - 'A' + 'a' } else { c } }
 
 // GET url's JSON into jdoc: the root value, or -1 (the error is logged).
 fn api_get(url: const u8[:]) -> i64 {

@@ -221,37 +221,31 @@ void lg_gguf_set_arr_str(struct gguf_context * ctx, lg_bytes key, lg_bytes strs)
     free(list);
 }
 
-// Reads the data of every tensor in ctx from a GGUF file: at the file's data
-// offset plus the tensor's own. False if the file cannot be read.
-bool lg_load_tensor_data(const struct gguf_context * meta, struct ggml_context * ctx, lg_bytes path) {
-    FILE * f = fopen(lg_cstr(path), "rb");
-    if (!f) {
+// A file opened to read tensors from, and a tensor's data read from it.
+FILE * lg_weights_open(lg_bytes path) {
+    return fopen(lg_cstr(path), "rb");
+}
+
+// t's data from the file at offset: into its memory when it is the host's,
+// else through a copy.
+bool lg_weights_read_tensor(FILE * f, struct ggml_tensor * t, int64_t offset) {
+    const size_t nt = ggml_nbytes(t);
+    if (lg_fseek(f, (long long) offset, SEEK_SET) != 0) {
         return false;
     }
-    const size_t data_offset = gguf_get_data_offset(meta);
-    bool ok = true;
-    void * tmp = NULL;
-    size_t tmp_size = 0;
-    for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t && ok; t = ggml_get_next_tensor(ctx, t)) {
-        const int64_t id = gguf_find_tensor(meta, ggml_get_name(t));
-        if (id < 0) {
-            continue;
-        }
-        const size_t n = ggml_nbytes(t);
-        if (n > tmp_size) {
-            tmp = realloc(tmp, n);
-            tmp_size = n;
-        }
-        ok = lg_fseek(f, (long long) (data_offset + gguf_get_tensor_offset(meta, id)), SEEK_SET) == 0 &&
-             fread(tmp, 1, n, f) == n;
-        if (ok) {
-            ggml_backend_tensor_set(t, tmp, 0, n);
-        }
+    if (ggml_backend_buffer_is_host(t->buffer)) {
+        return fread(t->data, 1, nt, f) == nt;
+    }
+    void * tmp = malloc(nt);
+    const bool ok = fread(tmp, 1, nt, f) == nt;
+    if (ok) {
+        ggml_backend_tensor_set(t, tmp, 0, nt);
     }
     free(tmp);
-    fclose(f);
     return ok;
 }
+
+void lg_weights_close(FILE * f) { fclose(f); }
 
 // ggml_rope_multi with its four sections from a Goose array.
 struct ggml_tensor * lg_rope_multi(struct ggml_context * ctx, struct ggml_tensor * a, struct ggml_tensor * pos,

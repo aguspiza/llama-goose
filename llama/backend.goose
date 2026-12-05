@@ -7,8 +7,6 @@ namespace llama;
 // weights placed and read as llama.cpp's loader does, the CPU's threads,
 // what --fit measures, and the scheduler and what it asks the devices.
 
-// llama_prefetch_rows: the pages of these rows of t read ahead (a lazy tensor's).
-extern fn prefetch_rows(t: ggml::Tensor, rows: const i32[:]) = "lg_prefetch_rows";
 extern fn default_threads() -> i32 = "lg_default_threads";
 // The backend's threads kept between graphs, not started at each one.
 extern fn use_threadpool(b: ggml::Backend, n_threads: i32) = "lg_use_threadpool";

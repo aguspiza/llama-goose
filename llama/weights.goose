@@ -33,13 +33,13 @@ extern fn unmap_file(addr: u64, size: i64) = "lg_unmap_file";
 extern fn mlock_new(addr: u64) -> u64 = "lg_mlock_new";
 extern fn mlock_grow(m: u64, target: i64) = "lg_mlock_grow";
 extern fn mlock_free(m: u64) = "lg_mlock_free";
-extern fn file_open(path: const u8[:]) -> u64 = "lg_weights_open";
-extern fn file_read_tensor(f: u64, t: ggml::Tensor, offset: i64) -> bool = "lg_weights_read_tensor";
-extern fn file_close(f: u64) = "lg_weights_close";
 extern fn dio_open(path: const u8[:], alignment: i64&) -> u64 = "lg_w_dio_open";
 extern fn dio_read_tensor(d: u64, t: ggml::Tensor, offset: i64, alignment: i64) -> bool = "lg_dio_read_tensor";
 extern fn dio_close(d: u64) = "lg_dio_close";
 extern fn fmt_f(out: u8[:], width: i64, prec: i64, v: f64) -> i64 = "lg_q_fmt_f";
+extern fn prefetch(addr: const u64[:], size: const i64[:]) = "lg_w_prefetch";
+extern fn tensor_data(t: ggml::Tensor) -> u64 = "lg_tensor_data";
+extern fn tensor_buffer(t: ggml::Tensor) -> ggml::Buffer = "lg_tensor_buffer";
 
 // The model's mapping, kept until free_weights; the buffers over it, and
 // the memory locked (llama_model's mappings, mlock_bufs and mlock_mmaps).
@@ -453,7 +453,7 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
         unmap_fragment(map_addr, map_size, 0, if used_first < 0 { 0 } else { used_first });
         if used_last != 0 { unmap_fragment(map_addr, map_size, used_last, map_size); }
     } else if ok {
-        let f = if dio != 0 { 0 } else { file_open(path) };
+        let f = if dio != 0 { 0 } else { gguf::file_open(path) };
         ok = dio != 0 || f != 0;
         // the tensors of ctx and the copy, with where their data is; the lazy one stays in the mapping
         var reads: ggml::Tensor[>..] = [];
@@ -473,9 +473,9 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
         }
         for t, r in reads {
             guard ok else { break; }
-            ok = if dio != 0 { dio_read_tensor(dio, t, at[r], dio_align) } else { file_read_tensor(f, t, at[r]) };
+            ok = if dio != 0 { dio_read_tensor(dio, t, at[r], dio_align) } else { gguf::file_read_tensor(f, t, at[r]) };
         }
-        if f != 0 { file_close(f); }
+        if f != 0 { gguf::file_close(f); }
     }
     if dio != 0 { dio_close(dio); }
     return ok;
@@ -499,6 +499,25 @@ fn free_weights(bufs: ggml::Buffer[:]) {
         map_addr = 0;
         map_size = 0;
     }
+}
+
+// llama_prefetch_rows: the pages of these rows of t, a matrix in host
+// memory (a lazy tensor's), read ahead.
+fn prefetch_rows(t: ggml::Tensor, rows: const i32[:]) {
+    guard t.p != 0 && rows.len > 0 else { return; }
+    let data = tensor_data(t);
+    let buf = tensor_buffer(t);
+    guard data != 0 && buf.p != 0 && ggml::backend_buffer_is_host(buf) else { return; }
+    let row_bytes = ggml::row_size(ggml::tensor_type(t), ggml::ne(t, 0));
+    let nb1 = ggml::nb(t, 1);
+    var addr: u64[>..] = [];
+    var size: i64[>..] = [];
+    for r in rows {
+        let row: i64 = r;
+        addr.push(data + (row * nb1) as u64);
+        size.push(row_bytes);
+    }
+    prefetch(addr, size);
 }
 
 fn has_tensor(ts: const ggml::Tensor[:], t: ggml::Tensor) -> bool {

@@ -110,34 +110,6 @@ void lg_mlock_free(lg_mlock * m) {
     free(m);
 }
 
-FILE * lg_weights_open(lg_bytes path) {
-    char * p = lg_path(path);
-    FILE * f = fopen(p, "rb");
-    free(p);
-    return f;
-}
-
-// t's data from the file at offset: into its memory when it is the host's,
-// else through a copy.
-bool lg_weights_read_tensor(FILE * f, struct ggml_tensor * t, int64_t offset) {
-    const size_t nt = ggml_nbytes(t);
-    if (lg_fseek(f, (long long) offset, SEEK_SET) != 0) {
-        return false;
-    }
-    if (ggml_backend_buffer_is_host(t->buffer)) {
-        return fread(t->data, 1, nt, f) == nt;
-    }
-    void * tmp = malloc(nt);
-    const bool ok = fread(tmp, 1, nt, f) == nt;
-    if (ok) {
-        ggml_backend_tensor_set(t, tmp, 0, nt);
-    }
-    free(tmp);
-    return ok;
-}
-
-void lg_weights_close(FILE * f) { fclose(f); }
-
 lg_dio * lg_w_dio_open(lg_bytes path, int64_t * alignment) {
     char * p = lg_path(path);
     size_t a = 1;
@@ -164,25 +136,16 @@ bool lg_dio_read_tensor(lg_dio * d, struct ggml_tensor * t, int64_t offset, int6
     return ok;
 }
 
-typedef struct { int32_t * data; int64_t len; } lg_i32s;
 typedef struct { int64_t * data; int64_t len; } lg_i64s;
 
-// llama_prefetch_rows: the pages of rows of a matrix in host memory read ahead.
-void lg_prefetch_rows(const struct ggml_tensor * t, lg_i32s rows) {
-    if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) || rows.len == 0) {
-        return;
-    }
-    const size_t row_bytes = ggml_row_size(t->type, t->ne[0]);
-    const void ** addr = (const void **) malloc((size_t) rows.len * sizeof(void *));
-    size_t * size = (size_t *) malloc((size_t) rows.len * sizeof(size_t));
-    for (int64_t i = 0; i < rows.len; i++) {
-        addr[i] = (const char *) t->data + (size_t) rows.data[i] * t->nb[1];
-        size[i] = row_bytes;
-    }
-    lg_prefetch(addr, size, (size_t) rows.len);
-    free(addr);
-    free(size);
-}
+typedef struct { const void ** data; int64_t len; } lg_ptrs;
+typedef struct { const size_t * data; int64_t len; } lg_sizes;
+
+// llama_prefetch of addr.len ranges.
+void lg_w_prefetch(lg_ptrs addr, lg_sizes size) { lg_prefetch(addr.data, size.data, (size_t) addr.len); }
+
+void * lg_tensor_data(const struct ggml_tensor * t) { return t->data; }
+ggml_backend_buffer_t lg_tensor_buffer(const struct ggml_tensor * t) { return t->buffer; }
 
 // common_cpu_get_num_math's answer on MinGW and on systems it has no special
 // case for: half the logical CPUs above 4.
