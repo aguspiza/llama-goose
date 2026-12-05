@@ -180,6 +180,20 @@ then llama-fit-params' (`Vulkan0 115 6 76`, the host's 7 MiB of compute),
 65 of the 68 models; its text is the same with `-ngl 99`, `-ngl 10`,
 `-fa off` and on the CPU alone.
 
+granite-4.0-h's compute buffer was 1 MiB larger (1048 against 1047 MiB;
+on the CPU 1050 against 1048.88, with `-c 512` 1.5 MiB smaller) with the
+same nodes, splits and inputs. ggml-alloc's own trace (`AT_PRINTF`, turned
+on as a test on both sides and reverted) put the first allocation apart
+at the end of layer 0: the residual sum's operands were the other way
+round from granite-hybrid.cpp's (`cur + ffn_inp`), and so were Jamba's
+`ffn_inp` (`inpL + cur`). The same values, but ggml-alloc reuses the first
+operand's memory for the sum. With both in their file's order,
+llama-fit-params' breakdown is the same for granite-4.0-h, Jamba and
+Falcon-H1 with `-ngl 99`, `10`, `0` and `-c 512`: 66 of the 68 models,
+plamo-2 (the same assert on both sides) and PLM (not loaded by llama.cpp)
+the other two. Their text is the same with `-ngl 99`, `-ngl 10` and on the
+CPU alone.
+
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
 in BF16 or F32, as it has numerical issues with F16 accumulators. On the CPU

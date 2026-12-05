@@ -2483,7 +2483,10 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
-        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        // the residual sums in each file's operand order (jamba.cpp's
+        // inpL + cur, ffn_inp + cur; granite-hybrid.cpp's the other): the
+        // graph's order, and with it its buffers, follow it
+        let ffn_inp = if arch == model::Arch.Jamba { ggml::add(ctx, inpSA, cur) } else { ggml::add(ctx, cur, inpSA) };
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if ly.ffn_gate_inp.p != 0 {
             let jamba = arch == model::Arch.Jamba;
@@ -2496,7 +2499,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_ffn_swiglu(b, ly, cur);
         }
         if hp.f_residual_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_residual_scale); }
-        inpL = l_out(b, ggml::add(ctx, ffn_inp, cur), il);
+        inpL = l_out(b, if arch == model::Arch.Jamba { ggml::add(ctx, ffn_inp, cur) } else { ggml::add(ctx, cur, ffn_inp) }, il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     cur = mm(b, m.output, cur);

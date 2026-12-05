@@ -58,6 +58,13 @@ most specific:
   `LLAMA_GOOSE_TRACE_NODES=1`, compared by `scripts/compare-node-sums.py`,
   which names the first node whose sum differs. `LLAMA_GOOSE_TRACE=1`
   sums layer 0's tensors on the CPU alone.
+- A compute buffer of another size with the same graph: ggml-alloc's
+  trace (`AT_PRINTF` in `ggml/src/ggml-alloc.c` to stderr, as a test on
+  both sides, on llama.cpp's CPU build, reverted after) lists each
+  allocation, reuse and free; compared without the names (the port's
+  inputs are `leaf_N`), the first one apart names the node. An `add`
+  whose operands are the other way round was the cause twice: the same
+  sum, but the memory of its first operand reused.
 - `ggml/` itself: `scripts/check-ggml.sh` names any file there that is not
   llama.cpp's at `UPSTREAM`, byte for byte, nor a `.goose` or `.build`.
 - The build, when the same code gives other numbers: compare the compile
