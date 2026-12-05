@@ -245,7 +245,14 @@ with the last token's before, then dropped, had a graph of other shapes
 there. Greedy, with a short prompt
 and a 3000-byte one, 66 of the 68 models of the regression list write the
 same text as `llama-completion` (the two others are PLM and flan-t5, as
-below).
+below). An encoder-decoder model's prompt goes through its encoder, the
+decoder starting from its start token, as in `llama-completion`: flan-t5
+writes its text now (greedy and with a seed, a short prompt, a translation
+and an 818-token one with `-ub 1024`, on the CPU and the GPU, with `-fa`
+auto and on), and a prompt longer than a ubatch stops both with
+llama.cpp's `encode` error and exit code 1 (`tools/simple` and
+`llama-simple` too). With it, 67 of the 68 models write the same text with
+`-ngl 99`; PLM is the other.
 
 Past the context, with `--context-shift` (`-c 256`, 600 tokens, greedy, 8
 threads), `tools/completion` writes the same text as `llama-completion` on
@@ -254,7 +261,7 @@ after `--keep`, moves the rest back, and rotates their keys by the distance
 (the K-shift graph, with each architecture's rope; through f32 for the
 models whose K norm's weight comes after the rope). The two others: PLM,
 which llama.cpp does not load either, and flan-t5, which `tools/completion`
-does not run (its encoder is not called there). Self-extend (`-gan 4 -gaw
+did not run then (its encoder was not called there; it is now). Self-extend (`-gan 4 -gaw
 128` and `-gan 2 -gaw 256`, `-c 1024`) gives the same text with Qwen3. The
 server's context shift, with the default `n_keep` and `n_discard` and with
 others, gives the same responses as llama-server's with Qwen3 and gemma-3

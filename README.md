@@ -91,7 +91,7 @@ in part.
 |---|---|---|
 | `tools/simple` | `llama-simple` | greedy generation from a prompt |
 | `tools/simple_chat` | `llama-simple-chat` | a chat with the model's template |
-| `tools/completion` | `llama-completion` | text and conversation, interactive, reverse prompts, grammars, JSON schemas, `--jinja`, colors |
+| `tools/completion` | `llama-completion` | text and conversation, interactive, reverse prompts, grammars, JSON schemas, `--jinja`, colors; an encoder-decoder model's prompt through its encoder (T5) |
 | `tools/perplexity` | `llama-perplexity` | its default mode |
 | `tools/batched`, `tools/parallel` | `llama-batched`, `llama-parallel` | several sequences in one batch |
 | `tools/server` | `llama-server` | `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; 4 slots decoded together, the prompt cache of each slot; images with `--mmproj` |

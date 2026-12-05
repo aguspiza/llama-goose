@@ -265,6 +265,20 @@ fn main() {
         history.push(t);
     }
 
+    // an encoder-decoder model: the prompt through the encoder, the decoder
+    // started from its start token
+    if model::has_encoder(m) {
+        if !context::encode(c, m, embd_inp) {
+            write_stderr("llama_completion : failed to eval\n");
+            console::cleanup();
+            exit(1);
+        }
+        var start = model::decoder_start_token(m);
+        if start == vocab::TOKEN_NULL { start = vocab::special_bos_id; }
+        embd_inp.clear();
+        embd_inp.push(start);
+    }
+
     console::set_display(console::Display.Prompt);
     display = display_prompt;
 

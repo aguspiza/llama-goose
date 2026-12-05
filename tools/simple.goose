@@ -91,7 +91,10 @@ fn main() {
     var batch: i32[>..] = [];
     batch.append(prompt_tokens);
     if model::has_encoder(m) {
-        context::encode(c, m, prompt_tokens);
+        if !context::encode(c, m, prompt_tokens) {
+            write_stderr("main : failed to eval\n");
+            exit(1);
+        }
         var start = model::decoder_start_token(m);
         if start == vocab::TOKEN_NULL { start = vocab::special_bos_id; }
         batch.clear();

@@ -1257,10 +1257,16 @@ fn build_t5_enc(b: Build&, m: model::Model&) -> ggml::Tensor {
 
 // Runs tokens, at positions 0.., through the model's encoder, without its
 // causal mask, and keeps its output for the decoder's cross attention
-// (llama_encode).
-fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) {
+// (llama_encode); false, with llama.cpp's error, when they are more than a
+// ubatch (the encoder reads them in one pass).
+fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     let n_tokens = tokens.len;
     guard n_tokens > 0 else { abort("encode: no tokens"); }
+    if n_tokens > c.n_ubatch {
+        write_stderr(str("encode: the encoder reads the batch in one pass, n_tokens = ", n_tokens, " > n_ubatch = ", c.n_ubatch,
+                         ", increase n_ubatch (-ub)\n"));
+        return false;
+    }
     let n_kv = pad_to(n_tokens, 256);
     drop_graph();
     let gctx = ggml::init_graph(MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(MAX_NODES, false));
@@ -1321,6 +1327,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) {
     ggml::backend_get_f32(out, c.embd_enc, 0);
     c.n_enc = n_tokens;
     ggml::free(gctx);
+    return true;
 }
 
 // The first layer's input (build_inp_embd): the graph has the three ways in
