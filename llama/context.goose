@@ -9166,11 +9166,13 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             prev = ggml::get_rows(ctx, prev, b.inp.out_ids);
         }
-        cur = ggml::add(ctx, prev, cur);
+        // models/lfm3.cpp's operand order (lfm2.cpp's is the other): the
+        // graph's order, and with it its buffers, follow it
+        cur = ggml::add(ctx, cur, prev);
         let ffn_norm_out = build_norm_rms(b, m, cur, ly.ffn_norm, il);
         var ffn_out = build_ffn_swiglu(b, ly, ffn_norm_out);
         if ly.ffn_post_norm.p != 0 { ffn_out = build_norm_rms(b, m, ffn_out, ly.ffn_post_norm, il); }
-        cur = l_out(b, ggml::add(ctx, cur, ffn_out), il);
+        cur = l_out(b, ggml::add(ctx, ffn_out, cur), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     b.t_embd = cur;

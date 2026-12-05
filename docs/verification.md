@@ -738,9 +738,13 @@ sequence writes llama-parallel's clients on Qwen3 and gemma-3 270M (`-ngl
 10`). `--fit`'s measures resolve it too: llama-fit-params' output is the same
 on Qwen3 (`-fitt 14700`: 16 layers) and LFM3-Audio (`-fitt 14000`); with
 LFM3-Audio left in part on the CPU (`-fitt 15600`, `-fitt 15000 -c 8192`)
-the GPU's compute buffer is still measured 8 MiB larger than llama.cpp's
-(262 against 254 MiB), where with flash attention always on it was 60 MiB
-off (314).
+every step's measure is llama.cpp's too (`-lv 4`), once lfm3's residual
+sums took llama.cpp's operand order (`models/lfm3.cpp`: `cur + prev`,
+`ffn_out + cur`, the other way round in `lfm2.cpp`): the same values, but
+the last layer's two `GET_ROWS` came in another order in the graph and its
+buffers came out other sizes (the GPU's 262 MiB against 254 with 23
+layers, 463 against 475 with none; with flash attention always on it was
+314).
 
 `-fa off` from the start makes the V cache transposed, as llama.cpp's
 `v_trans` ([ADR 0014](../decisions/0014-fa-off-transposes-the-v-cache.md)):
