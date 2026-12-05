@@ -1839,6 +1839,7 @@ fn main() {
     }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var c = context::Context { n_threads: n_threads, .. };
+    arg::context_flash_attn(c);
     c.unified = p.kv_unified;
     c.n_seq_max = p.n_parallel;
     c.n_ubatch = min(p.n_ubatch, p.n_batch);

@@ -36,7 +36,12 @@ static void lg_log_info(enum ggml_log_level level, const char * text, void * use
         level = lg_log_last;
     }
     lg_log_last = level;
-    if (level != GGML_LOG_LEVEL_DEBUG) {
+    // ggml's debug messages: those of GGML_SCHED_DEBUG, asked for by name
+    static int sched_debug = -1;
+    if (sched_debug < 0) {
+        sched_debug = getenv("GGML_SCHED_DEBUG") != NULL;
+    }
+    if (level != GGML_LOG_LEVEL_DEBUG || sched_debug) {
         fputs(text, stderr);
     }
 }
@@ -822,19 +827,3 @@ bool lg_dev_mmap_support(int64_t i) {
     return props.caps.mmap_support;
 }
 
-// Whether backend b runs flash attention over the rows of a shared K/V
-// (ggml_flash_attn_ext_rows) with heads of hs_k and hs_v: llama_context's
-// resolve of LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, on a probe of one token.
-bool lg_supports_fa_rows(ggml_backend_t b, int64_t hs_k, int64_t hs_v) {
-    struct ggml_init_params p = { 16 * ggml_tensor_overhead(), NULL, true };
-    struct ggml_context * ctx = ggml_init(p);
-    struct ggml_tensor * q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs_k, 1, 1, 1);
-    struct ggml_tensor * k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs_k, 256, 1, 1);
-    struct ggml_tensor * v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs_v, 256, 1, 1);
-    struct ggml_tensor * mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 256, 1, 1, 1);
-    struct ggml_tensor * rows = ggml_new_tensor_4d(ctx, GGML_TYPE_I32, 256, 1, 1, 1);
-    struct ggml_tensor * t = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, rows, 1.0f, 0.0f, 0.0f);
-    const bool ok = ggml_backend_supports_op(b, t);
-    ggml_free(ctx);
-    return ok;
-}

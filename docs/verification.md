@@ -34,6 +34,7 @@ has the summary.
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
 | `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio; not a speaker file, the other speech models, audio input | [below](#toolstts) |
+| flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
 
@@ -659,11 +660,57 @@ the workflow's llama-tts): "Hello world" with `--temp 0` and sampled, the
 sentence with `-s 7`, the Spanish male voice, `--no-mmproj-offload`, the
 Q8_0 model, the long prompt: the same bytes.
 
-With some layers offloaded (`-ngl 10`) the WAV files differ: llama.cpp
-turns flash attention off there (`resolve_fused_ops`: the flash attention
-of a layer left on the CPU is scheduled on the GPU), which the port does not
-do (`-fa 0` is not ported); the sampled codes then part. llama-completion's
-text on the same model with `-ngl 10` is the same as the port's.
+With some layers offloaded (`-ngl 10`, and with `-c 2048`) the same bytes
+too, with llama.cpp's flash attention turned off ([below](#flash-attention));
+at the trained context llama.cpp also warns twice that it failed to
+allocate pinned memory: it reserves the worst-case compute buffer when it
+makes the context (8 GiB of host memory without flash attention), the port
+allocates each graph's as it runs it.
+
+## Flash attention
+
+`-fa on` and `auto` (the default) are llama.cpp's; `-fa off` is refused as
+not ported (its V cache llama.cpp transposes). With `auto`,
+`context::init` resolves it as `resolve_fused_ops` does: a graph of one
+token per sequence over the whole cache, split by the scheduler
+(`ggml_backend_sched_split_graph`); a flash attention node on another
+backend than its layer's device turns it off for the context, with
+llama.cpp's two warnings. On Vulkan that is the case when some layers stay
+on the CPU (`-ngl N`): their attention is scheduled on the GPU. Without flash
+attention the attention is `build_attn_mha`'s unfused one (KQ, its softmax,
+KQV, MLA's absorbed values), its masks F32, and the cache's V untransposed
+([ADR 0012](../decisions/0012-flash-attention-off-as-auto-does.md)).
+
+Node by node (`compare-node-sums.py`, LFM3-Audio, `-ngl 10`): the same
+nodes in the same order and on the same backends as llama.cpp's
+(`GGML_SCHED_DEBUG=2`, which the port prints again when it is set: ggml's
+debug messages were dropped). The KQV of the unfused attention is added to
+the graph where it is made, as llama.cpp's `build_attn_mha` does: without
+it the next layer's recurrent state came first and the scheduler split the
+graph otherwise. For a unified cache, attention over its rows comes after, as in
+llama.cpp: off without flash attention, else its own probe (with Qwen3 and
+`-ngl 10` the GPU's layer 19 sends it to the CPU: off, with llama.cpp's
+warnings); the port used to ask the GPU whether it runs the op instead.
+
+With `-ngl 10`, 66 of the 68 models of the regression list write the same
+text as the workflow's llama-completion (greedy, a short prompt, 64
+tokens), and with `-ngl 0`, where flash attention stays on on both sides;
+the others are flan-t5 and PLM, as before. tools/tts with LFM3-Audio and
+`-ngl 10` writes llama-tts's WAV (above), and with `-fa on -ngl 10` too.
+`-fa off` from the start is refused: with it llama.cpp stores V
+transposed, and the port's untransposed V, transposed in the graph, gave
+another WAV on Vulkan (28 frames against 30). With Qwen3 and `-ngl 10`, the server's
+requests are the same as llama-server's (`compare-server.py`, its four
+slots in one cache, attention over the rows off on both sides), 28 of 28:
+the 29th, a chat with no limit, was stopped after llama-server's 50
+minutes and 19000 tokens. tools/parallel with `-kvu` and with a stream per
+sequence writes llama-parallel's clients on Qwen3 and gemma-3 270M (`-ngl
+10`). `--fit`'s measures resolve it too: llama-fit-params' output is the same
+on Qwen3 (`-fitt 14700`: 16 layers) and LFM3-Audio (`-fitt 14000`); with
+LFM3-Audio left in part on the CPU (`-fitt 15600`, `-fitt 15000 -c 8192`)
+the GPU's compute buffer is still measured 8 MiB larger than llama.cpp's
+(262 against 254 MiB), where with flash attention always on it was 60 MiB
+off (314).
 
 ## --fit
 

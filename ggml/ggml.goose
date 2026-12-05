@@ -219,6 +219,8 @@ extern fn sched_alloc_graph(s: Sched, g: Graph) -> bool = "ggml_backend_sched_al
 extern fn sched_graph_compute(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute";
 extern fn sched_free(s: Sched) = "ggml_backend_sched_free";
 extern fn sched_set_tensor_backend(s: Sched, t: Tensor, b: Backend) = "ggml_backend_sched_set_tensor_backend";
+extern fn sched_get_tensor_backend(s: Sched, t: Tensor) -> Backend = "ggml_backend_sched_get_tensor_backend";
+extern fn sched_split_graph(s: Sched, g: Graph) = "ggml_backend_sched_split_graph";
 extern fn backend_supports_op(b: Backend, t: Tensor) -> bool = "ggml_backend_supports_op";
 
 extern fn backend_free(b: Backend) = "ggml_backend_free";

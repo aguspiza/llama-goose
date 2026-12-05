@@ -19,6 +19,7 @@ import llama from "../llama";
 import llama.model;
 import llama.sampler;
 import llama.chat;
+import llama.context;
 import .console;
 import .download;
 import .fit;
@@ -29,6 +30,13 @@ import .number;
 import .arg_opts;
 
 namespace arg;
+
+// common_context_params_to_llama's flash_attn_type: -fa on, off, or auto
+// (which context::init resolves as llama.cpp's resolve_fused_ops does).
+fn context_flash_attn(c: context::Context&) {
+    c.flash_attn = params.flash_attn != FaType.Disabled;
+    c.flash_attn_auto = params.flash_attn == FaType.Auto;
+}
 
 // llama_example: the program whose options are parsed.
 enum Example {
@@ -594,7 +602,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Chunks => { params.n_chunks = n; },
         FlashAttn => {
             if is_truthy(v) { params.flash_attn = FaType.Enabled; }
-            else if is_falsey(v) { params.flash_attn = FaType.Disabled; }
+            // off from the start transposes llama.cpp's V cache, which the port's is not (ADR 0012)
+            else if is_falsey(v) { invalid("not ported"); }
             else if is_autoy(v) { params.flash_attn = FaType.Auto; }
             else { runtime(str("error: unknown value for --flash-attn: '", v, "'\n")); }
         },

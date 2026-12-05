@@ -27,6 +27,7 @@
 import std;
 import math;
 import os;
+import ffi;
 import ggml from "../ggml";
 import .model;
 import .backend;
@@ -75,6 +76,8 @@ struct Context {
     sched: ggml::Sched,          // with the model offloaded: the GPU's and the CPU's backends, instead of galloc
     cpu_sched: bool = false,     // without a GPU, a scheduler over the CPU alone instead of galloc, for
                                  // an eval callback (sched_set_eval_callback) the program sets on it
+    flash_attn: bool = true,     // cparams.flash_attn; with auto (flash_attn_auto), resolved by init
+    flash_attn_auto: bool = true,
     embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
                                  // hidden state (t_embd) kept in embd_out with its logits
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
@@ -82,6 +85,12 @@ struct Context {
 
 // With c.embeddings, the hidden states of the last decode's outputs, n_embd each.
 var embd_out: f32[>..] = [];
+
+// The flash attention nodes of the graph built last and their layers
+// (llm_graph_result's fused nodes), for resolve_flash_attn's probe.
+var fa_nodes: ggml::Tensor[>..] = [];
+var fa_layers: i64[>..] = [];
+var fa_rows: bool[>..] = [];         // over the cache's rows (flash_attn_ext_rows)
 
 // llama.cpp pads the context to 256 cells.
 fn pad_to(n: i64, to: i64) -> i64 { (n + to - 1) / to * to }
@@ -261,12 +270,14 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
         // (any layer on the GPU then decides it)
-        c.fused_kv_rows = m.i_gpu_start >= n_layer || llama::supports_fa_rows(m.gpu_backend, m.hp.n_embd_head_k, m.hp.n_embd_head_v);
+        resolve_fused_attn(c, m, false);
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
         if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, MAX_NODES); } else { c.galloc = ggml::gallocr_new(m.backend); }
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
+    // attention over the cache's rows is flash attention's
+    if !c.flash_attn { c.fused_kv_rows = false; }
     set_lid_rot(c);
     c.n_past = 0;
     c.rs_has_state = false;
@@ -294,6 +305,77 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
                                  strm: st, head: 0, n_used: 0 });
         }
     }
+}
+
+// resolve_fused_ops for flash attention: with -fa auto, its probe over the
+// whole cache with a dense mask; then, for a unified cache, flash attention
+// over the cache's rows (off without flash attention), its probe. Each
+// turns its op off for the context when one of its nodes goes to another
+// device than its layer's.
+fn resolve_fused_attn(c: Context&, m: model::Model&, quiet: bool) {
+    c.fused_kv_rows = false;
+    if c.flash_attn_auto {
+        c.flash_attn = resolve_probe(c, m, quiet, false);
+        c.flash_attn_auto = false;
+    }
+    if c.unified {
+        c.fused_kv_rows = c.flash_attn;
+        if c.fused_kv_rows { c.fused_kv_rows = resolve_probe(c, m, quiet, true); }
+    }
+}
+
+// A probe (resolve_fused_ops' resolve): a graph of one token per sequence
+// over the whole cache, over its rows or not, split by the scheduler; false
+// if one of its flash attention nodes goes to another device than its
+// layer's (model.dev_layer), with llama.cpp's warnings (none when quiet).
+fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, rows: bool) -> bool {
+    let probe_name = if rows { "Flash Attention over K/V rows" } else { "Flash Attention" };
+    let n_seqs = c.n_seq_max;
+    let use_rows = rows;
+    let sh = Shape {
+        n_tokens: n_seqs,
+        n_outputs: n_seqs,
+        n_kv: c.n_ctx_seq,
+        n_kv_swa: c.n_swa_cells,
+        // a unified cache without its rows: one stream, one dense mask
+        n_slices: if use_rows || !c.unified { n_seqs } else { 1 },
+        n_rows: if use_rows { c.n_ctx } else { 0 },
+        n_rows_swa: if use_rows { c.n_swa_cells } else { 0 },
+        n_enc: 0,
+        n_stream: if c.unified { 1 } else { n_seqs },
+        s0: 0,
+        n_slice_outputs: if prune_shared(m.hp) { 1 } else { 0 },
+        embd: false,
+        rs_z: 0,
+        kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
+        kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
+    };
+    guard m.hp.arch != model::Arch.T5 else { return true; }
+    kept_slice_outputs = sh.n_slice_outputs;
+    build_graph(c, m, sh, false, false, true);
+    var name_layer: u8[>..] = [];
+    var name_fa: u8[>..] = [];
+    var mismatch = false;
+    for t, k in fa_nodes {
+        guard fa_rows[k] == rows else { continue; }
+        let il = fa_layers[k];
+        let on_gpu_fa = ggml::sched_get_tensor_backend(c.sched, t).p == m.gpu_backend.p;
+        let on_gpu_layer = m.gpu >= 0 && il >= m.i_gpu_start && il - m.i_gpu_start < m.n_gpu_layers;
+        guard on_gpu_fa != on_gpu_layer else { continue; }
+        var gpu_name: u8[>..] = [];
+        ffi::cstr(ggml::dev_name(ggml::dev_get(m.gpu)), gpu_name);
+        name_layer.append(if on_gpu_layer { gpu_name[..] } else { "CPU" });
+        name_fa.append(if on_gpu_fa { gpu_name[..] } else { "CPU" });
+        if !quiet {
+            write_stderr(str("resolve_fused_ops: layer ", il, " is assigned to device ", name_layer, " but ", probe_name,
+                             " is assigned to device ", name_fa, " (usually due to missing support)\n"));
+        }
+        mismatch = true;
+        break;
+    }
+    drop_graph();
+    if mismatch && !quiet { write_stderr(str("resolve_fused_ops: ", probe_name, " not supported, set to disabled\n")); }
+    return !mismatch;
 }
 
 // llama_free: the cache's buffers and the graphs' allocator, so that the
@@ -343,17 +425,20 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
         if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
         if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
         t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, MAX_NODES);
+        t.flash_attn = like.flash_attn;
+        t.flash_attn_auto = like.flash_attn_auto;
+        resolve_fused_attn(t, m, true);
     } else {
         dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
         t.galloc = ggml::gallocr_new(m.backend);
     }
     if m.hp.arch != model::Arch.T5 {
         let n_seqs = t.n_seq_max;
-        let use_rows = t.unified;
+        let use_rows = t.unified && t.fused_kv_rows && t.flash_attn;
         let n_tokens = pad_to(min(t.n_ctx, t.n_ubatch), n_seqs);
         let n_outputs = if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
         // a slice for each sequence: of the rows, or a stream each
-        let n_slices = n_seqs;
+        let n_slices = if use_rows || !t.unified { n_seqs } else { 1 };
         let sh = Shape {
             n_tokens: n_tokens,
             n_outputs: n_outputs,
@@ -363,7 +448,7 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
             n_rows: if use_rows { t.n_ctx } else { 0 },
             n_rows_swa: if use_rows { t.n_swa_cells } else { 0 },
             n_enc: 0,
-            n_stream: if use_rows { 1 } else { n_seqs },
+            n_stream: if t.unified { 1 } else { n_seqs },
             s0: 0,
             n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
             embd: false,
@@ -959,11 +1044,20 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
     // DSA: the mask of the indexer's top k
     let mask = if mask_in.p != 0 { mask_in } else if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
-    // grok: no flash attention (llama_init_from_model turns it off)
-    if kq_b.p != 0 || hp.arch == model::Arch.Grok { return build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks); }
+    // grok: no flash attention (llama_init_from_model turns it off); nor with it off
+    if kq_b.p != 0 || hp.arch == model::Arch.Grok || !c.flash_attn {
+        guard rows.p == 0 else { abort("attention over K/V rows needs flash attention"); }
+        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks, v_mla);
+        if il == 0 { trace(b, "kqv_out-0", out); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
+        ggml::build_forward_expand(b.gf, out);
+        return out;
+    }
     let softcap: f32 = if hp.attn_soft_cap { hp.f_attn_logit_softcapping } else { 0.0 };
     var cur = if rows.p != 0 { ggml::flash_attn_ext_rows(ctx, qp, kp, vp, mask, rows, kq_scale, hp.f_max_alibi_bias, softcap) }
               else { ggml::flash_attn_ext(ctx, qp, kp, vp, mask, kq_scale, hp.f_max_alibi_bias, softcap) };
+    fa_nodes.push(cur);
+    fa_layers.push(il);
+    fa_rows.push(rows.p != 0);
     if sinks.p != 0 { ggml::flash_attn_ext_add_sinks(cur, sinks); }
     ggml::prec_set_acc(cur, ggml::PREC_F32);
     if n_kv_max >= 0 { ggml::flash_attn_ext_set_n_kv_max(cur, n_kv_max as i32); }
@@ -983,7 +1077,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
 // Attention without flash attention, for a bias of the scores (build_attn_mha);
 // q, k, v: [head, n_tokens or n_kv, n_head]; the result: [head * n_head, n_tokens].
 fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, v: ggml::Tensor,
-                        kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+                        kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE,
+                        v_mla: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     var kq = ggml::mul_mat(ctx, k, q);
@@ -1002,7 +1097,9 @@ fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::T
     kq = ggml::soft_max_ext(ctx, kq, mask, kq_scale, hp.f_max_alibi_bias);
     if sinks.p != 0 { ggml::soft_max_add_sinks(kq, sinks); }
     let vt = ggml::cont(ctx, ggml::transpose(ctx, v));     // the cache's v is not transposed
-    let kqv = ggml::mul_mat(ctx, vt, kq);
+    var kqv = ggml::mul_mat(ctx, vt, kq);
+    // MLA's absorption: each head's value out of the latent
+    if v_mla.p != 0 { kqv = ggml::mul_mat(ctx, v_mla, kqv); }
     let cur = ggml::permute(ctx, kqv, 0, 2, 1, 3);
     return ggml::cont_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
 }
@@ -9840,7 +9937,7 @@ var measured_sizes: i64[2];
 
 // Builds the graph of a ubatch of this shape and allocates its tensors: kept.
 // With measure, allocates nothing and gives the buffer it would take.
-fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false) -> i64 {
+fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false, split_only: bool = false) -> i64 {
     drop_graph();
     let n_tokens = sh.n_tokens;
     let n_outputs = sh.n_outputs;
@@ -9882,14 +9979,19 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         traced: [],
     };
     on_sched(b, c, m);
+    fa_nodes.clear();
+    fa_layers.clear();
+    fa_rows.clear();
     let has_swa = m.hp.swa_type != model::Swa.None;
+    // the attention's masks: F16 for flash attention, else F32 (build_attn_inp_kv)
+    let mask_type: i32 = if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 };
     if sh.n_rows > 0 {      // unified
         b.inp.rows = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, sh.n_rows, sh.n_slices);
-        b.inp.mask = ggml::new_tensor_4d(gctx, ggml::TYPE_F16, sh.n_rows, n_tokens / sh.n_slices, 1, sh.n_slices);
+        b.inp.mask = ggml::new_tensor_4d(gctx, mask_type, sh.n_rows, n_tokens / sh.n_slices, 1, sh.n_slices);
         ggml::set_input(b.inp.rows);
         if has_swa {
             b.inp.rows_swa = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, sh.n_rows_swa, sh.n_slices);
-            b.inp.mask_swa = ggml::new_tensor_4d(gctx, ggml::TYPE_F16, sh.n_rows_swa, n_tokens / sh.n_slices, 1, sh.n_slices);
+            b.inp.mask_swa = ggml::new_tensor_4d(gctx, mask_type, sh.n_rows_swa, n_tokens / sh.n_slices, 1, sh.n_slices);
             ggml::set_input(b.inp.rows_swa);
         } else {
             b.inp.rows_swa = b.inp.rows;
@@ -9897,8 +9999,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         }
     } else {
         let n_tps = n_tokens / sh.n_stream;
-        b.inp.mask = ggml::new_tensor_4d(gctx, ggml::TYPE_F16, b.n_kv, n_tps, 1, sh.n_stream);
-        b.inp.mask_swa = if has_swa { ggml::new_tensor_4d(gctx, ggml::TYPE_F16, b.n_kv_swa, n_tps, 1, sh.n_stream) } else { b.inp.mask };
+        b.inp.mask = ggml::new_tensor_4d(gctx, mask_type, b.n_kv, n_tps, 1, sh.n_stream);
+        b.inp.mask_swa = if has_swa { ggml::new_tensor_4d(gctx, mask_type, b.n_kv_swa, n_tps, 1, sh.n_stream) } else { b.inp.mask };
     }
     if c.n_swa_cells > 0 {
         b.inp.kv_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens);
@@ -10033,6 +10135,12 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         ggml::set_output(b.t_embd);
     }
     ggml::build_forward_expand(b.gf, out);
+    if split_only {
+        // each node's backend assigned, nothing allocated (graph_reserve's split_only)
+        ggml::sched_split_graph(c.sched, b.gf);
+        kept = Kept { b: b, out: out, shape: sh, live: false };
+        return 0;
+    }
     if measure {
         if c.sched.p != 0 {
             llama::sched_reserve_size(c.sched, b.gf, measured_sizes);
@@ -10046,6 +10154,11 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     guard alloc_graph(c, b.gf) else { abort("decode: failed to allocate the graph"); }
     kept = Kept { b: b, out: out, shape: sh, live: !tracing };   // a traced graph's sums are of its one run
     return 0;
+}
+
+// A mask's values into its tensor, F16 or F32.
+fn set_mask(t: ggml::Tensor, vals: const f32[:]) {
+    if ggml::tensor_type(t) == ggml::TYPE_F16 { ggml::backend_set_f16(t, vals); } else { ggml::backend_set_f32(t, vals); }
 }
 
 // One ubatch: its tokens placed in free cells, then run.
@@ -10227,19 +10340,19 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         ggml::backend_set_i32(b.inp.rows, rows);
         mask.clear();
         fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal);
-        if ggml::allocated(b.inp.mask) { ggml::backend_set_f16(b.inp.mask, mask); }
+        if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
         if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
             take_mask_rows(mask, ggml::ne(b.inp.rows, 0), take, cut);
-            ggml::backend_set_f16(b.inp.out_mask, cut);
+            set_mask(b.inp.out_mask, cut);
         }
         if has_swa {
             ggml::backend_set_i32(b.inp.rows_swa, rows_swa);
             mask.clear();
             fill_mask(mask, swa_cache(0), ggml::ne(b.inp.rows_swa, 0), pos, seqs, rows_swa, n_slices, false, causal);
-            ggml::backend_set_f16(b.inp.mask_swa, mask);
+            set_mask(b.inp.mask_swa, mask);
             if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask_swa) {
                 take_mask_rows(mask, ggml::ne(b.inp.rows_swa, 0), take, cut);
-                ggml::backend_set_f16(b.inp.out_mask_swa, cut);
+                set_mask(b.inp.out_mask_swa, cut);
             }
         }
     } else {
@@ -10248,10 +10361,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             let a = sl * n_tps;
             fill_mask(mask, base_cache(s0 + sl), b.n_kv, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, alibi, causal);
         }
-        if ggml::allocated(b.inp.mask) { ggml::backend_set_f16(b.inp.mask, mask); }
+        if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
         if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
             take_mask_rows(mask, b.n_kv, take, cut);
-            ggml::backend_set_f16(b.inp.out_mask, cut);
+            set_mask(b.inp.out_mask, cut);
         }
         if b.inp.msa_pos_mask.p != 0 { set_msa_inputs(b, m, pos, seqs, n_ub_streams, n_tps); }
         if b.inp.kp_pool_cells.p != 0 { set_kpool_inputs(b, c, m, pos, seqs); }
@@ -10272,10 +10385,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
                 let a = sl * n_tps;
                 fill_mask(mask, swa_cache(s0 + sl), b.n_kv_swa, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, false, causal);
             }
-            ggml::backend_set_f16(b.inp.mask_swa, mask);
+            set_mask(b.inp.mask_swa, mask);
             if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask_swa) {
                 take_mask_rows(mask, b.n_kv_swa, take, cut);
-                ggml::backend_set_f16(b.inp.out_mask_swa, cut);
+                set_mask(b.inp.out_mask_swa, cut);
             }
         }
     }

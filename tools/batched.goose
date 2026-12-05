@@ -55,6 +55,7 @@ fn main() {
     let n_batch = max(n_predict, n_parallel);
     let n_ubatch = min(512, n_batch);
     var c = context::Context { .. };
+    arg::context_flash_attn(c);
     c.unified = kv_unified;
     c.n_seq_max = n_parallel;
     c.n_ubatch = n_ubatch;

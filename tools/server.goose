@@ -3082,6 +3082,7 @@ fn setup() {
     model::n_gpu_layers = p.n_gpu_layers;
     c.n_threads = n_threads;
     c.n_ubatch = min(n_batch, p.n_ubatch);
+    arg::context_flash_attn(c);
     // the slots: llama-server's 4 by default, in one cache unified for them; those
     // of -np, a stream of the cache each unless -kvu (the model measured,
     // before the context is fitted to it)

@@ -29,6 +29,7 @@ fn main() {
     // common_context_params_to_llama
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { .. };
+    arg::context_flash_attn(c);
     c.unified = p.kv_unified;
     c.n_seq_max = p.n_parallel;
     c.n_ubatch = min(p.n_ubatch, p.n_batch);

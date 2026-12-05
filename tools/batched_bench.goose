@@ -51,6 +51,7 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { .. };
+    arg::context_flash_attn(c);
     c.unified = p.kv_unified;
     // enough sequences for every -npl
     c.n_seq_max = if p.n_pl.len == 0 { 1 } else { max(p.n_pl[..]) };

@@ -165,6 +165,7 @@ fn main() {
     model::n_gpu_layers = p.n_gpu_layers;
     let n_ubatch = min(p.n_ubatch, n_batch);
     var c = context::Context { .. };
+    arg::context_flash_attn(c);
     c.unified = kv_unified;
     c.n_seq_max = n_clients + 1;     // and the system prompt's
     c.n_ubatch = n_ubatch;

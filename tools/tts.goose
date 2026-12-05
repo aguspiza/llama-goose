@@ -70,6 +70,7 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { n_threads: n_threads, n_ubatch: min(p.n_batch, p.n_ubatch), embeddings: true, .. };
+    arg::context_flash_attn(c);
     let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
     // embeddings need the whole batch in one ubatch (common_init_from_params)

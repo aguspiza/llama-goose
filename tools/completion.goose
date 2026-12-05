@@ -110,6 +110,7 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
+    arg::context_flash_attn(c);
     n_ctx = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     context::init(c, m, n_ctx);
