@@ -426,7 +426,9 @@ ggml/               ggml, copied unchanged from llama.cpp, and the .goose and
   cpu/                package ggml_cpu: the CPU backend, built -march=native,
                       and the registry of backends, with Vulkan when built in
 llama/              libllama in Goose (package `llama`), and the port's C:
-  shim.c, load.c      the C behind backend.goose: loading, scheduling, probes
+  shim.c, load.c      the C behind backend.goose: one-call wrappers, the OS's
+                      side of loading (mapping, mlock, reads), scheduling
+  weights.goose       the weights placed in llama.cpp's buffer types and read
   ggml_shim/          package ggml_shim: the calls Goose cannot make directly
                       to ggml (structs by value, fields through a pointer)
   platform/           package platform: what the port needs of the platform's C

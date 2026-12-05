@@ -211,6 +211,22 @@ extern fn dev_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_buffer_type";
 extern fn dev_host_buffer_type(d: Dev) -> Buft = "ggml_backend_dev_host_buffer_type";
 extern fn buft_name(b: Buft) -> u64 = "ggml_backend_buft_name";     // a C string
 extern fn buft_is_host(b: Buft) -> bool = "ggml_backend_buft_is_host";
+extern fn buft_get_alignment(b: Buft) -> i64 = "ggml_backend_buft_get_alignment";
+extern fn buft_get_alloc_size(b: Buft, t: Tensor) -> i64 = "ggml_backend_buft_get_alloc_size";
+extern fn buft_alloc_buffer(b: Buft, size: i64) -> Buffer = "ggml_backend_buft_alloc_buffer";
+extern fn dev_by_type(typ: i32) -> Dev = "ggml_backend_dev_by_type";
+extern fn dev_supports_op(d: Dev, op: Tensor) -> bool = "ggml_backend_dev_supports_op";
+// a buffer of host memory at ptr (ggml_backend_cpu_buffer_from_ptr), its usage, base and name
+extern fn cpu_buffer_from_ptr(ptr: u64, size: i64) -> Buffer = "ggml_backend_cpu_buffer_from_ptr";
+extern fn backend_buffer_set_usage(buf: Buffer, usage: i32) = "ggml_backend_buffer_set_usage";
+extern fn backend_buffer_get_base(buf: Buffer) -> u64 = "ggml_backend_buffer_get_base";
+extern fn backend_buffer_name(buf: Buffer) -> u64 = "ggml_backend_buffer_name";
+// t placed at addr in buf; and size bytes of host memory at data copied into t
+extern fn backend_tensor_alloc(buf: Buffer, t: Tensor, addr: u64) -> i32 = "ggml_backend_tensor_alloc";
+extern fn backend_tensor_set_ptr(t: Tensor, data: u64, offset: i64, size: i64) = "ggml_backend_tensor_set";
+// the tensors of a context, in order (p == 0 after the last)
+extern fn get_first_tensor(ctx: Ctx) -> Tensor = "ggml_get_first_tensor";
+extern fn get_next_tensor(ctx: Ctx, t: Tensor) -> Tensor = "ggml_get_next_tensor";
 extern fn backend_alloc_ctx_tensors_from_buft(ctx: Ctx, buft: Buft) -> Buffer = "ggml_backend_alloc_ctx_tensors_from_buft";
 
 // a scheduler of graphs over several backends (ggml_backend_sched_*)

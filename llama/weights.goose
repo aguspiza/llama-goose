@@ -1,0 +1,510 @@
+// The weights placed in the buffer types llama.cpp picks and read from the
+// file, as its loader does: llama_model's buffers (load_tensors) and
+// llama_model_loader's load_all_data. The operating system's side (the
+// mapping, mlock, the reads) is load.c's, through one-call wrappers in
+// shim.c.
+// port-of: src/llama-model-loader.cpp (load_all_data's buffers and reads)
+import std;
+import ffi;
+import ggml from "../ggml";
+import ggml.gguf;
+namespace llama;
+
+// llama_load_mode's numbers
+let LOAD_NONE = 0;
+let LOAD_MMAP = 1;
+let LOAD_MLOCK = 2;
+let LOAD_MMAP_MLOCK = 3;
+let LOAD_DIO = 4;
+
+let BUFFER_USAGE_WEIGHTS: i32 = 1;
+
+// a tensor's group when it is the lazy one, and when no one reads it
+let GROUP_LAZY = -1;
+let GROUP_UNUSED = -2;
+
+// The C side, one call each (shim.c, load.c).
+extern fn cpu_extra_bufts(out: ggml::Buft[:]) -> i64 = "lg_cpu_extra_bufts";
+extern fn tensor_set_buffer(t: ggml::Tensor, buf: ggml::Buffer) = "lg_tensor_set_buffer";
+extern fn buft_alloc_buffer_n(buft: ggml::Buft, ts: const ggml::Tensor[:]) -> ggml::Buffer = "lg_buft_alloc_buffer_n";
+extern fn map_file(path: const u8[:], size: i64&, prefetch: bool, lazy_first: i64, lazy_last: i64) -> u64 = "lg_w_map_file";
+extern fn unmap_fragment(addr: u64, size: i64, first: i64, last: i64) = "lg_unmap_fragment";
+extern fn unmap_file(addr: u64, size: i64) = "lg_unmap_file";
+extern fn mlock_new(addr: u64) -> u64 = "lg_mlock_new";
+extern fn mlock_grow(m: u64, target: i64) = "lg_mlock_grow";
+extern fn mlock_free(m: u64) = "lg_mlock_free";
+extern fn file_open(path: const u8[:]) -> u64 = "lg_weights_open";
+extern fn file_read_tensor(f: u64, t: ggml::Tensor, offset: i64) -> bool = "lg_weights_read_tensor";
+extern fn file_close(f: u64) = "lg_weights_close";
+extern fn dio_open(path: const u8[:], alignment: i64&) -> u64 = "lg_w_dio_open";
+extern fn dio_read_tensor(d: u64, t: ggml::Tensor, offset: i64, alignment: i64) -> bool = "lg_dio_read_tensor";
+extern fn dio_close(d: u64) = "lg_dio_close";
+extern fn fmt_f(out: u8[:], width: i64, prec: i64, v: f64) -> i64 = "lg_q_fmt_f";
+
+// The model's mapping, kept until free_weights; the buffers over it, and
+// the memory locked (llama_model's mappings, mlock_bufs and mlock_mmaps).
+var map_addr: u64 = 0;
+var map_size: i64 = 0;
+var mapped: ggml::Buffer[>..] = [];
+var locks: u64[>..] = [];
+
+// "%8.2f"
+fn mib(out: u8[>..]&, bytes: i64) {
+    var buf: u8[64] = [0; 64];
+    let b: f64 = bytes;
+    let n = fmt_f(buf[..], 8, 2, b / 1024.0 / 1024.0);
+    out.append(buf[..n]);
+}
+
+// "%12s"
+fn pad12(out: u8[>..]&, s: const u8[:]) {
+    for _ in max(0, 12 - s.len) { out.push(' '); }
+    out.append(s);
+}
+
+fn cstr(p: u64) -> u8[>..] {
+    var s: u8[>..] = [];
+    ffi::cstr(p, s);
+    return s;
+}
+
+fn buft_label(b: ggml::Buft) -> u8[>..] { cstr(ggml::buft_name(b)) }
+
+fn show_buffer(name: const u8[:], bytes: i64) {
+    var line: u8[>..] = [];
+    line.append("load_tensors: ");
+    pad12(line, name);
+    line.append(" model buffer size = ");
+    mib(line, bytes);
+    line.append(" MiB\n");
+    write_stderr(line);
+}
+
+// Whether a weight in buft can be read by mul_mat (llama.cpp's weight_buft_supported).
+fn mul_mat_supported(w: ggml::Tensor, buft: ggml::Buft, dev: ggml::Dev) -> bool {
+    let c = ggml::init(ggml::tensor_overhead() * 8, true);
+    let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, ggml::ne(w, 0), 512, ggml::ne(w, 2), ggml::ne(w, 3));
+    let op = ggml::mul_mat(c, w, b);
+    let ok = supported_on(w, op, buft, dev);
+    ggml::free(c);
+    return ok;
+}
+
+// The same for an experts' weight read by mul_mat_id with n_ids experts per token.
+fn mul_mat_id_supported(w: ggml::Tensor, buft: ggml::Buft, dev: ggml::Dev, n_ids: i64) -> bool {
+    let c = ggml::init(ggml::tensor_overhead() * 8, true);
+    let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ggml::ne(w, 0), n_ids, 512);
+    let ids = ggml::new_tensor_2d(c, ggml::TYPE_I32, n_ids, 512);
+    let op = ggml::mul_mat_id(c, w, b, ids);
+    let ok = supported_on(w, op, buft, dev);
+    ggml::free(c);
+    return ok;
+}
+
+// op asked of dev with w in a buffer of buft (of no memory), for the question only.
+fn supported_on(w: ggml::Tensor, op: ggml::Tensor, buft: ggml::Buft, dev: ggml::Dev) -> bool {
+    let buf = ggml::buft_alloc_buffer(buft, 0);
+    tensor_set_buffer(w, buf);
+    let ok = ggml::dev_supports_op(dev, op);
+    ggml::backend_buffer_free(buf);
+    tensor_set_buffer(w, ggml::Buffer { p: 0 });
+    return ok;
+}
+
+// [first, last) of the file
+struct Range { first: i64, last: i64 }
+
+// merge_ranges: sorted by their start, the overlapping and touching ones joined.
+fn merge_ranges(r: Range[>..]&) {
+    stable_sort(r) { a, b => a.first < b.first };
+    var m = 0;
+    for i in r.len {
+        if m > 0 && r[i].first <= r[m - 1].last {
+            if r[i].last > r[m - 1].last { r[m - 1].last = r[i].last; }
+        } else {
+            r[m] = r[i];
+            m++;
+        }
+    }
+    r.resize(m, Range { first: 0, last: 0 });
+}
+
+// sub_ranges: a less sub (both merged), into out.
+fn sub_ranges(a: const Range[:], sub: const Range[:], out: Range[>..]&) {
+    for ra in a {
+        var cur = ra.first;
+        for s in sub {
+            guard !(s.last <= cur || s.first >= ra.last) else { continue; }
+            if s.first > cur { out.push(Range { first: cur, last: s.first }); }
+            if s.last > cur { cur = s.last; }
+        }
+        if cur < ra.last { out.push(Range { first: cur, last: ra.last }); }
+    }
+}
+
+// get_mapping_ranges: buffers over the runs of the mapping that hold the
+// tensors of group g (group[i] for the i-th of ts) and none of the
+// others', appended to mapped, with their names and sizes to show.
+fn map_group(ts: const ggml::Tensor[:], offs: const i64[:], group: const i64[:], g: i64,
+             shown_name: u8[>..]&, shown_size: i64[>..]&) -> bool {
+    var own: Range[>..] = [];
+    var other: Range[>..] = [];
+    for t, i in ts {
+        let r = Range { first: offs[i], last: offs[i] + ggml::nbytes(t) };
+        if group[i] == g { own.push(r); } else if group[i] != GROUP_UNUSED { other.push(r); }
+    }
+    merge_ranges(own);
+    merge_ranges(other);
+    var runs: Range[>..] = [];
+    sub_ranges(own, other, runs);
+    for r in runs {
+        let buf = ggml::cpu_buffer_from_ptr(map_addr + r.first as u64, r.last - r.first);
+        guard buf.p != 0 else { return false; }
+        ggml::backend_buffer_set_usage(buf, BUFFER_USAGE_WEIGHTS);
+        mapped.push(buf);
+        shown_name.append(cstr(ggml::backend_buffer_name(buf)));
+        shown_name.push(0);
+        shown_size.push(r.last - r.first);
+    }
+    return true;
+}
+
+// A tensor given its data in the mapping, in the mapped buffer that holds it.
+fn place(t: ggml::Tensor, data: u64) {
+    for buf in mapped {
+        let base = ggml::backend_buffer_get_base(buf);
+        if base <= data && data + ggml::nbytes(t) as u64 <= base + ggml::backend_buffer_get_size(buf) as u64 {
+            ggml::backend_tensor_alloc(buf, t, data);
+            return;
+        }
+    }
+}
+
+// Places the tensors of ctx as llama.cpp does and reads them from path, the
+// GGUF of meta: the ones in matmul (read by mul_mat) and matmul_id (experts
+// read by mul_mat_id, n_ids per token) in the CPU's extra buffer types
+// (CPU_REPACK) where they fit, when repack; the rest in plain CPU memory,
+// with mode 1 or 3 (mmap, mmap+mlock) the file mapped in memory. mode is
+// llama_load_mode's number (0 none, 2 mlock, 4 dio). warn_overrides: some
+// tensors match a -ot override to the CPU (a warning with mmap). tied: the
+// token embeddings when they are the output too (p == 0 if not); output
+// gets the output, a copy of them where mul_mat takes another buffer type
+// than their get_rows (llama.cpp's TENSOR_DUPLICATED). lazy: a tensor read
+// from the mapping as it is used, whatever the mode (p == 0 for none).
+// unused: tensors of ctx no one reads, neither placed nor read (with a
+// warning). bufs gets the buffers allocated, ending with p == 0, and sizes
+// the size of each; host_bytes the host buffer types' share, as --fit counts
+// it. no_alloc: the tensors placed in buffers of no memory, nothing read
+// (llama.cpp's no_alloc, to measure).
+fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: const ggml::Tensor[:], matmul_id: const ggml::Tensor[:],
+                n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
+                unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
+                no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&) -> bool {
+    let n_bufs = min(bufs.len, sizes.len);
+    let dev = ggml::dev_by_type(ggml::DEV_TYPE_CPU);
+    // the buffer types: the CPU's extra ones (CPU_REPACK) when repack, the CPU's,
+    // then the GPU's and its host one (pinned memory)
+    var bufts: ggml::Buft[>..] = [];
+    if repack {
+        var extra: ggml::Buft[16] = [ggml::Buft { p: 0 }; 16];
+        let n_extra = cpu_extra_bufts(extra[..5]);       // llama.cpp's list, at most 5 kept
+        for k in n_extra { bufts.push(extra[k]); }
+    }
+    let cpu = bufts.len;
+    bufts.push(ggml::dev_buffer_type(dev));
+    var gpu_b = -1;
+    var host_b = -1;
+    if gpu_index >= 0 {
+        let gdev = ggml::dev_get(gpu_index);
+        gpu_b = bufts.len;
+        bufts.push(ggml::dev_buffer_type(gdev));
+        let host = ggml::dev_host_buffer_type(gdev);
+        if host.p != 0 {
+            host_b = bufts.len;
+            bufts.push(host);
+        }
+    }
+    let n = bufts.len;
+    guard n_bufs >= n + 1 else { return false; }
+    let use_mmap = mode == LOAD_MMAP || mode == LOAD_MMAP_MLOCK;
+    let use_mlock = mode == LOAD_MLOCK || mode == LOAD_MMAP_MLOCK;
+
+    // the tensors of ctx, the buffer type of each and where its data is in the file
+    var ts: ggml::Tensor[>..] = [];
+    var t0 = ggml::get_first_tensor(ctx);
+    while t0.p != 0 {
+        ts.push(t0);
+        t0 = ggml::get_next_tensor(ctx, t0);
+    }
+    let n_tensors = ts.len;
+    var pick: i64[>..] = [];
+    var offs: i64[>..] = [];
+    let data_offset = gguf::get_data_offset(meta);
+    var size: i64[>..] = [];
+    size.resize(n, 0);
+    // the lazy tensor, read from the mapping as it is used (in CPU memory, a
+    // group of its own: llama.cpp's lazy context)
+    var lazy_i = -1;
+    var lazy_size = 0;
+    var tname: u8[>..] = [];
+    for t, i in ts {
+        pick.push(cpu);
+        tname.clear();
+        ggml::tensor_name(t, tname);
+        offs.push(data_offset + gguf::get_tensor_offset(meta, gguf::find_tensor(meta, tname)));
+        if has_tensor(unused, t) {
+            pick[i] = GROUP_UNUSED;
+            continue;
+        }
+        if has_tensor(gpu, t) { pick[i] = gpu_b; } else if host_b >= 0 { pick[i] = host_b; }
+        if pick[i] == cpu && has_tensor(matmul, t) {
+            for b in cpu {
+                if mul_mat_supported(t, bufts[b], dev) { pick[i] = b; break; }
+            }
+        }
+        if pick[i] == cpu && has_tensor(matmul_id, t) {
+            for b in cpu {
+                if mul_mat_id_supported(t, bufts[b], dev, n_ids) { pick[i] = b; break; }
+            }
+        }
+        let align = ggml::buft_get_alignment(bufts[pick[i]]);
+        let bytes = pad_align(ggml::buft_get_alloc_size(bufts[pick[i]], t), align);
+        if t.p == lazy.p {
+            lazy_i = i;
+            lazy_size = bytes;
+        } else {
+            size[pick[i]] += bytes;
+        }
+    }
+    // a tied output, the token embeddings that get_rows reads, read by
+    // mul_mat too: a copy of its own where that takes another buffer type
+    // (llama.cpp's TENSOR_DUPLICATED), kept in a context of its own
+    output = tied;
+    var dup = ggml::NONE;
+    var dup_pick = cpu;
+    var dup_offs = 0;
+    if tied.p != 0 {
+        // the output layer's buffer type, picked as a weight of its layer
+        // is: the GPU's when it is offloaded; else the first of the CPU's
+        // list that takes the product, which with a GPU starts with its
+        // host buffer type, as the input layer's does
+        if !output_gpu && host_b < 0 {
+            for b in cpu {
+                if mul_mat_supported(tied, bufts[b], dev) { dup_pick = b; break; }
+            }
+        }
+        if output_gpu { dup_pick = gpu_b; } else if host_b >= 0 { dup_pick = host_b; }
+        var tied_pick = cpu;
+        for t, i in ts {
+            if t.p == tied.p {
+                tied_pick = pick[i];
+                dup_offs = offs[i];
+            }
+        }
+        if dup_pick != tied_pick {
+            dup = ggml::dup_tensor(ggml::init(ggml::tensor_overhead(), true), tied);
+            tname.clear();
+            ggml::tensor_name(tied, tname);
+            ggml::set_name(dup, tname);
+            size[dup_pick] += pad_align(ggml::buft_get_alloc_size(bufts[dup_pick], dup), ggml::buft_get_alignment(bufts[dup_pick]));
+            output = dup;
+        }
+    }
+    host_bytes = lazy_size;
+    for b in n {
+        if ggml::buft_is_host(bufts[b]) { host_bytes += size[b]; }
+    }
+    // the buffers, by the name of their type (llama.cpp's ctx_map order)
+    var by_name: i64[>..] = [];
+    for b in n { by_name.push(b); }
+    stable_sort(by_name) { x, y => compare(buft_label(bufts[x]), buft_label(bufts[y])) < 0 };
+
+    // no_alloc (llama.cpp's memory-fit pass): a buffer of no memory for each
+    // buffer type, given to its tensors so that graphs over them can be
+    // measured, and the size it would take (the lazy tensor's in its type's,
+    // as no mapping is made); nothing read
+    if no_alloc {
+        var nb = 0;
+        for b in by_name {
+            let bytes = size[b] + (if lazy_i >= 0 && pick[lazy_i] == b { lazy_size } else { 0 });
+            guard bytes != 0 else { continue; }
+            let buf = ggml::buft_alloc_buffer(bufts[b], 0);
+            guard buf.p != 0 else { return false; }
+            ggml::backend_buffer_set_usage(buf, BUFFER_USAGE_WEIGHTS);
+            for t, i in ts {
+                if pick[i] == b { tensor_set_buffer(t, buf); }
+            }
+            if dup.p != 0 && dup_pick == b { tensor_set_buffer(dup, buf); }
+            if !quiet { show_buffer(buft_label(bufts[b]), bytes); }
+            sizes[nb] = bytes;
+            bufs[nb] = buf;
+            nb++;
+        }
+        bufs[nb] = ggml::Buffer { p: 0 };
+        return true;
+    }
+
+    // llama.cpp opens the file before it loads the tensors
+    var dio_align = 1;
+    let dio = if mode == LOAD_DIO { dio_open(path, dio_align) } else { 0 };
+    let mode_names = ["none", "mmap", "mlock", "mmap+mlock", "dio"];
+    if !quiet {
+        write_stderr(str("load_tensors: loading model tensors, this can take a while... (load_mode = ", mode_names[mode], ")\n"));
+        for t, i in ts {
+            guard pick[i] == GROUP_UNUSED else { continue; }
+            tname.clear();
+            ggml::tensor_name(t, tname);
+            write_stderr(str("model has unused tensor ", tname, " (size = ", ggml::nbytes(t), " bytes) -- ignoring\n"));
+        }
+    }
+    if warn_overrides && use_mmap && !quiet {
+        write_stderr("llama_model_loader: tensor overrides to CPU are used with mmap enabled - consider using --load-mode none for better performance\n");
+    }
+    if lazy_i >= 0 && !quiet {
+        tname.clear();
+        ggml::tensor_name(lazy, tname);
+        write_stderr(str("add: tensor ", tname, " (size = ", ggml::nbytes(lazy) / 1024 / 1024, " MiB) lazy read enabled\n"));
+        write_stderr(str("load_tensors: enabling prefetch for '", tname, "'\n"));
+    }
+    var ok = true;
+    var map_lock: u64 = 0;
+    // mapped with mmap, or for the lazy tensor whatever the mode
+    if use_mmap || lazy_i >= 0 {
+        let lazy_first = if lazy_i >= 0 { offs[lazy_i] } else { 0 };
+        let lazy_last = if lazy_i >= 0 { offs[lazy_i] + ggml::nbytes(lazy) } else { 0 };
+        map_addr = map_file(path, map_size, use_mmap, lazy_first, lazy_last);
+        ok = map_addr != 0;
+        if ok && use_mlock && use_mmap {
+            map_lock = mlock_new(map_addr);
+            locks.push(map_lock);
+        }
+    }
+
+    // each tensor's group: its buffer type, or GROUP_LAZY
+    var group: i64[>..] = [];
+    for i in n_tensors { group.push(if i == lazy_i { GROUP_LAZY } else { pick[i] }); }
+    var nb = 0;
+    var shown_name: u8[>..] = [];    // each name ended by a NUL
+    var shown_size: i64[>..] = [];
+    for b in by_name {
+        guard ok else { break; }
+        guard size[b] != 0 else { continue; }
+        if use_mmap && b == cpu {
+            ok = map_group(ts, offs, group, cpu, shown_name, shown_size);
+            continue;
+        }
+        // the buffer type's tensors in ctx order (the copy last), placed in
+        // buffers of at most its max size, as ggml_backend_alloc_ctx_tensors_from_buft does
+        var placed: ggml::Tensor[>..] = [];
+        for t, j in ts {
+            if pick[j] == b && j != lazy_i { placed.push(t); }
+        }
+        if dup.p != 0 && dup_pick == b { placed.push(dup); }
+        let buf = buft_alloc_buffer_n(bufts[b], placed);
+        ok = buf.p != 0;
+        guard ok else { break; }
+        ggml::backend_buffer_set_usage(buf, BUFFER_USAGE_WEIGHTS);
+        // mlock: the buffer's weights locked, when it is host memory
+        if use_mlock && !use_mmap && ggml::backend_buffer_is_host(buf) {
+            let lock = mlock_new(ggml::backend_buffer_get_base(buf));
+            mlock_grow(lock, size[b]);
+            if locks.len < 16 { locks.push(lock); }
+        }
+        shown_name.append(buft_label(bufts[b]));
+        shown_name.push(0);
+        shown_size.push(size[b]);
+        sizes[nb] = size[b];
+        bufs[nb] = buf;
+        nb++;
+    }
+    // the lazy context comes after the others
+    if ok && lazy_i >= 0 { ok = map_group(ts, offs, group, GROUP_LAZY, shown_name, shown_size); }
+    bufs[nb] = ggml::Buffer { p: 0 };
+    if !quiet {
+        var at = 0;
+        for s in shown_size {
+            var e = at;
+            while shown_name[e] != 0 { e++; }
+            show_buffer(shown_name[at..e], s);
+            at = e + 1;
+        }
+    }
+
+    // the data
+    if ok && use_mmap {
+        var used_first: i64 = -1;
+        var used_last: i64 = 0;
+        for t, i in ts {
+            let nt = ggml::nbytes(t);
+            let data = map_addr + offs[i] as u64;
+            guard pick[i] != GROUP_UNUSED else { continue; }
+            if pick[i] != cpu {
+                ggml::backend_tensor_set_ptr(t, data, 0, nt);
+                continue;
+            }
+            place(t, data);
+            // locking a lazy tensor would fault all of it in, which is what lazy avoids
+            if map_lock != 0 && i != lazy_i { mlock_grow(map_lock, offs[i] + nt); }
+            if used_first < 0 || offs[i] < used_first { used_first = offs[i]; }
+            if offs[i] + nt > used_last { used_last = offs[i] + nt; }
+        }
+        if dup.p != 0 { ggml::backend_tensor_set_ptr(dup, map_addr + dup_offs as u64, 0, ggml::nbytes(dup)); }
+        // the pages the weights in place do not use: the metadata, and those copied out
+        unmap_fragment(map_addr, map_size, 0, if used_first < 0 { 0 } else { used_first });
+        if used_last != 0 { unmap_fragment(map_addr, map_size, used_last, map_size); }
+    } else if ok {
+        let f = if dio != 0 { 0 } else { file_open(path) };
+        ok = dio != 0 || f != 0;
+        // the tensors of ctx and the copy, with where their data is; the lazy one stays in the mapping
+        var reads: ggml::Tensor[>..] = [];
+        var at: i64[>..] = [];
+        for t, i in ts {
+            if i == lazy_i {
+                place(t, map_addr + offs[i] as u64);
+                continue;
+            }
+            guard pick[i] != GROUP_UNUSED else { continue; }
+            reads.push(t);
+            at.push(offs[i]);
+        }
+        if dup.p != 0 {
+            reads.push(dup);
+            at.push(dup_offs);
+        }
+        for t, r in reads {
+            guard ok else { break; }
+            ok = if dio != 0 { dio_read_tensor(dio, t, at[r], dio_align) } else { file_read_tensor(f, t, at[r]) };
+        }
+        if f != 0 { file_close(f); }
+    }
+    if dio != 0 { dio_close(dio); }
+    return ok;
+}
+
+// ~llama_model: the weights' buffers (bufs, ended by p == 0), those over
+// the mapping, the memory locked and the mapping, so that another model can
+// be loaded.
+fn free_weights(bufs: ggml::Buffer[:]) {
+    for k in bufs.len {
+        guard bufs[k].p != 0 else { break; }
+        ggml::backend_buffer_free(bufs[k]);
+        bufs[k] = ggml::Buffer { p: 0 };
+    }
+    for buf in mapped { ggml::backend_buffer_free(buf); }
+    mapped.clear();
+    for l in locks { mlock_free(l); }
+    locks.clear();
+    if map_addr != 0 {
+        unmap_file(map_addr, map_size);
+        map_addr = 0;
+        map_size = 0;
+    }
+}
+
+fn has_tensor(ts: const ggml::Tensor[:], t: ggml::Tensor) -> bool {
+    for x in ts { if x.p == t.p { return true; } }
+    return false;
+}
+
+// GGML_PAD
+fn pad_align(x: i64, n: i64) -> i64 { (x + n - 1) / n * n }

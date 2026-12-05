@@ -21,7 +21,7 @@ to be known before the load.
 ## Decision
 
 `fit::apply` runs before `model::load`, as `common_fit_apply` does. Each
-measure loads the model with `model::no_alloc` (`lg_load_weights` places
+measure loads the model with `model::no_alloc` (`llama/weights.goose`'s `load_weights` places
 every tensor as for a real load, gives each buffer type a buffer of no
 memory and returns the sizes; nothing is read) and measures a context
 with `context::measure`: the cache's tensors in buffers of no memory, and
