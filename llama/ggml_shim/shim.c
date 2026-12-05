@@ -40,6 +40,11 @@ void lg_tensor_read_f32(const struct ggml_tensor * t, lg_f32s dst) {
     memcpy(dst.data, t->data, (size_t) dst.len * sizeof(float));
 }
 
+// dst.len floats of t's data from float at.
+void lg_tensor_read_f32_at(const struct ggml_tensor * t, lg_f32s dst, int64_t at) {
+    memcpy(dst.data, (const float *) t->data + at, (size_t) dst.len * sizeof(float));
+}
+
 int64_t lg_tensor_ne(const struct ggml_tensor * t, int32_t i) { return t->ne[i]; }
 int32_t lg_tensor_type(const struct ggml_tensor * t) { return (int32_t) t->type; }
 // Whether the graph allocator gave the tensor memory: false for an input no node reads.

@@ -10585,6 +10585,28 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
     }
 
+    // with the GPU, as llama_context::decode: the graph run and its outputs
+    // read into the pinned buffer without waiting, then one wait for both
+    if c.sched.p != 0 && m.host_buft.p != 0 && !b.tracing {
+        ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
+        guard ggml::sched_graph_compute_async(c.sched, b.gf) == 0 else { abort("decode: graph compute failed"); }
+        let n_logits = ggml::nelements(out);
+        let n_embd = if c.embeddings { ggml::nelements(b.t_embd) } else { 0 };
+        let host = out_reserve(m, n_logits + n_embd);
+        ggml::backend_tensor_get_async(ggml::sched_get_tensor_backend(c.sched, out), out, host, 0, n_logits * 4);
+        if c.embeddings {
+            ggml::backend_tensor_get_async(ggml::sched_get_tensor_backend(c.sched, b.t_embd), b.t_embd, host + (n_logits * 4) as u64, 0, n_embd * 4);
+        }
+        ggml::sched_synchronize(c.sched);
+        // overwritten whole: resized (and zeroed) only when the size changes
+        if logits.len != n_logits { logits.clear(); logits.resize(n_logits, 0.0); }
+        ggml::read_f32_at(out_host, logits, 0);
+        if c.embeddings {
+            if embd_out.len != n_embd { embd_out.clear(); embd_out.resize(n_embd, 0.0); }
+            ggml::read_f32_at(out_host, embd_out, n_logits);
+        }
+        return;
+    }
     guard compute_graph(c, m, b.gf) else { abort("decode: graph compute failed"); }
 
     print_traced(b);
@@ -10596,4 +10618,22 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         embd_out.resize(ggml::nelements(b.t_embd), 0.0);
         ggml::backend_get_f32(b.t_embd, embd_out, 0);
     }
+}
+
+// llama.cpp's buf_output (output_reserve): a buffer of the GPU's host
+// memory, pinned, "for faster transfer to system memory", that a decode's
+// outputs are read into; grown as they need. Its address.
+var out_ctx = ggml::Ctx { p: 0 };
+var out_host = ggml::Tensor { p: 0 };
+var out_buf = ggml::Buffer { p: 0 };
+
+fn out_reserve(m: model::Model&, n: i64) -> u64 {
+    if out_host.p == 0 || ggml::ne(out_host, 0) < n {
+        if out_buf.p != 0 { ggml::backend_buffer_free(out_buf); }
+        if out_ctx.p != 0 { ggml::free(out_ctx); }
+        out_ctx = ggml::init(ggml::tensor_overhead(), true);
+        out_host = ggml::new_tensor_1d(out_ctx, ggml::TYPE_F32, n);
+        out_buf = ggml::backend_alloc_ctx_tensors_from_buft(out_ctx, m.host_buft);
+    }
+    return llama::tensor_data(out_host);
 }

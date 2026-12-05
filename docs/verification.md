@@ -524,7 +524,20 @@ the build's commit and number masked (stderr's `\r\n` read as `\n`):
 
 The speed, its defaults (pp512, tg128, five repetitions) on Qwen3 0.6B, two
 runs each: llama.cpp 569.0–576.0 and 63.6–65.2 t/s, the port 568.8–569.2
-and 64.3–65.6 t/s.
+and 64.3–65.6 t/s. Measured again on 2026-12-05, generation was 3 to 5%
+below (64.0–64.8 against 66.3–68.4 t/s), with the build of 2026-11-30 as
+well, and at the reference's pace once the logits were not read: the port
+waited for the graph, then went back to the GPU for them. As
+llama_context::decode does, the outputs are now read without waiting
+(`ggml_backend_tensor_get_async`, right after the graph's
+`ggml_backend_sched_graph_compute_async`) into a buffer of the GPU's
+pinned host memory (llama.cpp's `buf_output`), then one wait for both, and
+copied out; the logits' array is only zeroed when its size changes.
+Three runs each, alternated: tg128 69.0–69.6 against 68.3–68.9 t/s and
+pp512 551–571 against 551–571 (`-fa 1`), 64.2–65.3 against 64.6–65.5 and
+637–656 against 634–649 (`-fa 0`). The same outputs as before: the 68
+models with `-ngl 99` and `-ngl 10`, perplexity, parallel, tts (logits and
+embeddings), mtmd_cli and the server.
 
 ## tools/gguf_split
 
@@ -764,10 +777,10 @@ text than with `on`: 274 bytes against 272 for SmolVLM), the server's 40
 image requests on SmolVLM (38 the same, the two `/models` as with `auto`),
 and llama-tts's WAV with LFM3-Audio on the GPU (greedy, sampled, `-ngl
 10`) and the CPU, with llama-tts's "ggml_vulkan: Failed to allocate pinned
-memory" once or twice on the GPU (below). Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
-llama.cpp's 665-674 t/s; tg128 62.0-62.3 against 64.4-64.6, a gap that
-`-fa 1` shows today too (64.5-66.6 against 68.1-68.9) and the build before
-the transposed cache as well.
+memory" once or twice on the GPU (below). Speed on Qwen3 0.6B, `-fa 0`,
+with the outputs read as llama.cpp reads them (in tools/llama_bench, below):
+pp512 637-656 against llama.cpp's 634-649 t/s, tg128 64.2-65.3 against
+64.6-65.5.
 
 The compute buffers are reserved when the context is made, as
 llama.cpp's `sched_reserve` does: the graphs of the worst case (a ubatch

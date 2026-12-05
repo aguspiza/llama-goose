@@ -33,6 +33,7 @@ extern fn rope_multi(ctx: Ctx, a: Tensor, pos: Tensor, freqs: Tensor, n_dims: i3
 // tensor data
 extern fn write_f32(t: Tensor, src: const f32[:]) = "lg_tensor_write_f32";
 extern fn read_f32(t: Tensor, dst: f32[:]) = "lg_tensor_read_f32";
+extern fn read_f32_at(t: Tensor, dst: f32[:], at: i64) = "lg_tensor_read_f32_at";
 extern fn backend_set_i32(t: Tensor, src: const i32[:]) = "lg_backend_tensor_set_i32";
 extern fn backend_set_i64(t: Tensor, src: const i64[:]) = "lg_backend_tensor_set_i64";
 extern fn backend_set_f32(t: Tensor, src: const f32[:]) = "lg_backend_tensor_set_f32";

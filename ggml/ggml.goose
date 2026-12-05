@@ -224,6 +224,7 @@ extern fn backend_buffer_name(buf: Buffer) -> u64 = "ggml_backend_buffer_name";
 // t placed at addr in buf; and size bytes of host memory at data copied into t
 extern fn backend_tensor_alloc(buf: Buffer, t: Tensor, addr: u64) -> i32 = "ggml_backend_tensor_alloc";
 extern fn backend_tensor_set_ptr(t: Tensor, data: u64, offset: i64, size: i64) = "ggml_backend_tensor_set";
+extern fn backend_tensor_get_async(b: Backend, t: Tensor, data: u64, offset: i64, size: i64) = "ggml_backend_tensor_get_async";
 // the tensors of a context, in order (p == 0 after the last)
 extern fn get_first_tensor(ctx: Ctx) -> Tensor = "ggml_get_first_tensor";
 extern fn get_next_tensor(ctx: Ctx, t: Tensor) -> Tensor = "ggml_get_next_tensor";
@@ -234,6 +235,8 @@ extern fn sched_reset(s: Sched) = "ggml_backend_sched_reset";
 extern fn sched_alloc_graph(s: Sched, g: Graph) -> bool = "ggml_backend_sched_alloc_graph";
 extern fn sched_reserve(s: Sched, g: Graph) -> bool = "ggml_backend_sched_reserve";
 extern fn sched_graph_compute(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute";
+extern fn sched_graph_compute_async(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute_async";
+extern fn sched_synchronize(s: Sched) = "ggml_backend_sched_synchronize";
 extern fn sched_free(s: Sched) = "ggml_backend_sched_free";
 extern fn sched_set_tensor_backend(s: Sched, t: Tensor, b: Backend) = "ggml_backend_sched_set_tensor_backend";
 extern fn sched_get_tensor_backend(s: Sched, t: Tensor) -> Backend = "ggml_backend_sched_get_tensor_backend";
