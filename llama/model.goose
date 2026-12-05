@@ -7219,7 +7219,10 @@ fn load(m: Model&, path: const u8[:]) {
     var over: bool[>..] = [];
     overridden_tensors(m, over);
     let overridden = contains(over, true);
-    let tied = if m.output.p != 0 && m.output.p == m.tok_embd.p { m.tok_embd } else { ggml::NONE };
+    // the token embeddings as the output: a copy where the product needs one
+    // (TENSOR_DUPLICATED), but bitnet's reads them as they are (models/bitnet.cpp
+    // multiplies by model.tok_embd itself)
+    let tied = if m.output.p != 0 && m.output.p == m.tok_embd.p && m.hp.arch != Arch.Bitnet { m.tok_embd } else { ggml::NONE };
     var output = m.output;
     // TENSOR_READ_LAZY: gemma4's per-layer embeddings
     let ple = m.per_layer_tok_embd;

@@ -135,6 +135,13 @@ switches hid it); now its 12 runs are llama-completion's, as are Phi-3.5's
 2018.72 MiB) and llama-fit-params' choice for both. 67 of the 68 models
 write llama-completion's text with `-ngl 10` (PLM the other).
 
+bitnet multiplies by its token embeddings themselves at the output
+(`models/bitnet.cpp`), where the other models with no output weight take a
+copy of them (TENSOR_DUPLICATED): the port made the copy for bitnet too, 38
+MiB more on the GPU (`Vulkan0` 429.28 MiB against 390.83). It makes none
+now; the same text with `-ngl 99`, `10`, `0` and on the CPU, and
+llama-fit-params' breakdown.
+
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
 in BF16 or F32, as it has numerical issues with F16 accumulators. On the CPU
