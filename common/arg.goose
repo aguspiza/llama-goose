@@ -36,6 +36,8 @@ namespace arg;
 fn context_flash_attn(c: context::Context&) {
     c.flash_attn = params.flash_attn != FaType.Disabled;
     c.flash_attn_auto = params.flash_attn == FaType.Auto;
+    // the V cache made transposed when it is off from the start (attn_v_trans)
+    c.v_trans = params.flash_attn == FaType.Disabled;
 }
 
 // llama_example: the program whose options are parsed.
@@ -602,8 +604,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Chunks => { params.n_chunks = n; },
         FlashAttn => {
             if is_truthy(v) { params.flash_attn = FaType.Enabled; }
-            // off from the start transposes llama.cpp's V cache, which the port's is not (ADR 0012)
-            else if is_falsey(v) { invalid("not ported"); }
+            // off: mtmd's encoders without flash attention are not ported (ADR 0014)
+            else if is_falsey(v) {
+                if ex_cur == Example.Mtmd || ex_cur == Example.Tts { invalid("not ported"); }
+                params.flash_attn = FaType.Disabled;
+            }
             else if is_autoy(v) { params.flash_attn = FaType.Auto; }
             else { runtime(str("error: unknown value for --flash-attn: '", v, "'\n")); }
         },

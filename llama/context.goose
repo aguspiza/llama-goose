@@ -78,6 +78,8 @@ struct Context {
                                  // an eval callback (sched_set_eval_callback) the program sets on it
     flash_attn: bool = true,     // cparams.flash_attn; with auto (flash_attn_auto), resolved by init
     flash_attn_auto: bool = true,
+    v_trans: bool = false,       // the V cache transposed (llama_kv_cache's v_trans): flash attention
+                                 // off from the start (not by -fa auto's probe)
     embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
                                  // hidden state (t_embd) kept in embd_out with its logits
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
@@ -94,6 +96,19 @@ var fa_rows: bool[>..] = [];         // over the cache's rows (flash_attn_ext_ro
 
 // llama.cpp pads the context to 256 cells.
 fn pad_to(n: i64, to: i64) -> i64 { (n + to - 1) / to * to }
+
+// The widest values of a layer (n_embd_v_gqa_max), and whether they differ
+// between layers (is_n_embd_v_gqa_variable): those of a layer without
+// attention, 0, too.
+fn n_embd_v_gqa_max(hp: model::HParams&) -> i64 {
+    var w = model::n_embd_v_gqa(hp, 0);
+    for il in hp.n_layer as i64 { w = max(w, model::n_embd_v_gqa(hp, il)); }
+    return w;
+}
+fn n_embd_v_gqa_variable(hp: model::HParams&) -> bool {
+    for il in hp.n_layer as i64 { if model::n_embd_v_gqa(hp, il) != model::n_embd_v_gqa(hp, 0) { return true; } }
+    return false;
+}
 
 // The cache's tensors for n_ctx cells (padded, and split among the
 // streams), made in c.kv_ctx without their data: llama_kv_cache's sizes.
@@ -131,7 +146,9 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             // MLA: the values are a view of the keys
             // deepseek4's raw cache: keys only, the values the same (dsv4_make_k_only)
             if !model::is_mla(m.hp) && m.hp.arch != model::Arch.Deepseek4 && m.hp.arch != model::Arch.Deepseek41 {
-                v = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_v_gqa(m.hp, il), n_cells);
+                // transposed, every layer's as wide as the widest ([TAG_V_CACHE_VARIABLE])
+                let n_embd_v = if c.v_trans { n_embd_v_gqa_max(m.hp) } else { model::n_embd_v_gqa(m.hp, il) };
+                v = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_embd_v, n_cells);
                 ggml::set_name(v, str("cache_v_l", il));
             }
         }
@@ -252,7 +269,23 @@ fn gen_hadamard(n: i64, data: f32[>..]&) {
 
 // n_ctx 0: the model's trained context (llama_context's default).
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
+    // llama_init_from_model
+    if m.hp.arch == model::Arch.Grok && (c.flash_attn || c.flash_attn_auto) {
+        write_stderr("llama_init_from_model: flash_attn is not compatible with Grok - forcing off\n");
+        c.flash_attn = false;
+        c.flash_attn_auto = false;
+        c.v_trans = true;
+    }
     make_cache(c, m, if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 });
+    // llama_kv_cache's warning, the sliding-window layers' cache's too
+    var has_v = false;
+    for t in c.v { if t.p != 0 { has_v = true; } }
+    if c.v_trans && has_v && n_embd_v_gqa_variable(m.hp) {
+        for _ in (if c.n_swa_cells > 0 { 2 } else { 1 }) {
+            write_stderr(str("llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to ",
+                             n_embd_v_gqa_max(m.hp), "\n"));
+        }
+    }
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
     llama::use_threadpool(m.backend, c.n_threads);
     drop_graph();
@@ -414,7 +447,8 @@ struct Memory {
 // measured (they need the encoder's output).
 fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max,
-                     embeddings: like.embeddings, .. };
+                     embeddings: like.embeddings, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
+                     v_trans: like.v_trans, .. };
     make_cache(t, m, n_ctx);
     var mem = Memory { gpu_model: m.gpu_weight_bytes, host_model: m.host_weight_bytes };
     let n_layer = m.hp.n_layer as i64;
@@ -425,8 +459,6 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
         if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
         if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
         t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, MAX_NODES);
-        t.flash_attn = like.flash_attn;
-        t.flash_attn_auto = like.flash_attn_auto;
         resolve_fused_attn(t, m, true);
     } else {
         dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
@@ -517,6 +549,8 @@ struct Inputs {
     out_ids: ggml::Tensor,
     kv_idxs: ggml::Tensor,
     kv_idxs_swa: ggml::Tensor,   // the cells of the sliding-window layers' cache
+    v_idxs: ggml::Tensor = ggml::NONE,       // v_trans: each value element's place (build_input_v_idxs)
+    v_idxs_swa: ggml::Tensor = ggml::NONE,
     mask: ggml::Tensor,
     mask_swa: ggml::Tensor,
     s_copy: ggml::Tensor,        // the recurrent state rows to read: [0]
@@ -1009,7 +1043,9 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
         // reshape (cpy_k, cpy_v): the same node here, which ggml-vulkan's reordering of the graph sees
         let k_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.k[il], ggml::ne(c.k[il], 0), ggml::ne(c.k[il], 1)) } else { c.k[il] };
         ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, k_dst, k_rows, kv_idxs));
-        if c.v[il].p != 0 {
+        if c.v[il].p != 0 && c.v_trans {
+            ggml::build_forward_expand(b.gf, cpy_v_trans(b, c.v[il], v_cur, n_embd_v, if own_swa { b.inp.v_idxs_swa } else { b.inp.v_idxs }));
+        } else if c.v[il].p != 0 {
             let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, b.n_tokens, ggml::nb(v_cur, 2), 0);
             let v_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.v[il], ggml::ne(c.v[il], 0), ggml::ne(c.v[il], 1)) } else { c.v[il] };
             ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, kv_idxs));
@@ -1028,7 +1064,13 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let k = ggml::view_4d(ctx, cache_k, hk, n_head_kv, n_kv, b.n_stream,
                           ggml::row_size(tk, hk), ggml::row_size(tk, n_embd_k),
                           ggml::row_size(tk, n_embd_k * n_cells), ggml::row_size(tk, n_embd_k * n_cells) * b.s0);
+    // transposed: [n_kv, n_head_kv, head] of a stream's [cells] rows, one per value element
+    let v_trans = c.v_trans && !mla;
+    let w_v = ggml::ne(cache_v, 0);
     let v = if mla { ggml::view_4d(ctx, k, hv, ggml::ne(k, 1), ggml::ne(k, 2), ggml::ne(k, 3), ggml::nb(k, 1), ggml::nb(k, 2), ggml::nb(k, 3), 0) }
+            else if v_trans { ggml::view_4d(ctx, cache_v, n_kv, n_head_kv, hv, b.n_stream,
+                                            ggml::row_size(tv, n_cells * hv), ggml::row_size(tv, n_cells),
+                                            ggml::row_size(tv, n_cells * w_v), ggml::row_size(tv, n_cells * w_v) * b.s0) }
             else { ggml::view_4d(ctx, cache_v, hv, n_head_kv, n_kv, b.n_stream,
                                  ggml::row_size(tv, hv), ggml::row_size(tv, n_embd_v),
                                  ggml::row_size(tv, n_embd_v * n_cells), ggml::row_size(tv, n_embd_v * n_cells) * b.s0) };
@@ -1047,7 +1089,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     // grok: no flash attention (llama_init_from_model turns it off); nor with it off
     if kq_b.p != 0 || hp.arch == model::Arch.Grok || !c.flash_attn {
         guard rows.p == 0 else { abort("attention over K/V rows needs flash attention"); }
-        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks, v_mla);
+        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks, v_mla, v_trans);
         if il == 0 { trace(b, "kqv_out-0", out); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
         ggml::build_forward_expand(b.gf, out);
         return out;
@@ -1074,11 +1116,12 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     return cur;
 }
 
-// Attention without flash attention, for a bias of the scores (build_attn_mha);
-// q, k, v: [head, n_tokens or n_kv, n_head]; the result: [head * n_head, n_tokens].
+// Attention without flash attention (build_attn_mha); q, k: [head, n_tokens
+// or n_kv, n_head], v the same or, v_trans, [n_kv, head, n_head]; the
+// result: [head * n_head, n_tokens].
 fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, v: ggml::Tensor,
                         kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE,
-                        v_mla: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+                        v_mla: ggml::Tensor = ggml::NONE, v_trans: bool = false) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     var kq = ggml::mul_mat(ctx, k, q);
@@ -1096,12 +1139,38 @@ fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::T
     if kq_b.p != 0 { kq = ggml::add(ctx, kq, kq_b); }
     kq = ggml::soft_max_ext(ctx, kq, mask, kq_scale, hp.f_max_alibi_bias);
     if sinks.p != 0 { ggml::soft_max_add_sinks(kq, sinks); }
-    let vt = ggml::cont(ctx, ggml::transpose(ctx, v));     // the cache's v is not transposed
+    let vt = if v_trans { v } else { ggml::cont(ctx, ggml::transpose(ctx, v)) };
     var kqv = ggml::mul_mat(ctx, vt, kq);
     // MLA's absorption: each head's value out of the latent
     if v_mla.p != 0 { kqv = ggml::mul_mat(ctx, v_mla, kqv); }
     let cur = ggml::permute(ctx, kqv, 0, 2, 1, 3);
     return ggml::cont_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
+}
+
+// cpy_v with v_trans: v_cur [head, n_head_kv, n_tokens], its n_embd_v
+// values of each token made contiguous (and padded to the cache's width),
+// written element by element into cache (a stream's [cells] rows, one per
+// value element) at v_idxs.
+fn cpy_v_trans(b: Build&, cache: ggml::Tensor, v_cur_in: ggml::Tensor, n_embd_v: i64, v_idxs: ggml::Tensor) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_tokens = ggml::ne(v_cur_in, 2);
+    var v_cur = if ggml::row_size(ggml::tensor_type(v_cur_in), n_embd_v) == ggml::nb(v_cur_in, 2) { ggml::reshape_2d(ctx, v_cur_in, n_embd_v, n_tokens) }
+                else { ggml::cont_2d(ctx, v_cur_in, n_embd_v, n_tokens) };
+    if n_embd_v < ggml::ne(cache, 0) { v_cur = ggml::zero_pad(ctx, v_cur, (ggml::ne(cache, 0) - n_embd_v) as i32, 0, 0, 0); }
+    let v_view = ggml::reshape_2d(ctx, cache, 1, ggml::nelements(cache));
+    v_cur = ggml::reshape_2d(ctx, v_cur, 1, ggml::nelements(v_cur));
+    return ggml::set_rows(ctx, v_view, v_cur, v_idxs);
+}
+
+// set_input_v_idxs with v_trans: the place of each value element of each
+// token, its cache row r (a stream's first row plus the cell) taken apart
+// into the stream's block of w rows of kv_size cells.
+fn v_trans_idxs(rows: const i64[:], kv_size: i64, w: i64, out: i64[>..]&) {
+    for r in rows {
+        let strm = r / kv_size;
+        let cell = r % kv_size;
+        for j in w { out.push(strm * kv_size * w + j * kv_size + cell); }
+    }
 }
 
 // The relative position bucket of x seen from y (llama_relative_position_bucket).
@@ -1190,10 +1259,15 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             let qp = ggml::permute(ctx, q, 0, 2, 1, 3);
             let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
             let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
-            var att = ggml::flash_attn_ext(ctx, qp, ggml::cast(ctx, kp, ggml::TYPE_F16), ggml::cast(ctx, vp, ggml::TYPE_F16),
+            var att = ggml::NONE;
+            if c.flash_attn {
+                att = ggml::flash_attn_ext(ctx, qp, ggml::cast(ctx, kp, ggml::TYPE_F16), ggml::cast(ctx, vp, ggml::TYPE_F16),
                                            b.inp.cross_mask, 1.0, hp.f_max_alibi_bias, 0.0);
-            ggml::prec_set_acc(att, ggml::PREC_F32);
-            att = ggml::reshape_2d(ctx, att, ggml::ne(att, 0) * ggml::ne(att, 1), ggml::ne(att, 2) * ggml::ne(att, 3));
+                ggml::prec_set_acc(att, ggml::PREC_F32);
+                att = ggml::reshape_2d(ctx, att, ggml::ne(att, 0) * ggml::ne(att, 1), ggml::ne(att, 2) * ggml::ne(att, 3));
+            } else {
+                att = build_attn_mha_no_fa(b, m, qp, kp, vp, ggml::NONE, b.inp.cross_mask, 1.0);
+            }
             cur = mm(b, ly.wo_cross, att);
         }
         if il == n_layer - 1 {
@@ -1283,7 +1357,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
             out_ids: ggml::new_tensor_1d(gctx, ggml::TYPE_I32, n_tokens),
             kv_idxs: ggml::NONE,
             kv_idxs_swa: ggml::NONE,
-            mask: ggml::new_tensor_2d(gctx, ggml::TYPE_F16, n_kv, n_tokens),
+            mask: ggml::new_tensor_2d(gctx, if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, n_kv, n_tokens),
             mask_swa: ggml::NONE,
             s_copy: ggml::NONE,
             attn_scale: ggml::NONE,
@@ -1316,7 +1390,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     ggml::backend_set_i32(b.inp.out_ids, ids);
     var mask: f32[>..] = [];
     for t in n_tokens { for j in n_kv { mask.push(if j < n_tokens { 0.0 } else { NEG_INF }); } }
-    ggml::backend_set_f16(b.inp.mask, mask);
+    set_mask(b.inp.mask, mask);
     var buckets: i32[>..] = [];
     for j in n_tokens { for i in n_tokens { buckets.push(relative_position_bucket(i, j, m.hp.n_rel_attn_bkts, true)); } }
     ggml::backend_set_i32(b.inp.pos_bucket, buckets);
@@ -4832,6 +4906,7 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
     let k_rows = ggml::view_2d(ctx, k_cur, n_embd_k, n_tokens, ggml::nb(k_cur, 2), 0);
     let k_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.k[il], ggml::ne(c.k[il], 0), ggml::ne(c.k[il], 1)) } else { c.k[il] };
     ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, k_dst, k_rows, b.inp.kv_idxs));
+    guard !c.v_trans else { abort("GGML_ASSERT(!(v->nb[1] > v->nb[2]) && \"MSA assumes v_trans=false (FA on)\") failed"); }
     let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, n_tokens, ggml::nb(v_cur, 2), 0);
     let v_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.v[il], ggml::ne(c.v[il], 0), ggml::ne(c.v[il], 1)) } else { c.v[il] };
     ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, b.inp.kv_idxs));
@@ -9503,6 +9578,10 @@ fn save_swa(c: Context&, m: model::Model&, s: i64, pos: i64[>..]&, data: u8[>..]
         for il in m.hp.n_layer as i64 {
             let t = if kv == 0 { c.k[il] } else { c.v[il] };
             guard t.p != 0 && m.hp.is_swa[il] else { continue; }
+            if kv == 1 && c.v_trans {
+                swa_v_trans_save(c, m, k, il, idxs, data);
+                continue;
+            }
             let row = ggml::row_size(ggml::tensor_type(t), ggml::ne(t, 0));
             for idx in idxs {
                 let at = data.len;
@@ -9511,6 +9590,57 @@ fn save_swa(c: Context&, m: model::Model&, s: i64, pos: i64[>..]&, data: u8[>..]
             }
         }
     }
+}
+
+// save_swa's and load_swa's values with v_trans (state_write_data's
+// transposed branch): of each of the layer's n_embd_v_gqa rows of cells,
+// the cells of idxs, a run of consecutive ones at a time; saved appended to
+// data, loaded from data at off (the new off returned).
+fn swa_v_trans_save(c: Context&, m: model::Model&, k: i64, il: i64, idxs: const i64[:], data: u8[>..]&) {
+    let t = c.v[il];
+    let es = ggml::row_size(ggml::tensor_type(t), 1);
+    var runs: i64[>..] = [];
+    cell_runs(idxs, runs);
+    for j in model::n_embd_v_gqa(m.hp, il) {
+        for r in runs.len / 2 {
+            let n = runs[2 * r + 1] * es;
+            let d = data.len;
+            data.resize(d + n, 0);
+            ggml::backend_get_bytes(t, data[d..d + n], v_trans_at(t, k, j, runs[2 * r]) * es);
+        }
+    }
+}
+fn swa_v_trans_load(c: Context&, m: model::Model&, k: i64, il: i64, idxs: const i64[:], data: const u8[:], off_in: i64) -> i64 {
+    let t = c.v[il];
+    let es = ggml::row_size(ggml::tensor_type(t), 1);
+    var runs: i64[>..] = [];
+    cell_runs(idxs, runs);
+    var off = off_in;
+    for j in model::n_embd_v_gqa(m.hp, il) {
+        for r in runs.len / 2 {
+            let n = runs[2 * r + 1] * es;
+            ggml::backend_set_bytes(t, data[off..off + n], v_trans_at(t, k, j, runs[2 * r]) * es);
+            off += n;
+        }
+    }
+    return off;
+}
+
+// The runs of consecutive cells of idxs: (first, count) pairs.
+fn cell_runs(idxs: const i64[:], runs: i64[>..]&) {
+    var a = 0;
+    while a < idxs.len {
+        var e = a + 1;
+        while e < idxs.len && idxs[e] == idxs[e - 1] + 1 { e++; }
+        runs.push(idxs[a]);
+        runs.push(e - a);
+        a = e;
+    }
+}
+
+// The element of a transposed V tensor t holding value j of cell idx of cache k.
+fn v_trans_at(t: ggml::Tensor, k: i64, j: i64, idx: i64) -> i64 {
+    caches[k].row0 * ggml::ne(t, 0) + j * caches[k].size + idx
 }
 
 // Puts back what save_swa saved of sequence s (state_read, partial): its
@@ -9531,6 +9661,10 @@ fn load_swa(c: Context&, m: model::Model&, s: i64, pos: const i64[:], data: cons
             for il in m.hp.n_layer as i64 {
                 let t = if kv == 0 { c.k[il] } else { c.v[il] };
                 guard t.p != 0 && m.hp.is_swa[il] else { continue; }
+                if kv == 1 && c.v_trans {
+                    off = swa_v_trans_load(c, m, k, il, idxs, data, off);
+                    continue;
+                }
                 let row = ggml::row_size(ggml::tensor_type(t), ggml::ne(t, 0));
                 for idx in idxs {
                     ggml::backend_set_bytes(t, data[off..off + row], (caches[k].row0 + idx) * row);
@@ -10013,6 +10147,14 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         b.inp.kv_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens);
         ggml::set_input(b.inp.kv_idxs_swa);
     }
+    if c.v_trans {
+        b.inp.v_idxs = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens * n_embd_v_gqa_max(m.hp));
+        ggml::set_input(b.inp.v_idxs);
+        if c.n_swa_cells > 0 {
+            b.inp.v_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens * n_embd_v_gqa_max(m.hp));
+            ggml::set_input(b.inp.v_idxs_swa);
+        }
+    }
     if sh.embd {
         guard m.per_layer_tok_embd.p == 0 else { abort("decode: embeddings input of a model with per-layer embeddings is not ported yet"); }
         b.embd_in = true;
@@ -10028,7 +10170,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         guard c.n_enc > 0 else { abort("llama_encode must be called first"); }
         b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, b.n_kv, n_tokens);
         b.inp.cross_embd = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, m.hp.n_embd, c.n_enc);
-        b.inp.cross_mask = ggml::new_tensor_2d(gctx, ggml::TYPE_F16, c.n_enc, n_tokens);
+        b.inp.cross_mask = ggml::new_tensor_2d(gctx, mask_type, c.n_enc, n_tokens);
         ggml::set_input(b.inp.pos_bucket);
         ggml::set_input(b.inp.cross_embd);
         ggml::set_input(b.inp.cross_mask);
@@ -10297,6 +10439,16 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }   // gemma4 prunes without it
     if ggml::allocated(b.inp.kv_idxs) { ggml::backend_set_i64(b.inp.kv_idxs, idxs); }   // no attention: no cache cells
     if b.inp.kv_idxs_swa.p != 0 && ggml::allocated(b.inp.kv_idxs_swa) { ggml::backend_set_i64(b.inp.kv_idxs_swa, idxs_swa); }
+    if b.inp.v_idxs.p != 0 && ggml::allocated(b.inp.v_idxs) {
+        var vi: i64[>..] = [];
+        v_trans_idxs(idxs, c.n_ctx_seq, n_embd_v_gqa_max(m.hp), vi);
+        ggml::backend_set_i64(b.inp.v_idxs, vi);
+    }
+    if b.inp.v_idxs_swa.p != 0 && ggml::allocated(b.inp.v_idxs_swa) {
+        var vi: i64[>..] = [];
+        v_trans_idxs(idxs_swa, c.n_swa_cells, n_embd_v_gqa_max(m.hp), vi);
+        ggml::backend_set_i64(b.inp.v_idxs_swa, vi);
+    }
     if any_recurrent(m) { ggml::backend_set_i32(b.inp.s_copy, [0]); }
     if b.inp.pos_bucket.p != 0 {
         // a cell's position, or -1 where it is empty, seen from each token
@@ -10310,7 +10462,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         ggml::backend_set_f32(b.inp.cross_embd, c.embd_enc);
         var cmask: f32[>..] = [];
         cmask.resize(c.n_enc * n_tokens, 0.0);
-        ggml::backend_set_f16(b.inp.cross_mask, cmask);
+        set_mask(b.inp.cross_mask, cmask);
     }
     if b.inp.attn_scale.p != 0 {
         // llm_graph_input_attn_temp: log(floor((pos + offset) / floor_scale) + 1) * scale + 1,

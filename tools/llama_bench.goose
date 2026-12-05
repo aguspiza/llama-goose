@@ -1351,7 +1351,6 @@ fn test_gen(c: context::Context&, m: model::Model&, n: i64) {
 fn unsupported(x: Inst) -> const u8[:] {
     if x.fit_target != 0 || x.fit_min_ctx != 0 { return "--fit-target/--fit-ctx"; }
     if x.type_k != 0 || x.type_v != 0 { return "a KV cache type other than f16"; }
-    if x.flash_attn == 0 { return "-fa off"; }
     if x.no_kv_offload != 0 { return "-nkvo 1"; }
     if x.no_op_offload != 0 { return "-nopo 1"; }
     if x.embeddings != 0 { return "-embd 1"; }
@@ -1442,6 +1441,10 @@ fn main() {
         var c = context::Context { .. };
         c.n_ubatch = min(x.n_ubatch, x.n_batch);
         c.n_threads = x.n_threads as! i32;
+        // llama_flash_attn_type: auto (-1), off (0, the V cache transposed), on (1)
+        c.flash_attn = x.flash_attn != 0;
+        c.flash_attn_auto = x.flash_attn == -1;
+        c.v_trans = x.flash_attn == 0;
         context::init(c, m, x.n_prompt + x.n_gen + x.n_depth);
 
         var t = Test { inst: x, n_batch: x.n_batch, n_ubatch: x.n_ubatch, test_time: [] };

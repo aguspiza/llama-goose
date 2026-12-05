@@ -43,4 +43,5 @@ Each such parameter becomes supported by removing its line from
 `unsupported()` once the port does it. Loading another model was the first:
 `model::free` gives back the weights, the mapping and the locked memory, and
 the vocabulary starts again from its defaults (keeping the earlier texts its
-tables pointed into).
+tables pointed into). `-fa 0` followed, with the transposed V cache (ADR
+0014).

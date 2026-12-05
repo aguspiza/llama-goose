@@ -249,7 +249,7 @@ below). An encoder-decoder model's prompt goes through its encoder, the
 decoder starting from its start token, as in `llama-completion`: flan-t5
 writes its text now (greedy and with a seed, a short prompt, a translation
 and an 818-token one with `-ub 1024`, on the CPU and the GPU, with `-fa`
-auto and on), and a prompt longer than a ubatch stops both with
+auto, on and off), and a prompt longer than a ubatch stops both with
 llama.cpp's `encode` error and exit code 1 (`tools/simple` and
 `llama-simple` too). With it, 67 of the 68 models write the same text with
 `-ngl 99`; PLM is the other.
@@ -676,8 +676,8 @@ allocates each graph's as it runs it.
 
 ## Flash attention
 
-`-fa on` and `auto` (the default) are llama.cpp's; `-fa off` is refused as
-not ported (its V cache llama.cpp transposes). With `auto`,
+`-fa on`, `auto` (the default) and `off` are llama.cpp's, `off` but with
+mtmd's encoders (below). With `auto`,
 `context::init` resolves it as `resolve_fused_ops` does: a graph of one
 token per sequence over the whole cache, split by the scheduler
 (`ggml_backend_sched_split_graph`); a flash attention node on another
@@ -704,9 +704,8 @@ text as the workflow's llama-completion (greedy, a short prompt, 64
 tokens), and with `-ngl 0`, where flash attention stays on on both sides;
 the others are flan-t5 and PLM, as before. tools/tts with LFM3-Audio and
 `-ngl 10` writes llama-tts's WAV (above), and with `-fa on -ngl 10` too.
-`-fa off` from the start is refused: with it llama.cpp stores V
-transposed, and the port's untransposed V, transposed in the graph, gave
-another WAV on Vulkan (28 frames against 30). With Qwen3 and `-ngl 10`, the server's
+Before the transposed cache (below), `-fa off` over the untransposed V,
+transposed in the graph, gave another WAV on Vulkan (28 frames against 30). With Qwen3 and `-ngl 10`, the server's
 requests are the same as llama-server's (`compare-server.py`, its four
 slots in one cache, attention over the rows off on both sides), 28 of 28:
 the 29th, a chat with no limit, was stopped after llama-server's 50
@@ -718,6 +717,42 @@ LFM3-Audio left in part on the CPU (`-fitt 15600`, `-fitt 15000 -c 8192`)
 the GPU's compute buffer is still measured 8 MiB larger than llama.cpp's
 (262 against 254 MiB), where with flash attention always on it was 60 MiB
 off (314).
+
+`-fa off` from the start makes the V cache transposed, as llama.cpp's
+`v_trans` ([ADR 0014](../decisions/0014-fa-off-transposes-the-v-cache.md)):
+written one value element at a time (`set_rows` of one-element rows at
+`stream * kv_size * width + j * kv_size + cell`), read through a view whose
+first dimension is the cells, given to KQV with no copy. When the layers'
+value widths differ (gemma-4, the hybrids' recurrent layers with no heads)
+every layer's is padded to the widest, with llama.cpp's warning once per
+cache (twice with a sliding-window one). Grok gets it as llama.cpp's
+`llama_init_from_model` turns its flash attention off. T5's encoder and
+cross-attention masks are F32 and its cross attention unfused without
+flash attention. mtmd's encoders without flash attention are not ported:
+`mtmd_cli`, `tts` and the server with `--mmproj` refuse `-fa off`.
+
+With `-fa off`, against llama.cpp: 67 of the 68 models of the regression
+list write `llama-completion`'s text on the CPU alone and with `-ngl 99`
+(PLM the other; flan-t5's with `-ngl 99` once its encoder ran, above), and
+gemma-3 270M, Qwen3, gemma-4 E2B and LFM2.5 with `-ngl 10`; the padding
+warnings are llama.cpp's (gemma-4 twice, LFM2.5 once). Perplexity on
+Qwen3 (`-c 512 -b 512`, three chunks) is the same with `-fa off`, `on` and
+`auto`, on the CPU alone and with `-ngl 0` and `99` against the workflow's
+build. tools/parallel with `-kvu` and with a stream per sequence on Qwen3
+and gemma-3 270M; the server on gemma-3 270M, 29 of 29 requests, and
+seven chats past the sliding window whose last restores a checkpoint of
+the transposed cache (checked with a trace, removed); llama-bench's
+`-fa 0,1,auto -p 16 -n 4 -o jsonl` on Qwen3, gemma-4 and LFM2.5 (times
+masked); llama-fit-params on Qwen3, gemma-4 and LFM2.5, with and without
+`-fitt 14700`. Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
+llama.cpp's 665-674 t/s; tg128 62.0-62.3 against 64.4-64.6, a gap that
+`-fa 1` shows today too (64.5-66.6 against 68.1-68.9) and the build before
+the transposed cache as well.
+
+A CPU-only comparison against a CPU build of llama.cpp needs the GPU hidden
+from the port (`GGML_VK_VISIBLE_DEVICES=-1`): with it in the registry, even
+`-ngl 0` offloads the products of large batches, as the workflow's
+llama.cpp does.
 
 ## --fit
 

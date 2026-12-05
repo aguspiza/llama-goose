@@ -1,7 +1,7 @@
 # ADR 0012 — Flash attention turned off as -fa auto does, -fa off refused
 
 - **Date:** 2026-12-05
-- **Status:** accepted
+- **Status:** accepted; its refusal of `-fa off` superseded by ADR 0014
 
 ## Context
 
