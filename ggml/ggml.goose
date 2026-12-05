@@ -232,6 +232,7 @@ extern fn backend_alloc_ctx_tensors_from_buft(ctx: Ctx, buft: Buft) -> Buffer = 
 // a scheduler of graphs over several backends (ggml_backend_sched_*)
 extern fn sched_reset(s: Sched) = "ggml_backend_sched_reset";
 extern fn sched_alloc_graph(s: Sched, g: Graph) -> bool = "ggml_backend_sched_alloc_graph";
+extern fn sched_reserve(s: Sched, g: Graph) -> bool = "ggml_backend_sched_reserve";
 extern fn sched_graph_compute(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute";
 extern fn sched_free(s: Sched) = "ggml_backend_sched_free";
 extern fn sched_set_tensor_backend(s: Sched, t: Tensor, b: Backend) = "ggml_backend_sched_set_tensor_backend";
@@ -250,5 +251,6 @@ extern fn backend_buffer_get_type(buf: Buffer) -> Buft = "ggml_backend_buffer_ge
 extern fn backend_graph_compute(b: Backend, g: Graph) -> i32 = "ggml_backend_graph_compute";
 extern fn gallocr_free(g: Gallocr) = "ggml_gallocr_free";
 extern fn gallocr_alloc_graph(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_alloc_graph";
+extern fn gallocr_reserve(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_reserve";
 
 

@@ -48,8 +48,7 @@ had it (the same day).
 
 ## Consequences
 
-Every program takes `-fa off` and writes llama.cpp's output with it. What
-is left is the log: llama.cpp reserves the worst-case graph's compute
-buffer when it makes the context, which without flash attention at a
-128k context fails to pin host memory and says so; the port allocates
-each graph's.
+Every program takes `-fa off` and writes llama.cpp's output with it. The
+log too, once the port reserved the worst-case compute buffers when it
+makes the context, as llama.cpp does: without flash attention at a 128k
+context ggml-vulkan fails to pin the host's part, and says so.

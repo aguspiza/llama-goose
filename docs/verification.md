@@ -668,11 +668,10 @@ sentence with `-s 7`, the Spanish male voice, `--no-mmproj-offload`, the
 Q8_0 model, the long prompt: the same bytes.
 
 With some layers offloaded (`-ngl 10`, and with `-c 2048`) the same bytes
-too, with llama.cpp's flash attention turned off ([below](#flash-attention));
-at the trained context llama.cpp also warns twice that it failed to
-allocate pinned memory: it reserves the worst-case compute buffer when it
-makes the context (8 GiB of host memory without flash attention), the port
-allocates each graph's as it runs it.
+too, with llama.cpp's flash attention turned off ([below](#flash-attention)),
+and the same two warnings that pinned memory could not be allocated: both
+reserve the worst-case compute buffer when they make the context (8 GiB of
+host memory without flash attention at the trained context; below).
 
 ## Flash attention
 
@@ -751,13 +750,28 @@ the GPU and with SmolVLM on the CPU alone (with `-fa off` it is another
 text than with `on`: 274 bytes against 272 for SmolVLM), the server's 40
 image requests on SmolVLM (38 the same, the two `/models` as with `auto`),
 and llama-tts's WAV with LFM3-Audio on the GPU (greedy, sampled, `-ngl
-10`) and the CPU; on the GPU llama-tts also says "ggml_vulkan: Failed to
-allocate pinned memory" once or twice, from the worst-case compute buffer
-it reserves when it makes the context (128k tokens without flash
-attention), which the port does not reserve. Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
+10`) and the CPU, with llama-tts's "ggml_vulkan: Failed to allocate pinned
+memory" once or twice on the GPU (below). Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
 llama.cpp's 665-674 t/s; tg128 62.0-62.3 against 64.4-64.6, a gap that
 `-fa 1` shows today too (64.5-66.6 against 68.1-68.9) and the build before
 the transposed cache as well.
+
+The compute buffers are reserved when the context is made, as
+llama.cpp's `sched_reserve` does: the graphs of the worst case (a ubatch
+of `n_ubatch` tokens over every sequence and the whole cache, then one
+token per sequence, then the first again) given to
+`ggml_backend_sched_reserve` (`ggml_gallocr_reserve` on the CPU alone), so
+that the graphs run later fit in them; the port used to grow them graph by
+graph. Without flash attention at a 128k context the host's part is some
+8 GiB, and ggml-vulkan, failing to pin that much, says so once or twice,
+as with llama.cpp (LFM3-Audio's tts, `-fa off`, and `-ngl 10`). The same
+text after it: 67 of the 68 models with `-ngl 99` and on the CPU alone
+with `-fa off`, Qwen3 with `-ngl 10`; parallel, perplexity (CPU and GPU),
+llama-bench (`-fa 0,1`), llama-fit-params and the server (29 requests and
+the sliding-window chats) as before. Not reserved: T5's graphs, which need
+the encoder's output, and minimax-m3's and deepseek4's, whose shapes come
+from the plans the host makes for each ubatch (their tiny models crashed on
+an empty plan); their buffers grow graph by graph as before.
 
 A CPU-only comparison against a CPU build of llama.cpp needs the GPU hidden
 from the port (`GGML_VK_VISIBLE_DEVICES=-1`): with it in the registry, even

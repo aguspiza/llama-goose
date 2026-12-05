@@ -338,6 +338,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
                                  strm: st, head: 0, n_used: 0 });
         }
     }
+    reserve(c, m);
 }
 
 // resolve_fused_ops for flash attention: with -fa auto, its probe over the
@@ -465,30 +466,7 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
         t.galloc = ggml::gallocr_new(m.backend);
     }
     if m.hp.arch != model::Arch.T5 {
-        let n_seqs = t.n_seq_max;
-        let use_rows = t.unified && t.fused_kv_rows && t.flash_attn;
-        let n_tokens = pad_to(min(t.n_ctx, t.n_ubatch), n_seqs);
-        let n_outputs = if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
-        // a slice for each sequence: of the rows, or a stream each
-        let n_slices = if use_rows || !t.unified { n_seqs } else { 1 };
-        let sh = Shape {
-            n_tokens: n_tokens,
-            n_outputs: n_outputs,
-            n_kv: t.n_ctx_seq,
-            n_kv_swa: t.n_swa_cells,
-            n_slices: n_slices,
-            n_rows: if use_rows { t.n_ctx } else { 0 },
-            n_rows_swa: if use_rows { t.n_swa_cells } else { 0 },
-            n_enc: 0,
-            n_stream: if t.unified { 1 } else { n_seqs },
-            s0: 0,
-            n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
-            embd: false,
-            rs_z: 0,
-            // the k-pool's largest: every pool the cache can hold
-            kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
-            kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
-        };
+        let sh = worst_shape(t, m, false);
         kept_slice_outputs = sh.n_slice_outputs;
         let compute = build_graph(t, m, sh, false, true);
         // the scheduler's: the GPU's buffer, and the CPU's, in host memory
@@ -507,6 +485,53 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     ggml::free(t.kv_ctx);
     ggml::free(t.kv_ctx_cpu);
     return mem;
+}
+
+// The worst case's shape (sched_reserve's graph_reserve over the whole
+// cache, init_full): a ubatch of n_ubatch tokens over every sequence, its
+// outputs n_outputs_max's; with tg, one token per sequence, each an output.
+fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
+    let n_seqs = t.n_seq_max;
+    let use_rows = t.unified && t.fused_kv_rows && t.flash_attn;
+    let n_tokens = if tg { n_seqs } else { pad_to(min(t.n_ctx, t.n_ubatch), n_seqs) };
+    let n_outputs = if tg { n_seqs } else if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
+    // a slice for each sequence: of the rows, or a stream each
+    let n_slices = if use_rows || !t.unified { n_seqs } else { 1 };
+    return Shape {
+        n_tokens: n_tokens,
+        n_outputs: n_outputs,
+        n_kv: t.n_ctx_seq,
+        n_kv_swa: t.n_swa_cells,
+        n_slices: n_slices,
+        n_rows: if use_rows { t.n_ctx } else { 0 },
+        n_rows_swa: if use_rows { t.n_swa_cells } else { 0 },
+        n_enc: 0,
+        n_stream: if t.unified { 1 } else { n_seqs },
+        s0: 0,
+        n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
+        embd: false,
+        rs_z: 0,
+        // the k-pool's largest: every pool the cache can hold
+        kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
+        kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
+    };
+}
+
+// sched_reserve: the compute buffers allocated for the worst case when the
+// context is made (the prompt's graph, the generation's, the prompt's
+// again), so that no graph has to grow them. Not reserved: T5's graphs,
+// which need the encoder's output, and those of minimax-m3 and deepseek4,
+// whose shapes come from plans the host makes for each ubatch (their
+// buffers grow graph by graph).
+fn reserve(c: Context&, m: model::Model&) {
+    let a = m.hp.arch;
+    guard a != model::Arch.T5 && a != model::Arch.MinimaxM3 && a != model::Arch.Deepseek4 && a != model::Arch.Deepseek41 else { return; }
+    for tg in [false, true, false] {
+        let sh = worst_shape(c, m, tg);
+        kept_slice_outputs = sh.n_slice_outputs;
+        build_graph(c, m, sh, false, false, false, true);
+    }
+    drop_graph();
 }
 
 // The cache's cells (llama_kv_cells), for the one context of a program: the
@@ -10078,7 +10103,8 @@ var measured_sizes: i64[2];
 
 // Builds the graph of a ubatch of this shape and allocates its tensors: kept.
 // With measure, allocates nothing and gives the buffer it would take.
-fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false, split_only: bool = false) -> i64 {
+fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false, split_only: bool = false,
+               reserve: bool = false) -> i64 {
     drop_graph();
     let n_tokens = sh.n_tokens;
     let n_outputs = sh.n_outputs;
@@ -10299,6 +10325,13 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         let size = llama::gallocr_measure(c.galloc, b.gf);
         kept = Kept { b: b, out: out, shape: sh, live: false };
         return size;
+    }
+    if reserve {
+        // the buffers allocated for this graph, its tensors not (graph_reserve)
+        let ok = if c.sched.p != 0 { ggml::sched_reserve(c.sched, b.gf) } else { ggml::gallocr_reserve(c.galloc, b.gf) };
+        guard ok else { abort("failed to allocate compute buffers"); }
+        kept = Kept { b: b, out: out, shape: sh, live: false };
+        return 0;
     }
     guard alloc_graph(c, b.gf) else { abort("decode: failed to allocate the graph"); }
     kept = Kept { b: b, out: out, shape: sh, live: !tracing };   // a traced graph's sums are of its one run
