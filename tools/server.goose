@@ -3071,8 +3071,6 @@ fn setup() {
     // the server downloads the model (common_params_handle_models) itself
     download::resolve(model_path, mmproj_path, !p.no_mmproj);
     if model_path.len == 0 { die("--model is required"); }
-    // mtmd's encoders without flash attention are not ported (ADR 0014)
-    if mmproj_path.len > 0 && arg::params.flash_attn == arg::FaType.Disabled { die("--flash-attn off with --mmproj: not ported"); }
     model_name.append(if alias.len > 0 { alias[..] } else { model_path[..] });
     rng_state ^= time_ns() as! u64;
     // get_media_marker: random, so that no text is taken for one, unless LLAMA_MEDIA_MARKER pins it
@@ -3112,6 +3110,7 @@ fn setup() {
     model::load(m, model_path);
     context::init(c, m, n_ctx_fit);
     if mmproj_path.len > 0 {
+        clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu);
         if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
             write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));

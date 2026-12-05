@@ -78,6 +78,7 @@ fn main() {
     sampler::init(ch, sp);
 
     var clip = mtmd::Clip { .. };
+    clip.flash_attn = p.flash_attn != arg::FaType.Disabled;
     mtmd::load_clip(clip, mmproj_path, n_threads, p.mmproj_use_gpu);
     guard mtmd::n_mmproj_embd(clip) == m.hp.n_embd else {
         fail(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")"));

@@ -676,8 +676,7 @@ allocates each graph's as it runs it.
 
 ## Flash attention
 
-`-fa on`, `auto` (the default) and `off` are llama.cpp's, `off` but with
-mtmd's encoders (below). With `auto`,
+`-fa on`, `auto` (the default) and `off` are llama.cpp's. With `auto`,
 `context::init` resolves it as `resolve_fused_ops` does: a graph of one
 token per sequence over the whole cache, split by the scheduler
 (`ggml_backend_sched_split_graph`); a flash attention node on another
@@ -728,8 +727,11 @@ every layer's is padded to the widest, with llama.cpp's warning once per
 cache (twice with a sliding-window one). Grok gets it as llama.cpp's
 `llama_init_from_model` turns its flash attention off. T5's encoder and
 cross-attention masks are F32 and its cross attention unfused without
-flash attention. mtmd's encoders without flash attention are not ported:
-`mtmd_cli`, `tts` and the server with `--mmproj` refuse `-fa off`.
+flash attention. mtmd's image encoder takes `-fa` as llama.cpp's does:
+off, its attention is KQ, its softmax and KQV over a contiguous V
+(`mtmd_graph::build_attn`); the TTS generator runs without flash attention
+in both, llama-tts leaving mtmd's `-fa` at `auto`, which LFM3-Audio's
+generator resolves to off.
 
 With `-fa off`, against llama.cpp: 67 of the 68 models of the regression
 list write `llama-completion`'s text on the CPU alone and with `-ngl 99`
@@ -744,7 +746,15 @@ seven chats past the sliding window whose last restores a checkpoint of
 the transposed cache (checked with a trace, removed); llama-bench's
 `-fa 0,1,auto -p 16 -n 4 -o jsonl` on Qwen3, gemma-4 and LFM2.5 (times
 masked); llama-fit-params on Qwen3, gemma-4 and LFM2.5, with and without
-`-fitt 14700`. Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
+`-fitt 14700`; llama-mtmd-cli's text with SmolVLM 256M and gemma-3 4B on
+the GPU and with SmolVLM on the CPU alone (with `-fa off` it is another
+text than with `on`: 274 bytes against 272 for SmolVLM), the server's 40
+image requests on SmolVLM (38 the same, the two `/models` as with `auto`),
+and llama-tts's WAV with LFM3-Audio on the GPU (greedy, sampled, `-ngl
+10`) and the CPU; on the GPU llama-tts also says "ggml_vulkan: Failed to
+allocate pinned memory" once or twice, from the worst-case compute buffer
+it reserves when it makes the context (128k tokens without flash
+attention), which the port does not reserve. Speed on Qwen3 0.6B, `-fa 0`: pp512 661-672 against
 llama.cpp's 665-674 t/s; tg128 62.0-62.3 against 64.4-64.6, a gap that
 `-fa 1` shows today too (64.5-66.6 against 68.1-68.9) and the build before
 the transposed cache as well.

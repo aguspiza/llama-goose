@@ -604,11 +604,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Chunks => { params.n_chunks = n; },
         FlashAttn => {
             if is_truthy(v) { params.flash_attn = FaType.Enabled; }
-            // off: mtmd's encoders without flash attention are not ported (ADR 0014)
-            else if is_falsey(v) {
-                if ex_cur == Example.Mtmd || ex_cur == Example.Tts { invalid("not ported"); }
-                params.flash_attn = FaType.Disabled;
-            }
+            else if is_falsey(v) { params.flash_attn = FaType.Disabled; }
             else if is_autoy(v) { params.flash_attn = FaType.Auto; }
             else { runtime(str("error: unknown value for --flash-attn: '", v, "'\n")); }
         },

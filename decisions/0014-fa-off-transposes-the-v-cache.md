@@ -29,9 +29,12 @@ llama.cpp's, in `make_cache`, `build_kqv`, the decode's inputs and the
 server's checkpoints; the attention without flash attention reads it with
 no copy. T5's encoder mask, its cross-attention mask and its cross
 attention follow the context's flash attention as llama.cpp's do.
-`tools/mtmd_cli`, `tools/tts` and the server with `--mmproj` still refuse
-`-fa off`, as not ported: their encoders' attention without flash
-attention is not.
+mtmd's image encoder takes `-fa` as llama.cpp's does (its attention
+without flash attention: KQ, its softmax, KQV over a contiguous V); the
+TTS generator already ran without it, as llama-tts's (which leaves mtmd's
+`-fa` at `auto`, off for LFM3-Audio's generator). At first `mtmd_cli`,
+`tts` and the server with `--mmproj` refused `-fa off` until the encoder
+had it (the same day).
 
 ## Discarded
 
@@ -45,5 +48,8 @@ attention is not.
 
 ## Consequences
 
-The text programs take `-fa off` and write llama.cpp's output with it. What
-is left of flash attention for parity is mtmd's encoders without it.
+Every program takes `-fa off` and writes llama.cpp's output with it. What
+is left is the log: llama.cpp reserves the worst-case graph's compute
+buffer when it makes the context, which without flash attention at a
+128k context fails to pin host memory and says so; the port allocates
+each graph's.

@@ -62,6 +62,8 @@ struct Clip {
     mm_fc_w: ggml::Tensor,                  // idefics3
     mm_input_proj_w: ggml::Tensor,          // gemma3
     mm_soft_emb_norm_w: ggml::Tensor,
+    flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
+                                            // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
 }
 
@@ -259,19 +261,28 @@ fn build_ffn(g: G&, c: Clip&, cur_in: ggml::Tensor, ly: ClipLayer) -> ggml::Tens
     return cur;
 }
 
-// Attention over all the positions, with flash attention (build_attn, as
-// mtmd picks on the CPU); q, k, v: [d_head, n_head, n_pos, 1].
-fn build_attn(g: G&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
+// Attention over all the positions (build_attn), with flash attention or,
+// off, KQ, its softmax and KQV; q, k, v: [d_head, n_head, n_pos, 1].
+fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
     let ctx = g.ctx;
     ggml::build_forward_order(g.gf, q_cur);
     ggml::build_forward_order(g.gf, k_cur);
     ggml::build_forward_order(g.gf, v_cur);
     let q = ggml::permute(ctx, q_cur, 0, 2, 1, 3);
-    let k = ggml::cast(ctx, ggml::permute(ctx, k_cur, 0, 2, 1, 3), ggml::TYPE_F16);
-    let v = ggml::cast(ctx, ggml::permute(ctx, v_cur, 0, 2, 1, 3), ggml::TYPE_F16);
-    var cur = ggml::flash_attn_ext(ctx, q, k, v, ggml::NONE, kq_scale, 0.0, 0.0);
-    ggml::prec_set_acc(cur, ggml::PREC_F32);
-    cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
+    var cur = ggml::NONE;
+    if c.flash_attn {
+        let k = ggml::cast(ctx, ggml::permute(ctx, k_cur, 0, 2, 1, 3), ggml::TYPE_F16);
+        let v = ggml::cast(ctx, ggml::permute(ctx, v_cur, 0, 2, 1, 3), ggml::TYPE_F16);
+        cur = ggml::flash_attn_ext(ctx, q, k, v, ggml::NONE, kq_scale, 0.0, 0.0);
+        ggml::prec_set_acc(cur, ggml::PREC_F32);
+        cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
+    } else {
+        let k = ggml::permute(ctx, k_cur, 0, 2, 1, 3);
+        let v = ggml::cont(ctx, ggml::permute(ctx, v_cur, 1, 2, 0, 3));
+        let kq = ggml::soft_max_ext(ctx, ggml::mul_mat(ctx, k, q), ggml::NONE, kq_scale, 0.0);
+        cur = ggml::permute(ctx, ggml::mul_mat(ctx, v, kq), 0, 2, 1, 3);
+        cur = ggml::cont_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
+    }
     cur = ggml::mul_mat(ctx, ly.o_w, cur);
     if ly.o_b.p != 0 { cur = ggml::add(ctx, cur, ly.o_b); }
     return cur;
@@ -299,7 +310,7 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64) -> ggml::Tensor 
         q = ggml::reshape_4d(ctx, q, d_head, c.n_head, n_pos, 1);
         k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, 1);
         v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, 1);
-        cur = build_attn(g, ly, q, k, v, kq_scale);
+        cur = build_attn(g, c, ly, q, k, v, kq_scale);
         cur = ggml::add(ctx, cur, inpL);
         inpL = cur;
         cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, false);
