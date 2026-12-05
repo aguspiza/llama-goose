@@ -142,6 +142,23 @@ MiB more on the GPU (`Vulkan0` 429.28 MiB against 390.83). It makes none
 now; the same text with `-ngl 99`, `10`, `0` and on the CPU, and
 llama-fit-params' breakdown.
 
+The graphs' order and inputs are llama.cpp's in three more places, which
+changed no value but the compute buffers' sizes: granite's embedding scale
+is made in the input's function, before the graph takes the embeddings
+(`build_inp_embd`; it came after the first recurrent state's gather); the
+recurrent states' `s_copy` views are made once for the graph, not in each
+layer (48 inputs of mamba2's GPU split against llama.cpp's 8); and the
+values' cells are an input of their own beside the keys'
+(`attn_inp_v_idxs`). llama-fit-params' breakdown (`-fitp on`) is the same
+for 62 of the 68 models of the regression list (60 before, with bitnet's
+copy and mamba2). Not yet: mamba and Jamba, whose `ssm_a` llama.cpp keeps
+in CPU memory because Vulkan cannot run SSM_SCAN with it
+(`weight_buft_supported`, which the port asks only of the CPU's extra
+buffer types), granite-4.0-h's compute buffer, still 1 MiB larger with the
+same nodes, splits and inputs, flan-t5 (T5's graphs are not measured), and
+plamo-2 and PLM, which llama-fit-params stops on. The same text with
+`-ngl 99`, `-ngl 10` and on the CPU alone (67 of 68, PLM the other).
+
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
 in BF16 or F32, as it has numerical issues with F16 accumulators. On the CPU

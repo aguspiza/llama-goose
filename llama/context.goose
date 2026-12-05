@@ -574,11 +574,16 @@ struct Inputs {
     out_ids: ggml::Tensor,
     kv_idxs: ggml::Tensor,
     kv_idxs_swa: ggml::Tensor,   // the cells of the sliding-window layers' cache
-    v_idxs: ggml::Tensor = ggml::NONE,       // v_trans: each value element's place (build_input_v_idxs)
+    v_idxs: ggml::Tensor = ggml::NONE,       // the values' cells, apart from the keys' (build_input_v_idxs);
+                                             // with v_trans each value element's place
     v_idxs_swa: ggml::Tensor = ggml::NONE,
     mask: ggml::Tensor,
     mask_swa: ggml::Tensor,
     s_copy: ggml::Tensor,        // the recurrent state rows to read: [0]
+    // its views, made once for the graph (build_rs_inp_impl): the ubatch's
+    // sequences', and the tail past the first
+    s_copy_main: ggml::Tensor = ggml::NONE,
+    s_copy_tail: ggml::Tensor = ggml::NONE,
     attn_scale: ggml::Tensor,    // mistral3: [1, 1, n_tokens], the queries' scales
     pos_bucket: ggml::Tensor,    // t5: [n_kv, n_tokens], the relative position buckets
     cross_embd: ggml::Tensor,    // t5: the encoder's output
@@ -722,11 +727,9 @@ fn build_rs_scan(b: Build&, s: ggml::Tensor, state_size: i64, d_state: i64, head
     let ctx = b.ctx;
     let states = rs_states(b, s, state_size);
     let ssm = ggml::reshape_4d(ctx, states, d_state, head_dim, n_head, ggml::ne(states, 1));
-    let s_copy_main = ggml::view_1d(ctx, b.inp.s_copy, 1, 0);
-    let y = ggml::ssm_scan(ctx, ssm, x, dt, a, bm, cm, s_copy_main, k);
+    let y = ggml::ssm_scan(ctx, ssm, x, dt, a, bm, cm, b.inp.s_copy_main, k);
     ggml::build_forward_expand(b.gf, y);
-    let s_copy_tail = ggml::view_1d(ctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
-    rs_copy_extra(b, s, ggml::get_rows(ctx, states, s_copy_tail), state_size, 1);
+    rs_copy_extra(b, s, ggml::get_rows(ctx, states, b.inp.s_copy_tail), state_size, 1);
     return y;
 }
 
@@ -1073,7 +1076,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
         } else if c.v[il].p != 0 {
             let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, b.n_tokens, ggml::nb(v_cur, 2), 0);
             let v_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.v[il], ggml::ne(c.v[il], 0), ggml::ne(c.v[il], 1)) } else { c.v[il] };
-            ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, kv_idxs));
+            ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, if own_swa { b.inp.v_idxs_swa } else { b.inp.v_idxs }));
         }
     }
     let cache_k = c.k[src];
@@ -1477,8 +1480,14 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     var cur = ggml::build_forward_select(b.gf, inps, if b.embd_in { 1 } else { 0 });
     if n_embd_inp != n_embd { cur = ggml::view_2d(ctx, cur, n_embd, n_tokens, ggml::nb(cur, 1), 0); }
     b.t_inp_embd = cur;
-    b.tok_scale = tok_scale;
-    if tok_scale != 1.0 {
+    // granite's scale (f_embedding_scale); a deepstack model's scales the token rows only
+    let scale_tok_only = hp.f_embedding_scale != 0.0 && hp.n_deepstack_layers > 0;
+    if hp.f_embedding_scale != 0.0 && !scale_tok_only {
+        if !ggml::is_contiguous(cur) { cur = ggml::cont(ctx, cur); }
+        cur = ggml::scale(ctx, cur, hp.f_embedding_scale);
+    }
+    b.tok_scale = tok_scale * (if scale_tok_only { hp.f_embedding_scale } else { 1.0 });
+    if b.tok_scale != 1.0 {
         b.inp.scale_rows = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, 1, n_tokens);
         ggml::set_input(b.inp.scale_rows);
         if !ggml::is_contiguous(cur) { cur = ggml::cont(ctx, cur); }
@@ -1667,9 +1676,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
 
     // with deepstack features the embedding scale is the token rows' only
-    let scale_tok_only = hp.f_embedding_scale != 0.0 && hp.n_deepstack_layers > 0;
-    var inpL = inp_embd(b, m, if scale_tok_only { hp.f_embedding_scale } else { 1.0 });
-    if hp.f_embedding_scale != 0.0 && !scale_tok_only { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    var inpL = inp_embd(b, m);
     let n_embd = hp.n_embd as i64;
     for il in n_layer {
         let ly = m.layers[il];
@@ -2442,7 +2449,6 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let arch = hp.arch;
 
     var inpL = inp_embd(b, m);
-    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
@@ -3219,7 +3225,6 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
 
     var zH = inp_embd(b, m);
-    if hp.f_embedding_scale != 0.0 { zH = ggml::scale(ctx, zH, hp.f_embedding_scale); }
     // the low state starts as [n_embd], broadcast over the tokens
     var zL = m.hrm_z_l_init;
     for h in hp.n_hrm_h_cycles as i64 {
@@ -4934,7 +4939,7 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
     guard !c.v_trans else { abort("GGML_ASSERT(!(v->nb[1] > v->nb[2]) && \"MSA assumes v_trans=false (FA on)\") failed"); }
     let v_rows = ggml::view_2d(ctx, v_cur, n_embd_v, n_tokens, ggml::nb(v_cur, 2), 0);
     let v_dst = if n_stream > 1 { ggml::reshape_2d(ctx, c.v[il], ggml::ne(c.v[il], 0), ggml::ne(c.v[il], 1)) } else { c.v[il] };
-    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, b.inp.kv_idxs));
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, v_dst, v_rows, b.inp.v_idxs));
     let hkv = hp.n_head_kv[il] as i64;
     let dh = model::head_k(hp, il);
     let tk = ggml::tensor_type(c.k[il]);
@@ -7845,9 +7850,7 @@ fn build_granite_swa(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd_head = hp.n_embd_head_v as i64;
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
 
-    let scale_tok_only = hp.f_embedding_scale != 0.0 && hp.n_deepstack_layers > 0;
-    var inpL = inp_embd(b, m, if scale_tok_only { hp.f_embedding_scale } else { 1.0 });
-    if hp.f_embedding_scale != 0.0 && !scale_tok_only { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
+    var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
         if il > 0 && hp.deepstack_map[il] >= 0 {
@@ -7901,7 +7904,6 @@ fn build_ricursive(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_tokens = b.n_tokens;
 
     var inpL = inp_embd(b, m);
-    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
     let inp_vres = inpL;
     for il in n_layer {
         let ly = m.layers[il];
@@ -8147,7 +8149,6 @@ fn build_grok(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_layer = hp.n_layer as i64;
 
     var inpL = inp_embd(b, m);
-    if hp.f_embedding_scale != 0.0 { inpL = ggml::scale(ctx, inpL, hp.f_embedding_scale); }
     for il in n_layer {
         let ly = m.layers[il];
         var inpSA = inpL;
@@ -10175,13 +10176,13 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         b.inp.kv_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens);
         ggml::set_input(b.inp.kv_idxs_swa);
     }
-    if c.v_trans {
-        b.inp.v_idxs = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens * n_embd_v_gqa_max(m.hp));
-        ggml::set_input(b.inp.v_idxs);
-        if c.n_swa_cells > 0 {
-            b.inp.v_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_tokens * n_embd_v_gqa_max(m.hp));
-            ggml::set_input(b.inp.v_idxs_swa);
-        }
+    // the values' cells, an input of their own as llama.cpp's (one per element with v_trans)
+    let n_v_idxs = n_tokens * (if c.v_trans { n_embd_v_gqa_max(m.hp) } else { 1 });
+    b.inp.v_idxs = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_v_idxs);
+    ggml::set_input(b.inp.v_idxs);
+    if c.n_swa_cells > 0 {
+        b.inp.v_idxs_swa = ggml::new_tensor_1d(gctx, ggml::TYPE_I64, n_v_idxs);
+        ggml::set_input(b.inp.v_idxs_swa);
     }
     if sh.embd {
         guard m.per_layer_tok_embd.p == 0 else { abort("decode: embeddings input of a model with per-layer embeddings is not ported yet"); }
@@ -10194,6 +10195,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     ggml::set_input(b.inp.mask);
     if has_swa { ggml::set_input(b.inp.mask_swa); }
     ggml::set_input(b.inp.s_copy);
+    b.inp.s_copy_main = ggml::view_1d(gctx, b.inp.s_copy, 1, 0);
+    b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
     if m.hp.arch == model::Arch.T5 {
         guard c.n_enc > 0 else { abort("llama_encode must be called first"); }
         b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, b.n_kv, n_tokens);
@@ -10475,14 +10478,22 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if ggml::allocated(b.inp.kv_idxs) { ggml::backend_set_i64(b.inp.kv_idxs, idxs); }   // no attention: no cache cells
     if b.inp.kv_idxs_swa.p != 0 && ggml::allocated(b.inp.kv_idxs_swa) { ggml::backend_set_i64(b.inp.kv_idxs_swa, idxs_swa); }
     if b.inp.v_idxs.p != 0 && ggml::allocated(b.inp.v_idxs) {
-        var vi: i64[>..] = [];
-        v_trans_idxs(idxs, c.n_ctx_seq, n_embd_v_gqa_max(m.hp), vi);
-        ggml::backend_set_i64(b.inp.v_idxs, vi);
+        if c.v_trans {
+            var vi: i64[>..] = [];
+            v_trans_idxs(idxs, c.n_ctx_seq, n_embd_v_gqa_max(m.hp), vi);
+            ggml::backend_set_i64(b.inp.v_idxs, vi);
+        } else {
+            ggml::backend_set_i64(b.inp.v_idxs, idxs);
+        }
     }
     if b.inp.v_idxs_swa.p != 0 && ggml::allocated(b.inp.v_idxs_swa) {
-        var vi: i64[>..] = [];
-        v_trans_idxs(idxs_swa, c.n_swa_cells, n_embd_v_gqa_max(m.hp), vi);
-        ggml::backend_set_i64(b.inp.v_idxs_swa, vi);
+        if c.v_trans {
+            var vi: i64[>..] = [];
+            v_trans_idxs(idxs_swa, c.n_swa_cells, n_embd_v_gqa_max(m.hp), vi);
+            ggml::backend_set_i64(b.inp.v_idxs_swa, vi);
+        } else {
+            ggml::backend_set_i64(b.inp.v_idxs_swa, idxs_swa);
+        }
     }
     if any_recurrent(m) { ggml::backend_set_i32(b.inp.s_copy, [0]); }
     if b.inp.pos_bucket.p != 0 {
