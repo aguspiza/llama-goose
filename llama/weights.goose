@@ -195,11 +195,15 @@ fn place(t: ggml::Tensor, data: u64) {
 // warning). bufs gets the buffers allocated, ending with p == 0, and sizes
 // the size of each; host_bytes the host buffer types' share, as --fit counts
 // it. no_alloc: the tensors placed in buffers of no memory, nothing read
-// (llama.cpp's no_alloc, to measure).
+// (llama.cpp's no_alloc, to measure). gpu_dups: tensors of ctx kept off
+// the GPU that its layers read too (the rope factors of a layer 0 left on
+// the CPU): a copy of each in the GPU's buffer, read from the same data,
+// into gpu_copies (llama.cpp's TENSOR_DUPLICATED, one per buffer type).
 fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: const ggml::Tensor[:], matmul_id: const ggml::Tensor[:],
                 n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                 unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
-                no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&) -> bool {
+                no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&,
+                gpu_dups: const ggml::Tensor[:], gpu_copies: ggml::Tensor[>..]&) -> bool {
     let n_bufs = min(bufs.len, sizes.len);
     let dev = ggml::dev_by_type(ggml::DEV_TYPE_CPU);
     // the buffer types: the CPU's extra ones (CPU_REPACK) when repack, the CPU's,
@@ -280,9 +284,11 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
     // mul_mat too: a copy of its own where that takes another buffer type
     // (llama.cpp's TENSOR_DUPLICATED), kept in a context of its own
     output = tied;
-    var dup = ggml::NONE;
+    // the copies (the tied output's, the GPU's), each with its buffer type and data
+    var dups: ggml::Tensor[>..] = [];
+    var dup_picks: i64[>..] = [];
+    var dup_offs: i64[>..] = [];
     var dup_pick = cpu;
-    var dup_offs = 0;
     if tied.p != 0 {
         // the output layer's buffer type, picked as a weight of its layer
         // is: the GPU's when it is offloaded; else the first of the CPU's
@@ -295,20 +301,32 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
         }
         if output_gpu { dup_pick = gpu_b; } else if host_b >= 0 { dup_pick = host_b; }
         var tied_pick = cpu;
+        var tied_offs = 0;
         for t, i in ts {
             if t.p == tied.p {
                 tied_pick = pick[i];
-                dup_offs = offs[i];
+                tied_offs = offs[i];
             }
         }
         if dup_pick != tied_pick {
-            dup = ggml::dup_tensor(ggml::init(ggml::tensor_overhead(), true), tied);
-            tname.clear();
-            ggml::tensor_name(tied, tname);
-            ggml::set_name(dup, tname);
-            size[dup_pick] += pad_align(ggml::buft_get_alloc_size(bufts[dup_pick], dup), ggml::buft_get_alignment(bufts[dup_pick]));
-            output = dup;
+            output = copy_of(tied, bufts[dup_pick], size[dup_pick]);
+            dups.push(output);
+            dup_picks.push(dup_pick);
+            dup_offs.push(tied_offs);
         }
+    }
+    // one for each of gpu_dups, p == 0 where none is needed
+    gpu_copies.clear();
+    for src in gpu_dups {
+        var d = ggml::NONE;
+        for t, i in ts {
+            guard gpu_b >= 0 && t.p == src.p && pick[i] != gpu_b && pick[i] != GROUP_UNUSED else { continue; }
+            d = copy_of(src, bufts[gpu_b], size[gpu_b]);
+            dups.push(d);
+            dup_picks.push(gpu_b);
+            dup_offs.push(offs[i]);
+        }
+        gpu_copies.push(d);
     }
     host_bytes = lazy_size;
     for b in n {
@@ -334,7 +352,7 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
             for t, i in ts {
                 if pick[i] == b { tensor_set_buffer(t, buf); }
             }
-            if dup.p != 0 && dup_pick == b { tensor_set_buffer(dup, buf); }
+            for d, k in dups { if dup_picks[k] == b { tensor_set_buffer(d, buf); } }
             if !quiet { show_buffer(buft_label(bufts[b]), bytes); }
             sizes[nb] = bytes;
             bufs[nb] = buf;
@@ -393,13 +411,13 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
             ok = map_group(ts, offs, group, cpu, shown_name, shown_size);
             continue;
         }
-        // the buffer type's tensors in ctx order (the copy last), placed in
+        // the buffer type's tensors in ctx order (the copies last), placed in
         // buffers of at most its max size, as ggml_backend_alloc_ctx_tensors_from_buft does
         var placed: ggml::Tensor[>..] = [];
         for t, j in ts {
             if pick[j] == b && j != lazy_i { placed.push(t); }
         }
-        if dup.p != 0 && dup_pick == b { placed.push(dup); }
+        for d, k in dups { if dup_picks[k] == b { placed.push(d); } }
         let buf = buft_alloc_buffer_n(bufts[b], placed);
         ok = buf.p != 0;
         guard ok else { break; }
@@ -448,7 +466,7 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
             if used_first < 0 || offs[i] < used_first { used_first = offs[i]; }
             if offs[i] + nt > used_last { used_last = offs[i] + nt; }
         }
-        if dup.p != 0 { ggml::backend_tensor_set_ptr(dup, map_addr + dup_offs as u64, 0, ggml::nbytes(dup)); }
+        for d, k in dups { ggml::backend_tensor_set_ptr(d, map_addr + dup_offs[k] as u64, 0, ggml::nbytes(d)); }
         // the pages the weights in place do not use: the metadata, and those copied out
         unmap_fragment(map_addr, map_size, 0, if used_first < 0 { 0 } else { used_first });
         if used_last != 0 { unmap_fragment(map_addr, map_size, used_last, map_size); }
@@ -467,9 +485,9 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
             reads.push(t);
             at.push(offs[i]);
         }
-        if dup.p != 0 {
-            reads.push(dup);
-            at.push(dup_offs);
+        for d, k in dups {
+            reads.push(d);
+            at.push(dup_offs[k]);
         }
         for t, r in reads {
             guard ok else { break; }
@@ -518,6 +536,17 @@ fn prefetch_rows(t: ggml::Tensor, rows: const i32[:]) {
         size.push(row_bytes);
     }
     prefetch(addr, size);
+}
+
+// A copy of t, its name too, in a context of its own, for buffer type buft;
+// its size added to size.
+fn copy_of(t: ggml::Tensor, buft: ggml::Buft, size: i64&) -> ggml::Tensor {
+    let d = ggml::dup_tensor(ggml::init(ggml::tensor_overhead(), true), t);
+    var name: u8[>..] = [];
+    ggml::tensor_name(t, name);
+    ggml::set_name(d, name);
+    size += pad_align(ggml::buft_get_alloc_size(buft, d), ggml::buft_get_alignment(buft));
+    return d;
 }
 
 fn has_tensor(ts: const ggml::Tensor[:], t: ggml::Tensor) -> bool {

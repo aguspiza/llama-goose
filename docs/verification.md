@@ -121,6 +121,19 @@ the 68 models of the regression list write the same text as
 llama-completion's on the GPU with `-ngl 99` (dfm-mimir, hrm_text with 128
 layers, then offloaded in part); the others, flan-t5 and PLM, are as on the
 CPU. `--context-shift` (`-c 256`, 300 tokens) gives the same text too.
+
+The rope factors (`rope_freqs`, `rope_factors_long`, `rope_factors_short`)
+are layer 0's, and every layer reads them: with layer 0 on the CPU and
+others offloaded, those get a copy of their own in the GPU's buffer, read
+from the same data, as llama.cpp's `TENSOR_DUPLICATED` makes one per buffer
+type. Without it the scheduler copied the CPU's tensor into each GPU split
+of the graph (four splits for minicpm3 4B with `-ngl 10`, against
+llama.cpp's one), and minicpm3 wrote another text in 4 to 7 runs of 12
+(ggml-vulkan racing on those copies: `GGML_VK_DISABLE_ASYNC` and the other
+switches hid it); now its 12 runs are llama-completion's, as are Phi-3.5's
+8, the weights' buffer sizes (minicpm3: `Vulkan0` 482.11 MiB, `Vulkan_Host`
+2018.72 MiB) and llama-fit-params' choice for both. 67 of the 68 models
+write llama-completion's text with `-ngl 10` (PLM the other).
 
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`

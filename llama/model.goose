@@ -7231,9 +7231,30 @@ fn load(m: Model&, path: const u8[:]) {
     var mode = load_mode;
     // a device that cannot load from a mapping (an iGPU's Vulkan): read, as llama.cpp does
     if m.gpu >= 0 && mode == LoadMode.Auto && !llama::dev_mmap_support(m.gpu) { mode = LoadMode.None; }
+    let unused = unused_tensors(m);
+    // the rope factors, layer 0's, read by every layer (llama.cpp's TENSOR_DUPLICATED):
+    // with layer 0 on the CPU and others offloaded, a copy on the GPU for those
+    let n_layer = m.hp.n_layer as i64;
+    var dup_src: ggml::Tensor[>..] = [];
+    if m.gpu >= 0 && m.i_gpu_start > 0 && m.i_gpu_start < n_layer {
+        for name in ["rope_freqs.weight", "rope_factors_long.weight", "rope_factors_short.weight"] {
+            let t = ggml::get_tensor(m.ctx, name);
+            if t.p != 0 && is_used(t) { dup_src.push(t); }
+        }
+    }
+    var copies: ggml::Tensor[>..] = [];
     guard llama::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
-                             repack, overridden, tied, lazy, unused_tensors(m), m.gpu, gpu_tensors, output_gpu,
-                             no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output) else { abort(str("failed to load the tensors of ", path)); }
+                             repack, overridden, tied, lazy, unused, m.gpu, gpu_tensors, output_gpu,
+                             no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output, dup_src, copies) else { abort(str("failed to load the tensors of ", path)); }
+    for d, k in copies {
+        guard d.p != 0 else { continue; }
+        let src = dup_src[k];
+        for il in m.i_gpu_start..n_layer {
+            if m.layers[il].rope_freqs.p == src.p { m.layers[il].rope_freqs = d; }
+            if m.layers[il].rope_long.p == src.p { m.layers[il].rope_long = d; }
+            if m.layers[il].rope_short.p == src.p { m.layers[il].rope_short = d; }
+        }
+    }
     if m.per_layer_tok_embd_s.p != 0 && !no_alloc {
         var v: f32[>..] = [0.0];
         ggml::backend_get_f32(m.per_layer_tok_embd_s, v, 0);
