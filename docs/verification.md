@@ -192,7 +192,10 @@ llama-fit-params' breakdown is the same for granite-4.0-h, Jamba and
 Falcon-H1 with `-ngl 99`, `10`, `0` and `-c 512`: 66 of the 68 models,
 plamo-2 (the same assert on both sides) and PLM (not loaded by llama.cpp)
 the other two. Their text is the same with `-ngl 99`, `-ngl 10` and on the
-CPU alone.
+CPU alone. The CPU's compute buffer, to the hundredth of a MiB
+llama.cpp's `sched_reserve` prints with `-lv 4`, is the same for 67 of the
+68 models with `-c 4096` (read from the port's allocator as a test, since
+reverted; PLM loads on neither side).
 
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`
