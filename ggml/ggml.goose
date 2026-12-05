@@ -151,6 +151,8 @@ extern fn pad_ext(ctx: Ctx, a: Tensor, p0: i32, p1: i32, p2: i32, p3: i32) -> Te
 extern fn concat(ctx: Ctx, a: Tensor, b: Tensor, dim: i32) -> Tensor = "ggml_concat";
 extern fn cpy(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_cpy";
 extern fn ssm_conv(ctx: Ctx, sx: Tensor, c: Tensor) -> Tensor = "ggml_ssm_conv";
+extern fn im2col(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32,
+                 is_2d: bool, dst_type: i32) -> Tensor = "ggml_im2col";
 // the output: y [d_inner, n_seq_tokens, n_seqs], then K states
 extern fn ssm_scan(ctx: Ctx, s: Tensor, x: Tensor, dt: Tensor, a: Tensor, b: Tensor, c: Tensor,
                    ids: Tensor, n_states: i64) -> Tensor = "ggml_ssm_scan";

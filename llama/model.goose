@@ -6907,52 +6907,26 @@ fn load_tensors_lfm3(m: Model&) {
     }
 }
 
-// The weights read by mul_mat, which llama.cpp places in the CPU's repack
-// buffers where it can (its create_tensor gives them GGML_OP_MUL_MAT).
-fn matmul_weights(m: Model&) -> ggml::Tensor[>..] {
-    var out: ggml::Tensor[>..] = [];
-    // once each: layers may share a weight (metis16's passes)
-    fn add(t: ggml::Tensor) {
-        guard t.p != 0 else { return; }
-        for o in out { if o.p == t.p { return; } }
-        out.push(t);
-    }
-    for ly in m.layers {
-        add(ly.wqkv); add(ly.wq); add(ly.wk); add(ly.wv); add(ly.wo);
-        add(ly.ffn_gate); add(ly.ffn_up); add(ly.ffn_down);
-        add(ly.shortconv_in_proj); add(ly.shortconv_out_proj); add(ly.attn_gate);
-        add(ly.ssm_beta); add(ly.ssm_alpha); add(ly.ssm_out);
-        add(ly.attn_ve_gate); add(ly.mudd_down); add(ly.mudd_up);
-        add(ly.ssm_in); add(ly.ssm_x); add(ly.ssm_dt);
-        add(ly.wq_a); add(ly.wq_b); add(ly.wkv_a_mqa); add(ly.wkv_b);
-        add(ly.wq_enc); add(ly.wk_enc); add(ly.wv_enc); add(ly.wo_enc); add(ly.ffn_gate_enc); add(ly.ffn_down_enc); add(ly.ffn_up_enc);
-        add(ly.wq_cross); add(ly.wk_cross); add(ly.wv_cross); add(ly.wo_cross);
-        add(ly.per_layer_inp_gate); add(ly.per_layer_proj); add(ly.altup_correct_coef); add(ly.altup_predict_coef);
-        add(ly.altup_router); add(ly.laurel_l); add(ly.laurel_r);
-        add(ly.time_mix_w1); add(ly.time_mix_w2); add(ly.time_mix_a1); add(ly.time_mix_a2); add(ly.time_mix_v1);
-        add(ly.time_mix_v2); add(ly.time_mix_g1); add(ly.time_mix_g2); add(ly.time_mix_decay_w1); add(ly.time_mix_decay_w2);
-        add(ly.time_mix_key); add(ly.time_mix_value); add(ly.time_mix_receptance); add(ly.time_mix_gate); add(ly.time_mix_output);
-        add(ly.channel_mix_key); add(ly.channel_mix_receptance); add(ly.channel_mix_value);
-        add(ly.ffn_gate_inp); add(ly.ffn_up_shexp); add(ly.ffn_gate_shexp); add(ly.ffn_down_shexp);
-    }
-    add(m.per_layer_model_proj); add(m.altup_proj); add(m.altup_unembd_proj);
-    // a tied output is the token embeddings, read by get_rows
-    if m.output.p != m.tok_embd.p { add(m.output); }
-    return out;
-}
-
-// The experts' weights, read by mul_mat_id.
-fn expert_weights(m: Model&) -> ggml::Tensor[>..] {
-    var out: ggml::Tensor[>..] = [];
-    for ly in m.layers {
-        for t in [ly.ffn_up_exps, ly.ffn_gate_exps, ly.ffn_down_exps] {
-            guard t.p != 0 else { continue; }
-            var seen = false;
-            for o in out { if o.p == t.p { seen = true; } }
-            if !seen { out.push(t); }     // once each: layers may share a weight
-        }
-    }
-    return out;
+// What the loader's choice of buffer types takes of the model: the ops of
+// the weights that tell two tensors apart by their architecture (ssm_a read
+// by ssm_scan: LLM_TENSOR_SSM_A; glm5-next's INDEXER_KPOOL_APE) and the
+// hparams of weight_buft_supported's inputs.
+fn weight_ops(m: Model&) -> llama::WeightOps {
+    let hp = m.hp;
+    let a = hp.arch;
+    let scan = a == Arch.Mamba || a == Arch.Mamba2 || a == Arch.Jamba || a == Arch.FalconH1 || a == Arch.GraniteHybrid ||
+               a == Arch.Metis16 || a == Arch.NemotronH || a == Arch.NemotronHMoe || a == Arch.Plamo2;
+    return llama::WeightOps {
+        ssm_scan: scan,
+        kpool_ape: a == Arch.Glm5Next,
+        n_expert_used: hp.n_expert_used,
+        n_embd_head_v: hp.n_embd_head_v,
+        n_head: hp.n_head[0],
+        ssm_d_state: hp.ssm_d_state,
+        ssm_d_inner: hp.ssm_d_inner,
+        ssm_n_group: hp.ssm_n_group,
+        n_embd_inp: hp.n_embd + hp.n_embd * hp.n_deepstack_layers,
+    };
 }
 
 // llama_load_mode: how the weights get to memory. Auto is mmap on the CPU.
@@ -7246,7 +7220,7 @@ fn load(m: Model&, path: const u8[:]) {
         }
     }
     var copies: ggml::Tensor[>..] = [];
-    guard llama::load_weights(m.meta, m.ctx, path, matmul_weights(m), expert_weights(m), m.hp.n_expert_used, mode_number(mode),
+    guard llama::load_weights(m.meta, m.ctx, path, weight_ops(m), mode_number(mode),
                              repack, overridden, tied, lazy, unused, m.gpu, gpu_tensors, output_gpu,
                              no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output, dup_src, copies) else { abort(str("failed to load the tensors of ", path)); }
     for d, k in copies {

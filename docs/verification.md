@@ -32,7 +32,7 @@ has the summary.
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
-| loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
+| loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
 | `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio; not a speaker file, the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
@@ -121,7 +121,7 @@ the 68 models of the regression list write the same text as
 llama-completion's on the GPU with `-ngl 99` (dfm-mimir, hrm_text with 128
 layers, then offloaded in part); the others, flan-t5 and PLM, are as on the
 CPU. `--context-shift` (`-c 256`, 300 tokens) gives the same text too.
-
+
 The rope factors (`rope_freqs`, `rope_factors_long`, `rope_factors_short`)
 are layer 0's, and every layer reads them: with layer 0 on the CPU and
 others offloaded, those get a copy of their own in the GPU's buffer, read
@@ -158,6 +158,20 @@ buffer types), granite-4.0-h's compute buffer, still 1 MiB larger with the
 same nodes, splits and inputs, flan-t5 (T5's graphs are not measured), and
 plamo-2 and PLM, which llama-fit-params stops on. The same text with
 `-ngl 99`, `-ngl 10` and on the CPU alone (67 of 68, PLM the other).
+
+Each weight's buffer type is now chosen as llama.cpp's loader chooses it
+([ADR 0015](../decisions/0015-weights-placed-by-the-op-table.md)): the
+first of its layer's list (the GPU's for an offloaded layer, then the
+GPU's host type, `CPU_REPACK`, the CPU's) whose device runs the op
+`LLM_TENSOR_INFOS` gives the weight, asked with `weight_buft_supported`'s
+made-up inputs. Before, only the CPU's extra types were asked, and only
+of the products. mamba's and Jamba's `ssm_a` now go to CPU memory as
+llama.cpp's do, and llama-fit-params' breakdown (`-fitp on`) is the same
+for 64 of the 68 models. The other four: granite-4.0-h's compute buffer
+(1 MiB), flan-t5 (T5's graphs are not measured), plamo-2 (both stop on
+the same assert, whose message names each build's path) and PLM, which
+llama.cpp does not load. The same text with `-ngl 99`, `-ngl 10` and on
+the CPU alone (67 of 68, PLM the other).
 
 The accumulation precision llama.cpp's load_tensors gives some weights'
 products (`llama_prec_policy`) is set as there: glm4's `wo` and `ffn_down`

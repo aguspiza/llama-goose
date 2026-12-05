@@ -3,11 +3,12 @@
 // llama_model_loader's load_all_data. The operating system's side (the
 // mapping, mlock, the reads) is load.c's, through one-call wrappers in
 // shim.c.
-// port-of: src/llama-model-loader.cpp (load_all_data's buffers and reads)
+// port-of: src/llama-model-loader.cpp (load_all_data's buffers and reads, weight_buft_supported)
 import std;
 import ffi;
 import ggml from "../ggml";
 import ggml.gguf;
+import .tensor_info;
 namespace llama;
 
 // llama_load_mode's numbers
@@ -80,23 +81,79 @@ fn show_buffer(name: const u8[:], bytes: i64) {
     write_stderr(line);
 }
 
-// Whether a weight in buft can be read by mul_mat (llama.cpp's weight_buft_supported).
-fn mul_mat_supported(w: ggml::Tensor, buft: ggml::Buft, dev: ggml::Dev) -> bool {
-    let c = ggml::init(ggml::tensor_overhead() * 8, true);
-    let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, ggml::ne(w, 0), 512, ggml::ne(w, 2), ggml::ne(w, 3));
-    let op = ggml::mul_mat(c, w, b);
-    let ok = supported_on(w, op, buft, dev);
-    ggml::free(c);
-    return ok;
+// What the weights' ops take of the model: whether its ssm_a is read by
+// ssm_scan and its indexer_compressor_ape added (tensor_op), and the
+// hparams weight_buft_supported's made-up inputs are shaped by.
+struct WeightOps {
+    ssm_scan: bool,
+    kpool_ape: bool,
+    n_expert_used: i64,      // n_expert_used_max()
+    n_embd_head_v: i64,
+    n_head: i64,             // layer 0's
+    ssm_d_state: i64,
+    ssm_d_inner: i64,
+    ssm_n_group: i64,
+    n_embd_inp: i64,
 }
 
-// The same for an experts' weight read by mul_mat_id with n_ids experts per token.
-fn mul_mat_id_supported(w: ggml::Tensor, buft: ggml::Buft, dev: ggml::Dev, n_ids: i64) -> bool {
+// Whether dev runs op on the weight w in a buffer of buft (llama.cpp's
+// weight_buft_supported): the op built on w and inputs of no memory.
+fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Buft, dev: ggml::Dev) -> bool {
+    guard op != WeightOp.None else { return true; }
     let c = ggml::init(ggml::tensor_overhead() * 8, true);
-    let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ggml::ne(w, 0), n_ids, 512);
-    let ids = ggml::new_tensor_2d(c, ggml::TYPE_I32, n_ids, 512);
-    let op = ggml::mul_mat_id(c, w, b, ids);
-    let ok = supported_on(w, op, buft, dev);
+    let ne0 = ggml::ne(w, 0);
+    let ne1 = ggml::ne(w, 1);
+    var t = ggml::NONE;
+    if op == WeightOp.GetRows {
+        t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512));
+    } else if op == WeightOp.SetRows {
+        // w holds the row indices (eagle3's d2t)
+        t = ggml::set_rows(c, ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), w);
+    } else if op == WeightOp.MulMat {
+        t = ggml::mul_mat(c, w, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, 512, ggml::ne(w, 2), ggml::ne(w, 3)));
+    } else if op == WeightOp.MulMatId {
+        let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
+        t = ggml::mul_mat_id(c, w, b, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
+    } else if op == WeightOp.Add {
+        t = ggml::add(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
+    } else if op == WeightOp.AddId {
+        let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
+        t = ggml::add_id(c, a, w, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
+    } else if op == WeightOp.Mul {
+        t = ggml::mul(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
+    } else if op == WeightOp.Div {
+        t = ggml::div(c, ggml::new_tensor_1d(c, ggml::TYPE_F32, ne0), w);
+    } else if op == WeightOp.Rope {
+        let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, wo.n_embd_head_v, wo.n_head, 512);
+        t = ggml::rope_ext(c, a, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512), w, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    } else if op == WeightOp.SsmConv {
+        t = ggml::ssm_conv(c, ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0 - 1 + 512, ne1, 3), w);
+    } else if op == WeightOp.SsmScan {
+        // w is ssm_a, whose shape tells Mamba-1 (d_state wide) from Mamba-2 (1)
+        let d_state = if ne0 == 1 { wo.ssm_d_state } else { ne0 };
+        let n_head = ne1;
+        let head_dim = wo.ssm_d_inner / n_head;
+        let n_group = if wo.ssm_n_group != 0 { wo.ssm_n_group } else { 1 };
+        let s = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, head_dim, n_head, 3);
+        let x = ggml::new_tensor_4d(c, ggml::TYPE_F32, head_dim, n_head, 512, 3);
+        let dt = ggml::new_tensor_3d(c, ggml::TYPE_F32, n_head, 512, 3);
+        let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
+        let cc = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
+        t = ggml::ssm_scan(c, s, x, dt, w, b, cc, ggml::new_tensor_1d(c, ggml::TYPE_I32, 3), 1);
+    } else if op == WeightOp.RwkvWkv6 {
+        // llama.cpp's made-up sizes (its FIXME)
+        let k = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+        let v = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+        let r = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+        let td = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+        t = ggml::rwkv_wkv6(c, k, v, r, w, td, ggml::new_tensor_4d(c, ggml::TYPE_F32, 123, 123, 123, 123));
+    } else if op == WeightOp.Im2col {
+        let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, wo.n_embd_inp, ne1, 1, 1);
+        t = ggml::im2col(c, w, b, 1, 0, 0, 0, 1, 0, false, ggml::TYPE_F16);
+    } else if op == WeightOp.Scale {
+        t = ggml::scale(c, w, 1.0);
+    }
+    let ok = supported_on(w, t, buft, dev);
     ggml::free(c);
     return ok;
 }
@@ -181,9 +238,10 @@ fn place(t: ggml::Tensor, data: u64) {
 }
 
 // Places the tensors of ctx as llama.cpp does and reads them from path, the
-// GGUF of meta: the ones in matmul (read by mul_mat) and matmul_id (experts
-// read by mul_mat_id, n_ids per token) in the CPU's extra buffer types
-// (CPU_REPACK) where they fit, when repack; the rest in plain CPU memory,
+// GGUF of meta: each in the first buffer type of its layer's list whose
+// device runs the op that reads it (wo, tensor_op): the GPU's for the
+// tensors in gpu, then its host one (pinned memory; with mmap the CPU's
+// instead), the CPU's extra ones (CPU_REPACK) when repack, and the CPU's,
 // with mode 1 or 3 (mmap, mmap+mlock) the file mapped in memory. mode is
 // llama_load_mode's number (0 none, 2 mlock, 4 dio). warn_overrides: some
 // tensors match a -ot override to the CPU (a warning with mmap). tied: the
@@ -199,8 +257,7 @@ fn place(t: ggml::Tensor, data: u64) {
 // the GPU that its layers read too (the rope factors of a layer 0 left on
 // the CPU): a copy of each in the GPU's buffer, read from the same data,
 // into gpu_copies (llama.cpp's TENSOR_DUPLICATED, one per buffer type).
-fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: const ggml::Tensor[:], matmul_id: const ggml::Tensor[:],
-                n_ids: i64, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
+fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOps, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                 unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
                 no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&,
                 gpu_dups: const ggml::Tensor[:], gpu_copies: ggml::Tensor[>..]&) -> bool {
@@ -231,6 +288,33 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
     let n = bufts.len;
     guard n_bufs >= n + 1 else { return false; }
     let use_mmap = mode == LOAD_MMAP || mode == LOAD_MMAP_MLOCK;
+    // the buffer types a weight is offered, with the device asked of each
+    // (make_cpu_buft_list, make_gpu_buft_list): the CPU layers' (the
+    // input's, those not offloaded) and the GPU's, which ends with them
+    var cpu_list: i64[>..] = [];
+    var devs: ggml::Dev[>..] = [];
+    for b in n { devs.push(dev); }
+    if host_b >= 0 {
+        cpu_list.push(host_b);
+        devs[host_b] = ggml::dev_get(gpu_index);
+    }
+    for b in cpu { cpu_list.push(b); }
+    cpu_list.push(cpu);
+    var gpu_list: i64[>..] = [];
+    if gpu_b >= 0 {
+        gpu_list.push(gpu_b);
+        devs[gpu_b] = ggml::dev_get(gpu_index);
+    }
+    for b in cpu_list { gpu_list.push(b); }
+    // the first of list whose device runs op on t (select_weight_buft), -1
+    // for none; its host buffer type the CPU's with mmap
+    fn select(t: ggml::Tensor, op: WeightOp, list: const i64[:]) -> i64 {
+        for b in list {
+            guard weight_supported(t, op, wo, bufts[b], devs[b]) else { continue; }
+            return if b == host_b && use_mmap { cpu } else { b };
+        }
+        return -1;
+    }
     let use_mlock = mode == LOAD_MLOCK || mode == LOAD_MMAP_MLOCK;
 
     // the tensors of ctx, the buffer type of each and where its data is in the file
@@ -260,15 +344,12 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
             pick[i] = GROUP_UNUSED;
             continue;
         }
-        if has_tensor(gpu, t) { pick[i] = gpu_b; } else if host_b >= 0 { pick[i] = host_b; }
-        if pick[i] == cpu && has_tensor(matmul, t) {
-            for b in cpu {
-                if mul_mat_supported(t, bufts[b], dev) { pick[i] = b; break; }
-            }
-        }
-        if pick[i] == cpu && has_tensor(matmul_id, t) {
-            for b in cpu {
-                if mul_mat_id_supported(t, bufts[b], dev, n_ids) { pick[i] = b; break; }
+        // the lazy one in the CPU's (llama.cpp's lazy_read::buft)
+        if t.p != lazy.p {
+            pick[i] = select(t, tensor_op(tname, wo.ssm_scan, wo.kpool_ape), if has_tensor(gpu, t) { gpu_list } else { cpu_list });
+            guard pick[i] >= 0 else {
+                write_stderr(str("llama_model_load: error loading model: failed to find a compatible buffer type for tensor ", tname, "\n"));
+                return false;
             }
         }
         let align = ggml::buft_get_alignment(bufts[pick[i]]);
@@ -288,18 +369,10 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
     var dups: ggml::Tensor[>..] = [];
     var dup_picks: i64[>..] = [];
     var dup_offs: i64[>..] = [];
-    var dup_pick = cpu;
     if tied.p != 0 {
         // the output layer's buffer type, picked as a weight of its layer
-        // is: the GPU's when it is offloaded; else the first of the CPU's
-        // list that takes the product, which with a GPU starts with its
-        // host buffer type, as the input layer's does
-        if !output_gpu && host_b < 0 {
-            for b in cpu {
-                if mul_mat_supported(tied, bufts[b], dev) { dup_pick = b; break; }
-            }
-        }
-        if output_gpu { dup_pick = gpu_b; } else if host_b >= 0 { dup_pick = host_b; }
+        // read by mul_mat is
+        let dup_pick = select(tied, WeightOp.MulMat, if output_gpu { gpu_list } else { cpu_list });
         var tied_pick = cpu;
         var tied_offs = 0;
         for t, i in ts {
@@ -320,10 +393,13 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], matmul: cons
     for src in gpu_dups {
         var d = ggml::NONE;
         for t, i in ts {
-            guard gpu_b >= 0 && t.p == src.p && pick[i] != gpu_b && pick[i] != GROUP_UNUSED else { continue; }
-            d = copy_of(src, bufts[gpu_b], size[gpu_b]);
+            guard gpu_b >= 0 && t.p == src.p && pick[i] != GROUP_UNUSED else { continue; }
+            // picked as a weight of an offloaded layer, read by rope
+            let b = select(src, WeightOp.Rope, gpu_list);
+            guard b >= 0 && b != pick[i] else { continue; }
+            d = copy_of(src, bufts[b], size[b]);
             dups.push(d);
-            dup_picks.push(gpu_b);
+            dup_picks.push(b);
             dup_offs.push(offs[i]);
         }
         gpu_copies.push(d);

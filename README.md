@@ -429,6 +429,8 @@ llama/              libllama in Goose (package `llama`), and the port's C:
   shim.c, load.c      the C behind backend.goose: one-call wrappers, the OS's
                       side of loading (mapping, mlock, reads), scheduling
   weights.goose       the weights placed in llama.cpp's buffer types and read
+  tensor_info.goose   the op that reads each weight (LLM_TENSOR_INFOS), which
+                      picks its buffer type
   ggml_shim/          package ggml_shim: the calls Goose cannot make directly
                       to ggml (structs by value, fields through a pointer)
   platform/           package platform: what the port needs of the platform's C
