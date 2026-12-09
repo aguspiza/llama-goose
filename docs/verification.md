@@ -27,7 +27,7 @@ has the summary.
 | PEG parsers (`common/peg-parser`) | ported | `tests/peg`: test-gbnf-generation's cases and parse cases of test-basic |
 | tool call and reasoning parsers: the differential autoparser, the 22 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 83 templates of `models/templates`; `tests/chat_peg`: all 603 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt, grammar, triggers, and the messages of whole and cut outputs) |
 | `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors, session files (`--prompt-cache`, `--prompt-cache-all`, `--prompt-cache-ro`) | ported | `tools/completion`; the session files with `scripts/compare-prompt-cache.sh` ([below](#session-files---prompt-cache)) |
-| a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp), nor the server's slot files | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)) and through `--prompt-cache` |
+| a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp) | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)), through `--prompt-cache` and through the server's slot files ([below](#slot-files---slot-save-path)) |
 | `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except the prompt cache in RAM (`--cache-ram`), a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.py`: 29 requests, the same responses, slots included, with Qwen3 and Qwen2.5 |
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
@@ -343,6 +343,28 @@ server's context shift, with the default `n_keep` and `n_discard` and with
 others, gives the same responses as llama-server's with Qwen3 and gemma-3
 270M, whose sliding-window layers can shift only when their cache is as big
 as the base one, as in llama.cpp.
+
+### Slot files (--slot-save-path)
+
+`POST /slots/:id?action=save` with `{"filename": ...}` writes what
+llama-server writes: the slot's tokens (serialized as `server_tokens`
+does: a marker, its version, the tokens, no media) and its sequence's state
+(`llama_state_seq_save_file`), then its context checkpoints (`SCKP`, each
+one's token count, positions and partial state). `restore` reads them
+back, the checkpoints too, and `erase` empties the slot. A slot id past the
+slots wraps around, as `get_slot_by_id` does, and an action on a slot at
+work waits until its request ends. `scripts/compare-slots.py` sends a
+chat, a save, an erase, a restore, a chat that reuses the restored slot, a
+second save, six errors (a filename that climbs out, none, another action,
+a slot past the slots, an id that is no number, a file that is not there),
+and a restore of the other server's file, with one slot: the same
+responses, less their timings, the same files byte for byte, and the same
+tokens evaluated after the restore, with Qwen3 0.6B, LFM2.5 230M (a hybrid,
+its checkpoints in the file) and gemma-3 270M (its sliding-window cells).
+`scripts/warm-start.py demo` (a 3989-token system prompt, LFM2.5) gives on
+`tools/server` what it gives on llama-server: a file of 49364332 bytes, and
+513 tokens evaluated after the restore, 3473 from the cache. Not ported:
+`GET /slots`, and saving a slot that holds images.
 
 ### Session files (--prompt-cache)
 
@@ -1531,12 +1553,16 @@ the same, the slot each request got included, with Qwen3 0.6B and Qwen2.5
 E2B and gemma-3 270M (also with 256 tokens), whose sliding-window layers'
 cells the server saves as context checkpoints, splitting the prompts as
 llama-server does to make them, and evaluates a later prompt from; and with
-Mamba 130M and one slot. With `-np 2`, a stream per slot, all 29 are the
+Mamba 130M and LFM2.5 230M (a hybrid) with one slot. With `-np 2`, a stream per slot, all 29 are the
 same too with Qwen3 0.6B and gemma-3 270M; with `-c 1024 -np 4 --context-shift`,
 slots of 256 cells, the four context-shift requests of Qwen3 are the same,
-shifted as many times. The cached-token counts differ because
-llama-server reuses a recurrent cache only from a checkpoint, and this port
-does not checkpoint a recurrent state yet. The sliding-window layers
+shifted as many times. A recurrent state is checkpointed as llama-server
+checkpoints it, and a checkpoint holds what llama_state_seq_get_data writes
+with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY (the sliding-window layers' cells,
+the recurrent state): three chats with one 2669-token system prompt to
+LFM2.5 with one slot evaluate 2669, 513 and 516 tokens on both servers, the
+rest from the cache (from the last checkpoint before the question), and on
+gemma-3 270M 3049, 12 and 15. The sliding-window layers
 keep a smaller cache of their own, as llama.cpp's `llama_kv_cache_iswa`: with
 gemma-3 270M, 1500 tokens of llama-completion and 3 clients of 700 tokens of
 llama-parallel, past the windows, where that cache overwrites its cells, are

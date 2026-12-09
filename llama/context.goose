@@ -9218,6 +9218,24 @@ fn seq_pos_min(s: i64) -> i64 { cache_pos_min(swa_cache(s), s) }
 // The last position of sequence s in the cache, or -1 (llama_memory_seq_pos_max).
 fn seq_pos_max(s: i64) -> i64 { cache_pos_max(swa_cache(s), s) }
 
+// The recurrent state's position for sequence s (its one cell is sequence
+// 0's), -1 without one.
+fn rs_seq_pos(c: Context&, s: i64) -> i64 { if s == 0 && c.rs_has_state { rs_pos } else { -1 } }
+
+// llama_memory_seq_pos_min and _max of the whole memory: a hybrid's are the
+// later of the two minimums and the earlier of the two maximums; a
+// recurrent memory has its state's position alone.
+fn memory_seq_pos_min(c: Context&, m: model::Model&, s: i64) -> i64 {
+    guard any_recurrent(m) else { return seq_pos_min(s); }
+    let r = rs_seq_pos(c, s);
+    return if has_attn_cache(c, m) { max(seq_pos_min(s), r) } else { r };
+}
+fn memory_seq_pos_max(c: Context&, m: model::Model&, s: i64) -> i64 {
+    guard any_recurrent(m) else { return seq_pos_max(s); }
+    let r = rs_seq_pos(c, s);
+    return if has_attn_cache(c, m) { min(seq_pos_max(s), r) } else { r };
+}
+
 // mask[t][col] for token t, at pos[t] of the first of its sequences, and the
 // cell of cache k of column col (rows[slice][col] with rows, else col itself):
 // Whether cache k's window hides position p0 from a token at p1
@@ -9578,82 +9596,17 @@ fn apply_shift(c: Context&, m: model::Model&) {
 // it is cleared unless n keeps all of it; the positions kept: n or 0.
 fn keep_first(c: Context&, m: model::Model&, s: i64, n: i64) -> i64 {
     // the last position in any cache: a checkpoint restored may end the sliding-window one earlier
-    var have = 0;
+    var have = rs_seq_pos(c, s) + 1;
     for k in caches.len { have = max(have, cache_pos_max(k, s) + 1); }
     if n >= have { return have; }
-    if any_recurrent(m) { clear(c); return 0; }
+    if any_recurrent(m) {
+        // a recurrent state is kept whole when it ends before n, else forgotten
+        // whole: from 0, or a cut inside it, which it cannot take back
+        let r = rs_seq_pos(c, s);
+        if n <= 0 || (r >= 0 && n <= r) { clear(c); return 0; }
+    }
     seq_rm(c, s, n, -1);
     return n;
-}
-
-// The part of sequence s that cannot be recomputed from the base cache
-// (state_write with LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY): the cells of the
-// sliding-window layers' cache its next token can see, their positions to
-// pos, their keys then their values to data, layer after layer. Nothing
-// without that cache.
-fn save_swa(c: Context&, m: model::Model&, s: i64, pos: i64[>..]&, data: u8[>..]&) {
-    pos.clear();
-    data.clear();
-    guard c.n_swa_cells > 0 else { return; }
-    let k = swa_cache(s);
-    let lo = caches[k].lo;
-    let bit: u64 = 1 << s;
-    let p_max = cache_pos_max(k, s);
-    var idxs: i64[>..] = [];
-    for i in caches[k].size {
-        let q = cell_pos[lo + i];
-        if q >= 0 && cell_seqs[lo + i] & bit != 0 && !swa_masked(k, q, p_max) { idxs.push(i); pos.push(q); }
-    }
-    for kv in 2 {
-        for il in m.hp.n_layer as i64 {
-            let t = if kv == 0 { c.k[il] } else { c.v[il] };
-            guard t.p != 0 && m.hp.is_swa[il] else { continue; }
-            if kv == 1 && c.v_trans {
-                swa_v_trans_save(c, m, k, il, idxs, data);
-                continue;
-            }
-            let row = ggml::row_size(ggml::tensor_type(t), ggml::ne(t, 0));
-            for idx in idxs {
-                let at = data.len;
-                data.resize(at + row, 0);
-                ggml::backend_get_bytes(t, data[at..at + row], (caches[k].row0 + idx) * row);
-            }
-        }
-    }
-}
-
-// save_swa's and load_swa's values with v_trans (state_write_data's
-// transposed branch): of each of the layer's n_embd_v_gqa rows of cells,
-// the cells of idxs, a run of consecutive ones at a time; saved appended to
-// data, loaded from data at off (the new off returned).
-fn swa_v_trans_save(c: Context&, m: model::Model&, k: i64, il: i64, idxs: const i64[:], data: u8[>..]&) {
-    let t = c.v[il];
-    let es = ggml::row_size(ggml::tensor_type(t), 1);
-    var runs: i64[>..] = [];
-    cell_runs(idxs, runs);
-    for j in model::n_embd_v_gqa(m.hp, il) {
-        for r in runs.len / 2 {
-            let n = runs[2 * r + 1] * es;
-            let d = data.len;
-            data.resize(d + n, 0);
-            ggml::backend_get_bytes(t, data[d..d + n], v_trans_at(t, k, j, runs[2 * r]) * es);
-        }
-    }
-}
-fn swa_v_trans_load(c: Context&, m: model::Model&, k: i64, il: i64, idxs: const i64[:], data: const u8[:], off_in: i64) -> i64 {
-    let t = c.v[il];
-    let es = ggml::row_size(ggml::tensor_type(t), 1);
-    var runs: i64[>..] = [];
-    cell_runs(idxs, runs);
-    var off = off_in;
-    for j in model::n_embd_v_gqa(m.hp, il) {
-        for r in runs.len / 2 {
-            let n = runs[2 * r + 1] * es;
-            ggml::backend_set_bytes(t, data[off..off + n], v_trans_at(t, k, j, runs[2 * r]) * es);
-            off += n;
-        }
-    }
-    return off;
 }
 
 // The runs of consecutive cells of idxs: (first, count) pairs.
@@ -9671,39 +9624,6 @@ fn cell_runs(idxs: const i64[:], runs: i64[>..]&) {
 // The element of a transposed V tensor t holding value j of cell idx of cache k.
 fn v_trans_at(t: ggml::Tensor, k: i64, j: i64, idx: i64) -> i64 {
     caches[k].row0 * ggml::ne(t, 0) + j * caches[k].size + idx
-}
-
-// Puts back what save_swa saved of sequence s (state_read, partial): its
-// cells of the sliding-window layers' cache forgotten, the saved ones placed
-// as a ubatch's are, and their keys and values written.
-fn load_swa(c: Context&, m: model::Model&, s: i64, pos: const i64[:], data: const u8[:]) {
-    guard c.n_swa_cells > 0 else { return; }
-    let k = swa_cache(s);
-    cache_rm(k, s, -1, -1);
-    if pos.len > 0 {
-        var idxs: i64[>..] = [];
-        var seqs: u64[>..] = [];
-        for _ in pos.len { seqs.push(1 << s); }
-        find_slot(k, pos.len, idxs);
-        apply_slot(k, idxs, pos, seqs);
-        var off = 0;
-        for kv in 2 {
-            for il in m.hp.n_layer as i64 {
-                let t = if kv == 0 { c.k[il] } else { c.v[il] };
-                guard t.p != 0 && m.hp.is_swa[il] else { continue; }
-                if kv == 1 && c.v_trans {
-                    off = swa_v_trans_load(c, m, k, il, idxs, data, off);
-                    continue;
-                }
-                let row = ggml::row_size(ggml::tensor_type(t), ggml::ne(t, 0));
-                for idx in idxs {
-                    ggml::backend_set_bytes(t, data[off..off + row], (caches[k].row0 + idx) * row);
-                    off += row;
-                }
-            }
-        }
-    }
-    if s == 0 { c.n_past = seq_pos_max(0) + 1; }
 }
 
 // Whether a batch of tokens of these sequences fits in the cells no sequence
@@ -11110,13 +11030,18 @@ fn state_load(c: Context&, m: model::Model&, data: const u8[:], tokens: i32[>..]
 // llama_state_seq_save_file: sequence s's tokens and memory; the bytes written.
 fn state_seq_save_file(c: Context&, m: model::Model&, s: i64, path: const u8[:], tokens: const i32[:]) -> i64 {
     var out: u8[>..] = [];
+    state_seq_file(c, m, s, tokens, out);
+    guard write_file(path, out) else { return 0; }
+    return out.len;
+}
+
+// What llama_state_seq_save_file writes, appended to out.
+fn state_seq_file(c: Context&, m: model::Model&, s: i64, tokens: const i32[:], out: u8[>..]&) {
     put_le(out, STATE_SEQ_MAGIC, 4);
     put_le(out, STATE_SEQ_VERSION, 4);
     put_le(out, tokens.len, 4);
     for t in tokens { put_le(out, t, 4); }
     memory_state_write(c, m, s, false, out);
-    guard write_file(path, out) else { return 0; }
-    return out.len;
 }
 
 // llama_state_seq_load_file: the tokens into tokens (at most n_capacity)
@@ -11124,6 +11049,11 @@ fn state_seq_save_file(c: Context&, m: model::Model&, s: i64, path: const u8[:],
 fn state_seq_load_file(c: Context&, m: model::Model&, s: i64, path: const u8[:], tokens: i32[>..]&, n_capacity: i64) -> i64 {
     var data: u8[>..] = [];
     guard read_file(path, data) else { return 0; }
+    return state_seq_load(c, m, s, data, tokens, n_capacity);
+}
+
+// llama_state_seq_load_file of the file's bytes, data.
+fn state_seq_load(c: Context&, m: model::Model&, s: i64, data: const u8[:], tokens: i32[>..]&, n_capacity: i64) -> i64 {
     var at: i64 = 0;
     var magic: i64 = 0;
     var version: i64 = 0;

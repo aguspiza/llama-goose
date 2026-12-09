@@ -156,6 +156,7 @@ root struct Params {
     endpoint_slots: bool = true,
     endpoint_metrics: bool = false,
     media_path: u8[>..] = [],
+    slot_save_path: u8[>..] = [],       // --slot-save-path, ending with a separator
 }
 
 var params = Params { .. };
@@ -918,6 +919,12 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             params.media_path.append(v);
             if !is_dir(params.media_path) { invalid(str("not a directory: ", v)); }
             if params.media_path.len > 0 && params.media_path[params.media_path.len - 1] != DIR_SEP { params.media_path.push(DIR_SEP); }
+        },
+        SlotSavePath => {
+            params.slot_save_path.clear();
+            params.slot_save_path.append(v);
+            if !is_dir(params.slot_save_path) { invalid(str("not a directory: ", v)); }
+            if params.slot_save_path.len > 0 && params.slot_save_path[params.slot_save_path.len - 1] != DIR_SEP { params.slot_save_path.push(DIR_SEP); }
         },
         Jinja => { params.use_jinja = b; },
         ReasoningFormat => {

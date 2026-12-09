@@ -115,6 +115,7 @@ var mmproj_path: u8[>..] = [];
 var mm = false;
 var clip = mtmd::Clip { .. };
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
+var slot_save_path: u8[>..] = [];       // --slot-save-path, ending with a separator: where slots are saved
 var media_path: u8[>..] = [];           // --media-path, ending with a separator: where file:// URLs are
 
 // An image in a prompt (server_tokens' media chunk): n tokens from position
@@ -1855,8 +1856,9 @@ fn any_free() -> bool {
 //
 // context checkpoints (common_prompt_checkpoint): what a slot's cache cannot
 // get back by forgetting its last positions, the cells of the sliding-window
-// layers' cache, saved while a prompt is evaluated; a later prompt that starts
-// as it did evaluates from one of them on.
+// layers' cache and the recurrent state (llama_state_seq_get_data with
+// LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY), saved while a prompt is evaluated; a
+// later prompt that starts as it did evaluates from one of them on.
 //
 
 struct Checkpoint {
@@ -1865,13 +1867,10 @@ struct Checkpoint {
     n_tokens: i64,                  // the prompt's tokens in the cache then
     pos_min: i64,                   // the positions of the slot's sequence then
     pos_max: i64,
-    pos_at: i64,                    // the cells' positions in ckpt_pos
-    pos_len: i64,
-    data_at: i64,                   // their keys and values in ckpt_data
+    data_at: i64,                   // its state in ckpt_data
     data_len: i64,
 }
 var ckpts: Checkpoint[>..] = [];    // oldest first
-var ckpt_pos = slice_pool<i64> {};
 var ckpt_data = slice_pool<u8> {};
 var n_ctx_checkpoints = 32;         // a slot's most (--ctx-checkpoints)
 let CHECKPOINT_MIN_STEP = 8192;     // the fewest tokens between two
@@ -1879,12 +1878,13 @@ var n_tasks = 0;
 var user_starts: i64[>..] = [];     // slot * n_ctx + the position of a user message's start, in the slots' prompts
 
 // A model whose cache a slot cannot cut back is checkpointed: one with
-// sliding-window layers (the recurrent ones, also checkpointed by llama-server, are not yet).
-fn checkpointing() -> bool { n_ctx_checkpoints > 0 && c.n_swa_cells > 0 }
+// sliding-window layers, or a recurrent state.
+fn checkpointing() -> bool { n_ctx_checkpoints > 0 && (c.n_swa_cells > 0 || context::any_recurrent(m)) }
+
+fn ckpt_state(ck: Checkpoint) -> u8[:] { ckpt_data.items[ck.data_at..ck.data_at + ck.data_len] }
 
 fn drop_checkpoint(i: i64) {
     let ck = ckpts[i];
-    ckpt_pos.free_slice(ckpt_pos.items[ck.pos_at..ck.pos_at + ck.pos_len]);
     ckpt_data.free_slice(ckpt_data.items[ck.data_at..ck.data_at + ck.data_len]);
     for j in i..ckpts.len - 1 { ckpts[j] = ckpts[j + 1]; }
     ckpts.pop();
@@ -1943,15 +1943,12 @@ fn create_checkpoint(s: i64, n_cur: i64, pos_min: i64, pos_max: i64) {
         if ckpts[k].slot == s && ckpts[k].n_tokens == n_tokens { drop_checkpoint(k); }
         k--;
     }
-    var pos: i64[>..] = [];
     var data: u8[>..] = [];
-    context::save_swa(c, m, s, pos, data);
-    let pr = ckpt_pos.alloc_copy(pos);
-    let pos_at = ckpt_pos.items.range_index(pr);
+    context::state_seq_get_data(c, m, s, data, true);
     let dr = ckpt_data.alloc_copy(data);
     let data_at = ckpt_data.items.range_index(dr);
     ckpts.push(Checkpoint { slot: s, task: task, n_tokens: n_tokens, pos_min: pos_min, pos_max: pos_max,
-                            pos_at: pos_at, pos_len: pos.len, data_at: data_at, data_len: data.len });
+                            data_at: data_at, data_len: data.len });
 }
 
 // Where the user messages of a chat prompt start (common_chat_msg_spans), for slot s.
@@ -2062,11 +2059,12 @@ fn start(prompt: const i32[:]) {
     // checkpoint that does, from which the prompt is evaluated
     let n_prefix = n_past;
     var pos_next = n_past;
-    if n_past > 0 && !context::any_recurrent(m) {
-        let n_swa = if m.hp.swa_type != model::Swa.None { m.hp.n_swa as i64 } else { 0 };
+    if n_past > 0 {
+        // n_swa_reuse: 0 with a recurrent state, which holds one position only
+        let n_swa = if m.hp.swa_type != model::Swa.None && !context::any_recurrent(m) { m.hp.n_swa as i64 } else { 0 };
         let pos_eval = n_past - (if n_past < prompt.len { 0 } else { 1 });
         let thold = max(0, if n_swa > 0 { pos_eval - n_swa + 2 } else { pos_eval });
-        if context::seq_pos_min(s) >= thold {
+        if context::memory_seq_pos_min(c, m, s) >= thold {
             var i = ckpts.len - 1;
             while i >= 0 {
                 let ck = ckpts[i];
@@ -2080,8 +2078,7 @@ fn start(prompt: const i32[:]) {
                 let ck = ckpts[i];
                 pos_next = min(pos_next, max(ck.pos_min + 1, ck.pos_max));
                 n_past = min(pos_next, ck.n_tokens);
-                context::load_swa(c, m, s, ckpt_pos.items[ck.pos_at..ck.pos_at + ck.pos_len],
-                                  ckpt_data.items[ck.data_at..ck.data_at + ck.data_len]);
+                if context::state_seq_set_data(c, m, s, ckpt_state(ck), true) == 0 { abort("failed to restore context checkpoint"); }
             }
         }
     }
@@ -2232,11 +2229,11 @@ fn step() {
             // a step that decoded an image cuts its batch as the others, but keeps no checkpoint
             do_checkpoint = do_checkpoint && !has_mtmd;
             if do_checkpoint {
-                let pos_min = context::seq_pos_min(s);
+                let pos_min = context::memory_seq_pos_min(c, m, s);
                 let li = last_checkpoint(s);
                 if pos_min >= 0 && (li < 0 || n_start == slots[s].last_user || near_end ||
                                     n_start > ckpts[li].n_tokens + CHECKPOINT_MIN_STEP) {
-                    create_checkpoint(s, n_cur, pos_min, context::seq_pos_max(s));
+                    create_checkpoint(s, n_cur, pos_min, context::memory_seq_pos_max(c, m, s));
                 }
             }
         }
@@ -2492,6 +2489,287 @@ fn body_json() -> i64 {
     let v = jdoc::parse(net::body);
     if v < 0 { fail(ErrorKind.InvalidRequest, str("[json.exception.parse_error.101] parse error: ", jdoc::err)); }
     return v;
+}
+
+//
+// /slots/:id_slot?action=save|restore|erase (--slot-save-path): a slot's
+// tokens and its sequence's state in a file (llama_state_seq_save_file),
+// the slot's context checkpoints appended
+//
+
+// fs_validate_filename, without subdirectories.
+fn filename_ok(f: const u8[:]) -> bool {
+    guard f.len > 0 && f.len <= 255 else { return false; }
+    var i = 0;
+    while i < f.len {
+        let cp, n = utf8::decode(f, i);
+        guard n > 0 else { return false; }
+        // overlong forms
+        if (n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) { return false; }
+        if cp <= 0x1F || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0xFF0E || cp == 0x2215 || cp == 0x2216 ||
+           (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF || cp == 0xFFFD || cp == 0xFEFF || cp == ':' || cp == '*' ||
+           cp == '?' || cp == '"' || cp == '<' || cp == '>' || cp == '|' || cp == '/' || cp == '\\' {
+            return false;
+        }
+        i += n;
+    }
+    if f[0] == ' ' || f[f.len - 1] == ' ' || f[f.len - 1] == '.' { return false; }
+    return find(f, "..") < 0 && f != ".";
+}
+
+// A query parameter's value, "" when the query has none.
+fn query_param(name: const u8[:]) -> const u8[:] {
+    let q = net::query();
+    var start = 0;
+    for i in q.len + 1 {
+        guard i == q.len || q[i] == '&' else { continue; }
+        let kv = q[start..i];
+        if kv.len > name.len && kv[..name.len] == name && kv[name.len] == '=' { return kv[name.len + 1..]; }
+        start = i + 1;
+    }
+    return "";
+}
+
+// std::stoi: leading spaces, a sign and the digits that follow; -1 and
+// false when there are none.
+fn stoi(v: const u8[:]) -> i64, bool {
+    var i = 0;
+    while i < v.len && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r') { i++; }
+    var neg = false;
+    if i < v.len && (v[i] == '-' || v[i] == '+') { neg = v[i] == '-'; i++; }
+    guard i < v.len && v[i] >= '0' && v[i] <= '9' else { return -1, false; }
+    var n: i64 = 0;
+    while i < v.len && v[i] >= '0' && v[i] <= '9' { n = n * 10 + (v[i] - '0'); i++; }
+    return if neg { -n } else { n }, true;
+}
+
+// The action of a request on a slot at work waits for it (queue_tasks.defer):
+// its request, to be served again.
+struct Deferred { reply: http::MailAddress, piece: i64, job: Job, slot: i64, at: i64, len: i64 }
+var deferred: Deferred[>..] = [];
+var deferred_raw = slice_pool<u8> {};
+
+fn serve_deferred() {
+    var i = 0;
+    while i < deferred.len {
+        let d = deferred[i];
+        if slots[d.slot].busy { i++; continue; }
+        for j in i..deferred.len - 1 { deferred[j] = deferred[j + 1]; }
+        deferred.pop();
+        var raw: u8[>..] = [];
+        raw.append(deferred_raw.items[d.at..d.at + d.len]);
+        deferred_raw.free_slice(deferred_raw.items[d.at..d.at + d.len]);
+        guard http::mail_live(d.reply) else { continue; }
+        unload();
+        reply_to = d.reply;
+        reply_piece = d.piece;
+        reply_job = d.job;
+        handle(raw);
+    }
+}
+
+// The filename of the request's body, checked.
+fn slot_filename(body: i64) -> u8[>..] {
+    let fv = jdoc::get(body, "filename");
+    guard fv >= 0 else { fail(ErrorKind.InvalidRequest, "[json.exception.out_of_range.403] key 'filename' not found"); }
+    guard jdoc::is_str(fv) else { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be string, but is ", kind_name(fv))); }
+    let f = str(jdoc::str_of(fv));
+    guard filename_ok(f) else { fail(ErrorKind.InvalidRequest, "Invalid filename"); }
+    return f;
+}
+
+fn route_slots(id_text: const u8[:], raw: const u8[:]) {
+    guard slot_save_path.len > 0 else {
+        fail(ErrorKind.NotSupported, "This server does not support slots action. Start it with `--slot-save-path`");
+    }
+    let id, ok = stoi(id_text);
+    guard ok else { fail(ErrorKind.InvalidRequest, "Invalid slot ID"); }
+    let action = query_param("action");
+    guard action == "save" || action == "restore" || action == "erase" else { fail(ErrorKind.InvalidRequest, "Invalid action"); }
+    var filename: u8[>..] = [];
+    if action != "erase" { filename.append(slot_filename(body_json())); }
+    // get_slot_by_id: an id past the slots wraps around; the response names the one asked for
+    let s = id % slots.len;
+    guard s >= 0 else { fail(ErrorKind.InvalidRequest, "Invalid slot ID"); }
+    if slots[s].busy {
+        let r = deferred_raw.alloc_copy(raw);
+        deferred.push(Deferred { reply: reply_to, piece: reply_piece, job: reply_job, slot: s,
+                                 at: deferred_raw.items.range_index(r), len: raw.len });
+        return;
+    }
+    if action == "save" { slot_save(s, id, filename); }
+    else if action == "restore" { slot_restore(s, id, filename); }
+    else { slot_erase(s, id); }
+}
+
+let SLOT_CKPT_MAGIC = 0x504b4353;      // "SCKP"
+let SLOT_CKPT_VERSION = 1;
+
+// server_tokens::serialize, of text: a marker, the version, the tokens,
+// and no media.
+fn slot_tokens_packed(s: i64, out: i32[>..]&) {
+    out.push(vocab::TOKEN_NULL);
+    out.push(1);
+    out.push(slots[s].n_kv as! i32);
+    for t in slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] { out.push(t); }
+    out.push(0);
+}
+
+fn put_u(out: u8[>..]&, v: i64, n: i64) {
+    for i in n { out.push(((v >> (8 * i)) & 0xff) as u8); }
+}
+
+fn slot_save(s: i64, id: i64, filename: const u8[:]) {
+    let t0 = clock();
+    for t in slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] {
+        if t == vocab::TOKEN_NULL { fail(ErrorKind.NotSupported, "saving a slot that holds images is not supported yet"); }
+    }
+    var packed: i32[>..] = [];
+    slot_tokens_packed(s, packed);
+    var out: u8[>..] = [];
+    context::state_seq_file(c, m, s, packed, out);
+    // the context checkpoints, oldest first: their target states, no draft's
+    if n_checkpoints(s) > 0 {
+        put_u(out, SLOT_CKPT_MAGIC, 4);
+        put_u(out, SLOT_CKPT_VERSION, 4);
+        put_u(out, n_checkpoints(s), 4);
+        for ck in ckpts {
+            guard ck.slot == s else { continue; }
+            put_u(out, ck.n_tokens, 8);
+            put_u(out, ck.pos_min, 4);
+            put_u(out, ck.pos_max, 4);
+            put_u(out, ck.data_len, 8);
+            out.append(ckpt_state(ck));
+            put_u(out, 0, 8);
+            put_u(out, 0, 8);
+        }
+    }
+    guard write_file(str(slot_save_path, filename), out) else { fail(ErrorKind.Server, "Unable to save slot"); }
+    var o: u8[>..] = [];
+    o.push('{');
+    ki(o, "id_slot", id);
+    ks(o, "filename", filename);
+    ki(o, "n_saved", slots[s].n_kv);
+    ki(o, "n_written", out.len);
+    k(o, "timings");
+    o.push('{');
+    kf(o, "save_ms", ((clock() - t0) * 1000.0) as f32);
+    o.append("}}");
+    respond_json(o);
+}
+
+fn slot_restore(s: i64, id: i64, filename: const u8[:]) {
+    let t0 = clock();
+    var data: u8[>..] = [];
+    let path = str(slot_save_path, filename);
+    var packed: i32[>..] = [];
+    // the memory first, then the tokens: what is read back, or the slot emptied
+    fn give_up(why: const u8[:]) {
+        forget(s);
+        fail(ErrorKind.InvalidRequest, str("Unable to restore slot: ", why));
+    }
+    if !read_file(path, data) {
+        write_stderr(str("llama_state_seq_load_file: failed to open ", path, "\n"));
+        give_up("No available space in KV cache or invalid slot save file");
+    }
+    let nread = context::state_seq_load(c, m, s, data, packed, data.len / 4);
+    if nread == 0 { give_up("No available space in KV cache or invalid slot save file"); }
+    // server_tokens::deserialize: a list of tokens, or a marked one with its version and media
+    var tokens: i32[>..] = [];
+    if packed.len > 0 && packed[0] == vocab::TOKEN_NULL {
+        if packed.len < 2 || packed[1] != 1 { give_up("Unsupported server tokens state version"); }
+        if packed.len < 3 || packed[2] < 0 || 3 + packed[2] + 1 > packed.len { give_up("Server tokens state is truncated"); }
+        let n = packed[2] as i64;
+        tokens.append(packed[3..3 + n]);
+        if packed[3 + n] != 0 { give_up("Cannot restore media tokens without an mmproj"); }
+        if 3 + n + 1 < packed.len { give_up("Trailing data in server tokens state"); }
+    } else {
+        tokens.append(packed);
+    }
+    if tokens.len > c.n_ctx_seq { give_up("Restored prompt does not fit in the slot context"); }
+    for t in tokens { if t < 0 || t >= vocab::n_tokens() { give_up("Invalid tokens in slot save file"); } }
+    drop_checkpoints(s);
+    drop_media(s, 0);
+    for t, i in tokens { slot_tokens[s * c.n_ctx_seq + i] = t; }
+    slots[s].n = tokens.len;
+    slots[s].n_kv = tokens.len;
+    // the context checkpoints after the state, if they are there and whole
+    let n_ckpt = slot_restore_checkpoints(s, data, nread, path);
+    var o: u8[>..] = [];
+    o.push('{');
+    ki(o, "id_slot", id);
+    ks(o, "filename", filename);
+    ki(o, "n_restored", tokens.len);
+    ki(o, "n_read", nread + n_ckpt);
+    k(o, "timings");
+    o.push('{');
+    kf(o, "restore_ms", ((clock() - t0) * 1000.0) as f32);
+    o.append("}}");
+    respond_json(o);
+}
+
+fn get_u(data: const u8[:], at: i64&, n: i64, v: i64&) -> bool {
+    guard at + n <= data.len else { return false; }
+    var x: i64 = 0;
+    for i in n { x |= (data[at + i] as i64) << (8 * i); }
+    v = x;
+    at += n;
+    return true;
+}
+
+// A llama_pos read as 4 unsigned bytes.
+fn i32_of(v: i64) -> i64 { if v >= 0x80000000 { v - 0x100000000 } else { v } }
+
+// load_slot_checkpoints: the bytes read from at, 0 when there is no whole appendix.
+fn slot_restore_checkpoints(s: i64, data: const u8[:], from: i64, path: const u8[:]) -> i64 {
+    var at = from;
+    var magic: i64 = 0;
+    var version: i64 = 0;
+    var count: i64 = 0;
+    guard get_u(data, at, 4, magic) && magic == SLOT_CKPT_MAGIC else { return 0; }
+    guard get_u(data, at, 4, version) && version == SLOT_CKPT_VERSION && get_u(data, at, 4, count) else {
+        log(str("slot load_slot_checkpoints: id  ", s, " | task -1 | invalid context checkpoint appendix in '", path, "' - ignored"));
+        return 0;
+    }
+    var first = ckpts.len;
+    for _ in count {
+        var n_tokens: i64 = 0;
+        var pos_min: i64 = 0;
+        var pos_max: i64 = 0;
+        var n_tgt: i64 = 0;
+        var n_dft: i64 = 0;
+        var n_spec: i64 = 0;
+        let whole = get_u(data, at, 8, n_tokens) && get_u(data, at, 4, pos_min) && get_u(data, at, 4, pos_max) &&
+                    get_u(data, at, 8, n_tgt) && at + n_tgt <= data.len;
+        var tgt_at = at;
+        if whole { at += n_tgt; }
+        var spec_at = 0;
+        if whole && get_u(data, at, 8, n_dft) && at + n_dft <= data.len { spec_at = at + n_dft; }
+        guard whole && spec_at > 0 && get_u(data, spec_at, 8, n_spec) && spec_at + n_spec <= data.len && n_tgt > 0 else {
+            while ckpts.len > first { drop_checkpoint(ckpts.len - 1); }
+            log(str("slot load_slot_checkpoints: id  ", s, " | task -1 | ", if whole && n_tgt == 0 { "invalid" } else { "truncated" },
+                    " context checkpoint appendix in '", path, "' - ignored"));
+            return 0;
+        }
+        at = spec_at + n_spec;
+        let dr = ckpt_data.alloc_copy(data[tgt_at..tgt_at + n_tgt]);
+        ckpts.push(Checkpoint { slot: s, task: -1, n_tokens: n_tokens, pos_min: i32_of(pos_min), pos_max: i32_of(pos_max),
+                                data_at: ckpt_data.items.range_index(dr), data_len: n_tgt });
+        if ckpts.len - first > n_ctx_checkpoints { drop_checkpoint(first); }
+    }
+    log(str("slot load_slot_checkpoints: id  ", s, " | task -1 | restored ", ckpts.len - first, " context checkpoint(s) from '", path, "'"));
+    return at - from;
+}
+
+fn slot_erase(s: i64, id: i64) {
+    let n = slots[s].n_kv;
+    forget(s);
+    var o: u8[>..] = [];
+    o.push('{');
+    ki(o, "id_slot", id);
+    ki(o, "n_erased", n);
+    o.push('}');
+    respond_json(o);
 }
 
 fn route_props() {
@@ -2802,6 +3080,7 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/apply-template" { route_apply_template(); }
         else if post && path == "/tokenize" { route_tokenize(); }
         else if post && path == "/detokenize" { route_detokenize(); }
+        else if post && starts_with(path, "/slots/") { route_slots(path[7..], raw); }
         else if get && static_dir.len > 0 && serve_file(path) {}
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
     }
@@ -2919,6 +3198,7 @@ fn engine(box: http::Box) {
         while served < waiting.len && any_free() { serve(waiting[served]); served++; }
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }
         waiting.resize(waiting.len - served);
+        serve_deferred();
         if any_busy() { step(); }
     }
     http::mail_close(box);
@@ -3052,6 +3332,7 @@ fn setup() {
     model_path.append(p.model_path);
     mmproj_path.append(p.mmproj_path);
     media_path.append(p.media_path);
+    slot_save_path.append(p.slot_save_path);
     n_batch = p.n_batch;
     base_n_predict = p.n_predict;
     base_n_keep = p.n_keep;
