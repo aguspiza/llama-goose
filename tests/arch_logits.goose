@@ -2,8 +2,10 @@
 // tokenizer) against llama.cpp's (tests/data/arch_logits.txt, written by
 // scripts/gen-arch-logits.sh): a prompt of 80 fixed tokens, all of them
 // output, then 4 tokens one at a time, each call's logits hashed (FNV-1a of
-// their bytes). Exits 0 when all match, 1 when one does not, 2 when the
-// port has no such architecture or llama.cpp could not run the model.
+// their bytes); then the context's state and sequence 0's, hashed with their
+// sizes, and the logits of one more token after the memory is cleared and
+// sequence 0's state set back. Exits 0 when all match, 1 when one does not,
+// 2 when the port has no such architecture or llama.cpp could not run the model.
 //   arch_logits <model.gguf>
 import std;
 import os;
@@ -20,14 +22,16 @@ import llama.context;
 import common from "../common";
 import common.console;
 
-fn fnv1a(v: const f32[:]) -> u64 {
+fn fnv1a_bytes(v: const u8[:]) -> u64 {
     var h: u64 = 1469598103934665603;
-    for b in bytes_of(v) {
+    for b in v {
         h ^= b;
         h *= 1099511628211;
     }
     return h;
 }
+
+fn fnv1a(v: const f32[:]) -> u64 { fnv1a_bytes(bytes_of(v)) }
 
 fn hex16(h: u64) -> u8[>..] {
     var s: u8[>..] = [];
@@ -92,7 +96,7 @@ fn main() {
     let n_prompt = 80;
     let n_steps = 4;
     var tokens: i32[>..] = [];
-    for i in n_prompt + n_steps { tokens.push(((i * 31 + 7) % n_vocab) as i32); }
+    for i in n_prompt + n_steps + 1 { tokens.push(((i * 31 + 7) % n_vocab) as i32); }
     var outputs: i32[>..] = [];
     for i in n_prompt { outputs.push(i as i32); }
     var logits: f32[>..] = [];
@@ -105,10 +109,29 @@ fn main() {
         context::decode(c, m, tokens[n_prompt + s..n_prompt + s + 1], logits);
         format(got, "step", s, " ", hex16(fnv1a(logits)), "\n");
     }
+    // the state, of the memories the port writes
+    if context::state_supported(m) {
+        var state: u8[>..] = [];
+        context::state_get_data(c, m, state);
+        format(got, "state ", hex16(fnv1a_bytes(state)), "\n");
+        var seq: u8[>..] = [];
+        context::state_seq_get_data(c, m, 0, seq);
+        format(got, "seqstate ", hex16(fnv1a_bytes(seq)), "\n");
+        context::clear(c);
+        if context::state_seq_set_data(c, m, 0, seq) != seq.len {
+            format(got, "error restore\n");
+        } else {
+            context::decode(c, m, tokens[n_prompt + n_steps..n_prompt + n_steps + 1], logits);
+            format(got, "restored ", hex16(fnv1a(logits)), "\n");
+        }
+    }
     // the expected lines without their first values
     var want: u8[>..] = [];
     each_split(expected, 10) {
-        if it.len > 0 {
+        // the state's lines when the port writes its memory
+        let is_state = (it.len >= 6 && it[..6] == "state ") || (it.len >= 9 && it[..9] == "seqstate ") ||
+                       (it.len >= 9 && it[..9] == "restored ") || (it.len >= 13 && it[..13] == "error restore");
+        if it.len > 0 && (!is_state || context::state_supported(m)) {
             var sp = 0;
             var n_sp = 0;
             for ch, k in it { if ch == ' ' { n_sp++; if n_sp == 2 { sp = k; break; } } }

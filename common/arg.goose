@@ -95,6 +95,9 @@ root struct Params {
     special: bool = false,
     interactive: bool = false,
     interactive_first: bool = false,
+    path_prompt_cache: u8[>..] = [],    // --prompt-cache: the session file
+    prompt_cache_all: bool = false,
+    prompt_cache_ro: bool = false,
     escape: bool = true,
     multiline_input: bool = false,
     cont_batching: bool = true,
@@ -624,6 +627,12 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         SingleTurn => { params.single_turn = true; },
         Interactive => { params.interactive = true; },
         InteractiveFirst => { params.interactive_first = true; },
+        PromptCache => {
+            params.path_prompt_cache.clear();
+            params.path_prompt_cache.append(v);
+        },
+        PromptCacheAll => { params.prompt_cache_all = true; },
+        PromptCacheRo => { params.prompt_cache_ro = true; },
         MultilineInput => { params.multiline_input = true; },
         InPrefixBos => { params.input_prefix_bos = true; params.enable_chat_template = false; },
         InPrefix => { params.input_prefix.clear(); params.input_prefix.append(v); params.enable_chat_template = false; },
@@ -1144,6 +1153,10 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
             invalid(str("error while handling argument \"", a, "\": ", err, "\n\nusage:\n", usage, "\n\nto show complete usage, run with -h"));
         };
         i += 1;
+    }
+
+    if params.prompt_cache_all && (params.interactive || params.interactive_first) {
+        invalid("error: --prompt-cache-all not supported in interactive mode yet\n");
     }
 
     // the model and its download

@@ -314,6 +314,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     set_lid_rot(c);
     c.n_past = 0;
     c.rs_has_state = false;
+    rs_pos = -1;
     cell_pos.clear();
     let n_cells = c.n_ctx + n_stream * c.n_swa_cells;
     cell_pos.resize(n_cells, -1);
@@ -538,6 +539,8 @@ var cell_seqs: u64[>..] = [];
 // whether any did: the next decode rotates them first (llama_kv_cells' shift).
 var cell_shift: i64[>..] = [];
 var has_shift = false;
+// The recurrent state's cell: the last position written to it (its pos), -1 empty.
+var rs_pos = -1;
 
 // A cache: its cells, cell_pos[lo..lo + size]. With a window (swa > 0), the
 // cells a sequence's next token cannot see are free to overwrite.
@@ -9259,6 +9262,7 @@ fn any_recurrent(m: model::Model&) -> bool {
 // Forgets everything: llama_memory_clear(mem, true).
 fn clear(c: Context&) {
     c.rs_has_state = false;
+    rs_pos = -1;
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
     set_lid_rot(c);     // llama.cpp keeps it in a buffer of its own, not cleared
@@ -10379,11 +10383,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             let k = if kind == 0 { base_cache(st) } else { swa_cache(st) };
             find_slot(k, n_tps, cells);
             apply_slot(k, cells, pos[a..a + n_tps], seqs[a..a + n_tps]);
-            if kind == 0 {
-                // each cell's token (ext.tok), the PLE token standing in for an embedding
-                for idx, i in cells {
-                    cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else { ple_embd_token(m) };
-                }
+            // each cell's token (ext.tok), the PLE token standing in for an embedding
+            for idx, i in cells {
+                cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else { ple_embd_token(m) };
             }
             for i in cells {
                 if kind == 0 { idxs.push(caches[k].row0 + i); } else { idxs_swa.push(caches[k].row0 + i); }
@@ -10441,6 +10443,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         ds_lid_np: ds_lid.persist_src.len, ds_lid_nw: ds_lid.write_idxs.len, ds_lid_nkv: ds_lid.n_kv,
     };
     c.rs_has_state = true;
+    for q in pos { rs_pos = max(rs_pos, q); }
     if prune_shared(m.hp) {
         let n_slice_tokens = n_tokens / n_slices;
         for sl in n_slices {
@@ -10651,4 +10654,543 @@ fn out_reserve(m: model::Model&, n: i64) -> u64 {
         out_buf = ggml::backend_alloc_ctx_tensors_from_buft(out_ctx, m.host_buft);
     }
     return llama::tensor_data(out_host);
+}
+
+// The context's state (llama_state_*): the memory of a sequence or of all
+// of them, as llama_context's state_write_data and the memories'
+// state_write lay it out, byte for byte: the attention caches
+// (llama_kv_cache, the base one then the sliding-window layers' with a
+// window), then the recurrent state. Not the logits: llama.cpp keeps none.
+let SESSION_MAGIC = 0x6767736e;      // 'ggsn'
+let SESSION_VERSION = 11;
+let STATE_SEQ_MAGIC = 0x67677371;    // 'ggsq'
+let STATE_SEQ_VERSION = 4;
+
+// Whether the model's memory is one these write: not the indexer, compressed
+// or k-pool caches (llama_kv_cache_dsa, _dsv4, _msa, llama_memory_hybrid_idx).
+fn state_supported(m: model::Model&) -> bool {
+    let a = m.hp.arch;
+    return m.hp.indexer_top_k == 0 && m.hp.indexer_head_size == 0 && a != model::Arch.Deepseek4 &&
+           a != model::Arch.Deepseek41 && a != model::Arch.MinimaxM3;
+}
+
+// The cells of a cache keep their 2D position and token (has_cell_ext).
+fn has_cell_ext(m: model::Model&) -> bool { n_pos_per_embd(m) > 1 || m.hp.ple_n_heads > 0 }
+
+fn put_le(out: u8[>..]&, v: i64, n: i64) {
+    for i in n { out.push(((v >> (8 * i)) & 0xff) as u8); }
+}
+
+// n bytes of tensor t from byte off (write_tensor).
+fn put_tensor(out: u8[>..]&, t: ggml::Tensor, off: i64, n: i64) {
+    let at = out.len;
+    out.resize(at + n, 0);
+    ggml::backend_get_bytes(t, out[at..at + n], off);
+}
+
+fn get_le(data: const u8[:], at: i64&, n: i64, v: i64&) -> bool {
+    guard at + n <= data.len else { return false; }
+    var x: i64 = 0;
+    for i in n { x |= (data[at + i] as i64) << (8 * i); }
+    // a 4-byte value is signed
+    if n == 4 && x >= 0x80000000 { x -= 0x100000000; }
+    v = x;
+    at += n;
+    return true;
+}
+
+// The attention layers of the cache of this kind: 0 the base one (every
+// layer with a cache, or with a window the others), 1 the window's.
+fn kv_layers(c: Context&, m: model::Model&, kind: i64, out: i64[>..]&) {
+    out.clear();
+    for il in m.hp.n_layer as i64 {
+        guard c.k[il].p != 0 else { continue; }
+        if c.n_swa_cells > 0 && m.hp.is_swa[il] != (kind == 1) { continue; }
+        out.push(il);
+    }
+}
+
+// llama_kv_cache::state_write: each stream's cells of sequence s (all with
+// s < 0; with s, not those its window hides), their positions and
+// sequences, then each layer's keys and values of them.
+fn kv_state_write(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool, out: u8[>..]&) {
+    // the base cache has no window: a partial state is the window's alone
+    guard !partial || kind == 1 else { return; }
+    var layers: i64[>..] = [];
+    kv_layers(c, m, kind, layers);
+    let ext = has_cell_ext(m);
+    put_le(out, n_stream, 4);
+    for st in n_stream {
+        let k = if kind == 0 { st } else { n_stream + st };
+        let lo = caches[k].lo;
+        let bit: u64 = if s >= 0 { 1 << s } else { 0 };
+        let p_max = if s >= 0 { cache_pos_max(k, s) } else { -1 };
+        var idxs: i64[>..] = [];
+        for i in caches[k].size {
+            let q = cell_pos[lo + i];
+            guard q >= 0 else { continue; }
+            if s >= 0 && (cell_seqs[lo + i] & bit == 0 || swa_masked(k, q, p_max)) { continue; }
+            idxs.push(i);
+        }
+        put_le(out, idxs.len, 4);
+        guard idxs.len > 0 else { continue; }
+        for i in idxs {
+            put_le(out, cell_pos[lo + i], 4);
+            var n_ids = 0;
+            for q in c.n_seq_max {
+                let qb: u64 = 1 << q;
+                if (s < 0 || q == s) && cell_seqs[lo + i] & qb != 0 { n_ids++; }
+            }
+            put_le(out, n_ids, 4);
+            if ext {
+                // the 2D position (x, y) of a text token under M-RoPE is its position
+                let xy = if n_pos_per_embd(m) > 1 { cell_pos[lo + i] } else { 0 };
+                put_le(out, xy, 4);
+                put_le(out, xy, 4);
+                put_le(out, cell_tok[lo + i], 4);
+            }
+            for q in c.n_seq_max {
+                let qb: u64 = 1 << q;
+                if (s < 0 || q == s) && cell_seqs[lo + i] & qb != 0 { put_le(out, q, 4); }
+            }
+        }
+        var runs: i64[>..] = [];
+        cell_runs(idxs, runs);
+        put_le(out, if c.v_trans { 1 } else { 0 }, 4);
+        put_le(out, layers.len, 4);
+        put_le(out, 0, 4);   // n_rot_k, n_rot_v: the cache is F16, never rotated
+        put_le(out, 0, 4);
+        for kv in 2 {
+            for il in layers {
+                let t = if kv == 0 { c.k[il] } else { c.v[il] };
+                guard t.p != 0 else { continue; }
+                let typ = ggml::tensor_type(t);
+                put_le(out, typ, 4);
+                if kv == 1 && c.v_trans {
+                    let es = ggml::type_size(typ);
+                    let n_embd = model::n_embd_v_gqa(m.hp, il);
+                    put_le(out, es, 4);
+                    put_le(out, n_embd, 4);
+                    for j in n_embd {
+                        for r in runs.len / 2 { put_tensor(out, t, v_trans_at(t, k, j, runs[2 * r]) * es, runs[2 * r + 1] * es); }
+                    }
+                    continue;
+                }
+                let n_embd = if kv == 0 { model::n_embd_k_gqa(m.hp, il) } else { model::n_embd_v_gqa(m.hp, il) };
+                let row = ggml::row_size(typ, n_embd);
+                put_le(out, row, 8);
+                for r in runs.len / 2 { put_tensor(out, t, (caches[k].row0 + runs[2 * r]) * row, runs[2 * r + 1] * row); }
+            }
+        }
+    }
+}
+
+// llama_memory_recurrent::state_write: the one cell (sequence 0's), when
+// it holds a state of s (or with s < 0, any), then each layer's states.
+fn rs_state_write(c: Context&, m: model::Model&, s: i64, out: u8[>..]&) {
+    let held = c.rs_has_state && rs_pos >= 0 && s <= 0;
+    put_le(out, if held { 1 } else { 0 }, 4);
+    if held {
+        put_le(out, rs_pos, 4);
+        put_le(out, if s < 0 { 1 } else { 0 }, 4);
+        if s < 0 { put_le(out, 0, 4); }
+    }
+    put_le(out, 0, 4);   // s_trans
+    put_le(out, m.hp.n_layer, 4);
+    for il in m.hp.n_layer as i64 {
+        let r = c.r[il];
+        guard r.p != 0 else { continue; }
+        let row = ggml::row_size(ggml::tensor_type(r), ggml::ne(r, 0));
+        put_le(out, ggml::tensor_type(r), 4);
+        put_le(out, row, 8);
+        if held { put_tensor(out, r, 0, row); }
+        let p = c.p[il];
+        if p.p != 0 {
+            let prow = ggml::row_size(ggml::tensor_type(p), ggml::ne(p, 0));
+            put_le(out, prow, 8);
+            if held { put_tensor(out, p, 0, prow); }
+        }
+    }
+    // every recurrent layer has its s, empty when n_embd_s is 0 (lfm2's
+    // convolutions): its type and row size still written
+    for il in m.hp.n_layer as i64 {
+        guard c.r[il].p != 0 else { continue; }
+        let t = c.s[il];
+        let row = ggml::row_size(ggml::TYPE_F32, model::n_embd_s(m.hp));
+        put_le(out, ggml::TYPE_F32, 4);
+        put_le(out, row, 8);
+        if held && t.p != 0 { put_tensor(out, t, 0, row); }
+    }
+}
+
+fn has_attn_cache(c: Context&, m: model::Model&) -> bool {
+    for il in m.hp.n_layer as i64 { if c.k[il].p != 0 { return true; } }
+    return false;
+}
+
+// The memory's state_write: the attention caches, then the recurrent state.
+fn memory_state_write(c: Context&, m: model::Model&, s: i64, partial: bool, out: u8[>..]&) {
+    if has_attn_cache(c, m) {
+        kv_state_write(c, m, 0, s, partial, out);
+        if c.n_swa_cells > 0 { kv_state_write(c, m, 1, s, partial, out); }
+    }
+    if any_recurrent(m) { rs_state_write(c, m, s, out); }
+}
+
+// llama_kv_cache::state_read: each stream's cells read back. Sequence s's
+// are placed as a ubatch's would be, after its old ones are forgotten;
+// with s < 0 (the memory cleared first) each stream's from its first cell.
+fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool, data: const u8[:], at: i64&) -> bool {
+    guard !partial || kind == 1 else { return true; }
+    var layers: i64[>..] = [];
+    kv_layers(c, m, kind, layers);
+    let ext = has_cell_ext(m);
+    var v: i64 = 0;
+    guard get_le(data, at, 4, v) && v == n_stream else { return false; }
+    for st in n_stream {
+        var n_cells: i64 = 0;
+        guard get_le(data, at, 4, n_cells) else { return false; }
+        guard n_cells > 0 else { continue; }
+        let strm = if s >= 0 { stream_of(s) } else { st };
+        let k = if kind == 0 { strm } else { n_stream + strm };
+        let lo = caches[k].lo;
+        guard n_cells <= caches[k].size else {
+            write_stderr("state_read_meta: not enough cells in kv cache\n");
+            return false;
+        }
+        var pos: i64[>..] = [];
+        var seqs: u64[>..] = [];
+        var toks: i64[>..] = [];
+        for _ in n_cells {
+            var p: i64 = 0;
+            var n_ids: i64 = 0;
+            guard get_le(data, at, 4, p) && get_le(data, at, 4, n_ids) else { return false; }
+            if s >= 0 && n_ids != 1 {
+                write_stderr("state_read_meta: invalid seq_id-agnostic kv cell\n");
+                return false;
+            }
+            var tok: i64 = -1;
+            if ext {
+                guard get_le(data, at, 4, v) && get_le(data, at, 4, v) && get_le(data, at, 4, tok) else { return false; }
+            }
+            var bits: u64 = 0;
+            for _ in n_ids {
+                var q: i64 = 0;
+                guard get_le(data, at, 4, q) else { return false; }
+                if s < 0 {
+                    guard q >= 0 && q < c.n_seq_max else {
+                        write_stderr(str("state_read_meta: invalid seq_id, ", q, " is out of range [0, ", c.n_seq_max, ")\n"));
+                        return false;
+                    }
+                    bits |= 1 << q;
+                }
+            }
+            pos.push(p);
+            seqs.push(if s >= 0 { 1 << s } else { bits });
+            toks.push(tok);
+        }
+        var idxs: i64[>..] = [];
+        if s >= 0 {
+            cache_rm(k, s, -1, -1);
+            find_slot(k, n_cells, idxs);
+            apply_slot(k, idxs, pos, seqs);
+        } else {
+            for i in n_cells {
+                idxs.push(i);
+                cell_pos[lo + i] = pos[i];
+                cell_seqs[lo + i] = seqs[i];
+                caches[k].n_used++;
+            }
+            caches[k].head = 0;
+        }
+        for idx, i in idxs { cell_tok[lo + idx] = toks[i] as i32; }
+        var runs: i64[>..] = [];
+        cell_runs(idxs, runs);
+        var v_trans: i64 = 0;
+        var n_layer: i64 = 0;
+        var n_rot_k: i64 = 0;
+        var n_rot_v: i64 = 0;
+        guard get_le(data, at, 4, v_trans) && get_le(data, at, 4, n_layer) && get_le(data, at, 4, n_rot_k) &&
+              get_le(data, at, 4, n_rot_v) else { return false; }
+        guard n_layer == layers.len else {
+            write_stderr(str("state_read_data: mismatched layer count (", n_layer, " instead of ", layers.len, ")\n"));
+            return false;
+        }
+        guard (v_trans != 0) == c.v_trans else {
+            write_stderr("state_read_data: incompatible V transposition\n");
+            return false;
+        }
+        guard n_rot_k == 0 && n_rot_v == 0 else {
+            write_stderr(str("state_read_data: incompatible key rotation (", n_rot_k, " instead of 0)\n"));
+            return false;
+        }
+        for kv in 2 {
+            for il in layers {
+                let t = if kv == 0 { c.k[il] } else { c.v[il] };
+                guard t.p != 0 else { continue; }
+                let typ = ggml::tensor_type(t);
+                guard get_le(data, at, 4, v) && v == typ else {
+                    write_stderr(str("state_read_data: mismatched ", if kv == 0 { "key" } else { "value" }, " type (", v, " != ", typ, ", layer ", il, ")\n"));
+                    return false;
+                }
+                if kv == 1 && c.v_trans {
+                    let es = ggml::type_size(typ);
+                    let n_embd = model::n_embd_v_gqa(m.hp, il);
+                    var es_ref: i64 = 0;
+                    var n_embd_ref: i64 = 0;
+                    guard get_le(data, at, 4, es_ref) && es_ref == es && get_le(data, at, 4, n_embd_ref) && n_embd_ref == n_embd else {
+                        write_stderr(str("state_read_data: mismatched value sizes (layer ", il, ")\n"));
+                        return false;
+                    }
+                    for j in n_embd {
+                        for r in runs.len / 2 {
+                            let n = runs[2 * r + 1] * es;
+                            guard at + n <= data.len else { return false; }
+                            ggml::backend_set_bytes(t, data[at..at + n], v_trans_at(t, k, j, runs[2 * r]) * es);
+                            at += n;
+                        }
+                    }
+                    continue;
+                }
+                let n_embd = if kv == 0 { model::n_embd_k_gqa(m.hp, il) } else { model::n_embd_v_gqa(m.hp, il) };
+                let row = ggml::row_size(typ, n_embd);
+                var row_ref: i64 = 0;
+                guard get_le(data, at, 8, row_ref) && row_ref == row else {
+                    write_stderr(str("state_read_data: mismatched ", if kv == 0 { "key" } else { "value" }, " row size (", row_ref, " != ", row, ", layer ", il, ")\n"));
+                    return false;
+                }
+                for r in runs.len / 2 {
+                    let n = runs[2 * r + 1] * row;
+                    guard at + n <= data.len else { return false; }
+                    ggml::backend_set_bytes(t, data[at..at + n], (caches[k].row0 + runs[2 * r]) * row);
+                    at += n;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// llama_memory_recurrent::state_read: the one cell, and each layer's states.
+fn rs_state_read(c: Context&, m: model::Model&, s: i64, data: const u8[:], at: i64&) -> bool {
+    var n_cells: i64 = 0;
+    guard get_le(data, at, 4, n_cells) else { return false; }
+    guard n_cells <= 1 else {
+        write_stderr("state_read_meta: not enough cells in kv cache\n");
+        return false;
+    }
+    var p: i64 = -1;
+    if n_cells == 1 {
+        var n_ids: i64 = 0;
+        guard get_le(data, at, 4, p) && get_le(data, at, 4, n_ids) else { return false; }
+        if s >= 0 && n_ids != 0 {
+            write_stderr("state_read_meta: invalid seq_id-agnostic kv cell\n");
+            return false;
+        }
+        for _ in n_ids {
+            var q: i64 = 0;
+            guard get_le(data, at, 4, q) else { return false; }
+        }
+    }
+    var v: i64 = 0;
+    var n_layer: i64 = 0;
+    guard get_le(data, at, 4, v) && v == 0 && get_le(data, at, 4, n_layer) && n_layer == m.hp.n_layer else {
+        write_stderr("state_read_data: mismatched layer count\n");
+        return false;
+    }
+    for pass in 2 {
+        for il in m.hp.n_layer as i64 {
+            // every recurrent layer has an s, empty when n_embd_s is 0
+            guard c.r[il].p != 0 else { continue; }
+            let t = if pass == 0 { c.r[il] } else { c.s[il] };
+            let typ: i32 = ggml::TYPE_F32;
+            let row = if pass == 0 { ggml::row_size(typ, ggml::ne(t, 0)) } else { ggml::row_size(typ, model::n_embd_s(m.hp)) };
+            var row_ref: i64 = 0;
+            guard get_le(data, at, 4, v) && v == typ && get_le(data, at, 8, row_ref) && row_ref == row else {
+                write_stderr(str("state_read_data: mismatched ", if pass == 0 { "r" } else { "s" }, " type or row size (layer ", il, ")\n"));
+                return false;
+            }
+            if n_cells == 1 && t.p != 0 {
+                guard at + row <= data.len else { return false; }
+                ggml::backend_set_bytes(t, data[at..at + row], 0);
+                at += row;
+            }
+            let q = c.p[il];
+            if pass == 0 && q.p != 0 {
+                let prow = ggml::row_size(ggml::tensor_type(q), ggml::ne(q, 0));
+                guard get_le(data, at, 8, row_ref) && row_ref == prow else { return false; }
+                if n_cells == 1 {
+                    guard at + prow <= data.len else { return false; }
+                    ggml::backend_set_bytes(q, data[at..at + prow], 0);
+                    at += prow;
+                }
+            }
+        }
+    }
+    c.rs_has_state = n_cells == 1;
+    rs_pos = p;
+    return true;
+}
+
+// The memory's state_read; a failure leaves sequence s (or the memory) empty.
+fn memory_state_read(c: Context&, m: model::Model&, s: i64, partial: bool, data: const u8[:], at: i64&) -> bool {
+    if s < 0 { clear(c); }
+    var ok = true;
+    if has_attn_cache(c, m) {
+        ok = kv_state_read(c, m, 0, s, partial, data, at);
+        if ok && c.n_swa_cells > 0 { ok = kv_state_read(c, m, 1, s, partial, data, at); }
+    }
+    if ok && any_recurrent(m) { ok = rs_state_read(c, m, s, data, at); }
+    if !ok {
+        if s < 0 { clear(c); } else { seq_rm(c, s, -1, -1); }
+        return false;
+    }
+    if s <= 0 { c.n_past = if has_attn_cache(c, m) { seq_pos_max(0) + 1 } else { rs_pos + 1 }; }
+    return true;
+}
+
+// llama_state_save_file: the tokens, then the model's arch and the memory.
+fn state_save_file(c: Context&, m: model::Model&, path: const u8[:], tokens: const i32[:]) -> bool {
+    var out: u8[>..] = [];
+    put_le(out, SESSION_MAGIC, 4);
+    put_le(out, SESSION_VERSION, 4);
+    put_le(out, tokens.len, 4);
+    for t in tokens { put_le(out, t, 4); }
+    state_get_data(c, m, out);
+    return write_file(path, out);
+}
+
+// llama_state_load_file: the tokens into tokens (at most n_capacity), and
+// the memory.
+fn state_load_file(c: Context&, m: model::Model&, path: const u8[:], tokens: i32[>..]&, n_capacity: i64) -> bool {
+    var data: u8[>..] = [];
+    guard read_file(path, data) else { abort(str("failed to open ", path, ": No such file or directory")); }
+    return state_load(c, m, data, tokens, n_capacity);
+}
+
+// llama_state_load_file of the file's bytes, data.
+fn state_load(c: Context&, m: model::Model&, data: const u8[:], tokens: i32[>..]&, n_capacity: i64) -> bool {
+    var at: i64 = 0;
+    var magic: i64 = 0;
+    var version: i64 = 0;
+    guard get_le(data, at, 4, magic) && get_le(data, at, 4, version) &&
+          (magic & 0xffffffff) == SESSION_MAGIC && version == SESSION_VERSION else {
+        write_stderr(str("llama_state_load_file: unknown (magic, version) for session file: ", hex8(magic), ", ", hex8(version), "\n"));
+        return false;
+    }
+    var n: i64 = 0;
+    guard get_le(data, at, 4, n) else { return false; }
+    guard n <= n_capacity else {
+        write_stderr(str("llama_state_load_file: token count in session file exceeded capacity! ", n, " > ", n_capacity, "\n"));
+        return false;
+    }
+    tokens.clear();
+    for _ in n {
+        var t: i64 = 0;
+        guard get_le(data, at, 4, t) else { return false; }
+        tokens.push(t as i32);
+    }
+    let n_state = data.len - at;
+    let start = at;
+    var arch_len: i64 = 0;
+    guard get_le(data, at, 4, arch_len) && at + arch_len <= data.len else { return false; }
+    let arch = data[at..at + arch_len];
+    at += arch_len;
+    guard arch == model::arch_name_of(m.hp.arch) else {
+        abort(str("wrong model arch: '", arch, "' instead of '", model::arch_name_of(m.hp.arch), "'"));
+    }
+    guard memory_state_read(c, m, -1, false, data, at) else { abort("failed to restore kv cache"); }
+    guard at - start == n_state else {
+        write_stderr(str("llama_state_load_file: did not read all of the session file data! size ", n_state, ", got ", at - start, "\n"));
+        return false;
+    }
+    return true;
+}
+
+// llama_state_seq_save_file: sequence s's tokens and memory; the bytes written.
+fn state_seq_save_file(c: Context&, m: model::Model&, s: i64, path: const u8[:], tokens: const i32[:]) -> i64 {
+    var out: u8[>..] = [];
+    put_le(out, STATE_SEQ_MAGIC, 4);
+    put_le(out, STATE_SEQ_VERSION, 4);
+    put_le(out, tokens.len, 4);
+    for t in tokens { put_le(out, t, 4); }
+    memory_state_write(c, m, s, false, out);
+    guard write_file(path, out) else { return 0; }
+    return out.len;
+}
+
+// llama_state_seq_load_file: the tokens into tokens (at most n_capacity)
+// and sequence s's memory; the bytes read, 0 on a failure.
+fn state_seq_load_file(c: Context&, m: model::Model&, s: i64, path: const u8[:], tokens: i32[>..]&, n_capacity: i64) -> i64 {
+    var data: u8[>..] = [];
+    guard read_file(path, data) else { return 0; }
+    var at: i64 = 0;
+    var magic: i64 = 0;
+    var version: i64 = 0;
+    guard get_le(data, at, 4, magic) && get_le(data, at, 4, version) &&
+          (magic & 0xffffffff) == STATE_SEQ_MAGIC && version == STATE_SEQ_VERSION else {
+        write_stderr(str("llama_state_seq_load_file: unknown (magic, version) for sequence state file: ", hex8(magic), ", ", hex8(version), "\n"));
+        return 0;
+    }
+    var n: i64 = 0;
+    guard get_le(data, at, 4, n) else { return 0; }
+    guard n <= n_capacity else {
+        write_stderr(str("llama_state_seq_load_file: token count in sequence state file exceeded capacity! ", n, " > ", n_capacity, "\n"));
+        return 0;
+    }
+    tokens.clear();
+    for _ in n {
+        var t: i64 = 0;
+        guard get_le(data, at, 4, t) else { return 0; }
+        tokens.push(t as i32);
+    }
+    guard memory_state_read(c, m, s, false, data, at) else {
+        write_stderr("llama_state_seq_load_file: failed to restore sequence state\n");
+        return 0;
+    }
+    return at;
+}
+
+// %08x
+fn hex8(v: i64) -> u8[>..] {
+    let digits = "0123456789abcdef";
+    var out: u8[>..] = [];
+    for i in 8 { out.push(digits[(v >> (4 * (7 - i))) & 0xf]); }
+    return out;
+}
+
+// llama_state_get_data: the model's arch and the memory, appended to out.
+fn state_get_data(c: Context&, m: model::Model&, out: u8[>..]&) {
+    let arch = model::arch_name_of(m.hp.arch);
+    put_le(out, arch.len, 4);
+    out.append(arch);
+    memory_state_write(c, m, -1, false, out);
+}
+
+// What begins a sequence's state in memory (not in a file), before its id.
+let STATE_IO_MAGIC = 0xaf143cd8;
+
+// llama_state_seq_get_data: sequence s's memory, after the magic and s,
+// appended to out; partial: the sliding-window layers' alone (the flag
+// LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY).
+fn state_seq_get_data(c: Context&, m: model::Model&, s: i64, out: u8[>..]&, partial: bool = false) {
+    put_le(out, STATE_IO_MAGIC, 4);
+    put_le(out, s, 4);
+    memory_state_write(c, m, s, partial, out);
+}
+
+// llama_state_seq_set_data: sequence s's memory from data; the bytes read, 0 on a failure.
+fn state_seq_set_data(c: Context&, m: model::Model&, s: i64, data: const u8[:], partial: bool = false) -> i64 {
+    var at: i64 = 0;
+    var magic: i64 = 0;
+    var s_read: i64 = 0;
+    guard get_le(data, at, 4, magic) && (magic & 0xffffffff) == STATE_IO_MAGIC && get_le(data, at, 4, s_read) else {
+        write_stderr("llama_state_seq_set_data: error loading state: wrong sequence state magic\n");
+        return 0;
+    }
+    guard memory_state_read(c, m, s, partial, data, at) else {
+        write_stderr("llama_state_seq_set_data: failed to restore sequence state\n");
+        return 0;
+    }
+    return at;
 }

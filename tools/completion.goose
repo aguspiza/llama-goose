@@ -139,6 +139,26 @@ fn main() {
     var ts, ts_ok = chat_apply::init(tmpl, tool_use, bos, eos, vocab::add_bos, vocab::add_eos);
     if !ts_ok { fail(str("common_chat_templates_init: failed to initialize chat template: ", chat_apply::err)); }
 
+    // the session file (--prompt-cache): its tokens, and the memory restored
+    var path_session = str(p.path_prompt_cache);
+    var session_tokens: i32[>..] = [];
+    if path_session.len > 0 {
+        write_stderr(str("llama_completion: attempting to load saved session from '", path_session, "'\n"));
+        var data: u8[>..] = [];
+        if !file_exists(path_session) {
+            write_stderr("llama_completion: session file does not exist, will create.\n");
+        } else if !read_file(path_session, data) || data.len == 0 {
+            write_stderr("llama_completion: The session file is empty. A new session will be initialized.\n");
+        } else {
+            if !context::state_load(c, m, data, session_tokens, n_ctx) {
+                write_stderr(str("llama_completion: failed to load session file '", path_session, "'\n"));
+                console::cleanup();
+                exit(1);
+            }
+            write_stderr(str("llama_completion: loaded a session with prompt size of ", session_tokens.len, " tokens\n"));
+        }
+    }
+
     let has_chat_template = ts.has_explicit_template;
     if conversation == Conversation.Auto { conversation = if has_chat_template { Conversation.On } else { Conversation.Off }; }
     if conversation == Conversation.On && !has_chat_template {
@@ -200,13 +220,65 @@ fn main() {
     } else {
         prompt_text.append(prompt);
     }
-    vocab::tokenize(prompt_text, true, true, embd_inp);
+    if interactive_first || prompt_text.len > 0 || session_tokens.len == 0 {
+        vocab::tokenize(prompt_text, true, true, embd_inp);
+    } else {
+        embd_inp.append(session_tokens);
+    }
 
     if !waiting_for_first_input && embd_inp.len == 0 {
         if add_bos { embd_inp.push(vocab::special_bos_id); }
         else { fail("input is empty"); }
     }
     if embd_inp.len > n_ctx - 4 { fail(str("prompt is too long (", embd_inp.len, " tokens, max ", n_ctx - 4, ")")); }
+
+    // the session's tokens that begin the prompt are kept, the rest of the memory forgotten
+    var logits: f32[>..] = [];
+    var session_do_save = false;
+    {
+        var n_match = 0;
+        if session_tokens.len > 0 {
+            for id in session_tokens {
+                if n_match >= embd_inp.len || id != embd_inp[n_match] { break; }
+                n_match++;
+            }
+            if prompt.len == 0 && n_match == embd_inp.len {
+                write_stderr("llama_completion: using full prompt from session file\n");
+            } else if n_match >= embd_inp.len {
+                write_stderr("llama_completion: session file has exact match for prompt!\n");
+            } else if n_match < embd_inp.len / 2 {
+                write_stderr(str("llama_completion: session file has low similarity to prompt (", n_match, " / ", embd_inp.len,
+                                 " tokens); will mostly be reevaluated\n"));
+            } else {
+                write_stderr(str("llama_completion: session file matches ", n_match, " / ", embd_inp.len, " tokens of prompt\n"));
+            }
+            // llama_memory_seq_rm of every sequence (-1) from pos, which a recurrent
+            // memory refuses whatever the positions: its seq_id taken as unsigned is
+            // past n_seq_max
+            if session_tokens.len > n_match {
+                let pos = if n_match > 0 { n_match - 1 } else { 0 };
+                if context::any_recurrent(m) {
+                    write_stderr(str("seq_rm: invalid seq_id (-1) - larger than n_seq_max (", c.n_seq_max, ")\n"));
+                    write_stderr("llama_completion: unable to reuse common prefix (for example, when the memory is recurrent)\n");
+                    context::clear(c);
+                    session_tokens.clear();
+                    n_match = 0;
+                } else {
+                    context::seq_rm(c, 0, pos, -1);
+                    session_tokens.resize(n_match);
+                }
+            }
+        }
+        session_do_save = path_session.len > 0 && n_match < embd_inp.len && !p.prompt_cache_ro;
+        // the session keeps no logits: its last token decoded again for them
+        if session_tokens.len > 0 && n_match > 0 && n_match == session_tokens.len {
+            var last: i32[>..] = [];
+            last.push(session_tokens[n_match - 1]);
+            context::decode(c, m, last, logits);
+            session_do_save = false;
+            write_stderr("llama_completion: replayed last token from session\n");
+        }
+    }
     if n_keep < 0 || n_keep > embd_inp.len { n_keep = embd_inp.len; } else if add_bos { n_keep += 1; }
     if verbose_prompt {
         write_stderr(str("main: prompt: '", prompt, "'\nmain: number of tokens in prompt = ", embd_inp.len, "\n"));
@@ -284,7 +356,9 @@ fn main() {
 
     let t_start = clock();
     var n_generated = 0;
-    var logits: f32[>..] = [];
+    // the tokens evaluated, those of the session file reused included (llama-completion's n_past)
+    var n_past = 0;
+    var n_session_consumed = 0;
     var cands: sampler::Cand[>..] = [];
     var embd: i32[>..] = [];
     var line: u8[>..] = [];
@@ -303,7 +377,7 @@ fn main() {
             if ga_n == 1 {
                 // infinite text generation: when the context is full, the n_keep
                 // first tokens kept and half of the rest after them dropped
-                if c.n_past + embd.len >= n_ctx {
+                if n_past + embd.len >= n_ctx {
                     if !ctx_shift {
                         write_stderr("\n\nmain: context full and context shift is disabled => stopping\n");
                         break;
@@ -312,30 +386,69 @@ fn main() {
                         write_stderr(str("\n\nmain: context full and n_predict == ", n_predict, " => stopping\n"));
                         break;
                     }
-                    let n_left = c.n_past - n_keep;
+                    let n_left = n_past - n_keep;
                     let n_discard = n_left / 2;
                     context::seq_rm(c, 0, n_keep, n_keep + n_discard);
-                    context::seq_add(c, 0, n_keep + n_discard, c.n_past, -n_discard);
+                    context::seq_add(c, 0, n_keep + n_discard, n_past, -n_discard);
+                    n_past -= n_discard;
+                    path_session.clear();
                 }
             } else {
                 // Self-Extend: each window of ga_w positions from ga_i grouped into ga_w / ga_n
-                while c.n_past >= ga_i + ga_w {
-                    let n_past = c.n_past;
+                while n_past >= ga_i + ga_w {
                     let ib = (ga_n * ga_i) / ga_w;
                     let bd = (ga_w / ga_n) * (ga_n - 1);
                     let dd = (ga_w / ga_n) - ib * bd - ga_w;
                     context::seq_add(c, 0, ga_i, n_past, ib * bd);
                     context::seq_div(c, 0, ga_i + ib * bd, ga_i + ib * bd + ga_w, ga_n);
                     context::seq_add(c, 0, ga_i + ib * bd + ga_w, n_past + ib * bd, dd);
-                    c.n_past = n_past - bd;
+                    n_past -= bd;
+                    c.n_past = n_past;
                     ga_i += ga_w / ga_n;
                 }
             }
-            var start = 0;
-            while start < embd.len {
-                let end = min(start + n_batch, embd.len);
-                context::decode(c, m, embd[start..end], logits);
-                start = end;
+            // a prefix the session file holds is not evaluated again
+            if n_session_consumed < session_tokens.len {
+                var i = 0;
+                while i < embd.len {
+                    if embd[i] != session_tokens[n_session_consumed] {
+                        session_tokens.resize(n_session_consumed);
+                        break;
+                    }
+                    n_past++;
+                    n_session_consumed++;
+                    i++;
+                    if n_session_consumed >= session_tokens.len { break; }
+                }
+                if i > 0 {
+                    for k in embd.len - i { embd[k] = embd[k + i]; }
+                    embd.resize(embd.len - i);
+                }
+            }
+            if embd.len > 0 {
+                // common_prompt_batch_decode: with the prompt's last batch, the session saved
+                // before its last token, which a later run decodes again for its logits
+                let save_now = session_do_save && n_consumed >= embd_inp.len;
+                session_tokens.append(embd);
+                if save_now && embd.len > 1 {
+                    context::decode(c, m, embd[..embd.len - 1], logits);
+                    n_past += embd.len - 1;
+                    context::state_save_file(c, m, path_session, session_tokens);
+                    write_stderr(str("common_prompt_batch_decode: saved session before last token to ", path_session,
+                                     ", n_new = ", session_tokens.len, "\n"));
+                    context::decode(c, m, embd[embd.len - 1..], logits);
+                    n_past++;
+                } else {
+                    var start = 0;
+                    while start < embd.len {
+                        let end = min(start + n_batch, embd.len);
+                        context::decode(c, m, embd[start..end], logits);
+                        start = end;
+                    }
+                    n_past += embd.len;
+                }
+                n_session_consumed += embd.len;
+                if save_now { session_do_save = false; }
             }
         }
 
@@ -425,7 +538,7 @@ fn main() {
                 }
             }
 
-            if (c.n_past > 0 || waiting_for_first_input) && is_interacting {
+            if (n_past > 0 || waiting_for_first_input) && is_interacting {
                 if conversation == Conversation.On { write_stdout("\n> "); }
                 if input_prefix_bos { embd_inp.push(vocab::special_bos_id); }
                 buffer.clear();
@@ -466,7 +579,7 @@ fn main() {
                 input_echo = false;
             }
 
-            if c.n_past > 0 || waiting_for_first_input {
+            if n_past > 0 || waiting_for_first_input {
                 if is_interacting {
                     sampler::reset(ch);
                     history.clear();
@@ -488,6 +601,13 @@ fn main() {
             n_remain = n_predict;
             is_interacting = true;
         }
+    }
+
+    if path_session.len > 0 && p.prompt_cache_all && !p.prompt_cache_ro {
+        write_stdout(str("\nllama_completion: saving final output to session file '", path_session, "'\n"));
+        session_tokens.append(embd);
+        context::state_save_file(c, m, path_session, session_tokens);
+        write_stderr(str("saved final session to ", path_session, ", n_tokens = ", session_tokens.len, "\n"));
     }
 
     write_stdout("\n\n");

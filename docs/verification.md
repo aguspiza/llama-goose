@@ -26,7 +26,8 @@ has the summary.
 | Jinja chat templates (`common_chat_templates_init`/`apply`, the prompt) | ported | `tests/chat_template`, `tools/completion --jinja` |
 | PEG parsers (`common/peg-parser`) | ported | `tests/peg`: test-gbnf-generation's cases and parse cases of test-basic |
 | tool call and reasoning parsers: the differential autoparser, the 22 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 83 templates of `models/templates`; `tests/chat_peg`: all 603 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt, grammar, triggers, and the messages of whole and cut outputs) |
-| `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors | ported, except prompt cache files | `tools/completion` |
+| `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors, session files (`--prompt-cache`, `--prompt-cache-all`, `--prompt-cache-ro`) | ported | `tools/completion`; the session files with `scripts/compare-prompt-cache.sh` ([below](#session-files---prompt-cache)) |
+| a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp), nor the server's slot files | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)) and through `--prompt-cache` |
 | `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except the prompt cache in RAM (`--cache-ram`), a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.py`: 29 requests, the same responses, slots included, with Qwen3 and Qwen2.5 |
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
@@ -342,6 +343,29 @@ server's context shift, with the default `n_keep` and `n_discard` and with
 others, gives the same responses as llama-server's with Qwen3 and gemma-3
 270M, whose sliding-window layers can shift only when their cache is as big
 as the base one, as in llama.cpp.
+
+### Session files (--prompt-cache)
+
+`--prompt-cache FILE` loads the session file when there is one: its tokens
+that begin the prompt are not decoded again, the rest of the memory is
+forgotten, and the last of them is decoded again for its logits, which the
+file does not keep. With the prompt's last batch the session is saved
+before its last token (`common_prompt_batch_decode`), `--prompt-cache-all`
+saves the generated tokens at the end too, and `--prompt-cache-ro` reads
+without writing. A recurrent or hybrid memory never keeps a part of the
+file's prefix: llama-completion's `llama_memory_seq_rm` over every
+sequence (-1) is refused by the recurrent memory, whose check takes -1 as
+unsigned, and the memory is cleared; the port does the same.
+
+`scripts/compare-prompt-cache.sh` runs both programs through six steps,
+each with its own file: a prompt that creates it, a longer one from the
+same start, the same one again (an exact match), `--prompt-cache-all`,
+`--prompt-cache-ro` with another prompt, and each program from the other's
+file. Greedy, `-c 512`, 8 threads: the same stdout and the same session
+file, byte for byte, at every step on the first 10 models of the
+regression list (gemma3, LFM2.5, MiniCPM5, LFM3, qwen2.5, Qwen3, gemma2,
+stablelm, SmolLM3, granite): attention alone, sliding windows, and the
+hybrids of LFM2.5 and LFM3.
 
 ## What bit-identical results need from the build
 
@@ -1020,6 +1044,17 @@ window of 32), then 4 tokens one at a time, each call's logits hashed.
 `tests/arch_logits` runs a model the same way (4 threads, as there) and
 compares; `scripts/test.sh` runs it on the models of
 `tests/data/arch_logits_passing.txt` when `LLAMA_TINY_MODELS` holds them.
+After the 4 tokens both write the context's state (`llama_state_get_data`)
+and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
+memory, set sequence 0's state back and decode one more token. On the 157
+passing models the two states and those logits are the same, except on the
+22 of the 11 architectures whose caches have formats the port does not
+write yet (DSA's indexer, DeepSeek 4's compressed caches, MiniMax-M3's
+sparse one, GLM-5-Next's k-pool, Qwen4-exp's QSA), where the port skips
+them. Two things the comparison found: a recurrent layer of llama.cpp has
+its second state even when it is empty (LFM2's convolutions: 0 values, its
+type and row size still written), and a text token under M-RoPE keeps its
+position as its 2D one (x and y), not 0.
 
 The first run: of the 146 models llama.cpp runs (the 4 diffusion ones it
 does not decode), 83 are of architectures the port has not ported, and the

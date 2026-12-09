@@ -2,7 +2,10 @@
 // makes (random weights, no tokenizer), for tests/arch_logits.goose to compare
 // the port's with: a prompt of 80 fixed tokens, all of them output, then 4
 // tokens one at a time. Each call's logits as an FNV-1a hash of their bytes,
-// and the first value. Built against a llama.cpp build by
+// and the first value. Then the context's state (llama_state_get_data) and
+// sequence 0's (llama_state_seq_get_data), as a hash and a size, and the
+// logits of one more token after the memory is cleared and sequence 0's
+// state set back. Built against a llama.cpp build by
 // scripts/gen-arch-logits.sh.
 //   extract_arch_logits <out.txt> <model.gguf>...
 #include "llama.h"
@@ -17,14 +20,18 @@
 #include <string>
 #include <vector>
 
-static uint64_t fnv1a(const float * v, size_t n) {
+static uint64_t fnv1a_bytes(const void * v, size_t n) {
     uint64_t h = 1469598103934665603ULL;
     const unsigned char * p = (const unsigned char *) v;
-    for (size_t i = 0; i < n * sizeof(float); i++) {
+    for (size_t i = 0; i < n; i++) {
         h ^= p[i];
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+static uint64_t fnv1a(const float * v, size_t n) {
+    return fnv1a_bytes(v, n * sizeof(float));
 }
 
 // EXTRACT_TRACE=1: each node's op, shape and sum on stderr, as the port's
@@ -99,7 +106,7 @@ int main(int argc, char ** argv) {
         const int n_prompt = 80;
         const int n_steps = 4;
         std::vector<llama_token> tokens;
-        for (int i = 0; i < n_prompt + n_steps; i++) {
+        for (int i = 0; i < n_prompt + n_steps + 1; i++) {
             tokens.push_back((llama_token) ((i * 31 + 7) % n_vocab));
         }
         common_batch batch(ctx);
@@ -124,6 +131,25 @@ int main(int argc, char ** argv) {
                 }
                 const float * l = llama_get_logits_ith(ctx, 0);
                 fprintf(out, "%s step%d %016llx %a\n", name.c_str(), s, (unsigned long long) fnv1a(l, n_vocab), l[0]);
+            }
+            std::vector<uint8_t> state(llama_state_get_size(ctx));
+            state.resize(llama_state_get_data(ctx, state.data(), state.size()));
+            fprintf(out, "%s state %016llx %zu\n", name.c_str(), (unsigned long long) fnv1a_bytes(state.data(), state.size()), state.size());
+            std::vector<uint8_t> seq(llama_state_seq_get_size(ctx, 0));
+            seq.resize(llama_state_seq_get_data(ctx, seq.data(), seq.size(), 0));
+            fprintf(out, "%s seqstate %016llx %zu\n", name.c_str(), (unsigned long long) fnv1a_bytes(seq.data(), seq.size()), seq.size());
+            llama_memory_clear(llama_get_memory(ctx), true);
+            if (llama_state_seq_set_data(ctx, seq.data(), seq.size(), 0) != seq.size()) {
+                fprintf(out, "%s error restore\n", name.c_str());
+            } else {
+                batch.clear();
+                batch.add(tokens[n_prompt + n_steps], n_prompt + n_steps, 0, true);
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    fprintf(out, "%s error restored\n", name.c_str());
+                } else {
+                    const float * l = llama_get_logits_ith(ctx, 0);
+                    fprintf(out, "%s restored %016llx %a\n", name.c_str(), (unsigned long long) fnv1a(l, n_vocab), l[0]);
+                }
             }
         }
         fflush(out);
