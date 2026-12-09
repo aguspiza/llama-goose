@@ -365,7 +365,12 @@ file. Greedy, `-c 512`, 8 threads: the same stdout and the same session
 file, byte for byte, at every step on the first 10 models of the
 regression list (gemma3, LFM2.5, MiniCPM5, LFM3, qwen2.5, Qwen3, gemma2,
 stablelm, SmolLM3, granite): attention alone, sliding windows, and the
-hybrids of LFM2.5 and LFM3.
+hybrids of LFM2.5 and LFM3. On GitHub (`.github/workflows/regression.yml`,
+Linux, both built on the same runner, `-t 4 -c 512`), all 68 models of
+`scripts/regression-models.txt` give the same at every step: the
+recurrent ones (mamba, mamba2, RWKV 6 and 7) and the hybrids (Jamba,
+Falcon-H1, granite-4.0-h, plamo-2, Nemotron-H) among them. PLM, which
+llama.cpp does not load, fails the same way on both sides.
 
 ## What bit-identical results need from the build
 
