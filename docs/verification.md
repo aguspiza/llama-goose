@@ -366,6 +366,25 @@ its checkpoints in the file) and gemma-3 270M (its sliding-window cells).
 513 tokens evaluated after the restore, 3473 from the cache. Not ported:
 `GET /slots`, and saving a slot that holds images.
 
+On GitHub (`regression.yml` with `scripts/compare-slots.sh`, `-c 4096`) the
+first run over the 68 models found three things the server did otherwise,
+none of them in the slot files themselves:
+
+- a slot's context is at most the model's training context, as
+  `n_ctx_slot` caps it (gpt2's 1024 and flan-t5's 512 positions: the
+  request is refused as exceeding the context, with `n_prompt_tokens` and
+  `n_ctx` in the error, instead of reading past the position embeddings);
+- thinking is on only when the template supports it, as `load_model` probes
+  it (`common_chat_templates_support_enable_thinking`: a user's "test"
+  applied with it): EXAONE 4.0 and Hunyuan closed their empty thought;
+- a template's message delimiters are its handler's list, every role in
+  order (`common_chat_msg_delimiters`), and a position is the start of the
+  first that matches there, as `split` takes it: the Qwen3-Coder handler,
+  which LFM3's template picks, and MiniCPM5's, Kimi-K3's and Cohere2 MoE's
+  declared none, so their user messages made no checkpoint, and a tool
+  result that begins as a user message (`<|im_start|>user\n<tool_response>`)
+  is a tool's.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens

@@ -206,6 +206,11 @@ fn init_lfm2(t: chat_render::Template, g: chat_render::Gen, tool_list_tokens: bo
 //
 
 fn init_minicpm5(t: chat_render::Template, g: chat_render::Gen) {
+    // the message delimiters
+    chat_render::add_delim(chat_render::Role.Assistant, "<|im_start|>assistant");
+    chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>user\n<tool_response>");
+    chat_render::add_delim(chat_render::Role.User, "<|im_start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|im_start|>system");
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
@@ -334,6 +339,11 @@ fn init_minicpm5(t: chat_render::Template, g: chat_render::Gen) {
 //
 
 fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
+    // the message delimiters (Qwen3-Coder, Qwen3.5, Nemotron Nano 3; StepFun-3.5-Flash's tool_response)
+    chat_render::add_delim(chat_render::Role.Assistant, "<|im_start|>assistant");
+    chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>user\n<tool_response>");
+    chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>tool_response");
+    chat_render::add_delim(chat_render::Role.User, "<|im_start|>user");
     let GEN_PREFIX = "<|im_start|>assistant\n";
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { .. }, gp);
@@ -545,8 +555,10 @@ fn init_inkling(t: chat_render::Template, g: chat_render::Gen) {
     for tk in [HEADER, THINK, TEXT, TOOL_JSON, END] { preserve(tk); }
     chat_render::thinking_start.append(THINK);
     chat_render::list_push(chat_render::thinking_ends, END);
-    chat_render::assistant_start.append(HEADER);
-    chat_render::user_start.append("<|message_user|>");
+    chat_render::add_delim(chat_render::Role.Assistant, HEADER);
+    chat_render::add_delim(chat_render::Role.User, "<|message_user|>");
+    chat_render::add_delim(chat_render::Role.System, "<|message_system|>");
+    chat_render::add_delim(chat_render::Role.Tool, "<|message_tool|>");
     if chat_render::has_continuation(g) {
         gp.clear();
         if g.continue_reasoning.len > 0 {
@@ -1069,8 +1081,8 @@ fn init_gemma4(t: chat_render::Template, g: chat_render::Gen) {
     preserve("<|tool_call>");
     preserve("<tool_call|>");
     preserve("<|turn>");
-    chat_render::user_start.append("<|turn>user");
-    chat_render::assistant_start.append("<|turn>model");
+    chat_render::add_delim(chat_render::Role.User, "<|turn>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|turn>model");
     if chat_render::has_continuation(g) {
         gp.clear();
         if ends_with(chat_render::prompt, "<turn|>\n") { gp.append("<|turn>model\n"); }
@@ -1479,6 +1491,11 @@ fn init_cohere2moe(t: chat_render::Template, g: chat_render::Gen) {
     let ACTION_START = "<|START_ACTION|>";
     let ACTION_END = "<|END_ACTION|>";
     let GEN_PREFIX = str(TURN_START, CHATBOT);
+    // the message delimiters: a tool result is the system's token then <|START_TOOL_RESULT|>, so before the system's
+    chat_render::add_delim(chat_render::Role.Assistant, GEN_PREFIX);
+    chat_render::add_delim(chat_render::Role.User, str(TURN_START, "<|USER_TOKEN|>"));
+    chat_render::add_delim(chat_render::Role.Tool, str(TURN_START, "<|SYSTEM_TOKEN|><|START_TOOL_RESULT|>"));
+    chat_render::add_delim(chat_render::Role.System, str(TURN_START, "<|SYSTEM_TOKEN|>"));
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
@@ -1643,6 +1660,11 @@ fn init_kimi_k2(t: chat_render::Template, g: chat_render::Gen) {
 //
 
 fn init_kimi_k3(t: chat_render::Template, g: chat_render::Gen) {
+    // the message delimiters
+    chat_render::add_delim(chat_render::Role.Assistant, "<|open|>message role=\"assistant\"<|sep|>");
+    chat_render::add_delim(chat_render::Role.User, "<|open|>message role=\"user\"<|sep|>");
+    chat_render::add_delim(chat_render::Role.Tool, "<|open|>message role=\"tool\"");
+    chat_render::add_delim(chat_render::Role.System, "<|open|>message role=\"system\"");
     let SEP = "<|sep|>";
     let MSG_START = "<|open|>message role=\"assistant\"<|sep|>";
     let THINK_START = "<|open|>think<|sep|>";
@@ -1963,8 +1985,10 @@ fn harmony_common(t: chat_render::Template, g: chat_render::Gen, gp: u8[>..]&) {
     chat_render::thinking_start.append("<|channel|>analysis<|message|>");
     chat_render::list_push(chat_render::thinking_ends, "<|end|>");
     for tk in ["<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>"] { preserve(tk); }
-    chat_render::assistant_start.append("<|start|>assistant");
-    chat_render::user_start.append("<|start|>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>developer");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>system");
     if chat_render::has_continuation(g) {
         gp.clear();
         gp.append("<|start|>assistant<|channel|>analysis<|message|>");
@@ -2340,8 +2364,8 @@ fn init_deepseek_v3_2(t: chat_render::Template, g: chat_render::Gen) {
     let PARAM_END = str("</", DSML, TAG_SP, "parameter>");
     let GEN_PROMPT = "<｜Assistant｜>";
     let TC_SEPARATOR = "\n\n";
-    chat_render::assistant_start.append(GEN_PROMPT);
-    chat_render::user_start.append("<｜User｜>");
+    chat_render::add_delim(chat_render::Role.Assistant, GEN_PROMPT);
+    chat_render::add_delim(chat_render::Role.User, "<｜User｜>");
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { has_messages: is_v4, messages: adjusted, context: context, .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
@@ -2548,8 +2572,10 @@ fn init_ling3(t: chat_render::Template, g: chat_render::Gen) {
     // a call may come before the think block is closed
     chat_render::list_push(chat_render::thinking_ends, THINK_END);
     chat_render::list_push(chat_render::thinking_ends, CALL_START);
-    chat_render::assistant_start.append("<role>ASSISTANT</role>");
-    chat_render::user_start.append("<role>HUMAN</role>");
+    chat_render::add_delim(chat_render::Role.Assistant, "<role>ASSISTANT</role>");
+    chat_render::add_delim(chat_render::Role.User, "<role>HUMAN</role>");
+    chat_render::add_delim(chat_render::Role.Tool, "<role>OBSERVATION</role>");
+    chat_render::add_delim(chat_render::Role.System, "<role>SYSTEM</role>");
     // the model may spell the end-of-turn token out as text
     chat_render::list_push(chat_render::additional_stops, ROLE_END);
     if chat_render::has_continuation(g) {
@@ -2740,8 +2766,10 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
     if generic_end { preserve("</ifm|think>"); }
     preserve(THINK_START);
     for tk in [SECTION_START, SECTION_END, CALL_START, CALL_END, ARG_KEY, ARG_KEY_END, ARG_TYPE, ARG_TYPE_END, ARG_VAL, ARG_VAL_END] { preserve(tk); }
-    chat_render::assistant_start.append("<|ifm|im_start|>assistant");
-    chat_render::user_start.append("<|ifm|im_start|>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|ifm|im_start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|ifm|im_start|>user");
+    chat_render::add_delim(chat_render::Role.Tool, "<|ifm|im_start|>tool");
+    chat_render::add_delim(chat_render::Role.System, "<|ifm|im_start|>system");
     let tools = has_tools();
     let rf = has_response_format();
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
@@ -3043,8 +3071,10 @@ fn init_minimax_m3(t: chat_render::Template, g: chat_render::Gen) {
     chat_render::thinking_start.append(THINK_START);
     chat_render::list_push(chat_render::thinking_ends, THINK_END);
     for tk in [MM3_NS, "<tool_call>", "</tool_call>", THINK_START, THINK_END] { preserve(tk); }
-    chat_render::assistant_start.append("]~b]ai");
-    chat_render::user_start.append("]~b]user");
+    chat_render::add_delim(chat_render::Role.Assistant, "]~b]ai");
+    chat_render::add_delim(chat_render::Role.User, "]~b]user");
+    chat_render::add_delim(chat_render::Role.Tool, "]~b]tool");
+    chat_render::add_delim(chat_render::Role.System, "]~b]developer");
     let tools = has_tools();
     let rf = schema_v >= 0 && json_schema::json_kind(schema_v) == json_schema::JsonKind.Object;
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
@@ -3250,8 +3280,10 @@ fn init_muse_glimmer(t: chat_render::Template, g: chat_render::Gen) {
     chat_render::supports_thinking = true;
     for tk in ["<|start|>", "<|message|>", "<|eom|>", "<atem:function_calls>", "<atem:invoke", "<atem:parameter",
                "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"] { preserve(tk); }
-    chat_render::assistant_start.append("<|start|>assistant");
-    chat_render::user_start.append("<|start|>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>system");
+    chat_render::add_delim(chat_render::Role.Tool, "<|start|>tool");
     if chat_render::has_continuation(g) {
         gp.clear();
         gp.append("<|start|>assistant to=self<|message|>");
@@ -3390,8 +3422,10 @@ fn init_muse_spark(t: chat_render::Template, g: chat_render::Gen) {
     chat_render::supports_thinking = true;
     for tk in ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<atem:function_calls>", "<atem:invoke", "<atem:parameter",
                "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"] { preserve(tk); }
-    chat_render::assistant_start.append("<|start|>assistant");
-    chat_render::user_start.append("<|start|>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>system");
+    chat_render::add_delim(chat_render::Role.Tool, "<|start|>tool");
     if chat_render::has_continuation(g) {
         gp.clear();
         gp.append("<|start|>assistant to=self<|message|>");
@@ -3548,8 +3582,10 @@ fn init_harmony_xml(t: chat_render::Template, g: chat_render::Gen) {
     chat_render::list_push(chat_render::thinking_ends, "<|end|>");
     for tk in ["<|channel|>", "<|constrain|>", "<|message|>", "<|start|>", "<|end|>"] { preserve(tk); }
     for e in eog_list { preserve(e); }
-    chat_render::assistant_start.append("<|start|>assistant");
-    chat_render::user_start.append("<|start|>user");
+    chat_render::add_delim(chat_render::Role.Assistant, "<|start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>developer");
+    chat_render::add_delim(chat_render::Role.System, "<|start|>system");
     if chat_render::has_continuation(g) {
         gp.clear();
         gp.append("<|start|>assistant<|channel|>analysis<|message|>");

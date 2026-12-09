@@ -60,6 +60,17 @@ def same(what, a, b):
         print(f"DIFF: {what}\n  llama.cpp: {a}\n  goose:     {b}")
 
 
+def same_files(what, name):
+    a = open(os.path.join(REF_DIR, name), "rb").read()
+    b = open(os.path.join(GOOSE_DIR, name), "rb").read()
+    if a == b:
+        same(what, len(a), len(b))
+        return
+    # the sizes and where they part, not the bytes
+    at = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
+    same(what, f"{len(a)} bytes", f"{len(b)} bytes, apart from byte {at}")
+
+
 def both(what, path, body=None):
     a = call(REF, path, body)
     b = call(GOOSE, path, body)
@@ -74,14 +85,12 @@ def both_chat(what, question):
 
 both_chat("a first chat", "What is the state of item 7?")
 both("save", "/slots/0?action=save", {"filename": "s1.bin"})
-same("the saved files", open(os.path.join(REF_DIR, "s1.bin"), "rb").read(),
-     open(os.path.join(GOOSE_DIR, "s1.bin"), "rb").read())
+same_files("the saved files", "s1.bin")
 both("erase", "/slots/0?action=erase")
 both("restore", "/slots/0?action=restore", {"filename": "s1.bin"})
 both_chat("a chat after the restore (its prompt_n and cache_n too)", "Who owns item 42?")
 both("save again", "/slots/0?action=save", {"filename": "s2.bin"})
-same("the files saved again", open(os.path.join(REF_DIR, "s2.bin"), "rb").read(),
-     open(os.path.join(GOOSE_DIR, "s2.bin"), "rb").read())
+same_files("the files saved again", "s2.bin")
 both("a filename that climbs out", "/slots/0?action=save", {"filename": "../x.bin"})
 both("no filename", "/slots/0?action=save", {})
 both("another action", "/slots/0?action=dump", {"filename": "s1.bin"})

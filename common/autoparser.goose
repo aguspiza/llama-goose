@@ -1888,8 +1888,8 @@ fn generate(g: chat_render::Gen) {
         }
     }
     // the rest of templates_apply_jinja's autoparser branch
-    chat_render::assistant_start.append(assistant_start);
-    chat_render::user_start.append(user_start);
+    if assistant_start.len > 0 { chat_render::add_delim(chat_render::Role.Assistant, assistant_start); }
+    if user_start.len > 0 { chat_render::add_delim(chat_render::Role.User, user_start); }
     chat_render::supports_thinking = r_mode != Mode.None;
     if chat_render::supports_thinking {
         chat_render::thinking_start.append(trim_whitespace(r_start));

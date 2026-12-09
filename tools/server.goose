@@ -287,7 +287,12 @@ fn error_type_name(kind: ErrorKind) -> const u8[:] {
     };
 }
 
-// format_error_response
+// The prompt's tokens and the slot's context of a request that exceeds it
+// (server_task_result_error's n_prompt_tokens and n_ctx).
+var exceed_n_prompt = 0;
+var exceed_n_ctx = 0;
+
+// format_error_response; the sizes too when the context is exceeded
 fn error_json(out: u8[>..]&, kind: ErrorKind, msg: const u8[:]) {
     out.append("{\"code\":");
     jdoc::put_int(out, error_code(kind));
@@ -295,8 +300,18 @@ fn error_json(out: u8[>..]&, kind: ErrorKind, msg: const u8[:]) {
     jdoc::put_str(out, msg);
     out.append(",\"type\":");
     jdoc::put_str(out, error_type_name(kind));
+    if kind == ErrorKind.ExceedContext {
+        out.append(",\"n_prompt_tokens\":");
+        jdoc::put_int(out, exceed_n_prompt);
+        out.append(",\"n_ctx\":");
+        jdoc::put_int(out, exceed_n_ctx);
+    }
     out.push('}');
 }
+
+// A slot's context (n_ctx_slot): its stream's cells, at most the model's
+// training context.
+fn n_ctx_slot() -> i64 { min(c.n_ctx_seq, m.hp.n_ctx_train) }
 
 //
 // writing JSON: a member or an element is preceded by a comma unless it
@@ -1648,7 +1663,7 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
         if t_stream { send_partial(tok, text_to_send); }
         if find(text_to_send, "\n") >= 0 { has_new_line_now = true; }
     }
-    if !ctx_shift && slots[loaded].n + 1 >= c.n_ctx_seq {
+    if !ctx_shift && slots[loaded].n + 1 >= n_ctx_slot() {
         truncated = true;
         stop_type = Stop.Limit;
         has_next = false;
@@ -1962,14 +1977,29 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
         i--;
     }
     slots[s].last_user = -1;
-    guard t_chat && checkpointing() && chat_render::user_start.len > 0 else { return; }
-    var delim: i32[>..] = [];
-    vocab::tokenize(chat_render::user_start, false, true, delim);
-    guard delim.len > 0 else { return; }
+    guard t_chat && checkpointing() && chat_render::delim_roles.len > 0 else { return; }
+    // common_chat_msg_delimiters::split: at each position the first delimiter
+    // whose tokens start there gives the role of the message that starts there
+    var toks: i32[>..] = [];
+    var ends: i64[>..] = [];
+    var start = 0;
+    for ch0, k in chat_render::delim_texts {
+        guard ch0 == 0 else { continue; }
+        vocab::tokenize(chat_render::delim_texts[start..k], false, true, toks);
+        ends.push(toks.len);
+        start = k + 1;
+    }
     for p in prompt.len {
-        if p + delim.len <= prompt.len && prompt[p..p + delim.len] == delim[..] {
-            user_starts.push(s * c.n_ctx_seq + p);
-            slots[s].last_user = p;
+        var from = 0;
+        for r, j in chat_render::delim_roles {
+            let d = toks[from..ends[j]];
+            from = ends[j];
+            guard p + d.len <= prompt.len && prompt[p..p + d.len] == d else { continue; }
+            if r == chat_render::Role.User {
+                user_starts.push(s * c.n_ctx_seq + p);
+                slots[s].last_user = p;
+            }
+            break;
         }
     }
 }
@@ -2047,9 +2077,11 @@ fn start(prompt: const i32[:]) {
     }
 
     let s = pick_slot(prompt);
-    if prompt.len >= c.n_ctx_seq {
+    if prompt.len >= n_ctx_slot() {
         slots[s].used_at = clock_ns();      // the slot took the request, and released it
-        fail(ErrorKind.ExceedContext, str("request (", prompt.len, " tokens) exceeds the available context size (", c.n_ctx_seq, " tokens), try increasing it"));
+        exceed_n_prompt = prompt.len;
+        exceed_n_ctx = n_ctx_slot();
+        fail(ErrorKind.ExceedContext, str("request (", prompt.len, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
     }
     // the cache: the common prefix kept, at least one token to evaluate
     var n_past = 0;
@@ -2142,11 +2174,11 @@ fn step() {
     // context shift (pre_decode): a slot whose next token does not fit keeps
     // its n_keep first tokens and drops n_discard, half the rest by default, after them
     for s in slots.len {
-        guard ctx_shift && slots[s].busy && slots[s].generating && slots[s].n_kv + 1 >= c.n_ctx_seq else { continue; }
+        guard ctx_shift && slots[s].busy && slots[s].generating && slots[s].n_kv + 1 >= n_ctx_slot() else { continue; }
         load(s);
         var n_keep = if t_n_keep < 0 { n_prompt } else { t_n_keep };
         if vocab::add_bos { n_keep += 1; }
-        n_keep = min(c.n_ctx_seq - 4, n_keep);
+        n_keep = min(n_ctx_slot() - 4, n_keep);
         let n_left = slots[s].n_kv - n_keep;
         let n_discard = clamp(if t_n_discard != 0 { t_n_discard } else { n_left / 2 }, 0, max(0, n_left - 1));
         write_stderr(str("slot context shift, id ", s, ", n_keep = ", n_keep, ", n_left = ", n_left, ", n_discard = ", n_discard, "\n"));
@@ -2686,7 +2718,7 @@ fn slot_restore(s: i64, id: i64, filename: const u8[:]) {
     } else {
         tokens.append(packed);
     }
-    if tokens.len > c.n_ctx_seq { give_up("Restored prompt does not fit in the slot context"); }
+    if tokens.len > n_ctx_slot() { give_up("Restored prompt does not fit in the slot context"); }
     for t in tokens { if t < 0 || t >= vocab::n_tokens() { give_up("Invalid tokens in slot save file"); } }
     drop_checkpoints(s);
     drop_media(s, 0);
@@ -2781,7 +2813,7 @@ fn route_props() {
     o.push('{');
     k(o, "params");
     params_json(o, true);
-    ki(o, "n_ctx", c.n_ctx_seq);
+    ki(o, "n_ctx", n_ctx_slot());
     o.push('}');
     ki(o, "total_slots", slots.len);
     ks(o, "model_alias", model_name);
@@ -2866,7 +2898,7 @@ fn route_models() {
     o.push('{');
     ki(o, "vocab_type", vocab::type_number(vocab::vtype));
     ki(o, "n_vocab", vocab::n_tokens());
-    ki(o, "n_ctx", c.n_ctx_seq);
+    ki(o, "n_ctx", n_ctx_slot());
     ki(o, "n_ctx_train", m.hp.n_ctx_train);
     ki(o, "n_embd", m.hp.n_embd);
     ki(o, "n_params", n_params);
@@ -3450,6 +3482,16 @@ fn setup() {
     let ts0, ok = chat_apply::init(tmpl_src, tool_use, bos_text, eos_text, vocab::add_bos, vocab::add_eos);
     ts = ts0;
     if !ok { die(str("failed to initialize the chat template: ", chat_apply::err)); }
+    // thinking, unless --reasoning off, when the template supports it
+    // (common_chat_templates_support_enable_thinking: a user's "test" applied with it)
+    if enable_thinking {
+        var msgs: chat_apply::Message[>..] = [];
+        msgs.push(chat_apply::Message { role: "user", content: "test" });
+        enable_thinking = use_jinja && chat_apply::apply(ts, chat_apply::Inputs {
+            messages: msgs, add_generation_prompt: true, enable_thinking: true,
+            reasoning_format: chat_render::ReasoningFormat.Deepseek, ..
+        }) && chat_render::supports_thinking;
+    }
     if tmpl_src.len == 0 { tmpl_src.append(chat_render::source(ts.main)); }
     tmpl_tool_src.append(tool_use);
     // the sources as the templates keep them: Jinja drops one newline at the end

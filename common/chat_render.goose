@@ -350,9 +350,12 @@ var trigger_types: Trigger[>..] = [];
 var trigger_values: u8[>..] = [];
 // the parser of the output: a peg arena, -1 for content only
 var parser = -1;
-// the message delimiters: the assistant's and the user's start
-var assistant_start: u8[>..] = [];
-var user_start: u8[>..] = [];
+// the message delimiters (common_chat_msg_delimiters): each one's role and
+// text, in the handler's order; at a position of a prompt the first that
+// matches says whose message starts there
+enum Role { System, User, Assistant, Tool }
+var delim_roles: Role[>..] = [];
+var delim_texts: u8[>..] = [];      // each ended by a NUL
 
 fn clear_params() {
     // a parser knows the special tokens only if it asks (build_chat_peg_parser(inputs.specials, ...))
@@ -369,10 +372,12 @@ fn clear_params() {
     trigger_types.clear();
     trigger_values.clear();
     parser = -1;
-    assistant_start.clear();
-    user_start.clear();
+    delim_roles.clear();
+    delim_texts.clear();
 }
 
 fn list_push(l: u8[>..]&, s: const u8[:]) { l.append(s); l.push(0); }
+
+fn add_delim(r: Role, text: const u8[:]) { delim_roles.push(r); list_push(delim_texts, text); }
 
 fn add_trigger(ty: Trigger, value: const u8[:]) { trigger_types.push(ty); list_push(trigger_values, value); }
