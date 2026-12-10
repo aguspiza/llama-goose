@@ -83,7 +83,7 @@ CASES = [
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Count to five."}], "temperature": 0, "max_tokens": 30, "stream": True, "stream_options": {"include_usage": True}}),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Give me a JSON object with a name."}], "temperature": 0, "max_tokens": 40, "response_format": {"type": "json_object"}}),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi! How"}], "temperature": 0, "max_tokens": 10}),
-    ("POST", "/v1/chat/completions", {"messages": [], "seed": 1}),
+    ("POST", "/v1/chat/completions", {"messages": [], "seed": 1, "max_tokens": 16}),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n_predict": -5}),
     ("POST", "/completion", {"prompt": "x", "n_predict": 2, "temperature": "hot"}),
     ("POST", "/completion", {"prompt": "", "n_predict": 2, "temperature": 0}),
