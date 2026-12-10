@@ -73,6 +73,9 @@ struct Templates {
 let CHATML = "{%- for message in messages -%}\n  {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}\n{%- endfor -%}\n{%- if add_generation_prompt -%}\n  {{- '<|im_start|>assistant\n' -}}\n{%- endif -%}";
 
 var err: u8[>..] = [];
+// whether the failure is one llama.cpp throws as a std::runtime_error, a
+// server error to llama-server (the others are invalid arguments)
+var err_server = false;
 
 fn make(src: const u8[:], bos: const u8[:], eos: const u8[:]) -> chat_render::Template {
     var t = chat_render::make_template(src, bos, eos);
@@ -410,6 +413,7 @@ fn apply_current() -> bool {
     chat_render::clear_params();
     let t = if tools_text.len > 0 && cur_ts.has_tool_use { cur_ts.tool_use } else { cur_ts.main };
     var ok = false;
+    err_server = true;
     fn fix() {
         messages_text.clear();
         fixed_messages(t, raw_messages, messages_text);
@@ -422,6 +426,7 @@ fn apply_current() -> bool {
         err.append("Cannot specify grammar with tools");
         return false;
     }
+    err_server = false;
     let g = chat_render::Gen {
         messages: messages_text,
         tools: tools_text,
@@ -445,6 +450,7 @@ fn apply_current() -> bool {
         if !chat_parsers::try_init(t, g) {
             err.clear();
             err.append(chat_parsers::err);
+            err_server = chat_parsers::err_jinja;
             return false;
         }
         return true;

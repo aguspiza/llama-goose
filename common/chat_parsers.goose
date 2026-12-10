@@ -61,6 +61,14 @@ fn detect(src: const u8[:]) -> chat_render::Handler {
 }
 
 var err: u8[>..] = [];
+// whether the failure was the template's (a std::runtime_error in llama.cpp, not an invalid_argument)
+var err_jinja = false;
+
+// A template that fails to render: its error, as the handler's.
+fn fail_render() {
+    err_jinja = true;
+    json_schema::fail(jinja::err);
+}
 
 // The mappers of the formats with their own.
 
@@ -86,7 +94,7 @@ fn render(t: chat_render::Template, g: chat_render::Gen, ov: chat_render::Overri
         ok = true;
     }
     exception::try<jinja::Fail>(body);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
 }
 
 // The grammar of the parser built, lazy or not.
@@ -137,7 +145,7 @@ fn init_lfm2(t: chat_render::Template, g: chat_render::Gen, tool_list_tokens: bo
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { has_messages: true, messages: adjusted, .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
@@ -689,6 +697,7 @@ fn init_handler(t: chat_render::Template, g: chat_render::Gen) {
 // it fails.
 fn try_init(t: chat_render::Template, g: chat_render::Gen) -> bool {
     var ok = false;
+    err_jinja = false;
     fn body() { init_handler(t, g); ok = true; }
     exception::try<json_schema::Fail>(body) { f => err.clear(); err.append(json_schema::err); };
     return ok;
@@ -1323,7 +1332,7 @@ fn init_translate_gemma(t: chat_render::Template, g: chat_render::Gen) {
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { has_messages: true, messages: adjusted, .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
@@ -1831,7 +1840,7 @@ fn init_ministral_3(t: chat_render::Template, g: chat_render::Gen) {
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
     let tools = has_tools();
     let rf = has_response_format();
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
@@ -1943,7 +1952,7 @@ fn harmony_messages(g: chat_render::Gen, out: u8[>..]&) {
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
 }
 
 // common_chat_prompt::replace_last: the last from in the prompt's template
@@ -2326,7 +2335,7 @@ fn init_deepseek_v3_2(t: chat_render::Template, g: chat_render::Gen) {
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
     if tools_text.len > 0 { tools_v = json_schema::json_value(tools_text); }
     let tools = has_tools();
     let rf = schema_v >= 0 && json_schema::json_kind(schema_v) == json_schema::JsonKind.Object;
@@ -2734,7 +2743,7 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
         ok = true;
     }
     exception::try<jinja::Fail>(adjust);
-    if !ok { json_schema::fail(jinja::err); }
+    if !ok { fail_render(); }
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { has_messages: true, messages: adjusted, .. }, gp);
     chat_render::format = chat_render::Format.PegNative;

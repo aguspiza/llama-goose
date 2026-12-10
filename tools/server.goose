@@ -1198,7 +1198,7 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
         enable_thinking: thinking,
         kwargs: kws,
     };
-    if !chat_apply::apply(ts, inp) { fail(ErrorKind.InvalidRequest, chat_apply::err); }
+    if !chat_apply::apply(ts, inp) { fail(if chat_apply::err_server { ErrorKind.Server } else { ErrorKind.InvalidRequest }, chat_apply::err); }
     prompt.append(chat_render::prompt);
     gen_prompt_tokens(chat_render::gen_prompt, chat_apply::gen_prompt_toks);
     if stream && jdoc::get_bool(body, "logprobs", false) && has_tools { fail(ErrorKind.InvalidRequest, "logprobs is not supported with tools + stream"); }
@@ -2080,7 +2080,6 @@ fn start(prompt: const i32[:]) {
     reset_chat_state();
     if t_cmpl_id.len == 0 { t_cmpl_id.append("chatcmpl-"); t_cmpl_id.append(random_string()); }
 
-    if prompt.len == 0 { fail(ErrorKind.InvalidRequest, "\"prompt\" must not be empty"); }
     // the sampler (common_sampler_init) and the grammar
     sampler::init(ch, t_sp);
     ch.has_grammar = false;
@@ -2125,6 +2124,24 @@ fn start(prompt: const i32[:]) {
     if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
     // after the launch, before the prompt is processed (and refused if it exceeds the context)
     cache_idle_slots(s);
+    // an empty prompt: the slot answers with nothing and is released, its cache as it was
+    if prompt.len == 0 {
+        log(str("slot update_slots: id  ", s, " | task ", n_tasks, " | empty prompt - releasing slot"));
+        slots[s].reply = reply_to;
+        slots[s].busy = true;
+        slots[s].task = n_tasks;
+        n_tasks++;
+        loaded = s;
+        stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+        prompt_text.clear();
+        t_prompt_start = now_ms();
+        t_gen_start = t_prompt_start;
+        t_last = t_prompt_start;
+        finish_stats();
+        send_final();
+        finish(s);
+        return;
+    }
     if prompt.len >= n_ctx_slot() {
         slots[s].used_at = clock_ns();      // the slot took the request, and released it
         exceed_n_prompt = prompt.len;
@@ -3213,6 +3230,7 @@ fn route_completion(res_type: ResponseKind) {
     guard pv >= 0 else { fail(ErrorKind.InvalidRequest, "[json.exception.out_of_range.403] key 'prompt' not found"); }
     var tokens: i32[>..] = [];
     // an array of prompts: one, or an error
+    if jdoc::is_arr(pv) && jdoc::len(pv) == 0 { fail(ErrorKind.InvalidRequest, "\"prompt\" must not be empty"); }
     if jdoc::is_arr(pv) && jdoc::len(pv) > 0 && !has_number(pv) {
         guard jdoc::len(pv) == 1 else { fail(ErrorKind.NotSupported, "several prompts in one request are not supported yet"); }
         let p = jdoc::at(pv, 0);
@@ -3683,15 +3701,8 @@ fn setup() {
     {
         let ftv = gguf::find_key(m.meta, "general.file_type");
         ftype_name.append(ftype_of(if ftv >= 0 { gguf::get_val_u32(m.meta, ftv) as i64 } else { -1 }));
-        for id in gguf::get_n_tensors(m.meta) {
-            var name: u8[>..] = [];
-            gguf::get_tensor_name(m.meta, id, name);
-            // llama_model_size and llama_model_n_params: the tensors loaded
-            let t = ggml::get_tensor(m.ctx, name);
-            guard t.p != 0 && model::is_used(t) else { continue; }
-            model_size += gguf::get_tensor_size(m.meta, id);
-            n_params += ggml::nelements(t);
-        }
+        model_size = model::size(m);
+        n_params = model::n_params(m);
     }
 
     // the chat templates

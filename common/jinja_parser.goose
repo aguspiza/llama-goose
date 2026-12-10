@@ -498,7 +498,6 @@ recursive fn parse_comparison() -> i64 {
     if n_ops == 0 { return first; }
     if n_ops == 1 {
         let r = pstack[mark];
-        nodes[r].pos = pos;
         nodes[r].x = first;
         nodes[r].y = pstack[mark + 1];
         pstack.resize(mark);

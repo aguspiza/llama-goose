@@ -86,6 +86,8 @@ CASES = [
     ("POST", "/v1/chat/completions", {"messages": [], "seed": 1}),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "n_predict": -5}),
     ("POST", "/completion", {"prompt": "x", "n_predict": 2, "temperature": "hot"}),
+    ("POST", "/completion", {"prompt": "", "n_predict": 2, "temperature": 0}),
+    ("POST", "/completion", {"prompt": [], "n_predict": 2}),
     ("GET", "/nothing", None),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "What is the weather in Paris?"}], "tools": [WEATHER], "temperature": 0, "max_tokens": 60}),
     ("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "What is the weather in Paris?"}], "tools": [WEATHER], "temperature": 0, "max_tokens": 60, "stream": True}),
