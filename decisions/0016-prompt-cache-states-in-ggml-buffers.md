@@ -1,4 +1,4 @@
-# ADR 0016 — The prompt cache's states kept in ggml's CPU buffers
+# ADR 0016 — The prompt cache's states and the checkpoints kept in ggml's CPU buffers
 
 - **Date:** 2026-12-10
 - **Status:** accepted
@@ -23,10 +23,16 @@ Each cache entry keeps its state in a ggml CPU buffer of its own: a context
 with one I32 tensor of the state's size rounded up to 4 bytes, allocated
 from the CPU's default buffer type, written with
 `ggml_backend_tensor_set` and read back into a local array when the entry is
-loaded. Freeing the entry frees the buffer and the context. The tokens and
-the checkpoints stay in slice pools: a checkpoint holds only the
-sliding-window cells or the recurrent state, not every cell. A model whose
-checkpoints together outgrow 2 GB would need the same move for them.
+loaded. Freeing the entry frees the buffer and the context. The context
+checkpoints are kept the same way, one buffer each, and an entry copies its
+slot's checkpoints buffer to buffer (`ggml_backend_tensor_copy`). Only the
+tokens stay in a slice pool.
+
+The checkpoints first stayed in a slice pool, since a checkpoint holds only
+the sliding-window cells or the recurrent state, not every cell. Nemotron 3
+Nano 4B outgrew it all the same: its Mamba-2 state is tens of MB, a slot
+keeps up to 32 checkpoints, and every cache entry keeps a copy of its
+slot's.
 
 ## Discarded
 

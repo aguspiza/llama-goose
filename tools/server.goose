@@ -1882,11 +1882,9 @@ struct Checkpoint {
     n_tokens: i64,                  // the prompt's tokens in the cache then
     pos_min: i64,                   // the positions of the slot's sequence then
     pos_max: i64,
-    data_at: i64,                   // its state in ckpt_data
-    data_len: i64,
+    data: Blob,                     // its state
 }
 var ckpts: Checkpoint[>..] = [];    // oldest first
-var ckpt_data = slice_pool<u8> {};
 var n_ctx_checkpoints = 32;         // a slot's most (--ctx-checkpoints)
 let CHECKPOINT_MIN_STEP = 8192;     // the fewest tokens between two
 var n_tasks = 0;
@@ -1896,11 +1894,39 @@ var user_starts: i64[>..] = [];     // slot * n_ctx + the position of a user mes
 // sliding-window layers, or a recurrent state.
 fn checkpointing() -> bool { n_ctx_checkpoints > 0 && (c.n_swa_cells > 0 || context::any_recurrent(m)) }
 
-fn ckpt_state(ck: Checkpoint) -> u8[:] { ckpt_data.items[ck.data_at..ck.data_at + ck.data_len] }
+// A state kept in a ggml CPU buffer, off the data stack, which holds 2 GB
+// at most (ADR 0016).
+struct Blob { ctx: ggml::Ctx, buf: ggml::Buffer, t: ggml::Tensor, len: i64 }
+
+fn blob_alloc(len: i64) -> Blob {
+    let ctx = ggml::init(ggml::tensor_overhead(), true);
+    let t = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, (len + 3) / 4);
+    let buf = ggml::backend_alloc_ctx_tensors_from_buft(ctx, ggml::backend_get_default_buffer_type(m.backend));
+    return Blob { ctx: ctx, buf: buf, t: t, len: len };
+}
+fn blob_new(data: const u8[:]) -> Blob {
+    let b = blob_alloc(data.len);
+    ggml::backend_set_bytes(b.t, data, 0);
+    return b;
+}
+fn blob_copy(b: Blob) -> Blob {
+    let r = blob_alloc(b.len);
+    ggml::backend_tensor_copy(b.t, r.t);
+    return r;
+}
+// its bytes appended to out
+fn blob_get(b: Blob, out: u8[>..]&) {
+    let at = out.len;
+    out.resize(at + b.len, 0);
+    ggml::backend_get_bytes(b.t, out[at..], 0);
+}
+fn blob_free(b: Blob) {
+    ggml::backend_buffer_free(b.buf);
+    ggml::free(b.ctx);
+}
 
 fn drop_checkpoint(i: i64) {
-    let ck = ckpts[i];
-    ckpt_data.free_slice(ckpt_data.items[ck.data_at..ck.data_at + ck.data_len]);
+    blob_free(ckpts[i].data);
     for j in i..ckpts.len - 1 { ckpts[j] = ckpts[j + 1]; }
     ckpts.pop();
 }
@@ -1960,10 +1986,8 @@ fn create_checkpoint(s: i64, n_cur: i64, pos_min: i64, pos_max: i64) {
     }
     var data: u8[>..] = [];
     context::state_seq_get_data(c, m, s, data, true);
-    let dr = ckpt_data.alloc_copy(data);
-    let data_at = ckpt_data.items.range_index(dr);
     ckpts.push(Checkpoint { slot: s, task: task, n_tokens: n_tokens, pos_min: pos_min, pos_max: pos_max,
-                            data_at: data_at, data_len: data.len });
+                            data: blob_new(data) });
 }
 
 // Where the user messages of a chat prompt start (common_chat_msg_spans), for slot s.
@@ -2134,7 +2158,9 @@ fn start(prompt: const i32[:]) {
                 let ck = ckpts[i];
                 pos_next = min(pos_next, max(ck.pos_min + 1, ck.pos_max));
                 n_past = min(pos_next, ck.n_tokens);
-                if context::state_seq_set_data(c, m, s, ckpt_state(ck), true) == 0 { abort("failed to restore context checkpoint"); }
+                var st: u8[>..] = [];
+                blob_get(ck.data, st);
+                if context::state_seq_set_data(c, m, s, st, true) == 0 { abort("failed to restore context checkpoint"); }
             }
         }
     }
@@ -2694,8 +2720,8 @@ fn slot_save(s: i64, id: i64, filename: const u8[:]) {
             put_u(out, ck.n_tokens, 8);
             put_u(out, ck.pos_min, 4);
             put_u(out, ck.pos_max, 4);
-            put_u(out, ck.data_len, 8);
-            out.append(ckpt_state(ck));
+            put_u(out, ck.data.len, 8);
+            blob_get(ck.data, out);
             put_u(out, 0, 8);
             put_u(out, 0, 8);
         }
@@ -2808,9 +2834,8 @@ fn slot_restore_checkpoints(s: i64, data: const u8[:], from: i64, path: const u8
             return 0;
         }
         at = spec_at + n_spec;
-        let dr = ckpt_data.alloc_copy(data[tgt_at..tgt_at + n_tgt]);
         ckpts.push(Checkpoint { slot: s, task: -1, n_tokens: n_tokens, pos_min: i32_of(pos_min), pos_max: i32_of(pos_max),
-                                data_at: ckpt_data.items.range_index(dr), data_len: n_tgt });
+                                data: blob_new(data[tgt_at..tgt_at + n_tgt]) });
         if ckpts.len - first > n_ctx_checkpoints { drop_checkpoint(first); }
     }
     log(str("slot load_slot_checkpoints: id  ", s, " | task -1 | restored ", ckpts.len - first, " context checkpoint(s) from '", path, "'"));
@@ -2836,7 +2861,7 @@ fn slot_erase(s: i64, id: i64) {
 
 // Its state is in a CPU buffer of ggml's: the states of models of a few GB
 // together outgrow a data stack, which holds at most 2 GB.
-struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, ctx: ggml::Ctx, buf: ggml::Buffer, t: ggml::Tensor, state_len: i64 }
+struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state: Blob }
 var cache: CacheEntry[>..] = [];
 var cache_tokens = slice_pool<i32> {};
 var cache_next_id = 0;
@@ -2853,10 +2878,10 @@ fn slot_cached(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ct
 
 fn ckpts_size(owner: i64) -> i64 {
     var n = 0;
-    for ck in ckpts { if ck.slot == owner { n += ck.data_len; } }
+    for ck in ckpts { if ck.slot == owner { n += ck.data.len; } }
     return n;
 }
-fn entry_size(e: CacheEntry) -> i64 { e.state_len + ckpts_size(entry_owner(e)) }
+fn entry_size(e: CacheEntry) -> i64 { e.state.len + ckpts_size(entry_owner(e)) }
 fn cache_size() -> i64 {
     var n = 0;
     for e in cache { n += entry_size(e); }
@@ -2877,8 +2902,7 @@ fn lcp(a: const i32[:], b: const i32[:]) -> i64 {
 fn drop_entry(i: i64) {
     let e = cache[i];
     cache_tokens.free_slice(cache_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
-    ggml::backend_buffer_free(e.buf);
-    ggml::free(e.ctx);
+    blob_free(e.state);
     drop_checkpoints(entry_owner(e));
     for j in i..cache.len - 1 { cache[j] = cache[j + 1]; }
     cache.pop();
@@ -2908,21 +2932,16 @@ fn prompt_save(s: i64) -> bool {
         while cache.len > 0 && cache_size() + size_new > cache_limit_size { drop_entry(0); }
     }
     let tr = cache_tokens.alloc_copy(toks);
-    let ctx = ggml::init(ggml::tensor_overhead(), true);
-    let t = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, (st.len + 3) / 4);
-    let buf = ggml::backend_alloc_ctx_tensors_from_buft(ctx, ggml::backend_get_default_buffer_type(m.backend));
-    ggml::backend_set_bytes(t, st, 0);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
-                         ctx: ctx, buf: buf, t: t, state_len: st.len };
+                         state: blob_new(st) };
     cache_next_id++;
     // the slot's checkpoints copied, in their order
     let n_ck = ckpts.len;
     for k in n_ck {
         let ck = ckpts[k];
         guard ck.slot == s else { continue; }
-        let dr = ckpt_data.alloc_copy(ckpt_state(ck));
         ckpts.push(Checkpoint { slot: entry_owner(e), task: ck.task, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
-                                data_at: ckpt_data.items.range_index(dr), data_len: ck.data_len });
+                                data: blob_copy(ck.data) });
     }
     cache.push(e);
     return true;
@@ -2958,10 +2977,9 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     guard i >= 0 else { return true; }
     let e = cache[i];
     var st: u8[>..] = [];
-    st.resize(e.state_len, 0);
-    ggml::backend_get_bytes(e.t, st, 0);
-    if context::state_seq_set_data(c, m, s, st) != e.state_len {
-        log(str("srv          load: failed to restore state with size ", e.state_len));
+    blob_get(e.state, st);
+    if context::state_seq_set_data(c, m, s, st) != e.state.len {
+        log(str("srv          load: failed to restore state with size ", e.state.len));
         return false;
     }
     drop_checkpoints(s);

@@ -368,7 +368,11 @@ LFM2.5 230M (one slot). The first run over the 68 models on GitHub found
 a grammar that refuses the generation prompt (gemma 1.1 with a JSON object
 `response_format`) aborting the server; it now fails the request with
 llama-server's 400, `Failed to initialize samplers: std::exception`, as
-`common_sampler_init` catches it.
+`common_sampler_init` catches it. The states and the checkpoints are kept
+in ggml CPU buffers ([ADR 0016](../decisions/0016-prompt-cache-states-in-ggml-buffers.md)):
+in slice pools, minicpm3 4B and Nemotron 3 Nano 4B (its checkpoints) aborted
+when a pool outgrew its 2 GB data stack. granite-4.0-h 350M, a hybrid with
+checkpoints, gives the same requests, chats and slot files.
 
 ### Slot files (--slot-save-path)
 
