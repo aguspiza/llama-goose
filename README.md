@@ -202,10 +202,12 @@ same day the server gave 73 tokens/s for one request, and llama-server
   seeds, samplers, grammars and conversations, and its session files byte
   for byte (`scripts/compare-prompt-cache.sh`); `tools/perplexity`,
   `tools/batched` and `tools/parallel` against theirs.
-- **The server.** `scripts/compare-server.py` sends 29 requests to it and
+- **The server.** `scripts/compare-server.py` sends 31 requests to it and
   to `llama-server`, both with their 4 slots, and compares the responses:
   completions with and without streaming, stop strings, grammars, JSON
-  schemas, chat with tool calls, errors. `scripts/compare-slots.py` saves,
+  schemas, chat with tool calls, errors; `scripts/compare-server.sh` adds
+  ten chats through the prompt cache, the same on 67 of the 68 models of
+  the regression list. `scripts/compare-slots.py` saves,
   erases and restores a slot on both and compares the files byte for byte.
 - **llama.cpp's tests.** `tests/` runs the cases of llama.cpp's own tests
   (tokenizers, grammars, JSON schemas, Jinja, chat templates, tool call
