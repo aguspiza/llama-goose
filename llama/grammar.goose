@@ -1034,8 +1034,19 @@ fn accept_awaiting(token: i32, piece: const u8[:]) {
     }
 }
 
+// With soft_fail, a piece the grammar refuses sets refused instead of
+// aborting: common_sampler_init catches llama_grammar_accept_impl's
+// exception while the generation prompt goes through the grammar.
+var soft_fail = false;
+var refused = false;
+
 fn accept_checked(token: i32, piece: const u8[:]) {
+    if soft_fail && refused { return; }
     if !accept_token(token, piece) {
+        if soft_fail {
+            refused = true;
+            return;
+        }
         write_stderr(str("Unexpected empty grammar stack after accepting piece: ", piece, " (", token, ")\n"));
         abort("grammar");
     }

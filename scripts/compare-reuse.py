@@ -7,6 +7,7 @@ slots it keeps and the checkpoints it restores must agree.
     scripts/compare-reuse.py [ref_port] [goose_port]"""
 import json
 import sys
+import urllib.error
 import urllib.request
 
 ports = [int(p) for p in sys.argv[1:3]] if len(sys.argv) > 2 else [18431, 18432]
@@ -28,8 +29,13 @@ for k, q in plan:
                 "max_tokens": 6, "temperature": 0}
         req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=600) as r:
-            res = json.loads(r.read())
+        try:
+            with urllib.request.urlopen(req, timeout=600) as r:
+                res = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            # an error (a prompt past a small context): its status and message compared
+            row.append((e.code, json.loads(e.read()).get("error", {}).get("message"), None))
+            continue
         t = res["timings"]
         row.append((res["choices"][0]["message"].get("content"), t["prompt_n"], t.get("cache_n")))
     ok = row[0] == row[1]

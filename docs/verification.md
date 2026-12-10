@@ -364,7 +364,11 @@ cache on) and runs `scripts/compare-server.py` and `scripts/compare-reuse.py`
 (ten chats over six 1000-token system prompts, alternated: each reply and
 its evaluated and cached tokens): with `-c 4096`, the 29 requests and the
 ten chats are the same with Qwen3 0.6B and gemma-3 270M (4 slots) and
-LFM2.5 230M (one slot).
+LFM2.5 230M (one slot). The first run over the 68 models on GitHub found
+a grammar that refuses the generation prompt (gemma 1.1 with a JSON object
+`response_format`) aborting the server; it now fails the request with
+llama-server's 400, `Failed to initialize samplers: std::exception`, as
+`common_sampler_init` catches it.
 
 ### Slot files (--slot-save-path)
 

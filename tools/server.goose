@@ -2081,10 +2081,18 @@ fn start(prompt: const i32[:]) {
             // the generation prompt is in the prompt already: the grammar goes past it
             var ids: i32[>..] = [];
             vocab::tokenize(t_gen_prompt, false, true, ids);
+            // a piece the grammar refuses fails the request (common_sampler_init's catch)
+            grammar::soft_fail = true;
+            grammar::refused = false;
             for id, j in ids {
                 let p = piece(id, true);
                 if j == 0 && p.len > 0 && is_space(p[0]) && !is_space(t_gen_prompt[0]) { continue; }
                 grammar::accept_impl(id);
+            }
+            grammar::soft_fail = false;
+            if grammar::refused {
+                write_stderr(str("common_sampler_init: error initializing grammar sampler for grammar:\n", t_grammar, "\n"));
+                fail(ErrorKind.InvalidRequest, "Failed to initialize samplers: std::exception");
             }
         }
     }
