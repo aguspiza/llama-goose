@@ -2,9 +2,9 @@
 // A given seed draws the same tokens as llama.cpp: the RNG is std::mt19937
 // and the uniform draws follow libstdc++'s generate_canonical.
 // Not ported yet: adaptive-p, infill, lazy grammars.
-// Sorting is stable, by logit; std::partial_sort leaves tokens with exactly
-// equal logits in an order of its own, so only those may come out in
-// another order.
+// Sorting is stable, by logit, but the top-k of 128 or fewer, which is
+// libstdc++'s std::partial_sort: tokens with exactly equal logits come out
+// in its order. Only a full sort's equal logits may come out in another.
 // port-of: src/llama-sampler.cpp common/sampling.cpp
 import std;
 import ggml from "../ggml";
@@ -89,21 +89,69 @@ fn view(c: Cand[>..]&, a: Cands) -> Cand[:] { c[a.start..a.start + a.size] }
 // Sorts by logit, highest first (the partial sorts of llama.cpp, in full).
 fn sort_desc(xs: Cand[:]) { stable_sort(xs) { a, b => a.logit > b.logit }; }
 
-// The k highest logits in xs[..k], as the first k of sort_desc, without
-// sorting the rest: of a vocab of 150,000 tokens the samplers keep 40. Each
-// token above the lowest kept takes its place among them. Beyond 128, where
-// llama.cpp leaves its partial sort too, the places cost more than the sort.
+// The k highest logits in xs[..k], sorted, without sorting the rest: of a
+// vocab of 150,000 tokens the samplers keep 40. Up to 128 it is llama.cpp's
+// std::partial_sort, libstdc++'s heap select and heap sort, so that equal
+// logits (all the tokens a grammar refuses) come out in its order; beyond,
+// where llama.cpp sorts by buckets, a stable sort of them all.
 fn top_k_desc(xs: Cand[:], k: i64) {
     if k > 128 { sort_desc(xs); return; }
-    sort_desc(xs[..k]);
+    // __heap_select: a heap of the first k by comp (a.logit > b.logit), the
+    // lowest logit on top, which each higher token replaces
+    make_heap(xs, k);
     for i in k..xs.len {
-        guard xs[i].logit > xs[k - 1].logit else { continue; }
-        let x = xs[i];
-        xs[i] = xs[k - 1];
-        var j = k - 1;
-        while j > 0 && xs[j - 1].logit < x.logit { xs[j] = xs[j - 1]; j -= 1; }
-        xs[j] = x;
+        if xs[i].logit > xs[0].logit { pop_heap(xs, k, i); }
     }
+    // __sort_heap
+    var last = k;
+    while last > 1 {
+        last -= 1;
+        pop_heap(xs, last, last);
+    }
+}
+
+// libstdc++'s heap of stl_heap.h over h[..len], with comp(a, b) = a.logit > b.logit.
+fn make_heap(h: Cand[:], len: i64) {
+    guard len >= 2 else { return; }
+    var parent = (len - 2) / 2;
+    while true {
+        adjust_heap(h, parent, len, h[parent]);
+        if parent == 0 { return; }
+        parent -= 1;
+    }
+}
+
+// __pop_heap(first, first + len, result): the top to h[result], and
+// h[result]'s value sifted into the heap.
+fn pop_heap(h: Cand[:], len: i64, result: i64) {
+    let value = h[result];
+    h[result] = h[0];
+    adjust_heap(h, 0, len, value);
+}
+
+fn adjust_heap(h: Cand[:], hole0: i64, len: i64, value: Cand) {
+    var hole = hole0;
+    let top = hole0;
+    var child = hole0;
+    while child < (len - 1) / 2 {
+        child = 2 * (child + 1);
+        if h[child].logit > h[child - 1].logit { child -= 1; }
+        h[hole] = h[child];
+        hole = child;
+    }
+    if (len & 1) == 0 && child == (len - 2) / 2 {
+        child = 2 * (child + 1);
+        h[hole] = h[child - 1];
+        hole = child - 1;
+    }
+    // __push_heap
+    var parent = (hole - 1) / 2;
+    while hole > top && h[parent].logit > value.logit {
+        h[hole] = h[parent];
+        hole = parent;
+        parent = (hole - 1) / 2;
+    }
+    h[hole] = value;
 }
 
 fn temp_impl(xs: Cand[:], temp: f32) {
@@ -931,6 +979,8 @@ fn sample(ch: Chain&, cands: Cand[>..]&, logits: const f32[:]) -> i32 {
         grammar::reject_tokens([token], rejected);
         if rejected[0] { token = run_chain(ch, cands, logits, true); }
         grammar::accept_impl(token);
+        // refused (soft_fail): the exception leaves the chain as it was
+        if grammar::refused { return token; }
     }
     accept(ch, token);
     return token;

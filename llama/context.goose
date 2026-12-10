@@ -82,6 +82,7 @@ struct Context {
                                  // off from the start (not by -fa auto's probe)
     embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
                                  // hidden state (t_embd) kept in embd_out with its logits
+    enc_seqs: u64 = 0,           // t5: the sequences of the encoder's tokens (cross.seq_ids_enc), a bit each
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
 }
 
@@ -1426,6 +1427,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     c.embd_enc.resize(ggml::nelements(out), 0.0);
     ggml::backend_get_f32(out, c.embd_enc, 0);
     c.n_enc = n_tokens;
+    c.enc_seqs = 1;                 // the tokens are sequence 0's
     ggml::free(gctx);
     return true;
 }
@@ -10431,8 +10433,12 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
         ggml::backend_set_i32(b.inp.pos_bucket, buckets);
         ggml::backend_set_f32(b.inp.cross_embd, c.embd_enc);
+        // llm_graph_input_attn_cross: a token sees the encoder's tokens of its sequences
         var cmask: f32[>..] = [];
-        cmask.resize(c.n_enc * n_tokens, 0.0);
+        for t in n_tokens {
+            let f: f32 = if (seqs[t] & c.enc_seqs) != 0 { 0.0 } else { NEG_INF };
+            for j in c.n_enc { cmask.push(f); }
+        }
         set_mask(b.inp.cross_mask, cmask);
     }
     if b.inp.attn_scale.p != 0 {

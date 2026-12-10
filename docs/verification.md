@@ -304,7 +304,12 @@ factors depend on the context's size.
 writes the same text as `llama-completion` (eight runs over the three
 architectures, with penalties, typical, XTC, dynamic temperature,
 top-n-sigma, and the sampling settings a GGUF recommends): the RNG is
-`std::mt19937` and the uniform draws follow libstdc++. In conversation mode
+`std::mt19937` and the uniform draws follow libstdc++, and a top-k of 128 or
+fewer is libstdc++'s `std::partial_sort` (heap select, heap sort), which
+leaves equal logits in an order of its own: flan-t5's, every one `-inf`
+under a JSON grammar its vocab cannot write, gave another token with the
+stable sort the port used before (`tests/sampler` checks it against
+`scripts/extract_partial_sort.cpp`'s orders). In conversation mode
 it reads the user's turns from stdin; with the built-in templates (the
 default, as in `llama-completion`) and with `--jinja`, three-turn chats on
 the three models, in English and Spanish, with and without colors, give
@@ -385,6 +390,17 @@ the position); and `/models` counts every tensor of the file in `n_params`
 and `size`, the unused ones too (GLM-OCR's next-token layer).
 `compare-server.py` now sends 31 requests, an empty prompt and an empty list
 of prompts among them: the same with stablelm 2, dfm-mimir and GLM-OCR.
+flan-t5 stopped the server at its first request: llama-server never runs
+the encoder, its requests read what the warmup of `common_init_from_params`
+encoded (the end-of-sequence token, sequence 0's), which
+`llama_memory_clear` leaves. The server warms up as it does (`--warmup`,
+on by default), the decoder's cross attention sees only the encoder's
+tokens of its own sequences (`llm_graph_input_attn_cross`), and a token
+the grammar refuses while a slot generates fails the request with a 500,
+`got exception: ...`, as `iterate` catches it, instead of stopping the
+server. flan-t5 gives the same 31 requests and the same chats with one
+slot; with four, llama-server stops while loading it
+(`GGML_ASSERT(use_flash_attn || kv_rows == nullptr)` in `llama-graph.cpp`).
 
 ### Slot files (--slot-save-path)
 

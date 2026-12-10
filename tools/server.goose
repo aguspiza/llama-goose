@@ -21,6 +21,7 @@
 // port-of: tools/server/server.cpp tools/server/server-context.cpp tools/server/server-task.cpp
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
 // port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, the slot's choice)
+// port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
 import os;
 import exception;
@@ -1831,6 +1832,28 @@ fn load(s: i64) {
     loaded = s;
 }
 
+// common_init_from_params' warmup: an empty run, its cache cleared after.
+// An encoder-decoder model's encoder runs too, and the decoder keeps its
+// output (llama_memory_clear leaves it): llama-server's requests read it,
+// as it never runs the encoder itself.
+fn warmup() {
+    var tmp: i32[>..] = [];
+    if vocab::special_bos_id != vocab::TOKEN_NULL { tmp.push(vocab::special_bos_id); }
+    if vocab::special_eos_id != vocab::TOKEN_NULL { tmp.push(vocab::special_eos_id); }
+    if tmp.len == 0 { tmp.push(0); }
+    if model::has_encoder(m) {
+        guard context::encode(c, m, tmp) else { return; }
+        var start = model::decoder_start_token(m);
+        if start == vocab::TOKEN_NULL { start = vocab::special_bos_id; }
+        tmp.clear();
+        tmp.push(start);
+    }
+    tmp.resize(min(tmp.len, n_batch));
+    var logits: f32[>..] = [];
+    context::decode(c, m, tmp, logits);
+    context::clear(c);
+}
+
 // The slot's request is over (release): the slot is free for another.
 fn release(s: i64) {
     if loaded == s { loaded = -1; } else { states.free_slice(state_of(s)); }
@@ -2388,7 +2411,17 @@ fn sample_slot(s: i64, row: const f32[:]) {
         for id in vocab::eog_ids { logits[id] = -F_INF; }
     }
     var cands: sampler::Cand[>..] = [];
+    // a token the grammar refuses fails the request (iterate's catch)
+    grammar::soft_fail = true;
+    grammar::refused = false;
     let tok = sampler::sample(ch, cands, logits);
+    grammar::soft_fail = false;
+    if grammar::refused {
+        log(str("slot      iterate: id  ", s, " | task ", slots[s].task, " | got exception: ", grammar::refused_msg));
+        send_error(ErrorKind.Server, str("got exception: ", grammar::refused_msg));
+        finish(s);
+        return;
+    }
     n_gen++;
     t_last = now_ms();
     if n_gen == 1 {
@@ -3672,6 +3705,7 @@ fn setup() {
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     context::init(c, m, n_ctx_fit);
+    if p.warmup { warmup(); }
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
