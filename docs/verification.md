@@ -28,7 +28,7 @@ has the summary.
 | tool call and reasoning parsers: the differential autoparser, the 22 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 83 templates of `models/templates`; `tests/chat_peg`: all 603 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt, grammar, triggers, and the messages of whole and cut outputs) |
 | `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors, session files (`--prompt-cache`, `--prompt-cache-all`, `--prompt-cache-ro`) | ported | `tools/completion`; the session files with `scripts/compare-prompt-cache.sh` ([below](#session-files---prompt-cache)) |
 | a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp) | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)), through `--prompt-cache` and through the server's slot files ([below](#slot-files---slot-save-path)) |
-| `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except the prompt cache in RAM (`--cache-ram`), a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.py`: 29 requests, the same responses, slots included, with Qwen3 and Qwen2.5 |
+| `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.py`: 29 requests, the same responses, slots included, with Qwen3 and Qwen2.5 |
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
@@ -343,6 +343,28 @@ server's context shift, with the default `n_keep` and `n_discard` and with
 others, gives the same responses as llama-server's with Qwen3 and gemma-3
 270M, whose sliding-window layers can shift only when their cache is as big
 as the base one, as in llama.cpp.
+
+### The prompt cache in RAM (--cache-ram)
+
+`--cache-ram N` (8192 MiB by default, as llama-server's; -1 no limit, 0
+none) keeps the prompts slots give up: each one's tokens, its sequence's
+state (`llama_state_seq_get_data`) and its checkpoints (`server_prompt_cache`).
+A slot picked for a request that keeps less than half of its prompt, the
+least recently used one, or one for which the cache holds a better start
+(an entry keeping at least a quarter of itself and more of both prompts)
+saves its prompt and takes that entry's; the oldest entries go when the
+cache is over its size, then over the context's cells at its bytes per
+token. After a request takes its slot, the slots at rest are saved too
+(`--cache-idle-slots`) and, with the unified KV cache of the default 4
+slots, emptied, before the request's prompt is processed: done after it,
+the cells a checkpoint restores landed elsewhere in the cache, and gemma-3's
+sliding-window attention summed them in another order.
+`scripts/compare-server.sh` starts both servers with their defaults (the
+cache on) and runs `scripts/compare-server.py` and `scripts/compare-reuse.py`
+(ten chats over six 1000-token system prompts, alternated: each reply and
+its evaluated and cached tokens): with `-c 4096`, the 29 requests and the
+ten chats are the same with Qwen3 0.6B and gemma-3 270M (4 slots) and
+LFM2.5 230M (one slot).
 
 ### Slot files (--slot-save-path)
 

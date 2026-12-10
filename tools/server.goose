@@ -2004,22 +2004,35 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
     }
 }
 
+// And whether the slot's prompt goes to the prompt cache, and a better one
+// comes from it (server_slot_plan's update_cache): when the request keeps
+// less than half of it, when the slot was the least recently used, or when
+// the cache holds a better start.
+var pick_update_cache = false;
+
 fn pick_slot(prompt: const i32[:]) -> i64 {
     var ret = -1;
     var sim_best: f32 = 0.0;
     let sim_min: f32 = 0.1;
+    pick_update_cache = false;
     for sl, s in slots {
         guard !sl.busy && sl.n > 0 else { continue; }
         let lcp = common_prefix(s, prompt);
         let sim = lcp as f32 / prompt.len;
         if sim > sim_best && sim > sim_min { sim_best = sim; ret = s; }
     }
-    if ret >= 0 { return ret; }
-    for sl, s in slots {
-        guard !sl.busy else { continue; }
-        if ret < 0 || (sl.n == 0 && slots[ret].n > 0) ||
-           ((sl.n == 0) == (slots[ret].n == 0) && sl.used_at < slots[ret].used_at) { ret = s; }
+    if ret >= 0 {
+        let f_keep: f32 = if slots[ret].n > 0 { (sim_best * prompt.len) / slots[ret].n } else { 0.0 };
+        if f_keep < 0.5 { pick_update_cache = true; }
+    } else {
+        for sl, s in slots {
+            guard !sl.busy else { continue; }
+            if ret < 0 || (sl.n == 0 && slots[ret].n > 0) ||
+               ((sl.n == 0) == (slots[ret].n == 0) && sl.used_at < slots[ret].used_at) { ret = s; }
+        }
+        pick_update_cache = true;
     }
+    if cache_on { pick_update_cache = pick_update_cache || find_better(ret, prompt) >= 0; }
     return ret;
 }
 
@@ -2077,6 +2090,9 @@ fn start(prompt: const i32[:]) {
     }
 
     let s = pick_slot(prompt);
+    if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
+    // after the launch, before the prompt is processed (and refused if it exceeds the context)
+    cache_idle_slots(s);
     if prompt.len >= n_ctx_slot() {
         slots[s].used_at = clock_ns();      // the slot took the request, and released it
         exceed_n_prompt = prompt.len;
@@ -2804,6 +2820,185 @@ fn slot_erase(s: i64, id: i64) {
     respond_json(o);
 }
 
+//
+// the prompt cache in RAM (server_prompt_cache, --cache-ram): the states of
+// the prompts slots gave up, each with its tokens and checkpoints, oldest
+// first; a later request starts from the one that keeps most of it
+//
+
+struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state_at: i64, state_len: i64 }
+var cache: CacheEntry[>..] = [];
+var cache_tokens = slice_pool<i32> {};
+var cache_states = slice_pool<u8> {};
+var cache_next_id = 0;
+var cache_on = false;               // --cache-ram not 0
+var cache_limit_size = 0;           // in bytes, 0 no limit
+var cache_limit_tokens = 0;         // the context's cells, 0 no limit
+var cache_idle = true;              // --cache-idle-slots
+var unified_kv = false;
+
+fn entry_tokens(e: CacheEntry) -> const i32[:] { cache_tokens.items[e.tok_at..e.tok_at + e.tok_len] }
+fn entry_state(e: CacheEntry) -> const u8[:] { cache_states.items[e.state_at..e.state_at + e.state_len] }
+// an entry's checkpoints are kept with the owner -1 - its id
+fn entry_owner(e: CacheEntry) -> i64 { -1 - e.id }
+fn slot_cached(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] }
+
+fn ckpts_size(owner: i64) -> i64 {
+    var n = 0;
+    for ck in ckpts { if ck.slot == owner { n += ck.data_len; } }
+    return n;
+}
+fn entry_size(e: CacheEntry) -> i64 { e.state_len + ckpts_size(entry_owner(e)) }
+fn cache_size() -> i64 {
+    var n = 0;
+    for e in cache { n += entry_size(e); }
+    return n;
+}
+fn cache_n_tokens() -> i64 {
+    var n = 0;
+    for e in cache { n += e.tok_len; }
+    return n;
+}
+
+fn lcp(a: const i32[:], b: const i32[:]) -> i64 {
+    var i = 0;
+    while i < a.len && i < b.len && a[i] == b[i] { i++; }
+    return i;
+}
+
+fn drop_entry(i: i64) {
+    let e = cache[i];
+    cache_tokens.free_slice(cache_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
+    cache_states.free_slice(cache_states.items[e.state_at..e.state_at + e.state_len]);
+    drop_checkpoints(entry_owner(e));
+    for j in i..cache.len - 1 { cache[j] = cache[j + 1]; }
+    cache.pop();
+}
+
+// server_slot::prompt_save and server_prompt_cache::alloc: slot s's tokens,
+// state and checkpoints kept, unless the cache has them already or they
+// exceed its size; the entries they hold whole go, and the oldest ones
+// while there is no room.
+fn prompt_save(s: i64) -> bool {
+    let toks = slot_cached(s);
+    guard toks.len > 0 else { return false; }
+    for t in toks { if t == vocab::TOKEN_NULL { return false; } }
+    var st: u8[>..] = [];
+    context::state_seq_get_data(c, m, s, st);
+    for e in cache { if lcp(entry_tokens(e), toks) == toks.len { return false; } }
+    let size_new = st.len + ckpts_size(s);
+    if cache_limit_size > 0 && size_new > cache_limit_size {
+        log(str("srv          alloc:  - prompt state size ", size_new, " exceeds cache size limit ", cache_limit_size, ", skipping"));
+        return false;
+    }
+    var i = 0;
+    while i < cache.len {
+        if lcp(entry_tokens(cache[i]), toks) == cache[i].tok_len { drop_entry(i); } else { i++; }
+    }
+    if cache_limit_size > 0 {
+        while cache.len > 0 && cache_size() + size_new > cache_limit_size { drop_entry(0); }
+    }
+    let tr = cache_tokens.alloc_copy(toks);
+    let sr = cache_states.alloc_copy(st);
+    let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
+                         state_at: cache_states.items.range_index(sr), state_len: st.len };
+    cache_next_id++;
+    // the slot's checkpoints copied, in their order
+    let n_ck = ckpts.len;
+    for k in n_ck {
+        let ck = ckpts[k];
+        guard ck.slot == s else { continue; }
+        let dr = ckpt_data.alloc_copy(ckpt_state(ck));
+        ckpts.push(Checkpoint { slot: entry_owner(e), task: ck.task, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
+                                data_at: ckpt_data.items.range_index(dr), data_len: ck.data_len });
+    }
+    cache.push(e);
+    return true;
+}
+
+// server_prompt_cache::find_better: the entry that keeps more of itself and
+// of the new prompt than slot s does (at least a quarter of itself), -1 none.
+fn find_better(s: i64, toks_new: const i32[:]) -> i64 {
+    let have = slot_cached(s);
+    let empty = have.len == 0;
+    let l = if empty { 0 } else { lcp(have, toks_new) };
+    var f_keep_best: f32 = if empty { -1.0 } else { l as f32 / have.len };
+    var f_sim_best: f32 = l as f32 / toks_new.len;
+    var best = -1;
+    for e, i in cache {
+        let l_cur = lcp(entry_tokens(e), toks_new);
+        let f_keep_cur: f32 = l_cur as f32 / e.tok_len;
+        let f_sim_cur: f32 = l_cur as f32 / toks_new.len;
+        if f_keep_cur < 0.25 { continue; }
+        if f_keep_best < f_keep_cur && f_sim_best < f_sim_cur {
+            f_keep_best = f_keep_cur;
+            f_sim_best = f_sim_cur;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// server_prompt_cache::load: the better entry's state, tokens and
+// checkpoints become slot s's; false when its state does not load.
+fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
+    let i = find_better(s, toks_new);
+    guard i >= 0 else { return true; }
+    let e = cache[i];
+    if context::state_seq_set_data(c, m, s, entry_state(e)) != e.state_len {
+        log(str("srv          load: failed to restore state with size ", e.state_len));
+        return false;
+    }
+    drop_checkpoints(s);
+    drop_media(s, 0);
+    for t, k in entry_tokens(e) { slot_tokens[s * c.n_ctx_seq + k] = t; }
+    slots[s].n = e.tok_len;
+    slots[s].n_kv = e.tok_len;
+    for k in ckpts.len { if ckpts[k].slot == entry_owner(e) { ckpts[k].slot = s; } }
+    drop_entry(i);
+    return true;
+}
+
+// server_prompt_cache::update: the oldest entries out while the cache is
+// over its size, then over its tokens (grown to what its size would hold
+// at its bytes per token).
+fn cache_update() {
+    if cache_limit_size > 0 {
+        while cache.len > 0 && cache_size() > cache_limit_size { drop_entry(0); }
+    }
+    let per_token: f32 = max(1.0, cache_size() as f32 / max(1, cache_n_tokens()));
+    let limit_cur = if cache_limit_size > 0 { max(cache_limit_tokens, (cache_limit_size / per_token) as! i64) } else { cache_limit_tokens };
+    if cache_limit_tokens > 0 {
+        while cache.len > 0 && cache_n_tokens() > limit_cur { drop_entry(0); }
+    }
+}
+
+// update_prompt_cache: slot s's prompt kept, and a better one for the
+// request's tokens taken; failing that, the slot emptied (with a unified
+// cache, once more after the idle slots free their cells).
+fn update_prompt_cache(s: i64, toks: const i32[:]) {
+    prompt_save(s);
+    if !prompt_load(s, toks) {
+        forget(s);
+        if unified_kv && cache_idle {
+            cache_idle_slots(s);
+            if !prompt_load(s, toks) { forget(s); }
+        }
+    }
+    cache_update();
+}
+
+// cache_idle_slots: the slots at rest but keep kept in the cache; with a
+// unified KV cache, emptied too.
+fn cache_idle_slots(keep: i64) {
+    guard cache_on && cache_idle else { return; }
+    for s in slots.len {
+        guard s != keep && !slots[s].busy else { continue; }
+        if prompt_save(s) { cache_update(); }
+        if unified_kv { forget(s); }
+    }
+}
+
 fn route_props() {
     reset_task(ResponseKind.None);
     t_reasoning_format = chat_render::ReasoningFormat.None;
@@ -3372,6 +3567,9 @@ fn setup() {
     for ch0 in p.api_keys { if ch0 == 0 { break; } api_key.push(ch0); }    // the first key
     static_dir.append(p.public_path);
     n_ctx_checkpoints = p.n_ctx_checkpoints;
+    cache_on = p.cache_ram_mib != 0;
+    cache_limit_size = if p.cache_ram_mib < 0 { 0 } else { p.cache_ram_mib * 1024 * 1024 };
+    cache_idle = p.cache_idle_slots;
     use_jinja = p.use_jinja;
     reasoning_format = match p.reasoning_format {
         None => chat_render::ReasoningFormat.None, DeepseekLegacy => chat_render::ReasoningFormat.DeepseekLegacy,
@@ -3416,12 +3614,14 @@ fn setup() {
     }
     if n_slots > 64 { die("at most 64 slots"); }
     c.unified = kv_unified && n_slots > 1;
+    unified_kv = kv_unified;
     c.n_seq_max = n_slots;
     c.n_outputs_max = min(n_slots, n_batch);    // a token of each slot (server_output_limits)
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     context::init(c, m, n_ctx_fit);
+    cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu);
