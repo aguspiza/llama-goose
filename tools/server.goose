@@ -2834,10 +2834,11 @@ fn slot_erase(s: i64, id: i64) {
 // first; a later request starts from the one that keeps most of it
 //
 
-struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state_at: i64, state_len: i64 }
+// Its state is in a CPU buffer of ggml's: the states of models of a few GB
+// together outgrow a data stack, which holds at most 2 GB.
+struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, ctx: ggml::Ctx, buf: ggml::Buffer, t: ggml::Tensor, state_len: i64 }
 var cache: CacheEntry[>..] = [];
 var cache_tokens = slice_pool<i32> {};
-var cache_states = slice_pool<u8> {};
 var cache_next_id = 0;
 var cache_on = false;               // --cache-ram not 0
 var cache_limit_size = 0;           // in bytes, 0 no limit
@@ -2846,7 +2847,6 @@ var cache_idle = true;              // --cache-idle-slots
 var unified_kv = false;
 
 fn entry_tokens(e: CacheEntry) -> const i32[:] { cache_tokens.items[e.tok_at..e.tok_at + e.tok_len] }
-fn entry_state(e: CacheEntry) -> const u8[:] { cache_states.items[e.state_at..e.state_at + e.state_len] }
 // an entry's checkpoints are kept with the owner -1 - its id
 fn entry_owner(e: CacheEntry) -> i64 { -1 - e.id }
 fn slot_cached(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] }
@@ -2877,7 +2877,8 @@ fn lcp(a: const i32[:], b: const i32[:]) -> i64 {
 fn drop_entry(i: i64) {
     let e = cache[i];
     cache_tokens.free_slice(cache_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
-    cache_states.free_slice(cache_states.items[e.state_at..e.state_at + e.state_len]);
+    ggml::backend_buffer_free(e.buf);
+    ggml::free(e.ctx);
     drop_checkpoints(entry_owner(e));
     for j in i..cache.len - 1 { cache[j] = cache[j + 1]; }
     cache.pop();
@@ -2907,9 +2908,12 @@ fn prompt_save(s: i64) -> bool {
         while cache.len > 0 && cache_size() + size_new > cache_limit_size { drop_entry(0); }
     }
     let tr = cache_tokens.alloc_copy(toks);
-    let sr = cache_states.alloc_copy(st);
+    let ctx = ggml::init(ggml::tensor_overhead(), true);
+    let t = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, (st.len + 3) / 4);
+    let buf = ggml::backend_alloc_ctx_tensors_from_buft(ctx, ggml::backend_get_default_buffer_type(m.backend));
+    ggml::backend_set_bytes(t, st, 0);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
-                         state_at: cache_states.items.range_index(sr), state_len: st.len };
+                         ctx: ctx, buf: buf, t: t, state_len: st.len };
     cache_next_id++;
     // the slot's checkpoints copied, in their order
     let n_ck = ckpts.len;
@@ -2953,7 +2957,10 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     let i = find_better(s, toks_new);
     guard i >= 0 else { return true; }
     let e = cache[i];
-    if context::state_seq_set_data(c, m, s, entry_state(e)) != e.state_len {
+    var st: u8[>..] = [];
+    st.resize(e.state_len, 0);
+    ggml::backend_get_bytes(e.t, st, 0);
+    if context::state_seq_set_data(c, m, s, st) != e.state_len {
         log(str("srv          load: failed to restore state with size ", e.state_len));
         return false;
     }

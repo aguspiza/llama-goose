@@ -94,7 +94,7 @@ in part.
 | `tools/completion` | `llama-completion` | text and conversation, interactive, reverse prompts, grammars, JSON schemas, `--jinja`, colors, session files (`--prompt-cache`, `-all`, `-ro`); an encoder-decoder model's prompt through its encoder (T5) |
 | `tools/perplexity` | `llama-perplexity` | its default mode |
 | `tools/batched`, `tools/parallel` | `llama-batched`, `llama-parallel` | several sequences in one batch |
-| `tools/server` | `llama-server` | `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`, `/slots/:id` (`save`, `restore`, `erase` with `--slot-save-path`); 4 slots decoded together, the prompt cache of each slot and the one in RAM (`--cache-ram`); images with `--mmproj` |
+| `tools/server` | `llama-server` | `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`, `/slots/:id` (`save`, `restore`, `erase` with `--slot-save-path`); 4 slots decoded together, the prompt cache of each slot and the one in RAM (`--cache-ram`, [ADR 0016](decisions/0016-prompt-cache-states-in-ggml-buffers.md)); images with `--mmproj` |
 | `tools/cli` | `llama-cli` | the chat over a server it starts, with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, `/image` |
 | `tools/mtmd_cli` | `llama-mtmd-cli` | a prompt and its images (`--mmproj`, `--image`), one turn |
 | `tools/batched_bench` | `llama-batched-bench` | prompts of `-npp` tokens and `-ntg` generated, for `-npl` sequences at once (`-pps`, `-tgs`, `-kvu`), a table or JSON lines |
