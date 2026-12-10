@@ -31,4 +31,11 @@ py=$(command -v python3 || command -v python)
 "$py" "$root/scripts/compare-server.py" 18431 18432
 rc=$?
 "$py" "$root/scripts/compare-reuse.py" 18431 18432 || rc=1
+# a failure: the end of each server's log, to see which one stopped and why
+if (( rc != 0 )); then
+    echo "--- llama-server's log"
+    tail -n 15 "$tmp/ref.log"
+    echo "--- tools/server's log"
+    tail -n 15 "$tmp/goose.log"
+fi
 exit $rc
