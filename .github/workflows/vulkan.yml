@@ -7,9 +7,10 @@
 #                     CPU give the same numbers;
 #   ggml-vulkan-gen   what building ggml-vulkan needs beyond its sources: the
 #                     shader variants vulkan-shaders-gen lists and the shader
-#                     sources CMake embeds in C++, the Shaderc library that
-#                     compiles them when a device is opened (built by
-#                     ggml-vulkan's CMake with the same gcc, with its headers),
+#                     sources, embedded in ggml-vulkan-shaderc.dll: Shaderc,
+#                     which compiles them when a device is opened, built by
+#                     ggml-vulkan's CMake with the same gcc as a library of
+#                     its own (GGML_VULKAN_SHADERC_SHARED, decisions/0017);
 #                     the compile flags CMake gave ggml-vulkan.cpp, the Vulkan
 #                     headers and the Vulkan loader's import library.
 #   llama-cpp-rpc     ggml-rpc-server and llama-completion built the same way
@@ -89,7 +90,7 @@ jobs:
             -DCMAKE_C_COMPILER="$gcc15/gcc.exe" -DCMAKE_CXX_COMPILER="$gcc15/g++.exe" \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF \
             -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
-            -DGGML_VULKAN=ON -DGGML_NATIVE=ON \
+            -DGGML_VULKAN=ON -DGGML_VULKAN_SHADERC_SHARED=ON -DGGML_NATIVE=ON \
             -DVulkan_INCLUDE_DIR="$HOME/vkinc" -DVulkan_LIBRARY=/mingw64/lib/libvulkan-1.dll.a \
             -DLLAMA_OPENSSL=OFF -DLLAMA_USE_PREBUILT_UI=OFF -DLLAMA_BUILD_TESTS=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
@@ -123,7 +124,7 @@ jobs:
         run: |
           bin=llama-cpp-vulkan
           mkdir "$bin"
-          cp build/bin/*.exe "$bin/"
+          cp build/bin/*.exe build/bin/ggml-vulkan-shaderc.dll "$bin/"
           # the compiler's runtime; the Vulkan loader (vulkan-1.dll) is the driver's
           for d in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do cp "$HOME/gcc15/mingw64/bin/$d" "$bin/"; done
           echo "$(cat UPSTREAM)" > "$bin/COMMIT"
@@ -139,9 +140,8 @@ jobs:
           cp build/compile_commands.json "$gen/"
           cp -r /mingw64/include/vulkan /mingw64/include/vk_video "$gen/include/"
           cp /mingw64/lib/libvulkan-1.dll.a "$gen/lib/"
-          # Shaderc as ggml-vulkan's CMake built it: its archive and headers
-          cp build/vk-shaderc/lib/Release/libshaderc_combined.a "$gen/lib/"
-          cp -r build/vk-shaderc/include/. "$gen/include/"
+          # Shaderc with the shader sources, which the port's programs load when they open a device
+          cp build/bin/ggml-vulkan-shaderc.dll "$gen/lib/"
           echo "$(cat UPSTREAM)" > "$gen/COMMIT"
           du -sh "$gen"; find "$gen/shaders" -type f | wc -l
 

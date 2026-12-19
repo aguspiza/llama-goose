@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Downloads what building ggml's Vulkan backend needs beyond its sources (the
-# ggml-vulkan-gen artifact of .github/workflows/vulkan.yml: the shaders
-# compiled to SPIR-V, the Vulkan and SPIR-V headers) into llama/ggml_build/gen.
+# ggml-vulkan-gen artifact of .github/workflows/vulkan.yml: the shader
+# variants, the library that compiles them (ggml-vulkan-shaderc, decisions/0017),
+# the Vulkan headers) into llama/ggml_build/gen.
 # With it there, ggml/cpu's build compiles the backend in, and the programs
 # find the Vulkan devices; without it, they are built for the CPU alone.
 #   scripts/fetch-vulkan.sh [run-id]     (default: the latest successful run)
@@ -29,9 +30,7 @@ gh run download "$run" -n ggml-vulkan-gen -D "$gen"
 commit=$(cat "$gen/COMMIT")
 [[ $commit == "$(cat "$root/UPSTREAM")" ]] || echo "warning: the shaders are of llama.cpp $commit, not of UPSTREAM" >&2
 
-# one #include for each shader's source
-(cd "$gen/shaders" && ls ./*.comp.cpp) | sed 's|^\./\(.*\)|#include "\1"|' > "$gen/shaders.inc"
 # the defines CMake compiled ggml-vulkan.cpp with (which shader features glslc had)
 python -I "$root/scripts/vulkan-defines.py" "$gen/compile_commands.json" > "$gen/defines.h"
 forget_objects
-echo "llama/ggml_build/gen: $(wc -l < "$gen/shaders.inc") shaders, $(grep -c define "$gen/defines.h") defines, from run $run"
+echo "llama/ggml_build/gen: $(grep -c define "$gen/defines.h") defines, from run $run; scripts/build.sh puts $(ls "$gen/lib" | grep shaderc) beside the programs"

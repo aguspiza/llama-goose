@@ -24,6 +24,8 @@ export GOOSE_CC=gcc
 windows=$([[ $(uname -s) == MINGW* || $(uname -s) == MSYS* ]] && echo 1 || true)
 avx_fix=$([[ -n $windows ]] && echo '-Wa,-muse-unaligned-vector-move -Wno-attributes' || true)
 
+gen_lib=$(dirname "$0")/../llama/ggml_build/gen/lib
+
 for program in "$@"; do
     # the dry run checks the program, reports its errors and writes its C;
     # it prints the commands that would compile the packages' C and then
@@ -68,6 +70,13 @@ for program in "$@"; do
             dst=$(dirname "$program")/$dll
             [[ -f $rt/$dll ]] && ! cmp -s "$rt/$dll" "$dst" && cp "$rt/$dll" "$dst"
         done
+    fi
+    # the Vulkan shaders' compiler, when the Vulkan backend is built in (decisions/0017)
+    shaderc=$gen_lib/ggml-vulkan-shaderc.dll
+    [[ -n $windows ]] || shaderc=$gen_lib/libggml-vulkan-shaderc.so
+    if [[ -f $shaderc ]]; then
+        dst=$(dirname "$program")/$(basename "$shaderc")
+        cmp -s "$shaderc" "$dst" || cp "$shaderc" "$dst"
     fi
     echo "built ${program%.goose}${windows:+.exe}"
 done

@@ -25,7 +25,9 @@ c_sources = [
     "../../llama/ggml_build/vulkan_buffers.cpp",
     "../../llama/ggml_build/vulkan_comm.cpp",
     "../../llama/ggml_build/vulkan_debug.cpp",
+    "../../llama/ggml_build/vulkan_codegen.cpp",
     "../../llama/ggml_build/vulkan_shaders.cpp",
+    "../../llama/ggml_build/vulkan_shaderc.cpp",
     "../../llama/ggml_build/vulkan_loader.cpp",
     "../src/ggml-backend-dl.cpp",
 ];
