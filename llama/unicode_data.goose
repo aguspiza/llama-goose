@@ -34,25 +34,25 @@ fn search(t: Table, v: u64) -> i64, bool {
 
 // Codepoint ranges: a range starts at RANGE_START[i], has RANGE_FLAGS[i],
 // and ends where the next one starts.
-let RANGE_START = Table { off: 0, len: 2273, width: 4 };
-let RANGE_FLAGS = Table { off: 9092, len: 2273, width: 2 };
-let WHITESPACE_CPTS = Table { off: 13640, len: 25, width: 4 };
+let RANGE_START = Table { off: 0, len: 3482, width: 4 };
+let RANGE_FLAGS = Table { off: 13928, len: 3482, width: 2 };
+let WHITESPACE_CPTS = Table { off: 20892, len: 25, width: 4 };
 // Case maps, sorted by the source codepoint.
-let LOWER_FROM = Table { off: 13740, len: 1433, width: 4 };
-let LOWER_TO = Table { off: 19472, len: 1433, width: 4 };
-let UPPER_FROM = Table { off: 25204, len: 1450, width: 4 };
-let UPPER_TO = Table { off: 31004, len: 1450, width: 4 };
+let LOWER_FROM = Table { off: 20992, len: 1433, width: 4 };
+let LOWER_TO = Table { off: 26724, len: 1433, width: 4 };
+let UPPER_FROM = Table { off: 32456, len: 1450, width: 4 };
+let UPPER_TO = Table { off: 38256, len: 1450, width: 4 };
 // NFD: codepoints NFD_FIRST[i]..NFD_LAST[i] map to NFD_TO[i].
-let NFD_FIRST = Table { off: 36804, len: 1828, width: 4 };
-let NFD_LAST = Table { off: 44116, len: 1828, width: 4 };
-let NFD_TO = Table { off: 51428, len: 1828, width: 4 };
+let NFD_FIRST = Table { off: 44056, len: 1828, width: 4 };
+let NFD_LAST = Table { off: 51368, len: 1828, width: 4 };
+let NFD_TO = Table { off: 58680, len: 1828, width: 4 };
 // Canonical combining classes, sorted by codepoint.
-let CCC_CPT = Table { off: 58740, len: 934, width: 4 };
-let CCC_CLASS = Table { off: 62476, len: 934, width: 1 };
+let CCC_CPT = Table { off: 65992, len: 934, width: 4 };
+let CCC_CLASS = Table { off: 69728, len: 934, width: 1 };
 // Canonical decompositions: DEC_CPT[i] -> DEC_FIRST[i], DEC_SECOND[i] (0: none).
-let DEC_CPT = Table { off: 63412, len: 2081, width: 4 };
-let DEC_FIRST = Table { off: 71736, len: 2081, width: 4 };
-let DEC_SECOND = Table { off: 80060, len: 2081, width: 4 };
+let DEC_CPT = Table { off: 70664, len: 2081, width: 4 };
+let DEC_FIRST = Table { off: 78988, len: 2081, width: 4 };
+let DEC_SECOND = Table { off: 87312, len: 2081, width: 4 };
 // Canonical compositions: the pair (first << 32 | second) -> COMP_TO[i].
-let COMP_PAIR = Table { off: 88384, len: 961, width: 8 };
-let COMP_TO = Table { off: 96072, len: 961, width: 4 };
+let COMP_PAIR = Table { off: 95640, len: 961, width: 8 };
+let COMP_TO = Table { off: 103328, len: 961, width: 4 };

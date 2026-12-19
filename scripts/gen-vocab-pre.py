@@ -68,6 +68,9 @@ def goose_statement(stmt):
         name = m.group(1).replace("normalizer_opts.", "normalizer_")
         value = "TOKEN_NULL" if m.group(2) == "LLAMA_TOKEN_NULL" else m.group(2)
         return f"{name} = {value};"
+    m = re.fullmatch(r"metaspace_prepend_scheme = LLAMA_METASPACE_PREPEND_SCHEME_(\w+)", stmt)
+    if m:
+        return f"metaspace_prepend_scheme = Metaspace.{m.group(1).capitalize()};"
     raise SystemExit(f"gen-vocab-pre: unknown statement in a pre-tokenizer branch: {stmt}")
 
 
