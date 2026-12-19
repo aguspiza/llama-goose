@@ -5,7 +5,7 @@
 // them, or split into a stream of cells for each (llama.cpp's default with
 // several sequences, without -kvu). The graph of each architecture follows llama.cpp's
 // src/models/<arch>.cpp operation by operation.
-// port-of: src/llama-context.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
+// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
 // port-of: src/models/phi2.cpp src/models/phi3.cpp src/models/stablelm.cpp src/models/smollm3.cpp src/models/granite.cpp
 // port-of: src/models/mistral3.cpp src/models/granite-moe.cpp src/models/smallthinker.cpp
