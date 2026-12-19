@@ -1,9 +1,6 @@
 // What the port needs to know of the platform's C (platform.c).
 namespace platform;
 
-// The bits of a wchar_t: 16 on Windows, 32 elsewhere.
-extern fn wchar_bits() -> i64 = "lg_wchar_bits";
-
 // Files read and written in pieces (platform.c), for files too big to hold
 // at once. A file is 0 when it cannot be opened; paths are UTF-8.
 extern fn file_open(path: const u8[:], mode: const u8[:]) -> u64 = "lg_file_open";

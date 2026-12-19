@@ -10,6 +10,7 @@ import os;
 import ggml from "../ggml";
 import ggml.gguf;
 import .unicode;
+import .vocab_regex;
 import .vocab_pre;
 namespace vocab;
 
@@ -110,8 +111,8 @@ var cache_special_tokens: i32[>..];
 var piece_buf: u8[>..];
 var piece_end: i64[>..];
 
-// The BPE pre-tokenizer's regexes.
-var bpe_regexes: const (const u8[:])[:] = PRE_REGEXES_0;
+// The BPE pre-tokenizer's regexes (llm_tokenizer_bpe's pre).
+var bpe_regexes: vocab_regex::Regex[>..] = [];
 var bpe_byte_encode = true;
 
 fn n_tokens() -> i64 { text_end.len }
@@ -363,7 +364,7 @@ fn reset() {
     cache_special_tokens.clear();
     piece_buf.clear();
     piece_end.clear();
-    bpe_regexes = PRE_REGEXES_0;
+    bpe_regexes.clear();
     bpe_byte_encode = true;
     clear(ugm_child);
     ugm_value.clear();
@@ -617,9 +618,8 @@ fn init_tokenizer() {
         Rwkv => rwkv_build(),
         Plamo2, Plamo3 => plamo_build(),
         Bpe => {
-            let regexes, byte_encode = pre_regexes(pre_type);
-            bpe_regexes = regexes;
-            bpe_byte_encode = byte_encode;
+            bpe_regexes.clear();
+            bpe_byte_encode = get_bpe_pre(pre_type, bpe_regexes);
         },
         _ => { abort("unsupported vocab type"); },
     }
@@ -696,9 +696,6 @@ fn load_special_tokens(ctx: gguf::Ctx) {
             else if scheme == "first" { metaspace_prepend_scheme = Metaspace.First; }
             else if scheme == "always" { metaspace_prepend_scheme = Metaspace.Always; }
             else { abort(str("unknown metaspace prepend_scheme: '", scheme, "'")); }
-            if vtype == Type.Bpe && metaspace_prepend_scheme == Metaspace.Always {
-                abort("metaspace prepend_scheme 'always' is not supported for BPE vocab");
-            }
         }
     }
 
@@ -890,6 +887,11 @@ fn set_attributes_by_name(ctx: gguf::Ctx) {
         for id in cache_special_tokens { attrs[id] |= ATTR_RSTRIP; }
         set_token_attr("</s>", ATTR_RSTRIP, true);
         for t in ["<unk>", "<s>", "<|endoftext|>"] { set_token_attr(t, ATTR_RSTRIP, false); }
+    } else if general_arch == "aion" {
+        for t in ["<|assistant|>", "<|end|>", "<|user|>", "<|system|>", "<|tool|>", "<|/tool|>", "<|tool_call|>",
+                  "<|/tool_call|>", "<|tool_response|>", "<|tag|>"] {
+            if token_to_id.contains(t) { set_token_attr(t, ATTR_RSTRIP, true); }
+        }
     } else if contains_any(model_name, ["modern-bert"]) {
         if !token_to_id.contains("[MASK]") {
             log(str("load: Mask token missing in vocab!"));
@@ -1092,16 +1094,20 @@ fn bpe_tokenize(raw: const u8[:], out: i32[>..]&) {
                 space = false;
             }
         }
+    } else if pre_type == Pre.Raon {
+        // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization
+        unicode::cpts_to_utf8(text, unicode::normalize_nfc(unicode::cpts_from_utf8(raw)));
     } else {
         text.append(raw);
     }
 
     var words: u8[>..] = [];
     var ends: i64[>..] = [];
-    unicode::regex_split(text, bpe_regexes, bpe_byte_encode, words, ends);
+    vocab_regex::regex_split(text, bpe_regexes, bpe_byte_encode, words, ends);
 
-    if pre_type == Pre.Mmbert {
-        // Metaspace: a text starts with an escaped space, and each escaped space starts a new word
+    if metaspace_prepend_scheme == Metaspace.Always {
+        // Metaspace pre-tokenizer (prepend_scheme "always"): each chunk that is not all
+        // newlines starts with an escaped space, and each escaped space starts a new word
         let space = "\xe2\x96\x81";
         var w2: u8[>..] = [];
         var e2: i64[>..] = [];
@@ -1231,24 +1237,27 @@ fn tokenize(raw_text: const u8[:], add_special: bool, parse_special: bool, out: 
 
     match vtype {
         Spm => {
-            // TODO (upstream): honor metaspace_prepend_scheme (add_space_prefix behaves like "always")
-            var is_prev_special = true;     // prefix with space if first token
+            let escaped_space = "\xe2\x96\x81";
+            let prepend_first = metaspace_prepend_scheme == Metaspace.First;
+            var prepend_space = add_space_prefix;
             if add_special && add_bos {
                 assert(special_bos_id != TOKEN_NULL);
                 out.push(special_bos_id);
-                is_prev_special = true;
             }
             var text: u8[>..] = [];
+            var escaped: u8[>..] = [];
             for f in frags {
                 if f.token == -1 {
+                    escaped.clear();
+                    format_replaced(escaped, raw_text[f.offset..f.offset + f.length], " ", escaped_space);
                     text.clear();
-                    if add_space_prefix && is_prev_special { text.append("\xe2\x96\x81"); }
-                    format_replaced(text, raw_text[f.offset..f.offset + f.length], " ", "\xe2\x96\x81");
+                    if prepend_space && (!prepend_first || !starts_with(escaped, escaped_space)) { text.append(escaped_space); }
+                    text.append(escaped);
                     spm_tokenize(text, out);
-                    is_prev_special = false;
+                    prepend_space = false;
                 } else {
                     out.push(f.token);
-                    is_prev_special = true;
+                    prepend_space = add_space_prefix && !prepend_first;
                 }
             }
             if add_special && add_bos && out.len - first_out >= 2 && out[first_out + 1] == special_bos_id {
@@ -1450,6 +1459,7 @@ var ugm_value: i32[>..];
 var ugm_ud_child = dictionary<i64, i32> {};
 var ugm_ud_nodes: i64 = 0;
 var ugm_unknown_score: f32 = 0.0;
+var ugm_has_byte_fallback = false;   // the full <0x00>..<0xFF> set, so byte_to_token never misses
 
 fn trie_insert(child: dictionary<i64, i32>&, n_nodes: i64&, text: const u8[:]) -> i64 {
     var node: i64 = 0;
@@ -1475,6 +1485,7 @@ fn ugm_build() {
     ugm_ud_nodes = 0;
     var min_score: f32 = 3.4028234663852886e38;
     var n_nodes: i64 = 0;
+    var n_byte_tokens = 0;
     for id in n_tokens() {
         if is_normal(id) { min_score = min(min_score, scores[id]); }
         if is_normal(id) || is_user_defined(id) || is_unused(id) {
@@ -1483,7 +1494,9 @@ fn ugm_build() {
             ugm_value[node] = id as i32;
         }
         if is_user_defined(id) { trie_insert(ugm_ud_child, ugm_ud_nodes, token_text(id)); }
+        if is_byte(id) { n_byte_tokens += 1; }
     }
+    ugm_has_byte_fallback = n_byte_tokens == 256;
     ugm_unknown_score = min_score - 10.0;
 }
 
@@ -1662,14 +1675,22 @@ fn ugm_tokenize(text: const u8[:], out: i32[>..]&) {
         }
         offset += n_units;
     }
-    // back from the end
+    // back from the end: with byte fallback, byte tokens for the unknown
+    // spans, else consecutive unknown tokens merged into one
+    var span_end = n;
     var is_prev_unknown = false;
     var at = n;
     while true {
         let is_unknown = best_id[at] == special_unk_id;
-        if !(is_prev_unknown && is_unknown) { out.push(best_id[at]); }
+        if is_unknown && ugm_has_byte_fallback {
+            var i = span_end;
+            while i > best_start[at] { out.push(byte_to_token(normalized[i - 1])); i -= 1; }
+        } else if !(is_prev_unknown && is_unknown) {
+            out.push(best_id[at]);
+        }
         if best_start[at] == 0 { break; }
         is_prev_unknown = is_unknown;
+        span_end = best_start[at];
         at = best_start[at];
     }
     var i = first;
@@ -2056,7 +2077,7 @@ fn detokenize(tokens: const i32[:], remove_special: bool, unparse_special: bool,
         toks = toks[..toks.len - 1];
     }
     // metaspace prepend_scheme "first": remove the leading space of the first rendered piece
-    var remove_first_space = vtype == Type.Bpe && metaspace_prepend_scheme == Metaspace.First;
+    var remove_first_space = (vtype == Type.Bpe || vtype == Type.Spm) && metaspace_prepend_scheme == Metaspace.First;
 
     let start = out.len;
     for t in toks {

@@ -1,7 +1,10 @@
 # ADR 0006 — The pre-tokenizer's wregex path keeps the bits a wchar_t keeps
 
 - **Date:** 2026-11-30
-- **Status:** accepted
+- **Status:** superseded (2026-12-19): llama.cpp 8f3abefc7 no longer runs
+  any pre-tokenizer regex through `std::regex`; its own engine
+  (`llama-vocab-regex.cpp`, ported in `llama/vocab_regex.goose`) works on
+  whole codepoints on every platform, and so does the port
 
 ## Context
 

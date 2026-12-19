@@ -112,6 +112,10 @@ fi
 git -C "$llama" archive "$new" src/unicode-data.cpp src/llama-vocab.h src/llama-vocab.cpp | tar -x -C "$tmp"
 python -I "$root/scripts/gen-unicode-data.py" "$tmp/src/unicode-data.cpp" "$root/llama/unicode_data.goose"
 python -I "$root/scripts/gen-vocab-pre.py" "$tmp/src" "$root/llama/vocab_pre.goose"
+# the pre-tokenizers' reference splits, which tests/unicode.goose compares with
+git -C "$llama" archive "$new" tests/pre-tokenizer | tar -x -C "$tmp"
+rm -rf "$root/tests/data/pre-tokenizer"
+cp -r "$tmp/tests/pre-tokenizer" "$root/tests/data/pre-tokenizer"
 # the tests' cases come from a llama.cpp build: scripts/gen-chat-cases.sh,
 # gen-jinja-cases.sh, gen-grammar-cases.sh, gen-schema-cases.sh,
 # gen-autoparser-cases.sh and gen-peg-chat-cases.sh

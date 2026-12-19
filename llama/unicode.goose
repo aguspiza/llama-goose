@@ -1,10 +1,8 @@
 // Unicode for the tokenizers: UTF-8, codepoint categories, NFD/NFC, and the
-// pre-tokenizer splits (fast paths, and llama.cpp's std::regex fallback).
+// hand-written pre-tokenizer splitters (vocab_regex's fast paths).
 // port-of: src/unicode.cpp src/unicode.h
 import std;
 import .unicode_data;
-import .ecma_regex;
-import platform from "./platform";
 namespace unicode;
 
 let MAX_CODEPOINTS = 0x110000;
@@ -34,8 +32,6 @@ fn build_flags() -> u16[>..] {
         for cpt in (at(RANGE_START, i - 1) as i64)..(at(RANGE_START, i) as i64) { f[cpt] = flags; }
     }
     for i in WHITESPACE_CPTS.len { f[at(WHITESPACE_CPTS, i) as i64] |= WHITESPACE; }
-    for i in LOWER_TO.len { f[at(LOWER_TO, i) as i64] |= LOWERCASE; }
-    for i in UPPER_TO.len { f[at(UPPER_TO, i) as i64] |= UPPERCASE; }
     for i in NFD_TO.len { f[at(NFD_TO, i) as i64] |= NFD; }
     return f;
 }
@@ -260,9 +256,11 @@ fn normalize_nfc(cpts: const u32[:]) -> u32[>..] {
     return out;
 }
 
+
 //
-// Pre-tokenizer splits. Each one takes the text's codepoints and the lengths
-// of the pieces split so far, and appends the lengths of the finer pieces.
+// The hand-written pre-tokenizer splitters, vocab_regex's fast paths: each
+// takes the text's codepoints and the lengths of the pieces split so far,
+// and appends the lengths of the finer pieces, as its regex would.
 //
 
 // One piece being split: its codepoints run from ini to end.
@@ -296,15 +294,16 @@ fn each_piece<F>(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
     }
 }
 
+// Unicode simple case folding of a contraction's letters: long s is s.
+fn fold_contraction(cpt: u32) -> u32 { if cpt == 0x017F { 's' } else { tolower(cpt) } }
+
 // (?i:'s|'t|'re|'ve|'m|'ll|'d) at pos; the length matched (0 for none).
-// long_s also folds U+017F (long s) to 's', as K2-Horizon does.
-fn contraction_len(p: Piece&, pos: i64, long_s: bool = false) -> i64 {
+fn contraction_len(p: Piece&, pos: i64) -> i64 {
     guard cpt_at(p, pos) == '\'' && pos + 1 < p.end else { return 0; }
-    var next = tolower(cpt_at(p, pos + 1));
-    if long_s && next == 0x017F { next = 's'; }
+    let next = fold_contraction(cpt_at(p, pos + 1));
     if next == 's' || next == 't' || next == 'm' || next == 'd' { return 2; }
     if pos + 2 < p.end {
-        let next2 = tolower(cpt_at(p, pos + 2));
+        let next2 = fold_contraction(cpt_at(p, pos + 2));
         if (next == 'r' && next2 == 'e') || (next == 'v' && next2 == 'e') || (next == 'l' && next2 == 'l') {
             return 3;
         }
@@ -367,7 +366,21 @@ fn digits_by_three(p: Piece&, pos: i64) -> i64 {
     return q;
 }
 
-// 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})): a run of digits in a leading group
+// of len % 3 digits, then groups of three.
+fn digits_from_right(p: Piece&, pos0: i64) -> i64 {
+    var pos = pos0;
+    let digit_start = pos;
+    var digit_count = 0;
+    while is(flags_at(p, pos), NUMBER) && pos < p.end { digit_count += 1; pos += 1; }
+    let remainder = digit_count % 3;
+    var current = digit_start;
+    if remainder > 0 { add_token(p, current + remainder); current += remainder; }
+    while current < digit_start + digit_count { add_token(p, current + 3); current += 3; }
+    return pos;
+}
+
+// GPT-2: 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
 fn split_gpt2(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
     each_piece(cpts, offsets, out) { p =>
         var pos = p.ini;
@@ -429,11 +442,12 @@ fn split_gpt2(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
 // The llama3 family:
 // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?L+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 // where L is \p{L} (llama3, qwen2), [\p{L}\p{M}] (qwen35), or \p{L}, \p{M},
-// ZWNJ and ZWJ (k2-horizon). qwen2 and qwen35 take one digit at a time.
+// ZWNJ and ZWJ (k2-horizon). qwen2 and qwen35 take one digit at a time, and
+// llama3_nc has no contractions.
 enum Letters { L, Lm, K2Horizon }
 
 fn split_llama3_family(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&,
-                       letters: Letters, digits_one_by_one: bool) {
+                       letters: Letters, digits_one_by_one: bool, contractions: bool = true) {
     each_piece(cpts, offsets, out) { p =>
         fn is_letter(pos: i64) -> bool {
             let f = flags_at(p, pos);
@@ -450,7 +464,7 @@ fn split_llama3_family(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&
         while pos < p.end {
             let c = cpt_at(p, pos);
             let f = flags_at(p, pos);
-            let n = contraction_len(p, pos, letters == Letters.K2Horizon);
+            let n = if contractions { contraction_len(p, pos) } else { 0 };
             if n > 0 { pos += add_token(p, pos + n); continue; }
 
             if !(c == '\r' || c == '\n' || is(f, NUMBER)) {           // [^\r\n\p{L}\p{N}]?L+
@@ -477,53 +491,84 @@ fn split_llama3_family(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&
     };
 }
 
+fn split_llama3(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) { split_llama3_family(cpts, offsets, out, Letters.L, false); }
+fn split_llama3_nc(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) { split_llama3_family(cpts, offsets, out, Letters.L, false, false); }
+fn split_k2_horizon(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) { split_llama3_family(cpts, offsets, out, Letters.K2Horizon, false); }
+fn split_qwen2(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) { split_llama3_family(cpts, offsets, out, Letters.L, true); }
+fn split_qwen35(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) { split_llama3_family(cpts, offsets, out, Letters.Lm, true); }
+
+let NO_MATCH: i64 = -1;
+
 // Kimi-K2, from tokenization_kimi.py:
 // [\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 // |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 // |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 fn split_kimi_k2(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
     each_piece(cpts, offsets, out) { p =>
-        fn non_han_letter(pos: i64) -> bool { is(flags_at(p, pos), LETTER) && !is_han(cpt_at(p, pos)) }
-        var pos = p.ini;
-        while pos < p.end {
+        fn is_han_at(pos: i64) -> bool { p.ini <= pos && pos < p.end && is_han(p.cpts[pos]) }
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]], Lt is not told apart from Lm and Lo
+        fn is_upper(pos: i64) -> bool {
+            let f = flags_at(p, pos);
+            return ((is(f, LETTER) && !is(f, LOWERCASE)) || is(f, ACCENT_MARK)) && !is_han_at(pos);
+        }
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]
+        fn is_lower(pos: i64) -> bool {
+            let f = flags_at(p, pos);
+            return ((is(f, LETTER) && !is(f, UPPERCASE)) || is(f, ACCENT_MARK)) && !is_han_at(pos);
+        }
+        // [^\r\n\p{L}\p{N}]
+        fn is_prefix(pos: i64) -> bool {
             let c = cpt_at(p, pos);
             let f = flags_at(p, pos);
+            return c != OUT_OF_RANGE && c != '\r' && c != '\n' && !is(f, LETTER) && !is(f, NUMBER);
+        }
+        // upper*lower+ from ini; the upper run gives back chars until a lower char can follow
+        fn match_upper_lower(ini: i64) -> i64 {
+            var end = ini;
+            while is_upper(end) { end += 1; }
+            var k = end + 1;
+            while k > ini {
+                k -= 1;
+                if is_lower(k) {
+                    end = k;
+                    while is_lower(end) { end += 1; }
+                    return end;
+                }
+            }
+            return NO_MATCH;
+        }
+        // upper+lower* from ini
+        fn match_upper_plus(ini: i64) -> i64 {
+            var end = ini;
+            while is_upper(end) { end += 1; }
+            if end == ini { return NO_MATCH; }
+            while is_lower(end) { end += 1; }
+            return end;
+        }
+        var pos = p.ini;
+        while pos < p.end {
+            let f = flags_at(p, pos);
 
-            if is_han(c) {                                            // [\p{Han}]+
-                while is_han(cpt_at(p, pos)) { pos += 1; }
+            if is_han_at(pos) {                                       // [\p{Han}]+
+                while is_han_at(pos) { pos += 1; }
                 add_token(p, pos);
                 continue;
             }
 
-            let leading_ok = !(c == '\r' || c == '\n' || is(f, LETTER) || is(f, NUMBER));
-            let is_letter_pattern = (is(f, LETTER) && !is_han(c)) || (leading_ok && non_han_letter(pos + 1));
-            var matched = false;
-            if is_letter_pattern {
-                var has_leading_char = false;
-                if leading_ok { has_leading_char = true; pos += 1; }
-                var has_letters = false;
-                while non_han_letter(pos) { has_letters = true; pos += 1; }
-                if has_letters || (!has_leading_char && non_han_letter(pos)) {
-                    if !has_letters { pos += 1; }
-                    while non_han_letter(pos) { pos += 1; }
-                    if cpt_at(p, pos) == '\'' && pos + 1 < p.end {    // optional contraction
-                        let next = tolower(cpt_at(p, pos + 1));
-                        if next == 's' || next == 't' || next == 'm' || next == 'd' {
-                            pos += 2;
-                        } else if pos + 2 < p.end {
-                            let next2 = tolower(cpt_at(p, pos + 2));
-                            if (next == 'r' && next2 == 'e') || (next == 'v' && next2 == 'e') || (next == 'l' && next2 == 'l') {
-                                pos += 3;
-                            }
-                        }
-                    }
-                    add_token(p, pos);
-                    matched = true;
-                } else if has_leading_char {
-                    pos -= 1;                                         // no letters after it: back off
-                }
+            // the optional prefix is tried with and without inside each
+            // alternative, in the regex's order
+            let prefix = is_prefix(pos);
+            var end = NO_MATCH;
+            if prefix { end = match_upper_lower(pos + 1); }
+            if end == NO_MATCH { end = match_upper_lower(pos); }
+            if end == NO_MATCH && prefix { end = match_upper_plus(pos + 1); }
+            if end == NO_MATCH { end = match_upper_plus(pos); }
+            if end != NO_MATCH {
+                pos = end;
+                pos += contraction_len(p, pos);                       // (?i:'s|'t|'re|'ve|'m|'ll|'d)?
+                add_token(p, pos);
+                continue;
             }
-            if matched { continue; }
 
             if is(f, NUMBER) { pos = digits_by_three(p, pos); continue; }   // \p{N}{1,3}
             let q = punct_run(p, pos, WHITESPACE | LETTER | NUMBER, f, true);
@@ -539,19 +584,207 @@ fn split_afmoe(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
     each_piece(cpts, offsets, out) { p =>
         var pos = p.ini;
         while pos < p.end {
-            if is(flags_at(p, pos), NUMBER) {
-                let digit_start = pos;
-                var digit_count = 0;
-                while is(flags_at(p, pos), NUMBER) && pos < p.end { digit_count += 1; pos += 1; }
-                let remainder = digit_count % 3;
-                var current = digit_start;
-                if remainder > 0 { add_token(p, current + remainder); current += remainder; }
-                while current < digit_start + digit_count { add_token(p, current + 3); current += 3; }
-                continue;
-            }
+            if is(flags_at(p, pos), NUMBER) { pos = digits_from_right(p, pos); continue; }
             pos += 1;
         }
         if p.prev_end < p.end { add_token(p, p.end); }
+    };
+}
+
+// \p{N}{1,3}: digit runs in groups of 3 from the left, other text stays one piece.
+fn split_digits(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        var pos = p.ini;
+        while pos < p.end {
+            if !is(flags(p.cpts[pos]), NUMBER) { pos += 1; continue; }
+            add_token(p, pos);
+            var end = pos;
+            while end < p.end && is(flags(p.cpts[end]), NUMBER) { end += 1; }
+            while pos < end {
+                pos = min(pos + 3, end);
+                add_token(p, pos);
+            }
+        }
+        add_token(p, p.end);
+    };
+}
+
+// \p{N}: each digit is its own piece.
+fn split_digit(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        for pos in p.ini..p.end {
+            if is(flags(p.cpts[pos]), NUMBER) {
+                add_token(p, pos);
+                add_token(p, pos + 1);
+            }
+        }
+        add_token(p, p.end);
+    };
+}
+
+// \p{N}+: whole digit runs.
+fn split_digit_run(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        var pos = p.ini;
+        while pos < p.end {
+            if !is(flags(p.cpts[pos]), NUMBER) { pos += 1; continue; }
+            add_token(p, pos);
+            while pos < p.end && is(flags(p.cpts[pos]), NUMBER) { pos += 1; }
+            add_token(p, pos);
+        }
+        add_token(p, p.end);
+    };
+}
+
+// The runs of one class of codepoints (class 0: none), each one a piece.
+fn split_runs<F>(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        var pos = p.ini;
+        while pos < p.end {
+            let cls = F(p.cpts[pos]);
+            if cls == 0 { pos += 1; continue; }
+            add_token(p, pos);
+            while pos < p.end && F(p.cpts[pos]) == cls { pos += 1; }
+            add_token(p, pos);
+        }
+        add_token(p, p.end);
+    };
+}
+
+// CJK runs: Hiragana, Katakana and CJK unified ideographs.
+fn split_cjk(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    split_runs(cpts, offsets, out) { c =>
+        if (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) { 1 } else { 0 }
+    };
+}
+
+// youtu's first pattern: runs of Hangul, fullwidth punctuation, Bopomofo or
+// CJK, one alternative per run.
+fn split_youtu(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    split_runs(cpts, offsets, out) { c =>
+        // the fallback remaps non-ASCII whitespace before matching, so it never hits these classes
+        if is(flags(c), WHITESPACE) { 0 }
+        else if (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0x3131 && c <= 0x318E) { 1 }
+        else if c == 0xFF01 || c == 0x2026 || c == 0x201C || c == 0x201D ||
+                c == 0x2018 || c == 0x2019 || c == 0x2014 || c == 0xFF1A ||
+                c == 0xFF1B || c == 0xFF0C ||
+                (c >= 0x3001 && c <= 0x303F) || (c >= 0xFE30 && c <= 0xFE4F) { 2 }
+        else if c >= 0x3105 && c <= 0x312F { 3 }
+        else if (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF) { 4 }
+        else { 0 }
+    };
+}
+
+// flint's third pattern: case-split words, punctuation runs, whitespace runs.
+fn split_flint_words(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]: letters except lowercase, plus marks
+        fn is_upper_class(pos: i64) -> bool {
+            let f = flags_at(p, pos);
+            return is(f, ACCENT_MARK) || (is(f, LETTER) && !is(f, LOWERCASE));
+        }
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}]: letters except uppercase, plus marks (Lt shares the Lm/Lo byte)
+        fn is_lower_class(pos: i64) -> bool {
+            let f = flags_at(p, pos);
+            return is(f, ACCENT_MARK) || (is(f, LETTER) && !is(f, UPPERCASE));
+        }
+        fn is_ps(pos: i64) -> bool { is(flags_at(p, pos), PUNCTUATION | SYMBOL) }
+        // the optional contraction suffix
+        fn contraction(end: i64) -> i64 { end + contraction_len(p, end) }
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+        fn word_alt1(pos: i64) -> i64 {
+            var upper_end = pos;
+            while is_upper_class(upper_end) { upper_end += 1; }
+            var end = pos;
+            if is_lower_class(upper_end) {
+                end = upper_end;
+                while is_lower_class(end) { end += 1; }
+            } else {
+                // gives back chars until [lower]+ can match, down to the last lower-class char
+                var i = upper_end;
+                while i > pos {
+                    if is_lower_class(i - 1) { end = i; break; }
+                    i -= 1;
+                }
+            }
+            return if end == pos { pos } else { contraction(end) };
+        }
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+        fn word_alt2(pos: i64) -> i64 {
+            var end = pos;
+            while is_upper_class(end) { end += 1; }
+            if end == pos { return pos; }
+            while is_lower_class(end) { end += 1; }
+            return contraction(end);
+        }
+        // [^\r\n\p{L}\p{N}]
+        fn lead(pos: i64) -> bool {
+            let c = cpt_at(p, pos);
+            let f = flags_at(p, pos);
+            return !(c == '\r' || c == '\n' || is(f, LETTER) || is(f, NUMBER));
+        }
+        var pos = p.ini;
+        while pos < p.end {
+            let c = cpt_at(p, pos);
+            // words: the optional leading [^\r\n\p{L}\p{N}] is tried first within each alternative
+            var word_end = pos;
+            if lead(pos) {
+                let e = word_alt1(pos + 1);
+                if e > pos + 1 { word_end = e; }
+            }
+            if word_end == pos { word_end = word_alt1(pos); }
+            if word_end == pos && lead(pos) {
+                let e = word_alt2(pos + 1);
+                if e > pos + 1 { word_end = e; }
+            }
+            if word_end == pos { word_end = word_alt2(pos); }
+            if word_end > pos {
+                add_token(p, pos);
+                add_token(p, word_end);
+                pos = word_end;
+                continue;
+            }
+            //  ?[\p{P}\p{S}]+[\r\n]*
+            var ps_ini = pos;
+            if c == ' ' && is_ps(pos + 1) { ps_ini = pos + 1; } else if !is_ps(pos) { ps_ini = p.end; }
+            if ps_ini < p.end {
+                var end = ps_ini;
+                while is_ps(end) { end += 1; }
+                while cpt_at(p, end) == '\r' || cpt_at(p, end) == '\n' { end += 1; }
+                add_token(p, pos);
+                add_token(p, end);
+                pos = end;
+                continue;
+            }
+            // whitespace runs: \s*[\r\n]+ then \s+(?!\S) then \s+
+            var n = 0;
+            var last_end_r_or_n = 0;
+            while is(flags_at(p, pos + n), WHITESPACE) {
+                let c2 = cpt_at(p, pos + n);
+                if c2 == '\r' || c2 == '\n' { last_end_r_or_n = pos + n + 1; }
+                n += 1;
+            }
+            if last_end_r_or_n > 0 {
+                add_token(p, pos);
+                add_token(p, last_end_r_or_n);
+                pos = last_end_r_or_n;
+                continue;
+            }
+            if n > 1 && cpt_at(p, pos + n) != OUT_OF_RANGE {
+                add_token(p, pos);
+                add_token(p, pos + n - 1);
+                pos += n - 1;
+                continue;
+            }
+            if n > 0 {
+                add_token(p, pos);
+                add_token(p, pos + n);
+                pos += n;
+                continue;
+            }
+            pos += 1;   // no alternative matches: the char stays in a gap piece
+        }
+        add_token(p, p.end);
     };
 }
 
@@ -571,162 +804,55 @@ fn split_newlines(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
     }
 }
 
-// The fast path for regex, if there is one; false otherwise.
-fn split_custom(cpts: const u32[:], regex: const u8[:], offsets: const i64[:], out: i64[>..]&) -> bool {
-    if regex == "'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)" {
-        split_gpt2(cpts, offsets, out);
-    } else if regex == "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
-           || regex == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
-        split_llama3_family(cpts, offsets, out, Letters.L, false);
-    } else if regex == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
-        split_llama3_family(cpts, offsets, out, Letters.L, true);
-    } else if regex == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
-        split_llama3_family(cpts, offsets, out, Letters.Lm, true);
-    } else if regex == "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?(?:\\p{L}|\\p{M}|\\u200C|\\u200D)+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" {
-        split_llama3_family(cpts, offsets, out, Letters.K2Horizon, false);
-    } else if regex == "\\p{Han}+" {
-        split_kimi_k2(cpts, offsets, out);       // K2's first pattern stands for all of them
-    } else if regex == "\\p{AFMoE_digits}" || regex == "\\d{1,3}(?=(?:\\d{3})*\\b)" {
-        split_afmoe(cpts, offsets, out);
-    } else if regex == "[^\\n]+|[\\n]+" {
-        split_newlines(cpts, offsets, out);
-    } else {
-        return false;
-    }
-    return true;
-}
-
-// The \p{...} classes llama.cpp knows, and the category each one stands for.
-let UCAT_NAMES = ["\\p{N}", "\\p{L}", "\\p{P}", "\\p{M}", "\\p{S}",
-                  "\\p{Lu}", "\\p{Ll}", "\\p{Lt}", "\\p{Lm}", "\\p{Lo}"];
-let UCAT_FLAGS: u16[10] = [NUMBER, LETTER, PUNCTUATION, ACCENT_MARK, SYMBOL,
-                           LETTER, LETTER, LETTER, LETTER, LETTER];
-
-// In the collapsed text every codepoint is one code: ASCII as itself, other
-// whitespace as \v, and anything else as the code of its category (0xD0 for
-// none). A \p{...} in the regex becomes a class of that code and the ASCII
-// characters of the category.
-fn collapsed_code(category: u16) -> u32 {
-    match category {
-        NUMBER => 0xD1,
-        LETTER => 0xD2,
-        PUNCTUATION => 0xD3,
-        ACCENT_MARK => 0xD4,
-        SYMBOL => 0xD5,
-        _ => 0xD0,
-    }
-}
-
-fn collapsed_ascii(category: u16) -> const u8[:] {
-    match category {
-        NUMBER => "0-9",
-        LETTER => "A-Za-z",
-        PUNCTUATION => "!-#%-*,-/:-;?-@\\[-\\]_\\{\\}",
-        SYMBOL => "\\$\\+<->^`\\|\\~",
-        _ => "",
-    }
-}
-
-// The index in UCAT_NAMES of the \p{...} at regex[i..], or -1.
-fn ucat_at(regex: const u8[:], i: i64) -> i64 {
-    guard regex[i] == '\\' && i + 3 < regex.len && regex[i + 1] == 'p' && regex[i + 2] == '{' else { return -1; }
-    let closing = find(regex[i + 3..], "}");
-    guard closing >= 0 && i + 3 + closing <= i + 10 else { return -1; }
-    let pat = regex[i..i + 3 + closing + 1];
-    for name, k in UCAT_NAMES { if pat == name { return k; } }
-    return -1;
-}
-
-fn uses_ucat(regex: const u8[:]) -> bool {
-    for name in UCAT_NAMES { if find(regex, name) >= 0 { return true; } }
-    return false;
-}
-
-// llama.cpp's rewrite of a regex for the collapsed text, byte by byte.
-fn collapse_regex(regex: const u8[:]) -> u32[>..] {
-    var out: u32[>..] = [];
-    var inside = false;
-    var i = 0;
-    while i < regex.len {
-        let c = regex[i];
-        if c == '[' && (i == 0 || regex[i - 1] != '\\') {
-            out.push('['); inside = true; i += 1; continue;
+// Raon-1 mini:  ?[CJK]+| ?(?:(?:(?![CJK])\p{L})\p{M}*)+(?: (?:(?:(?![CJK])\p{L})\p{M}*)+)*
+// |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// where CJK is [一-龥぀-ゟ゠-ヿ]: letter runs keep
+// their marks and can span one space, digits are grouped by 3 from the right.
+fn split_raon(cpts: const u32[:], offsets: const i64[:], out: i64[>..]&) {
+    each_piece(cpts, offsets, out) { p =>
+        fn is_cjk(pos: i64) -> bool {
+            let c = cpt_at(p, pos);
+            return (0x4E00 <= c && c <= 0x9FA5) || (0x3040 <= c && c <= 0x30FF);
         }
-        if inside && c == ']' && regex[i - 1] != '\\' {
-            out.push(']'); inside = false; i += 1; continue;
+        fn is_letter(pos: i64) -> bool { is(flags_at(p, pos), LETTER) && !is_cjk(pos) }   // (?![CJK])\p{L}
+        fn is_punct(pos: i64) -> bool {                                                     // [^\s\p{L}\p{N}]
+            guard p.ini <= pos && pos < p.end else { return false; }
+            return !is(flags_at(p, pos), WHITESPACE | LETTER | NUMBER);
         }
-        let k = ucat_at(regex, i);
-        if k >= 0 {
-            let category = UCAT_FLAGS[k];
-            if !inside { out.push('['); }
-            out.push(collapsed_code(category));
-            for b in collapsed_ascii(category) { out.push(b); }
-            if !inside { out.push(']'); }
-            i += find(regex[i..], "}") + 1;
-            continue;
+        var pos = p.ini;
+        while pos < p.end {
+            let c = cpt_at(p, pos);
+            let f = flags_at(p, pos);
+            // the CJK, letter and punctuation alternatives take one optional leading space
+            var pos2 = pos + (if c == ' ' { 1 } else { 0 });
+            if is_cjk(pos2) {                                         //  ?[CJK]+
+                pos2 += 1;
+                while is_cjk(pos2) { pos2 += 1; }
+                pos += add_token(p, pos2);
+                continue;
+            }
+            if is_letter(pos2) {                                      // letter runs
+                while true {
+                    pos2 += 1;
+                    while is(flags_at(p, pos2), ACCENT_MARK) { pos2 += 1; }
+                    if is_letter(pos2) { continue; }
+                    // a single space joins two letter runs
+                    if cpt_at(p, pos2) == ' ' && is_letter(pos2 + 1) { pos2 += 1; continue; }
+                    break;
+                }
+                pos += add_token(p, pos2);
+                continue;
+            }
+            if is(f, NUMBER) { pos = digits_from_right(p, pos); continue; }
+            if is_punct(pos2) {                                       //  ?[^\s\p{L}\p{N}]+[\r\n/]*
+                pos2 += 1;
+                while is_punct(pos2) { pos2 += 1; }
+                var c2 = cpt_at(p, pos2);
+                while c2 == '\r' || c2 == '\n' || c2 == '/' { pos2 += 1; c2 = cpt_at(p, pos2); }
+                pos += add_token(p, pos2);
+                continue;
+            }
+            pos = whitespace_tail(p, pos);
         }
-        out.push(c);
-        i += 1;
-    }
-    return out;
-}
-
-// One regex split with the general matcher (llama.cpp's std::regex path).
-fn split_with_regex(cpts: const u32[:], regex: const u8[:], offsets: const i64[:], out: i64[>..]&) {
-    var text: u32[>..] = [];
-    var pattern: u32[>..] = [];
-    if uses_ucat(regex) {
-        for b in regex { if b >= 0x80 { abort("Regex includes both unicode categories and non-ASCII characters - not supported"); } }
-        for cpt in cpts {
-            if cpt < 128 { text.push(cpt); continue; }
-            let f = flags(cpt);
-            text.push(if is(f, WHITESPACE) { 0x0B } else { collapsed_code(f & MASK_CATEGORIES) });
-        }
-        pattern.append(collapse_regex(regex));
-    } else {
-        // std::wstring(cpts.begin(), cpts.end()): a codepoint past the
-        // wchar_t's width loses its high bits, as on Windows (16), and the
-        // whitespace test sees what is left
-        let mask: u32 = if platform::wchar_bits() < 32 { 0xFFFF } else { 0xFFFFFFFF };
-        for cpt in cpts {
-            let w = cpt & mask;
-            text.push(if w > 0x7F && is(flags(w), WHITESPACE) { 0x0B } else { w });
-        }
-        for c in cpts_from_utf8(regex) { pattern.push(c & mask); }
-    }
-    var insts: ecma::Inst[>..] = [];
-    var items: ecma::Item[>..] = [];
-    var classes: ecma::Class[>..] = [];
-    ecma::compile(pattern, insts, items, classes);
-    let prog = ecma::Prog { insts: insts, items: items, classes: classes };
-    ecma::split(prog, text, offsets, out);
-}
-
-// Splits text by each regex in turn, and appends the words to `words`,
-// back to back, with the end of each in `ends`. With byte_encode each byte
-// is written as its GPT-2 byte-level codepoint.
-fn regex_split(text: const u8[:], regexes: const u8[:][:], byte_encode: bool,
-               words: u8[>..]&, ends: i64[>..]&) {
-    guard text.len > 0 else { return; }
-    let cpts = cpts_from_utf8(text);
-    var offsets: i64[>..] = [cpts.len];
-    for regex in regexes {
-        var next: i64[>..] = [];
-        if !split_custom(cpts, regex, offsets, next) || next.len == 0 {
-            next.clear();
-            split_with_regex(cpts, regex, offsets, next);
-        }
-        offsets.clear();
-        offsets.append(next);
-    }
-
-    var start = 0;
-    var word: u8[>..] = [];
-    for offset in offsets {
-        word.clear();
-        cpts_to_utf8(word, cpts[start..start + offset]);
-        if byte_encode { for b in word { byte_to_utf8(words, b); } } else { words.append(word); }
-        ends.push(words.len);
-        start += offset;
-    }
+    };
 }

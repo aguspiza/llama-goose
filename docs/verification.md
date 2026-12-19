@@ -10,7 +10,7 @@ has the summary.
 | Part | State | Checked against llama.cpp |
 |---|---|---|
 | ggml (C, CPU backend) | built by `goose build`, unchanged | `tests/ggml_smoke` |
-| Unicode, pre-tokenizer splits | ported | `tests/unicode_split` |
+| Unicode, pre-tokenizer splits | ported | `tests/unicode` (llama.cpp's test-unicode): every type's split of 3864 texts byte for byte as llama.cpp's, see [The pre-tokenizers](#the-pre-tokenizers) |
 | SPM and BPE tokenizers | ported | all 15 SPM/BPE test vocabs give identical tokens (`tests/tokenizer_0`); `tools/tokenize` on the 68 models of the regression list |
 | UGM, RWKV, PLaMo2 and PLaMo3 tokenizers | ported | through `tools/simple` with T5, RWKV and PLaMo 2 and 3 models |
 | WPM tokenizer | loads, does not tokenize yet | |
@@ -784,9 +784,37 @@ the tokenizer itself: a pre-tokenizer regex that llama.cpp runs through
 `std::wregex` gets the codepoints copied into a `std::wstring`, whose
 `wchar_t` is 16 bits on Windows: an emoji (U+1F999) becomes U+F999, which
 AFMoE's CJK range then takes, and so Trinity split " 🦙" as " " and "🦙".
-The port keeps the bits a `wchar_t` keeps there (`llama/platform`), so on
-Windows it splits as llama.cpp on Windows does, and elsewhere as it does
-elsewhere (ADR 0006).
+The port kept the bits a `wchar_t` keeps there (ADR 0006), until llama.cpp
+8f3abefc7 replaced `std::regex` with its own engine, which works on whole
+codepoints everywhere (below).
+
+### The pre-tokenizers
+
+At 8f3abefc7 a BPE pre-tokenizer's patterns are built in C++ with the
+small language of `llama-vocab-regex.h` (sets, `+`, `|`, `opt`, `rep`,
+lookaheads, `icase`) and matched by its own engine: Thompson's construction
+and a Pike VM, leftmost-first, with no backtracking. `llama/vocab_regex.goose`
+ports the engine; `scripts/gen-vocab-pre.py` translates
+`llama_vocab_get_bpe_pre` into Goose calls of it (`llama/vocab_pre.goose`),
+choosing set union or alternation for `|` and the conversions from a
+character or a set as C++'s overloads do, so a new pre-tokenizer upstream
+needs no hand conversion; `llama/unicode.goose` has the hand-written
+splitters (gpt2, the llama3 family, kimi-k2, flint, raon, youtu, digits,
+CJK) that stand for some of the patterns. `tests/unicode` is llama.cpp's
+test-unicode: NFC and UTF-8, the engine on a few patterns (case classes,
+`icase` with Unicode case folding, byte encoding, a lookahead with empty
+matches), each splitter against the engine on 300 random texts of many
+scripts (22200 splits), long runs, and every pre-tokenizer against Hugging
+Face's splits of the 3864 texts of `tests/data/pre-tokenizer` (179367
+splits; the texts where llama.cpp differs from Hugging Face are left out,
+as llama.cpp's test does). Against llama.cpp itself, `tests/unicode --dump`
+and `scripts/dump_pre_splits.cpp` (built on the reference's `libllama.a`)
+write every type's split of every text, those left out included: the
+270480 lines are the same. The 15 SPM and BPE test vocabs give the same
+tokens, and `tools/tokenize --ids` the same ids as `llama-tokenize` on
+16 local models of as many pre-tokenizers (gpt2, qwen2, k2-horizon,
+spark2.5, gemma-4, tiny-aya, exaone4, tekken, afmoe, t5, jais, hunyuan,
+smollm3, bloom, phi-3, internlm2).
 
 ## tools/perplexity
 

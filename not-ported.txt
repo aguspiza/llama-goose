@@ -11,7 +11,6 @@ src/llama-ext.h            the C API's staging part
 src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
-src/llama-vocab-regex.cpp  the pre-tokenizers' regex engine: not ported yet
 
 # common/
 common/base64.hpp          replaced by Goose's standard library (base64)

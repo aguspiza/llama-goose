@@ -438,12 +438,16 @@ llama/              libllama in Goose (package `llama`), and the port's C:
   ggml_shim/          package ggml_shim: the calls Goose cannot make directly
                       to ggml (structs by value, fields through a pointer)
   platform/           package platform: what the port needs of the platform's C
-                      (a wchar_t's width, for the pre-tokenizer)
+                      (files read and written in pieces)
   ggml_build/         what building ggml takes beyond its sources: the
                       generated ggml-version.h, the Vulkan backend's wrappers
                       and loader, and its shaders in gen/ (scripts/fetch-vulkan.sh)
-  unicode.goose       pre-tokenizer splits, NFD/NFC (unicode_data.* generated)
-  ecma_regex.goose    a backtracking matcher with std::regex's rules
+  unicode.goose       the hand-written pre-tokenizer splitters, NFD/NFC
+                      (unicode_data.* generated)
+  vocab_regex.goose   the pre-tokenizers' regex engine (Pike VM) and its sets
+                      and expressions, which vocab_pre.goose builds
+  ecma_regex.goose    a backtracking matcher with std::regex's rules (the
+                      tensor patterns of -ot and quantize)
   vocab.goose         vocabularies and tokenizers (vocab_pre.goose generated)
   model.goose         hyperparameters and weights
   context.goose       KV cache, graphs, decode
