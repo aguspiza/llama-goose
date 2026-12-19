@@ -31,7 +31,7 @@ c_sources = [
     "../../llama/ggml_build/vulkan_loader.cpp",
     "../src/ggml-backend-dl.cpp",
 ];
-c_include = ["../include", "../src", "../src/ggml-cpu", "../../llama/ggml_build",
+c_include = ["../include", "../src", "../src/ggml-cpu", "../src/ggml-vulkan", "../../llama/ggml_build",
              "../../llama/ggml_build/gen/shaders", "../../llama/ggml_build/gen/include"];
 c_defines = [
     "GGML_SCHED_MAX_COPIES=4",
