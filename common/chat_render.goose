@@ -155,22 +155,22 @@ fn split_media_markers(text: const u8[:], mark: u32) {
 
 // The strings inside v split at the media markers (chat_mark_media).
 recursive fn mark_media(v: i64) {
-    let k = jinja::kind(v);
-    if k == jinja::ValKind.String {
-        let x = jinja::vals[v];
-        let first = jinja::parts.len;
-        for j in x.n {
-            let p = jinja::parts[x.a + j];
-            split_media_markers(jinja::part_bytes(p), p.mark);
-            for s in media_spans { jinja::parts.push(jinja::Part { off: p.off + s.at, len: s.len, mark: s.mark }); }
-        }
-        // the same bytes, in the same place: only the parts change
-        jinja::vals[v].a = first;
-        jinja::vals[v].n = jinja::parts.len - first;
-    } else if k == jinja::ValKind.Array {
-        for j in jinja::arr_len(v) { mark_media(jinja::arr_at(v, j)); }
-    } else if k == jinja::ValKind.Object {
-        for j in jinja::obj_len(v) { mark_media(jinja::obj_value(v, j)); }
+    match jinja::kind(v) {
+        String => {
+            let x = jinja::vals[v];
+            let first = jinja::parts.len;
+            for j in x.n {
+                let p = jinja::parts[x.a + j];
+                split_media_markers(jinja::part_bytes(p), p.mark);
+                for s in media_spans { jinja::parts.push(jinja::Part { off: p.off + s.at, len: s.len, mark: s.mark }); }
+            }
+            // the same bytes, in the same place: only the parts change
+            jinja::vals[v].a = first;
+            jinja::vals[v].n = jinja::parts.len - first;
+        },
+        Array, Tuple => { for j in jinja::arr_len(v) { mark_media(jinja::arr_at(v, j)); } },
+        Object => { for j in jinja::obj_len(v) { mark_media(jinja::obj_value(v, j)); } },
+        _ => {},
     }
 }
 

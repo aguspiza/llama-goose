@@ -264,16 +264,22 @@ fn common_mark(s: i64) -> u32 {
 
 // Sets mark on every string inside v, overwriting the old one (value_mark_input).
 recursive fn mark_input(v: i64, mark: u32, depth: i64) {
-    let k = kind(v);
-    if k == ValKind.String {
-        let x = vals[v];
-        for j in x.n { parts[x.a + j].mark = mark_normalize(mark); }
-        return;
+    // from_json keeps arrays and objects within LIMIT, so value_mark_input's error cannot happen
+    match kind(v) {
+        String => {
+            let x = vals[v];
+            for j in x.n { parts[x.a + j].mark = mark_normalize(mark); }
+        },
+        Array, Tuple => {
+            assert(depth < LIMIT);
+            for j in arr_len(v) { mark_input(arr_at(v, j), mark, depth + 1); }
+        },
+        Object => {
+            assert(depth < LIMIT);
+            for j in obj_len(v) { mark_input(obj_value(v, j), mark, depth + 1); }
+        },
+        _ => {},
     }
-    // from_json keeps values within LIMIT, so value_mark_input's error cannot happen
-    assert(depth < LIMIT);
-    if is_array(v) { for j in arr_len(v) { mark_input(arr_at(v, j), mark, depth + 1); } }
-    else if k == ValKind.Object { for j in obj_len(v) { mark_input(obj_value(v, j), mark, depth + 1); } }
 }
 
 // A string's bytes, all of them in a row.

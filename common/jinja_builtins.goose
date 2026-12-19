@@ -798,25 +798,29 @@ fn add_input_text_mark(s: i64, mark: u32&, has_string: bool&) {
 // strings are structure and are skipped, as object keys are
 // (common_string_mark).
 recursive fn common_string_mark(v: i64, mark: u32&, has_string: bool&, input_only: bool, depth: i64) {
-    let k = kind(v);
-    if k == ValKind.String {
-        if input_only {
-            add_input_text_mark(v, mark, has_string);
-        } else {
-            has_string = true;
-            mark &= common_mark(v);
-        }
-        return;
-    }
-    if (is_array(v) || k == ValKind.Object) && depth >= LIMIT { fail_plain(str("value is nested more than ", LIMIT, " levels deep")); }
-    if is_array(v) {
-        for j in arr_len(v) { common_string_mark(arr_at(v, j), mark, has_string, input_only, depth + 1); }
-    } else if k == ValKind.Object {
-        for j in obj_len(v) {
-            let key = obj_key(v, j);
-            if kind(key) == ValKind.String { add_input_text_mark(key, mark, has_string); }
-            common_string_mark(obj_value(v, j), mark, has_string, input_only, depth + 1);
-        }
+    fn nested() { if depth >= LIMIT { fail_plain(str("value is nested more than ", LIMIT, " levels deep")); } }
+    match kind(v) {
+        String => {
+            if input_only {
+                add_input_text_mark(v, mark, has_string);
+            } else {
+                has_string = true;
+                mark &= common_mark(v);
+            }
+        },
+        Array, Tuple => {
+            nested();
+            for j in arr_len(v) { common_string_mark(arr_at(v, j), mark, has_string, input_only, depth + 1); }
+        },
+        Object => {
+            nested();
+            for j in obj_len(v) {
+                let key = obj_key(v, j);
+                if kind(key) == ValKind.String { add_input_text_mark(key, mark, has_string); }
+                common_string_mark(obj_value(v, j), mark, has_string, input_only, depth + 1);
+            }
+        },
+        _ => {},
     }
 }
 
