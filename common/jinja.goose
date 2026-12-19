@@ -18,7 +18,7 @@ import .jinja_builtins;
 namespace jinja;
 
 
-// JINJA_RECURSIVE_LIMIT: how deep templates, values and calls may nest.
+// JINJA_LIMIT: how deep templates, values and calls may nest.
 let LIMIT = 128;
 
 enum ValKind {
@@ -62,7 +62,14 @@ struct Val {
     flat: i64 = -1,         // string: where all its bytes are, in a row, in text
 }
 
-struct Part { off: i64, len: i64, input: bool }
+// mark: 0 for template text, else MARK_INPUT and the bits a caller adds
+// (jinja::string_part::mark)
+struct Part { off: i64, len: i64, mark: u32 }
+
+let MARK_INPUT: u32 = 1;
+
+// A non-zero mark with MARK_INPUT in it (mark_normalize).
+fn mark_normalize(mark: u32) -> u32 { if mark != 0 { mark | MARK_INPUT } else { 0 } }
 
 var vals: Val[>..<] = [];
 var text: u8[>..<] = [];
@@ -172,7 +179,7 @@ fn mk_undef() -> i64 { new_val(Val { kind: ValKind.Undef, .. }) }
 
 // An undefined value that says where it came from, in error messages.
 fn mk_undef_hint(hint: const u8[:]) -> i64 {
-    let h = mk_str(hint, false);
+    let h = mk_str(hint, 0);
     return new_val(Val { kind: ValKind.Undef, a: h, .. });
 }
 
@@ -204,10 +211,10 @@ fn trunc_int(v: f64) -> i64 {
 }
 
 // A string of one part: bytes, copied into text.
-fn mk_str(bytes: const u8[:], input: bool) -> i64 {
+fn mk_str(bytes: const u8[:], mark: u32) -> i64 {
     let off = text.len;
     text.append(bytes);
-    parts.push(Part { off: off, len: bytes.len, input: input });
+    parts.push(Part { off: off, len: bytes.len, mark: mark_normalize(mark) });
     return new_val(Val { kind: ValKind.String, i: bytes.len, a: parts.len - 1, n: 1, flat: off, .. });
 }
 
@@ -239,18 +246,34 @@ fn mk_concat(a: i64, b: i64) -> i64 {
     return mk_parts(first);
 }
 
-// A copy of string s whose parts are all input when all of s's are
-// (string::mark_input_based_on).
+// Adds to r's parts the bits common to all of s's (string::mark_input_based_on).
 fn mark_input_based_on(r: i64, s: i64) {
-    if !all_input(s) { return; }
+    let mark = common_mark(s);
     let v = vals[r];
-    for k in v.n { parts[v.a + k].input = true; }
+    for k in v.n { parts[v.a + k].mark |= mark; }
 }
 
-fn all_input(s: i64) -> bool {
+// The bits set in all of s's parts, 0 when it has none (string::common_mark).
+fn common_mark(s: i64) -> u32 {
     let v = vals[s];
-    for k in v.n { if !parts[v.a + k].input { return false; } }
-    return true;
+    if v.n == 0 { return 0; }
+    var mark: u32 = 0xFFFFFFFF;
+    for k in v.n { mark &= parts[v.a + k].mark; }
+    return mark;
+}
+
+// Sets mark on every string inside v, overwriting the old one (value_mark_input).
+recursive fn mark_input(v: i64, mark: u32, depth: i64) {
+    let k = kind(v);
+    if k == ValKind.String {
+        let x = vals[v];
+        for j in x.n { parts[x.a + j].mark = mark_normalize(mark); }
+        return;
+    }
+    // from_json keeps values within LIMIT, so value_mark_input's error cannot happen
+    assert(depth < LIMIT);
+    if is_array(v) { for j in arr_len(v) { mark_input(arr_at(v, j), mark, depth + 1); } }
+    else if k == ValKind.Object { for j in obj_len(v) { mark_input(obj_value(v, j), mark, depth + 1); } }
 }
 
 // A string's bytes, all of them in a row.
@@ -360,7 +383,7 @@ fn obj_set(o: i64, key: i64, v: i64) {
 fn obj_set_name(o: i64, name: const u8[:], v: i64) {
     let k = obj_find_name(o, name);
     if k >= 0 { items[vals[o].a + 2 * k + 1] = v; return; }
-    obj_append(o, mk_str(name, false), v);
+    obj_append(o, mk_str(name, 0), v);
 }
 
 // o[key], or -1.
@@ -643,7 +666,7 @@ fn as_string(v: i64) -> i64 {
     if k == ValKind.Undef || k == ValKind.Func || k == ValKind.Kwarg { fail(str(tname(v), " is not a string value")); }
     var out: u8[>..] = [];
     write_text(out, v);
-    return mk_str(out, false);
+    return mk_str(out, 0);
 }
 
 //
@@ -652,7 +675,7 @@ fn as_string(v: i64) -> i64 {
 
 // The JSON value in s as a value, its strings marked as input when mark is
 // set (from_json); fails on malformed JSON.
-fn from_json(s: const u8[:], mark: bool) -> i64 {
+fn from_json(s: const u8[:], mark: u32) -> i64 {
     var pos = skip_ws(s, 0);
     let v = parse_json(s, pos, mark, 0);
     pos = skip_ws(s, pos);
@@ -666,7 +689,7 @@ fn skip_ws(s: const u8[:], at: i64) -> i64 {
     return p;
 }
 
-recursive fn parse_json(s: const u8[:], pos: i64&, mark: bool, depth: i64) -> i64 {
+recursive fn parse_json(s: const u8[:], pos: i64&, mark: u32, depth: i64) -> i64 {
     guard pos < s.len else { fail_plain("[json.exception.parse_error] unexpected end of input"); return -1; };
     let c = s[pos];
     if c == '{' || c == '[' {
@@ -679,7 +702,7 @@ recursive fn parse_json(s: const u8[:], pos: i64&, mark: bool, depth: i64) -> i6
         loop {
             if is_obj {
                 guard pos < s.len && s[pos] == '"' else { fail_plain(str("[json.exception.parse_error] expected a key at byte ", pos + 1)); return -1; };
-                let key = parse_json_string(s, pos, false);
+                let key = parse_json_string(s, pos, 0);
                 pos = skip_ws(s, pos);
                 guard pos < s.len && s[pos] == ':' else { fail_plain(str("[json.exception.parse_error] expected ':' at byte ", pos + 1)); return -1; };
                 pos = skip_ws(s, pos + 1);
@@ -705,7 +728,7 @@ recursive fn parse_json(s: const u8[:], pos: i64&, mark: bool, depth: i64) -> i6
 }
 
 // The string whose opening quote is at s[pos], its escapes decoded.
-fn parse_json_string(s: const u8[:], pos: i64&, mark: bool) -> i64 {
+fn parse_json_string(s: const u8[:], pos: i64&, mark: u32) -> i64 {
     let off = text.len;
     var p = pos + 1;
     loop {
@@ -739,7 +762,7 @@ fn parse_json_string(s: const u8[:], pos: i64&, mark: bool) -> i64 {
     }
     pos = p;
     let len = text.len - off;
-    parts.push(Part { off: off, len: len, input: mark });
+    parts.push(Part { off: off, len: len, mark: mark_normalize(mark) });
     return new_val(Val { kind: ValKind.String, i: len, a: parts.len - 1, n: 1, flat: off, .. });
 }
 

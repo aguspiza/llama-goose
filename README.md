@@ -81,8 +81,8 @@ in part.
 | ✅ Models: loading, the graphs of 65 architectures, the KV cache for several sequences, recurrent states, T5's encoder | the same text as `llama-simple`, the same perplexities as `llama-perplexity`, the same batches as `llama-batched` and `llama-parallel` |
 | ✅ Sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, greedy, dist; the settings a model recommends | the same text as `llama-completion` with a seed |
 | ✅ Grammars: GBNF, lazy grammars, JSON schema to grammar | the 526 cases of llama.cpp's grammar tests and the 87 of its JSON schema test: the same parse, the same grammar text |
-| ✅ Chat templates: the 54 built-in ones and the Jinja engine | the 406 cases of `test-jinja.cpp`; 215 checks of prompts against libllama and libcommon |
-| ✅ Tool calls and reasoning: the PEG parsers, the differential autoparser, the 22 dedicated handlers | llama.cpp's analysis of its 83 templates; the 603 cases of `test-chat.cpp` |
+| ✅ Chat templates: the 54 built-in ones and the Jinja engine | the 469 cases of `test-jinja.cpp`; 215 checks of prompts against libllama and libcommon |
+| ✅ Tool calls and reasoning: the PEG parsers, the differential autoparser, the 24 dedicated handlers | llama.cpp's analysis of its 87 templates; the 648 cases of `test-chat.cpp` |
 | ✅ The argument parser: llama.cpp's options and their `LLAMA_ARG_*` variables, `-h`, `--completion-bash` | the same `-h` as each of llama.cpp's programs, byte for byte; the same errors |
 
 ### Programs

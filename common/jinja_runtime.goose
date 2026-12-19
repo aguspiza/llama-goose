@@ -93,7 +93,7 @@ fn gather_string_parts(v: i64) -> i64 {
     while k < gather.len {
         let p = gather[k];
         var e = k + 1;
-        while e < gather.len && gather[e].input == p.input { e++; }
+        while e < gather.len && gather[e].mark == p.mark { e++; }
         if e == k + 1 {
             parts.push(p);
         } else {
@@ -102,7 +102,7 @@ fn gather_string_parts(v: i64) -> i64 {
                 let q = gather[j];
                 for i in q.len { text.push(text[q.off + i]); }
             }
-            parts.push(Part { off: off, len: text.len - off, input: p.input });
+            parts.push(Part { off: off, len: text.len - off, mark: p.mark });
         }
         k = e;
     }
@@ -158,7 +158,7 @@ recursive fn exec(n: i64, c: Ctx) -> i64 {
 recursive fn exec_impl(n: i64, c: Ctx) -> i64 {
     let nd = nodes[n];
     let k = nd.kind;
-    if k == NodeKind.String { return mk_str(node_text(n), false); }
+    if k == NodeKind.String { return mk_str(node_text(n), 0); }
     if k == NodeKind.Int { return mk_int(nd.i); }
     if k == NodeKind.Float { return mk_float(nd.f); }
     if k == NodeKind.Ident { return exec_identifier(n, c); }
@@ -201,7 +201,7 @@ recursive fn exec_impl(n: i64, c: Ctx) -> i64 {
     if k == NodeKind.Set { return exec_set(n, c); }
     if k == NodeKind.Macro {
         if nodes[nd.x].kind != NodeKind.Ident { fail("Macro name must be an identifier"); }
-        let name = mk_str(node_text(nd.x), false);
+        let name = mk_str(node_text(nd.x), 0);
         let f = new_val(Val { kind: ValKind.Func, a: FN_MACRO, c: n, name: name, .. });
         set_var(c, node_text(nd.x), f);
         return mk_undef();
@@ -212,7 +212,7 @@ recursive fn exec_impl(n: i64, c: Ctx) -> i64 {
     if k == NodeKind.Kwarg {
         if nodes[nd.x].kind != NodeKind.Ident { fail("Keyword argument key must be identifiers"); }
         let v = exec(nd.y, c);
-        let key = mk_str(node_text(nd.x), false);
+        let key = mk_str(node_text(nd.x), 0);
         return new_val(Val { kind: ValKind.Kwarg, a: key, b: v, .. });
     }
     if k == NodeKind.Select {
@@ -247,7 +247,7 @@ recursive fn exec_identifier(n: i64, c: Ctx) -> i64 {
 
 // A builtin function value, bound to a first argument when this >= 0.
 fn mk_func(name: const u8[:], id: i64, this: i64) -> i64 {
-    let s = mk_str(name, false);
+    let s = mk_str(name, 0);
     return new_val(Val { kind: ValKind.Func, a: id, b: this, name: s, .. });
 }
 
@@ -535,7 +535,7 @@ recursive fn exec_for(n: i64, c: Ctx) -> i64 {
         let chars = mk_array();
         for i in vals[iterable].i {
             let b = sbytes(iterable)[i];
-            let ch = mk_str([b], false);
+            let ch = mk_str([b], 0);
             arr_push(chars, ch);
         }
         iterable = chars;
@@ -700,7 +700,7 @@ recursive fn exec_call_statement(n: i64, c: Ctx) -> i64 {
     if kind(callee) != ValKind.Func { fail(str("Callee is not a function: got ", tname(callee))); }
     // the body, as the function `caller` in the macro
     let captured = scope(c);
-    let caller_name = mk_str("caller", false);
+    let caller_name = mk_str("caller", 0);
     let f = new_val(Val { kind: ValKind.Func, a: FN_CALLER, c: n, d: captured.env, name: caller_name, .. });
     let call_ctx = scope(c);
     set_var(call_ctx, "caller", f);
@@ -778,7 +778,7 @@ recursive fn exec_member(n: i64, c: Ctx) -> i64 {
         if nodes[nd.y].i < 0 { fail("Static member property cannot be negative"); }
     } else {
         if pk != NodeKind.Ident { fail("Static member property must be an identifier"); }
-        property = mk_str(node_text(nd.y), false);
+        property = mk_str(node_text(nd.y), 0);
         // obj.items is the method even when obj has a key "items", as in
         // jinja2; obj['items'] is the value
         let m = try_builtin_func(c, node_text(nd.y), object, true);
@@ -812,7 +812,7 @@ fn member(c: Ctx, object: i64, property: i64) -> i64 {
                 }
                 if index >= 0 && index < len {
                     let b = sbytes(object)[index];
-                    v = mk_str([b], false);
+                    v = mk_str([b], 0);
                 }
             } else {
                 let len = arr_len(object);

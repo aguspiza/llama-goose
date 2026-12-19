@@ -128,6 +128,25 @@ fn jstr(v: i64) -> const u8[:] { if v >= 0 && json_schema::json_kind(v) == json_
 
 var default_params = -1;
 
+// The names of the tools the model may call, NUL-terminated, every tool
+// when there are none (common_chat_tool_choice::allowed): set by the
+// caller before a render.
+var tools_allowed: u8[>..<] = [];
+
+// Whether the tool choice, none or not, lets the model call the tool name
+// (common_chat_tool_choice::allows).
+fn tool_allowed(none: bool, name: const u8[:]) -> bool {
+    guard !none else { return false; }
+    guard tools_allowed.len > 0 else { return true; }
+    var at = 0;
+    for i in tools_allowed.len {
+        guard tools_allowed[i] == 0 else { continue; }
+        if tools_allowed[at..i] == name { return true; }
+        at = i + 1;
+    }
+    return false;
+}
+
 // common_chat_tool_parameters: the parameters schema of a function tool,
 // {"type": "object", "properties": {}} when it has none.
 fn tool_parameters(function: i64) -> i64 {
@@ -195,13 +214,21 @@ fn tool_function(tools: i64, i: i64) -> i64 {
     return jget(tool_def, "function");
 }
 
+// The tool_choice standard_json_tools restricts the tools to: none of them
+// when none, else the allowed ones; with filter false, the default
+// tool_choice {} that lets all through.
+struct ToolChoiceArg { filter: bool = false, none: bool = false }
+
+fn choice_allows(c: ToolChoiceArg, name: const u8[:]) -> bool { !c.filter || tool_allowed(c.none, name) }
+
 // Mode 1: function_is_key, {"function_name": {...}}.
-fn json_tools_function_is_key(tools: i64, args_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:]) -> i64 {
+fn json_tools_function_is_key(tools: i64, choice: ToolChoiceArg, args_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:]) -> i64 {
     var tool_choices = peg::choice([]);
     for i in json_schema::json_len(tools) {
         let function = tool_function(tools, i);
         guard function >= 0 else { continue; }
         let name = jstr(jget(function, "name"));
+        guard choice_allows(choice, name) else { continue; }
         var fields: i64[>..] = [];
         if call_id_key.len > 0 {
             let id_parser = quoted_id_field(call_id_key);
@@ -275,7 +302,7 @@ fn optional_field_comma(p: i64) -> i64 {
 }
 
 // Mode 2: nested keys ("function.name").
-fn json_tools_nested_keys(tools: i64, effective_name_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:]) -> i64 {
+fn json_tools_nested_keys(tools: i64, choice: ToolChoiceArg, effective_name_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:]) -> i64 {
     var tool_choices = peg::choice([]);
     let name_prefix = key_prefix(effective_name_key);
     let args_prefix = key_prefix(effective_args_key);
@@ -286,6 +313,7 @@ fn json_tools_nested_keys(tools: i64, effective_name_key: const u8[:], effective
         let function = tool_function(tools, i);
         guard function >= 0 else { continue; }
         let name = jstr(jget(function, "name"));
+        guard choice_allows(choice, name) else { continue; }
         // nested_name = "\"field\"" + space() + ":" + space() + atomic("\"" + tool_name(literal(name)) + "\"")
         var nested_name = -1;
         {
@@ -350,7 +378,7 @@ fn json_tools_nested_keys(tools: i64, effective_name_key: const u8[:], effective
 }
 
 // Mode 3: flat keys, the fields in parameters_order.
-fn json_tools_flat_keys(tools: i64, effective_name_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:], parameters_order: const u8[:][:], accept_openai_wrapper: bool) -> i64 {
+fn json_tools_flat_keys(tools: i64, choice: ToolChoiceArg, effective_name_key: const u8[:], effective_args_key: const u8[:], call_id_key: const u8[:], gen_call_id_key: const u8[:], parameters_order: const u8[:][:], accept_openai_wrapper: bool) -> i64 {
     var tool_choices = peg::choice([]);
     let name_key_parser = peg::literal(str("\"", effective_name_key, "\""));
     let args_key_parser = peg::literal(str("\"", effective_args_key, "\""));
@@ -358,6 +386,7 @@ fn json_tools_flat_keys(tools: i64, effective_name_key: const u8[:], effective_a
         let function = tool_function(tools, i);
         guard function >= 0 else { continue; }
         let name = jstr(jget(function, "name"));
+        guard choice_allows(choice, name) else { continue; }
         var tool_name_p = -1;
         {
             let q2 = peg::literal("\"");
@@ -439,17 +468,18 @@ fn json_tools_flat_keys(tools: i64, effective_name_key: const u8[:], effective_a
 // standard_json_tools: the JSON tool calls between the section markers.
 fn standard_json_tools(section_start: const u8[:], section_end: const u8[:], tools: i64, parallel_tool_calls: bool, force_tool_calls: bool,
                        name_key: const u8[:], args_key: const u8[:], array_wrapped: bool, function_is_key: bool,
-                       call_id_key: const u8[:], gen_call_id_key: const u8[:], parameters_order: const u8[:][:], accept_openai_wrapper: bool) -> i64 {
+                       call_id_key: const u8[:], gen_call_id_key: const u8[:], parameters_order: const u8[:][:], accept_openai_wrapper: bool,
+                       choice: ToolChoiceArg = ToolChoiceArg { .. }) -> i64 {
     if tools < 0 || json_schema::json_kind(tools) != json_schema::JsonKind.Array || json_schema::json_len(tools) == 0 { return peg::eps(); }
     let effective_name_key = if name_key.len == 0 { "name" } else { name_key };
     let effective_args_key = if args_key.len == 0 { "arguments" } else { args_key };
     var tool_choices = peg::eps();
     if function_is_key {
-        tool_choices = json_tools_function_is_key(tools, args_key, effective_args_key, call_id_key, gen_call_id_key);
+        tool_choices = json_tools_function_is_key(tools, choice, args_key, effective_args_key, call_id_key, gen_call_id_key);
     } else if key_prefix(effective_name_key).len > 0 || key_prefix(effective_args_key).len > 0 {
-        tool_choices = json_tools_nested_keys(tools, effective_name_key, effective_args_key, call_id_key, gen_call_id_key);
+        tool_choices = json_tools_nested_keys(tools, choice, effective_name_key, effective_args_key, call_id_key, gen_call_id_key);
     } else {
-        tool_choices = json_tools_flat_keys(tools, effective_name_key, effective_args_key, call_id_key, gen_call_id_key, parameters_order, accept_openai_wrapper);
+        tool_choices = json_tools_flat_keys(tools, choice, effective_name_key, effective_args_key, call_id_key, gen_call_id_key, parameters_order, accept_openai_wrapper);
     }
     var tool_calls = tool_choices;
     if parallel_tool_calls {

@@ -44,7 +44,7 @@ fn caps_apply_preserve_reasoning(c: Ctx, enabled: bool) {
 }
 
 fn caps_apply_reasoning_effort(c: Ctx, effort: const u8[:]) {
-    let v = mk_str(effort, false);   // both names the same value, for the stats
+    let v = mk_str(effort, 0);   // both names the same value, for the stats
     set_var(c, "reasoning_effort", v);
     set_var(c, "reasoning_strength", v);
 }
@@ -71,12 +71,12 @@ fn probe(p: Program, messages: const u8[:], tools: const u8[:], setup: Setup) ->
     for attempt in 2 {
         reset();
         let c = new_ctx();
-        let msgs = from_json(messages, true);
+        let msgs = from_json(messages, MARK_INPUT);
         if add_reasoning { add_empty_reasoning(msgs); }
         set_var(c, "messages", msgs);
-        set_var(c, "tools", from_json(if tools.len > 0 { tools } else { "[]" }, true));
-        set_var(c, "bos_token", mk_str("", true));
-        set_var(c, "eos_token", mk_str("", true));
+        set_var(c, "tools", from_json(if tools.len > 0 { tools } else { "[]" }, MARK_INPUT));
+        set_var(c, "bos_token", mk_str("", MARK_INPUT));
+        set_var(c, "eos_token", mk_str("", MARK_INPUT));
         set_var(c, "add_generation_prompt", mk_bool(true));
         if setup == Setup.Preserve {
             set_var(c, "enable_thinking", mk_bool(true));
@@ -99,7 +99,7 @@ fn probe(p: Program, messages: const u8[:], tools: const u8[:], setup: Setup) ->
         pr.ok = ok;
         if !ok { caps_out.clear(); }
         if ok || attempt == 1 { break; }
-        add_reasoning = add_empty_reasoning(from_json(messages, true));
+        add_reasoning = add_empty_reasoning(from_json(messages, MARK_INPUT));
         if !add_reasoning { break; }
     }
     return pr;
@@ -115,7 +115,7 @@ fn add_empty_reasoning(msgs: i64) -> bool {
         let role = obj_get_name(m, "role");
         if role < 0 || kind(role) != ValKind.String || sbytes(role) != "assistant" { continue; }
         if obj_find_name(m, "reasoning_content") >= 0 { continue; }
-        obj_set_name(m, "reasoning_content", mk_str("", true));
+        obj_set_name(m, "reasoning_content", mk_str("", MARK_INPUT));
         added = true;
     }
     return added;

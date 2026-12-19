@@ -2,6 +2,7 @@
 // read get a prompt and output parser of their own. detect picks the
 // handler from the template's source, in llama.cpp's order.
 // port-of: common/parsers/parsers.cpp, common/chat.cpp (common_chat_template_detect_params_init)
+// port-of: common/parsers/apertus.cpp common/parsers/olala.cpp
 // port-of: common/parsers/cohere2moe.cpp common/parsers/deepseek.cpp common/parsers/functionary-v3-2.cpp common/parsers/gemma4.cpp
 // port-of: common/parsers/gigachat-v3.cpp common/parsers/gpt-oss.cpp common/parsers/harmony-xml.cpp common/parsers/inkling.cpp
 // port-of: common/parsers/k2-horizon.cpp common/parsers/kimi-k2.cpp common/parsers/kimi-k3.cpp common/parsers/lfm2.cpp common/parsers/ling3.cpp
@@ -25,6 +26,7 @@ fn handler_name(h: chat_render::Handler) -> const u8[:] {
         KimiK3 => "Kimi K3", K2Horizon => "K2 Horizon", Ling3 => "Ling 3", Cohere2moe => "Cohere2 MoE", Lfm2 => "LFM2",
         Lfm2_5 => "LFM2.5", GigachatV3 => "GigaChat v3", MinimaxM3 => "MiniMax M3", DeepseekV3_2 => "DeepSeek V3.2",
         Gemma4 => "Gemma 4", Minicpm5 => "MiniCPM5", TranslateGemma => "TranslateGemma", Qwen3Coder => "Qwen3-Coder",
+        Apertus1_5 => "Apertus 1.5", Olala => "Olala",
         None, Inkling => "?",
     };
 }
@@ -35,12 +37,15 @@ fn is_lfm2(src: const u8[:]) -> bool { find(src, "<|tool_list_start|>") >= 0 && 
 // common_chat_template_detect_params_init: the handler, None for the autoparser.
 fn detect(src: const u8[:]) -> chat_render::Handler {
     fn has(s: const u8[:]) -> bool { find(src, s) >= 0 }
+    if has("You are Apertus 1.5 Omni") && has("<|inner_prefix|>") && has("<|tools_prefix|>") { return chat_render::Handler.Apertus1_5; }
     if has("[SYSTEM_PROMPT]") && has("[TOOL_CALLS]") && has("[ARGS]") && !has("[CALL_ID]") { return chat_render::Handler.Ministral3; }
     if has("chat_format=llm-jp-harmony-v1") { return chat_render::Handler.LlmJpHarmony; }
     if has("<|channel|>") && has("<|constrain|>xml") && has("rfl:parameter") { return chat_render::Handler.HarmonyXml; }
     if has("<|channel|>") { return chat_render::Handler.GptOss; }
     if has("to=commentary") && has("<|eom|>") { return chat_render::Handler.MuseSpark; }
     if has("<atem:function_calls>") && has("<|eom|>") { return chat_render::Handler.MuseGlimmer; }
+    // Olala: <|channel_start|>{analysis,final,tools}<|content|>...<|channel_end|>, XML tool calls with JSON arguments
+    if has("<|channel_start|>") && has("<toolcalls>") { return chat_render::Handler.Olala; }
     if has(">>>all") && has(">>>${recipient}") { return chat_render::Handler.FunctionaryV3_2; }
     if has("<|tool_calls_section_begin|>") && has("<|tool_call_begin|>") { return chat_render::Handler.KimiK2; }
     if has("<|open|>") && has("<|close|>") && has("<|end_of_msg|>") { return chat_render::Handler.KimiK3; }
@@ -135,7 +140,7 @@ fn init_lfm2(t: chat_render::Template, g: chat_render::Gen, tool_list_tokens: bo
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
             let r = jinja::obj_get_name(m, "reasoning_content");
@@ -170,7 +175,7 @@ fn init_lfm2(t: chat_render::Template, g: chat_render::Gen, tool_list_tokens: bo
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -240,7 +245,7 @@ fn init_minicpm5(t: chat_render::Template, g: chat_render::Gen) {
         gp.append("<|im_start|>assistant\n<think>\n");
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append("\n</think>\n\n"); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -351,19 +356,34 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
     chat_render::add_delim(chat_render::Role.Assistant, "<|im_start|>assistant");
     chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>user\n<tool_response>");
     chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>tool_response");
+    chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>tool\n");     // Qwen4
     chat_render::add_delim(chat_render::Role.User, "<|im_start|>user");
     let GEN_PREFIX = "<|im_start|>assistant\n";
+    let supports_reasoning = find(chat_render::source(t), "<think>") >= 0;
+    // compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
+    // "<think>\n...\n</think>\n\n" of Qwen3.5; the template shows it when thinking is turned off
+    var compact_think = false;
+    if supports_reasoning {
+        let probe = chat_render::Gen { messages: "[{\"role\":\"user\",\"content\":\"x\"}]", add_generation_prompt: true, enable_thinking: false, .. };
+        var probe_gp: u8[>..] = [];
+        fn probe_body() {
+            chat_render::generation_prompt(t, probe, chat_render::Override { .. }, probe_gp);
+            compact_think = ends_with(probe_gp, "<think></think>");
+        }
+        // a template that cannot render without thinking keeps the default layout
+        exception::try<jinja::Fail>(probe_body);
+    }
     var gp: u8[>..] = [];
     render(t, g, chat_render::Override { .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
-    let supports_reasoning = find(chat_render::source(t), "<think>") >= 0;
     chat_render::supports_thinking = supports_reasoning;
     preserve("<tool_call>");
     preserve("</tool_call>");
     let is_qwen3_coder = !supports_reasoning;
     if supports_reasoning {
         chat_render::thinking_start.append("<think>");
-        chat_render::list_push(chat_render::thinking_ends, "\n</think>");
+        // both </think> and <tool_call> end the reasoning; the newline variant first, so the forced message has it
+        if !compact_think { chat_render::list_push(chat_render::thinking_ends, "\n</think>"); }
         chat_render::list_push(chat_render::thinking_ends, "</think>");
         chat_render::list_push(chat_render::thinking_ends, "<tool_call>");
         preserve("<think>");
@@ -377,12 +397,12 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
         gp.clear();
         gp.append(GEN_PREFIX);
         if supports_reasoning {
-            gp.append("<think>\n");
+            gp.append(if compact_think { "<think>" } else { "<think>\n" });
             gp.append(g.continue_reasoning);
-            if g.continue_final_message == chat_render::Continue.Content { gp.append("\n</think>\n\n"); }
+            if g.continue_final_message == chat_render::Continue.Content { gp.append(if compact_think { "</think>" } else { "\n</think>\n\n" }); }
         }
         if g.continue_final_message == chat_render::Continue.Content { gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -421,8 +441,18 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
         root = peg::seq2(generation_prompt, peg::spaced(reasoning, c));
     } else if tools && g.tool_choice != chat_render::ToolChoice.None {
         let arg_close = chat_peg::tool_arg_close(peg::literal("\n</parameter>\n"));
+        // the model may write an empty string with a single "\n"
+        var arg_lead = -1;
+        {
+            let e = peg::eps();
+            let nl = peg::literal("\n");
+            let close = peg::literal("\n</parameter>\n");
+            let pk = peg::peek(close);
+            arg_lead = peg::gbnf(peg::choice2(peg::choice2(pk, nl), e), "");
+        }
         let sv = chat_peg::tool_arg_string_value(peg::until("\n</parameter>\n"));
-        let arg_string = peg::rule("xml-arg-string", peg::through(sv, arg_close), false);
+        let th = peg::through(sv, arg_close);
+        let arg_string = peg::rule("xml-arg-string", peg::seq2(arg_lead, th), false);
         let min_calls = if g.tool_choice == chat_render::ToolChoice.Required { 1 } else { 0 };
         let more = if g.parallel_tool_calls { peg::zero_or_more(peg::ref("tool-call")) } else { peg::eps() };
         var starts = peg::token("<tool_call>");
@@ -432,6 +462,7 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
             let func = function_of(i);
             guard func >= 0 else { continue; }
             let name = str(chat_peg::jstr(chat_peg::jget(func, "name")));
+            guard chat_peg::tool_allowed(g.tool_choice == chat_render::ToolChoice.None, name) else { continue; }
             var required_args: i64[>..] = [];
             var optional_args: i64[>..] = [];
             let root_node = chat_peg::params_schema(func);
@@ -439,16 +470,17 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
                 let rule_name = str("tool-", i, "-arg-", k);
                 let pname = str(json_schema::prop_name(root_node, k));
                 let pnode = json_schema::prop_node(root_node, k);
-                // tool_arg_open("<parameter=" + tool_arg_name(literal(name)) + ">\n")
+                // tool_arg_open("<parameter=" + tool_arg_name(literal(name)) + ">")
                 let tan = chat_peg::tool_arg_name(peg::literal(pname));
-                let arg_open = chat_peg::tool_arg_open(peg::chain([peg::cs("<parameter="), peg::ci(tan), peg::cs(">\n")]));
+                let arg_open = chat_peg::tool_arg_open(peg::chain([peg::cs("<parameter="), peg::ci(tan), peg::cs(">")]));
                 let types = json_schema::value_types(pnode);
                 let string_bit = 1 << json_schema::TYPE_STRING;
                 var arg_value = peg::eps();
                 if (types & string_bit) == 0 {
                     let j = peg::json();
                     let jv = chat_peg::tool_arg_json_value(peg::schema(j, str(rule_name, "-schema"), pnode, false));
-                    arg_value = peg::seq2(jv, arg_close);
+                    let nl = peg::literal("\n");
+                    arg_value = peg::seq2(peg::seq2(nl, jv), arg_close);
                 } else if types == string_bit {
                     arg_value = arg_string;
                 } else {
@@ -460,7 +492,9 @@ fn init_qwen3_coder(t: chat_render::Template, g: chat_render::Gen) {
                     if (types & ((1 << json_schema::TYPE_NUMBER) | (1 << json_schema::TYPE_INTEGER))) != 0 { json_value = peg::choice2(json_value, peg::json_number()); }
                     if (types & (1 << json_schema::TYPE_BOOLEAN)) != 0 { json_value = peg::choice2(json_value, peg::json_bool()); }
                     if (types & (1 << json_schema::TYPE_NULL)) != 0 { json_value = peg::choice2(json_value, peg::json_null()); }
-                    let at = peg::atomic(peg::seq2(chat_peg::tool_arg_json_value(json_value), arg_close));
+                    let jv = chat_peg::tool_arg_json_value(json_value);
+                    let nl = peg::literal("\n");
+                    let at = peg::atomic(peg::seq2(peg::seq2(nl, jv), arg_close));
                     arg_value = peg::gbnf(peg::choice2(at, arg_string), "xml-arg-string");
                 }
                 let arg_rule = peg::rule(rule_name, chat_peg::tool_arg(peg::seq2(arg_open, arg_value)), false);
@@ -550,6 +584,88 @@ fn inkling_tool_body(json_name: i64, end: i64) -> i64 {
     return peg::spaced(c, close);
 }
 
+// The template makes one message block per content part, but a media
+// marker comes inside the text of a message (inkling_split_media):
+// <header><|content_text|>{media}text<|end_message|> -->
+// <header>{media}<|end_message|><header><|content_text|>text<|end_message|>
+fn inkling_split_media() {
+    let TEXT = "<|content_text|>";
+    let END = "<|end_message|>";
+    let MEDIA_BEG = "<__media_";
+    let MEDIA_END = "__>";
+    var src_text: u8[>..] = [];
+    src_text.append(chat_render::prompt);
+    var src: chat_render::PromptPart[>..] = [];
+    for p in chat_render::prompt_parts { src.push(p); }
+    fn text_of(k: i64) -> const u8[:] { src_text[if k == 0 { 0 } else { src[k - 1].end }..src[k].end] }
+    fn is_media(k: i64) -> bool { (src[k].mark & chat_render::MARK_MEDIA) != 0 }
+    var out_text: u8[>..] = [];
+    var out_end: i64[>..] = [];
+    var out_mark: u32[>..] = [];
+    fn push(text: const u8[:], mark: u32) { out_text.append(text); out_end.push(out_text.len); out_mark.push(mark); }
+    fn last_text() -> const u8[:] {
+        let n = out_end.len;
+        return out_text[if n > 1 { out_end[n - 2] } else { 0 }..out_end[n - 1]];
+    }
+    var i = 0;
+    while i < src.len {
+        // the text block is a run of input parts [i, j), with at least one media part
+        var j = i;
+        var has_media = false;
+        while j < src.len && src[j].mark != 0 { has_media = has_media || is_media(j); j++; }
+        let in_text_block = has_media && out_end.len > 0 && out_mark[out_mark.len - 1] == 0 && ends_with(last_text(), TEXT) &&
+            j < src.len && starts_with(text_of(j), END);
+        let header_pos = if in_text_block { rfind(last_text(), "<|message_") } else { -1 };
+        if header_pos < 0 {
+            push(text_of(i), src[i].mark);
+            i++;
+            continue;
+        }
+        var header: u8[>..] = [];
+        header.append(last_text()[header_pos..last_text().len - TEXT.len]);
+        // one segment per marker, neighbour markers are merged into one media part
+        var seg_at: i64[>..] = [];
+        var seg_len: i64[>..] = [];
+        var seg_mark: u32[>..] = [];
+        for k in i..j {
+            let start = if k == 0 { 0 } else { src[k - 1].end };
+            let text = text_of(k);
+            if !is_media(k) {
+                if text.len > 0 { seg_at.push(start); seg_len.push(text.len); seg_mark.push(src[k].mark); }
+                continue;
+            }
+            var at = 0;
+            while at < text.len {
+                let rest = text[at..];
+                let end = find(rest, MEDIA_END);
+                let len = if starts_with(rest, MEDIA_BEG) && end >= 0 { end + MEDIA_END.len } else { rest.len };
+                seg_at.push(start + at);
+                seg_len.push(len);
+                seg_mark.push(src[k].mark);
+                at += len;
+            }
+        }
+        var prev_text = false;
+        for k in seg_at.len {
+            let media = (seg_mark[k] & chat_render::MARK_MEDIA) != 0;
+            if k > 0 && (media || !prev_text) {
+                push(str(END, header, if media { "" } else { TEXT }), 0);
+            } else if k == 0 && media {
+                // mtmd opens the media block
+                out_text.resize(out_text.len - TEXT.len);
+                out_end[out_end.len - 1] = out_text.len;
+            }
+            push(src_text[seg_at[k]..seg_at[k] + seg_len[k]], seg_mark[k]);
+            prev_text = !media;
+        }
+        i = j;
+    }
+    chat_render::prompt.clear();
+    chat_render::prompt.append(out_text);
+    chat_render::prompt_parts.clear();
+    for k in out_end.len { chat_render::prompt_parts.push(chat_render::PromptPart { end: out_end[k], mark: out_mark[k] }); }
+}
+
 fn init_inkling(t: chat_render::Template, g: chat_render::Gen) {
     let HEADER = "<|message_model|>";
     let THINK = "<|content_thinking|>";
@@ -560,6 +676,7 @@ fn init_inkling(t: chat_render::Template, g: chat_render::Gen) {
     render(t, g, chat_render::Override { .. }, gp);
     chat_render::format = chat_render::Format.PegNative;
     chat_render::supports_thinking = true;
+    inkling_split_media();
     for tk in [HEADER, THINK, TEXT, TOOL_JSON, END] { preserve(tk); }
     chat_render::thinking_start.append(THINK);
     chat_render::list_push(chat_render::thinking_ends, END);
@@ -580,7 +697,7 @@ fn init_inkling(t: chat_render::Template, g: chat_render::Gen) {
             gp.append(TEXT);
             gp.append(g.continue_content);
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let tools = has_tools();
@@ -660,6 +777,318 @@ fn init_inkling(t: chat_render::Template, g: chat_render::Gen) {
 }
 
 //
+// Olala (olala.cpp): an assistant turn is a sequence of channels, each
+// "<|channel_start|>{name}<|content|>{text}<|channel_end|>": analysis
+// (reasoning), final (answer), then tools when the model calls some:
+// <toolcalls><call id="{id}"><name>{name}</name><arguments>{json}</arguments></call>...</toolcalls>
+// The generation prompt opens the analysis channel, and closes it right
+// away when reasoning is disabled.
+//
+
+fn init_olala(t: chat_render::Template, g: chat_render::Gen) {
+    var gp: u8[>..] = [];
+    render(t, g, chat_render::Override { .. }, gp);
+    chat_render::format = chat_render::Format.PegNative;
+    chat_render::supports_thinking = true;
+    chat_render::thinking_start.append("<|channel_start|>analysis<|content|>");
+    chat_render::list_push(chat_render::thinking_ends, "<|channel_end|>");
+    for tk in ["<|im_start|>", "<|im_end|>", "<|channel_start|>", "<|channel_end|>", "<|content|>"] { preserve(tk); }
+    chat_render::add_delim(chat_render::Role.Assistant, "<|im_start|>assistant");
+    chat_render::add_delim(chat_render::Role.User, "<|im_start|>user");
+    chat_render::add_delim(chat_render::Role.System, "<|im_start|>system");
+    chat_render::add_delim(chat_render::Role.System, "<|im_start|>developer");
+    chat_render::add_delim(chat_render::Role.Tool, "<|im_start|>tool");
+    if chat_render::has_continuation(g) {
+        gp.clear();
+        gp.append("<|im_start|>assistant<|channel_start|>analysis<|content|>");
+        gp.append(g.continue_reasoning);
+        if g.continue_final_message == chat_render::Continue.Content {
+            gp.append("<|channel_end|><|channel_start|>final<|content|>");
+            gp.append(g.continue_content);
+        }
+        chat_render::append_part(gp, 0);
+    }
+    chat_render::gen_prompt.append(gp);
+    let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
+    let tools = has_tools();
+    // any JSON object, even empty, is a response format here
+    let rf = schema_v >= 0 && json_schema::json_kind(schema_v) == json_schema::JsonKind.Object;
+    let include = rf || (tools && g.tool_choice != chat_render::ToolChoice.None);
+    peg::begin();
+    peg::use_tokens = peg::n_tokens() > 0;     // build_chat_peg_parser(inputs.specials, ...)
+    let channel_start = peg::token("<|channel_start|>");
+    let channel_end = peg::token("<|channel_end|>");
+    let open_content = peg::token("<|content|>");
+    var start = -1;
+    {
+        let a = peg::literal("assistant");
+        let im = peg::token("<|im_start|>");
+        start = peg::seq2(im, a);
+    }
+    let text = peg::until_p(peg::token("<|channel_end|>"));
+    fn open(name: const u8[:]) -> i64 {
+        let l = peg::literal(name);
+        return peg::seq2(peg::seq2(channel_start, l), open_content);
+    }
+    var root = -1;
+    if rf {
+        // the answer must be bare JSON: the analysis channel goes even when not extracted
+        let reasoning = if extract { chat_peg::reasoning(text) } else { text };
+        let j = peg::json();
+        let node = json_schema::build_document(schema_v);
+        let response = chat_peg::content(peg::schema(j, "response-format-schema", node, false));
+        let fin = open("final");
+        let rule = peg::rule("response-format", peg::seq2(peg::seq2(fin, response), channel_end), false);
+        let an = open("analysis");
+        root = peg::chain([peg::ci(start), peg::ci(an), peg::ci(reasoning), peg::ci(channel_end), peg::ci(rule)]);
+    } else {
+        // without extraction the analysis channel stays in the content with its markers
+        var analysis = -1;
+        if extract {
+            let rs = chat_peg::reasoning(text);
+            let an = open("analysis");
+            analysis = peg::rule("analysis", peg::seq2(peg::seq2(an, rs), channel_end), false);
+        } else {
+            let an = open("analysis");
+            analysis = peg::rule("analysis", chat_peg::content(peg::seq2(peg::seq2(an, text), channel_end)), false);
+        }
+        var final_msg = -1;
+        {
+            let c = chat_peg::content(text);
+            let fin = open("final");
+            final_msg = peg::rule("final", peg::seq2(peg::seq2(fin, c), channel_end), false);
+        }
+        if tools && g.tool_choice != chat_render::ToolChoice.None {
+            var tool_choice = peg::choice([]);
+            for i in json_schema::json_len(tools_v) {
+                let func = function_of(i);
+                guard func >= 0 else { continue; }
+                let name = str(chat_peg::jstr(chat_peg::jget(func, "name")));
+                // tool_close(literal("</arguments>") + space() + literal("</call>"))
+                var close = -1;
+                {
+                    let c = peg::literal("</call>");
+                    let sp = peg::space();
+                    let a = peg::literal("</arguments>");
+                    close = chat_peg::tool_close(peg::seq2(peg::seq2(a, sp), c));
+                }
+                let args = chat_peg::tool_args_schema(i, func);
+                // tool_open("<call id=\"" + tool_id(until("\"")) + "\">" + space() + "<name>" + tool_name(name) + "</name>" + space() + "<arguments>"), the literals all explicit
+                var open_call = -1;
+                {
+                    let t9 = peg::literal("<arguments>");
+                    let t8 = peg::space();
+                    let t7 = peg::literal("</name>");
+                    let t6 = chat_peg::tool_name(peg::literal(name));
+                    let t5 = peg::literal("<name>");
+                    let t4 = peg::space();
+                    let t3 = peg::literal("\">");
+                    let t2 = chat_peg::tool_id(peg::until("\""));
+                    let t1 = peg::literal("<call id=\"");
+                    open_call = chat_peg::tool_open(peg::chain([peg::ci(t1), peg::ci(t2), peg::ci(t3), peg::ci(t4), peg::ci(t5), peg::ci(t6), peg::ci(t7), peg::ci(t8), peg::ci(t9)]));
+                }
+                let rl = peg::rule(str("tool-", i), chat_peg::tool(peg::seq2(peg::seq2(open_call, args), close)), false);
+                tool_choice = peg::choice2(tool_choice, rl);
+            }
+            // the tools channel opener is the trigger, tool markup written in the answer stays content
+            let min_calls = if g.tool_choice == chat_render::ToolChoice.Required { 1 } else { 0 };
+            let max_calls = if g.parallel_tool_calls { -1 } else { 1 };
+            var calls = -1;
+            {
+                let s6 = peg::space();
+                let s5 = peg::literal("</toolcalls>");
+                let sp = peg::space();
+                let s4 = peg::repeat(peg::seq2(tool_choice, sp), min_calls, max_calls);
+                let s3 = peg::space();
+                let s2 = peg::literal("<toolcalls>");
+                let s1 = peg::space();
+                let rest = peg::chain([peg::ci(s1), peg::ci(s2), peg::ci(s3), peg::ci(s4), peg::ci(s5), peg::ci(s6), peg::ci(channel_end)]);
+                let ot = open("tools");
+                calls = peg::trigger_rule_sr("tools", ot, rest);
+            }
+            if g.tool_choice == chat_render::ToolChoice.Required {
+                let of = peg::optional(final_msg);
+                root = peg::chain([peg::ci(start), peg::ci(analysis), peg::ci(of), peg::ci(calls)]);
+            } else {
+                let ot = peg::optional(calls);
+                let alt = peg::choice2(calls, peg::seq2(final_msg, ot));
+                root = peg::seq2(peg::seq2(start, analysis), alt);
+            }
+        } else {
+            root = peg::chain([peg::ci(start), peg::ci(analysis), peg::ci(final_msg)]);
+        }
+    }
+    chat_render::parser = peg::build(root);
+    if include {
+        // the grammar scans for the trigger itself, so the sampler runs it from the first token
+        build_grammar_as(false, !rf && g.tool_choice == chat_render::ToolChoice.Auto);
+    }
+}
+
+//
+// Apertus 1.5 (apertus.cpp): reasoning <|inner_prefix|>{reasoning}<|inner_suffix|>,
+// tool calls <|tools_prefix|>[{"function_name": { ... }}]<|tools_suffix|>
+//
+
+// The assistant messages' history as content.blocks: the template rejects
+// mixed string and block formats (apertus_1_5_adjust_messages).
+fn apertus_1_5_messages(g: chat_render::Gen, out: u8[>..]&) {
+    var ok = false;
+    fn adjust() {
+        jinja::reset();
+        let arr = jinja::from_json(g.messages, 0);
+        let res = jinja::mk_array();
+        for i in jinja::arr_len(arr) {
+            let m = jinja::arr_at(arr, i);
+            if role_of(m) != "assistant" { jinja::arr_push(res, m); continue; }
+            let blocks = jinja::mk_array();
+            fn add_block(ty: const u8[:], key: const u8[:], v: i64) {
+                let b = jinja::mk_object();
+                jinja::obj_set_name(b, "type", jinja::mk_str(ty, 0));
+                jinja::obj_set_name(b, key, v);
+                jinja::arr_push(blocks, b);
+            }
+            let rc = jinja::obj_get_name(m, "reasoning_content");
+            if rc >= 0 && jinja::kind(rc) == jinja::ValKind.String && jinja::sbytes(rc).len > 0 { add_block("thoughts", "text", rc); }
+            let ct = jinja::obj_get_name(m, "content");
+            if ct >= 0 && jinja::kind(ct) == jinja::ValKind.String && jinja::sbytes(ct).len > 0 { add_block("response", "text", ct); }
+            if has_tool_calls(m) { add_block("tool_calls", "calls", jinja::obj_get_name(m, "tool_calls")); }
+            let content = jinja::mk_object();
+            jinja::obj_set_name(content, "blocks", blocks);
+            // converted["content"] = ..., then reasoning_content and tool_calls erased
+            let converted = jinja::mk_object();
+            var has_content = false;
+            for k in jinja::obj_len(m) {
+                let key = jinja::sbytes(jinja::obj_key(m, k));
+                if key == "content" { jinja::obj_set_name(converted, key, content); has_content = true; }
+                else if key != "reasoning_content" && key != "tool_calls" { jinja::obj_set_name(converted, key, jinja::obj_value(m, k)); }
+            }
+            if !has_content { jinja::obj_set_name(converted, "content", content); }
+            jinja::arr_push(res, converted);
+        }
+        chat_render::dump(out, res);
+        ok = true;
+    }
+    exception::try<jinja::Fail>(adjust);
+    if !ok { fail_render(); }
+}
+
+fn init_apertus_1_5(t: chat_render::Template, g: chat_render::Gen) {
+    let ASSISTANT_START = "<|assistant_start|>";
+    let INNER_START = "<|inner_prefix|>";
+    let INNER_END = "<|inner_suffix|>";
+    let TOOLS_START = "<|tools_prefix|>";
+    let TOOLS_END = "<|tools_suffix|>";
+    var adjusted: u8[>..] = [];
+    apertus_1_5_messages(g, adjusted);
+    var gp: u8[>..] = [];
+    render(t, g, chat_render::Override { has_messages: true, messages: adjusted, .. }, gp);
+    chat_render::format = chat_render::Format.PegNative;
+    chat_render::supports_thinking = true;
+    chat_render::thinking_start.append(INNER_START);
+    chat_render::list_push(chat_render::thinking_ends, INNER_END);
+    for tk in [INNER_START, INNER_END, TOOLS_START, TOOLS_END] { preserve(tk); }
+    chat_render::add_delim(chat_render::Role.Assistant, ASSISTANT_START);
+    chat_render::add_delim(chat_render::Role.Tool, "<|tool_output_start|>");
+    chat_render::add_delim(chat_render::Role.User, "<|user_start|>");
+    chat_render::add_delim(chat_render::Role.System, "<|system_start|>");
+    if chat_render::has_continuation(g) {
+        gp.clear();
+        gp.append(ASSISTANT_START);
+        if g.continue_reasoning.len > 0 {
+            gp.append(INNER_START);
+            gp.append(g.continue_reasoning);
+            if g.continue_final_message == chat_render::Continue.Content { gp.append(INNER_END); }
+        }
+        if g.continue_final_message == chat_render::Continue.Content { gp.append(g.continue_content); }
+        chat_render::append_part(gp, 0);
+    }
+    chat_render::gen_prompt.append(gp);
+    let tools = has_tools() && g.tool_choice != chat_render::ToolChoice.None;
+    let rf = has_response_format();
+    let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
+    let include = rf || tools;
+    peg::begin();
+    let generation_prompt = peg::literal(ASSISTANT_START);
+    let end = peg::end();
+    var reasoning = peg::eps();
+    if extract {
+        let ie = peg::literal(INNER_END);
+        let r = chat_peg::reasoning(peg::until(INNER_END));
+        let is = peg::literal(INNER_START);
+        reasoning = peg::optional(peg::seq2(peg::seq2(is, r), ie));
+    }
+    var root = -1;
+    if rf {
+        let j = peg::json();
+        let node = json_schema::build_document(schema_v);
+        let c = chat_peg::content(peg::schema(j, "response-format-schema", node, false));
+        root = peg::chain([peg::ci(generation_prompt), peg::ci(reasoning), peg::ci(c), peg::ci(end)]);
+    } else if !tools {
+        let c = chat_peg::content(peg::rest());
+        root = peg::chain([peg::ci(generation_prompt), peg::ci(reasoning), peg::ci(c), peg::ci(end)]);
+    } else {
+        var tool_choice = peg::choice([]);
+        for i in json_schema::json_len(tools_v) {
+            let func = function_of(i);
+            guard func >= 0 else { continue; }
+            let name = str(chat_peg::jstr(chat_peg::jget(func, "name")));
+            // no prefix of the name emitted before the whole JSON key is there
+            var key = -1;
+            {
+                let k7 = peg::literal(":");
+                let k6 = peg::space();
+                let k5 = peg::literal("\"");
+                let k4 = chat_peg::tool_name(peg::literal(name));
+                let k3 = peg::literal("\"");
+                let k2 = peg::space();
+                let k1 = chat_peg::tool_open(peg::literal("{"));
+                key = peg::atomic(peg::chain([peg::ci(k1), peg::ci(k2), peg::ci(k3), peg::ci(k4), peg::ci(k5), peg::ci(k6), peg::ci(k7)]));
+            }
+            let tc = chat_peg::tool_close(peg::literal("}"));
+            let s2 = peg::space();
+            let j = peg::json();
+            let node = chat_peg::params_schema(func);
+            let ta = chat_peg::tool_args(peg::schema(j, str("tool-", name, "-schema"), node, false));
+            let s1 = peg::space();
+            let body = peg::chain([peg::ci(key), peg::ci(s1), peg::ci(ta), peg::ci(s2), peg::ci(tc)]);
+            tool_choice = peg::choice2(tool_choice, peg::rule(str("tool-", name), chat_peg::tool(body), false));
+        }
+        var tool_calls = tool_choice;
+        if g.parallel_tool_calls {
+            let sb = peg::space();
+            let comma = peg::literal(",");
+            let sa = peg::space();
+            let more = peg::zero_or_more(peg::chain([peg::ci(sa), peg::ci(comma), peg::ci(sb), peg::ci(tool_choice)]));
+            tool_calls = peg::seq2(tool_calls, more);
+        }
+        // the EOG token is allowed once the tool call JSON is complete
+        let suffix = peg::optional(peg::literal(TOOLS_END));
+        var tool_section = -1;
+        {
+            let u8_ = peg::space();
+            let u7 = peg::literal("]");
+            let u6 = peg::space();
+            let u4 = peg::space();
+            let u3 = peg::literal("[");
+            let u2 = peg::space();
+            let u1 = peg::literal(TOOLS_START);
+            tool_section = peg::trigger_rule("tool-call", peg::chain([peg::ci(u1), peg::ci(u2), peg::ci(u3), peg::ci(u4), peg::ci(tool_calls), peg::ci(u6), peg::ci(u7), peg::ci(u8_), peg::ci(suffix)]));
+        }
+        let content_before = chat_peg::content(peg::until(TOOLS_START));
+        let content_after = chat_peg::content(peg::rest());
+        let calls = if g.tool_choice == chat_render::ToolChoice.Required { tool_section } else { peg::optional(tool_section) };
+        root = peg::chain([peg::ci(generation_prompt), peg::ci(reasoning), peg::ci(content_before), peg::ci(calls), peg::ci(content_after), peg::ci(end)]);
+    }
+    chat_render::parser = peg::build(root);
+    if include {
+        let lazy = !(rf || g.tool_choice == chat_render::ToolChoice.Required);
+        build_grammar(lazy);
+        if tools && lazy { chat_render::add_trigger(chat_render::Trigger.Word, TOOLS_START); }
+    }
+}
+
+//
 // dispatch
 //
 
@@ -689,6 +1118,8 @@ fn init_handler(t: chat_render::Template, g: chat_render::Gen) {
     if h == chat_render::Handler.MuseGlimmer { init_muse_glimmer(t, g); return; }
     if h == chat_render::Handler.MuseSpark { init_muse_spark(t, g); return; }
     if h == chat_render::Handler.HarmonyXml { init_harmony_xml(t, g); return; }
+    if h == chat_render::Handler.Apertus1_5 { init_apertus_1_5(t, g); return; }
+    if h == chat_render::Handler.Olala { init_olala(t, g); return; }
     json_schema::fail(str("the dedicated handler ", handler_name(h), " is not ported yet"));
 }
 
@@ -1077,7 +1508,7 @@ fn init_gemma4(t: chat_render::Template, g: chat_render::Gen) {
         // keeps the model from its reasoning tokens
         gp.clear();
         gp.append("<|turn>model\n");
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::format = chat_render::Format.PegGemma4;
     chat_render::supports_thinking = true;
@@ -1098,7 +1529,7 @@ fn init_gemma4(t: chat_render::Template, g: chat_render::Gen) {
         gp.append("<|channel>thought\n");
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append("<channel|>"); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let tools = has_tools();
@@ -1304,7 +1735,7 @@ fn init_translate_gemma(t: chat_render::Template, g: chat_render::Gen) {
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
             guard role_of(m) == "user" else { continue; }
@@ -1320,10 +1751,10 @@ fn init_translate_gemma(t: chat_render::Template, g: chat_render::Gen) {
                 }
             }
             let part = jinja::mk_object();
-            jinja::obj_set_name(part, "type", jinja::mk_str("text", false));
-            jinja::obj_set_name(part, "text", jinja::mk_str(text, false));
-            jinja::obj_set_name(part, "source_lang_code", jinja::mk_str(src_lang, false));
-            jinja::obj_set_name(part, "target_lang_code", jinja::mk_str(tgt_lang, false));
+            jinja::obj_set_name(part, "type", jinja::mk_str("text", 0));
+            jinja::obj_set_name(part, "text", jinja::mk_str(text, 0));
+            jinja::obj_set_name(part, "source_lang_code", jinja::mk_str(src_lang, 0));
+            jinja::obj_set_name(part, "target_lang_code", jinja::mk_str(tgt_lang, 0));
             let parts = jinja::mk_array();
             jinja::arr_push(parts, part);
             jinja::obj_set_name(m, "content", parts);
@@ -1340,7 +1771,7 @@ fn init_translate_gemma(t: chat_render::Template, g: chat_render::Gen) {
         gp.clear();
         gp.append("<start_of_turn>model\n");
         gp.append(g.continue_content);
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1363,7 +1794,7 @@ fn init_gigachat_v3(t: chat_render::Template, g: chat_render::Gen) {
         gp.clear();
         gp.append("assistant<|role_sep|>\n");
         gp.append(g.continue_content);
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let tools = has_tools();
@@ -1426,7 +1857,7 @@ fn init_functionary_v3_2(t: chat_render::Template, g: chat_render::Gen) {
         gp.clear();
         gp.append("<|start_header_id|>assistant<|end_header_id|>\n\n>>>all\n");
         gp.append(g.continue_content);
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1523,7 +1954,7 @@ fn init_cohere2moe(t: chat_render::Template, g: chat_render::Gen) {
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(TEXT_START); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1604,7 +2035,7 @@ fn init_kimi_k2(t: chat_render::Template, g: chat_render::Gen) {
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1705,7 +2136,7 @@ fn init_kimi_k3(t: chat_render::Template, g: chat_render::Gen) {
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(RESP_START); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1799,7 +2230,7 @@ fn init_ministral_3(t: chat_render::Template, g: chat_render::Gen) {
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         let out = jinja::mk_array();
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
@@ -1809,7 +2240,7 @@ fn init_ministral_3(t: chat_render::Template, g: chat_render::Gen) {
             let rc = jinja::obj_get_name(m, "reasoning_content");
             if rc >= 0 && jinja::kind(rc) == jinja::ValKind.String {
                 let b = jinja::mk_object();
-                jinja::obj_set_name(b, "type", jinja::mk_str("thinking", false));
+                jinja::obj_set_name(b, "type", jinja::mk_str("thinking", 0));
                 jinja::obj_set_name(b, "thinking", rc);
                 jinja::arr_push(content, b);
             }
@@ -1817,7 +2248,7 @@ fn init_ministral_3(t: chat_render::Template, g: chat_render::Gen) {
             if c >= 0 {
                 if jinja::kind(c) == jinja::ValKind.String {
                     let b = jinja::mk_object();
-                    jinja::obj_set_name(b, "type", jinja::mk_str("text", false));
+                    jinja::obj_set_name(b, "type", jinja::mk_str("text", 0));
                     jinja::obj_set_name(b, "text", c);
                     jinja::arr_push(content, b);
                 } else if jinja::kind(c) == jinja::ValKind.Array {
@@ -1859,7 +2290,7 @@ fn init_ministral_3(t: chat_render::Template, g: chat_render::Gen) {
         gp.append("[THINK]");
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append("[/THINK]"); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -1929,7 +2360,7 @@ fn harmony_messages(g: chat_render::Gen, out: u8[>..]&) {
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         let res = jinja::mk_array();
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
@@ -1962,7 +2393,7 @@ fn prompt_replace_last(from: const u8[:], to: const u8[:]) {
     while k > 0 {
         k--;
         let p = chat_render::prompt_parts[k];
-        guard !p.input else { continue; }
+        guard p.mark == 0 else { continue; }
         let start = if k == 0 { 0 } else { chat_render::prompt_parts[k - 1].end };
         let text = chat_render::prompt[start..p.end];
         var pos = -1;
@@ -2006,7 +2437,7 @@ fn harmony_common(t: chat_render::Template, g: chat_render::Gen, gp: u8[>..]&) {
             gp.append("<|end|><|start|>assistant<|channel|>final<|message|>");
             gp.append(g.continue_content);
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
 }
@@ -2310,7 +2741,7 @@ fn init_deepseek_v3_2(t: chat_render::Template, g: chat_render::Gen) {
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         if is_v4 {
             deepseek_v4_sort_tool_results(arr);
             chat_render::dump(adjusted, arr);
@@ -2396,7 +2827,7 @@ fn init_deepseek_v3_2(t: chat_render::Template, g: chat_render::Gen) {
             gp.append(g.continue_reasoning);
             if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let require_tools = g.tool_choice == chat_render::ToolChoice.Required;
@@ -2594,7 +3025,7 @@ fn init_ling3(t: chat_render::Template, g: chat_render::Gen) {
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     // the generation prompt opens the think block when thinking is on
@@ -2720,10 +3151,13 @@ fn init_ling3(t: chat_render::Template, g: chat_render::Gen) {
 //
 
 // optional(THINK_START + space() + through(body, think_end))
+// think_start, the body, and think_end or, only peeked as the tool call rule
+// takes it, the start of the tool calls
 fn k2h_think_block(think_start: const u8[:], body: i64, think_end: i64) -> i64 {
-    let th = peg::through(body, think_end);
+    let section = peg::literal("<ifm|tool_calls>");
+    let close = peg::choice2(think_end, peg::peek(section));
     let s = peg::space();
-    return peg::optional(peg::chain([peg::cs(think_start), peg::ci(s), peg::ci(th)]));
+    return peg::optional(peg::chain([peg::cs(think_start), peg::ci(s), peg::ci(body), peg::ci(close)]));
 }
 
 fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
@@ -2732,11 +3166,11 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
     var ok = false;
     fn adjust() {
         jinja::reset();
-        let arr = jinja::from_json(g.messages, false);
+        let arr = jinja::from_json(g.messages, 0);
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
             if role_of(m) == "assistant" && jinja::obj_get_name(m, "reasoning_content") < 0 {
-                jinja::obj_set_name(m, "reasoning_content", jinja::mk_str("", false));
+                jinja::obj_set_name(m, "reasoning_content", jinja::mk_str("", 0));
             }
         }
         chat_render::dump(adjusted, arr);
@@ -2783,6 +3217,8 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
     let rf = has_response_format();
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
     let include = rf || (tools && g.tool_choice != chat_render::ToolChoice.None);
+    // a tool call may start before the thought is closed: the real closers stay first, the budget sampler forces them
+    chat_render::list_push(chat_render::thinking_ends, SECTION_START);
     if chat_render::has_continuation(g) {
         gp.clear();
         gp.append(GEN_PREFIX);
@@ -2790,7 +3226,7 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
         gp.push(10);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     var ends: const u8[:][>..] = [];
@@ -2800,6 +3236,7 @@ fn init_k2_horizon(t: chat_render::Template, g: chat_render::Gen) {
     let generation_prompt = peg::literal(GEN_PREFIX);
     var think_end = peg::choice([]);
     for e in ends { think_end = peg::choice2(think_end, peg::literal(e)); }
+    ends.push(SECTION_START);
     let think_body = peg::until_one_of(ends);
     var reasoning = -1;
     if extract {
@@ -3095,7 +3532,7 @@ fn init_minimax_m3(t: chat_render::Template, g: chat_render::Gen) {
         gp.append(THINK_START);
         gp.append(g.continue_reasoning);
         if g.continue_final_message == chat_render::Continue.Content { gp.append(THINK_END); gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     peg::begin();
@@ -3301,7 +3738,7 @@ fn init_muse_glimmer(t: chat_render::Template, g: chat_render::Gen) {
             gp.append("<|eom|><|start|>assistant to=user<|message|>");
             gp.append(g.continue_content);
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
@@ -3443,7 +3880,7 @@ fn init_muse_spark(t: chat_render::Template, g: chat_render::Gen) {
             gp.append("<|eom|><|start|>assistant to=user<|message|>");
             gp.append(g.continue_content);
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let extract = g.reasoning_format != chat_render::ReasoningFormat.None;
@@ -3603,7 +4040,7 @@ fn init_harmony_xml(t: chat_render::Template, g: chat_render::Gen) {
             gp.append("<|end|><|start|>assistant<|channel|>final<|message|>");
             gp.append(g.continue_content);
         }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     let tools = has_tools();

@@ -22,10 +22,10 @@ has the summary.
 | lazy grammars (word and token triggers) | ported | through the tool call grammars below |
 | sampling: adaptive-p, infill; regex grammar triggers | not yet | |
 | built-in chat templates (`llama_chat_apply_template`, 54 of them, and their detection from a Jinja source) | ported | `tests/chat_template`, `tools/simple_chat` |
-| Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marking, caps) | ported | `tests/jinja`: all 406 cases of `test-jinja.cpp`, and its caps, stats and string-parts checks |
+| Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marks as a bitmask, caps) | ported | `tests/jinja`: all 469 cases of `test-jinja.cpp`, and its caps, stats, string-parts, custom-mark and `value_mark_input` checks |
 | Jinja chat templates (`common_chat_templates_init`/`apply`, the prompt) | ported | `tests/chat_template`, `tools/completion --jinja` |
 | PEG parsers (`common/peg-parser`) | ported | `tests/peg`: test-gbnf-generation's cases and parse cases of test-basic |
-| tool call and reasoning parsers: the differential autoparser, the 22 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 83 templates of `models/templates`; `tests/chat_peg`: all 603 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt, grammar, triggers, and the messages of whole and cut outputs) |
+| tool call and reasoning parsers: the differential autoparser, the 24 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 87 templates of `models/templates`; `tests/chat_peg`: all 648 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt and the mark of each of its parts, grammar, triggers, and the messages of whole and cut outputs), and its `test_inkling2_media_blocks` and `test_media_marker_marks` |
 | `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors, session files (`--prompt-cache`, `--prompt-cache-all`, `--prompt-cache-ro`) | ported | `tools/completion`; the session files with `scripts/compare-prompt-cache.sh` ([below](#session-files---prompt-cache)) |
 | a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp) | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)), through `--prompt-cache` and through the server's slot files ([below](#slot-files---slot-save-path)) |
 | `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.sh`: 31 requests and ten chats through the prompt cache, the same responses, slots included, on 67 of the 68 models of the regression list (PLM is the other) |
@@ -1589,9 +1589,14 @@ conversations and reads its markers off the differences. The PEG parsers
 (`common/peg.goose`) also write the grammar; their GBNF names carry parser
 ids, so the parsers are made in the order GCC evaluates the C++ expressions
 (right operand of `+` first), and the grammars come out the same text.
-`tests/chat_peg` runs test-chat.cpp's 603 PEG cases against what llama.cpp
-makes of them (`scripts/gen-peg-chat-cases.sh`), and `tests/autoparser` the
-analysis of every template (`scripts/gen-autoparser-cases.sh`).
+The prompt keeps the mark of each part, as llama.cpp's `common_chat_prompt`
+does: 0 for template text, else `MARK_INPUT` and `MARK_MEDIA` for the text
+of `media_marker` content parts (split out of the messages' strings before
+the render), and a continued message's reasoning and content marked as
+input again. `tests/chat_peg` runs test-chat.cpp's 648 PEG cases against
+what llama.cpp makes of them, the marks included
+(`scripts/gen-peg-chat-cases.sh`), and `tests/autoparser` the analysis of
+every template (`scripts/gen-autoparser-cases.sh`).
 
 ## JSON schemas
 
@@ -1608,7 +1613,9 @@ and `tools/completion -j` writes the same text as `llama-completion`.
 `common/jinja*.goose` is llama.cpp's Jinja engine, the one its chat
 templates run on. Its values are indices into arenas (llama.cpp shares
 them through `shared_ptr`), strings keep which parts came from the user's
-input, and errors are `exception::throw`s with llama.cpp's messages.
+input (a bitmask: `MARK_INPUT` and the bits a caller adds, kept through
+`split`, `join` and `tojson`), and errors are `exception::throw`s with
+llama.cpp's messages.
 `tests/jinja` renders every template case of llama.cpp's `test-jinja.cpp`
 and compares with what llama.cpp's engine makes of it (output, error, or
 not implemented); `scripts/gen-jinja-cases.sh` regenerates

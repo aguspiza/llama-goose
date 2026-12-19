@@ -47,7 +47,8 @@ static void record_case(const std::string & path, common_chat_templates * tmpls,
     json inputs = json::object();
     inputs["messages"]               = common_chat_msgs_to_json_oaicompat(p.messages);
     inputs["tools"]                  = p.tools.empty() ? json() : common_chat_tools_to_json_oaicompat(p.tools);
-    inputs["tool_choice"]            = (int) p.tool_choice;
+    inputs["tool_choice"]            = (int) p.tool_choice.mode;
+    inputs["tool_choice_allowed"]    = p.tool_choice.allowed;
     inputs["parallel_tool_calls"]    = p.parallel_tool_calls;
     inputs["reasoning_format"]       = (int) p.reasoning_format;
     inputs["enable_thinking"]        = p.enable_thinking;
@@ -98,7 +99,7 @@ static void record_case(const std::string & path, common_chat_templates * tmpls,
     for (const auto & part : applied.prompt.parts) {
         json pair = json::array();
         pair.push_back(json(part.text));
-        pair.push_back(json(part.is_input));
+        pair.push_back(json((int) part.mark));
         parts.push_back(pair);
     }
     field(parts.dump());

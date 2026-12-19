@@ -53,6 +53,8 @@ struct Inputs {
     continue_final_message: chat_render::Continue = chat_render::Continue.None,
     tools: const Tool[:] = [],
     tool_choice: chat_render::ToolChoice = chat_render::ToolChoice.Auto,
+    // the names of the tools the model may call, each NUL-terminated, every tool when empty (common_chat_tool_choice::allowed)
+    tools_allowed: const u8[:] = "",
     parallel_tool_calls: bool = false,
     reasoning_format: chat_render::ReasoningFormat = chat_render::ReasoningFormat.None,
     enable_thinking: bool = true,
@@ -216,8 +218,8 @@ fn tools_json(out: u8[>..]&, tools: const Tool[:]) {
 // It throws jinja::Fail.
 fn fixed_messages(t: chat_render::Template, msgs_json: const u8[:], out: u8[>..]&) {
     jinja::reset();
-    let arr = jinja::from_json(msgs_json, false);
-    chat_render::normalize(t, arr, false);
+    let arr = jinja::from_json(msgs_json, 0);
+    chat_render::normalize(t, arr, 0);
     let src = chat_render::source(t);
     // developer is system, but for GPT-OSS
     if find(src, "<|channel|>") < 0 {
@@ -225,7 +227,7 @@ fn fixed_messages(t: chat_render::Template, msgs_json: const u8[:], out: u8[>..]
             let m = jinja::arr_at(arr, i);
             let r = jinja::obj_get_name(m, "role");
             if r >= 0 && jinja::kind(r) == jinja::ValKind.String && jinja::sbytes(r) == "developer" {
-                jinja::obj_set_name(m, "role", jinja::mk_str("system", false));
+                jinja::obj_set_name(m, "role", jinja::mk_str("system", 0));
             }
         }
     }
@@ -234,7 +236,7 @@ fn fixed_messages(t: chat_render::Template, msgs_json: const u8[:], out: u8[>..]
         for i in jinja::arr_len(arr) {
             let m = jinja::arr_at(arr, i);
             if jinja::obj_get_name(m, "tool_calls") >= 0 && jinja::obj_get_name(m, "content") < 0 {
-                jinja::obj_set_name(m, "content", jinja::mk_str("", false));
+                jinja::obj_set_name(m, "content", jinja::mk_str("", 0));
             }
         }
     }
@@ -250,7 +252,7 @@ fn fixed_messages(t: chat_render::Template, msgs_json: const u8[:], out: u8[>..]
                 let a = jinja::obj_get_name(f, "arguments");
                 guard a >= 0 && jinja::kind(a) == jinja::ValKind.String else { continue; }
                 let text = str(jinja::sbytes(a));
-                jinja::obj_set_name(f, "arguments", jinja::from_json(text, false));
+                jinja::obj_set_name(f, "arguments", jinja::from_json(text, 0));
             }
         }
     }
@@ -293,7 +295,7 @@ fn system_not_supported(arr: i64) {
         joined.append(jinja::sbytes(a));
         joined.push(10);
         joined.append(jinja::sbytes(b));
-        jinja::obj_set_name(second, "content", jinja::mk_str(joined, false));
+        jinja::obj_set_name(second, "content", jinja::mk_str(joined, 0));
     }
     let base = jinja::vals[arr].a;
     for k in n - 1 { jinja::items[base + k] = jinja::items[base + k + 1]; }
@@ -382,6 +384,10 @@ fn apply(ts: Templates, inp: Inputs) -> bool {
     l_schema.append(inp.json_schema);
     var l_grammar: u8[>..] = [];
     l_grammar.append(inp.grammar);
+    chat_peg::tools_allowed.clear();
+    chat_peg::tools_allowed.append(inp.tools_allowed);
+    chat_render::clear_media_markers();
+    for m in inp.messages { for p in m.parts { if p.kind == "media_marker" { chat_render::add_media_marker(p.text); } } }
     cur_tool_choice = inp.tool_choice;
     cur_parallel = inp.parallel_tool_calls;
     cur_reasoning_format = inp.reasoning_format;
@@ -404,7 +410,11 @@ fn apply(ts: Templates, inp: Inputs) -> bool {
     schema_text.append(l_schema);
     grammar_text.clear();
     grammar_text.append(l_grammar);
-    return apply_current();
+    guard apply_current() else { return false; }
+    if cur_cont != chat_render::Continue.None && cur_has_cont_msg {
+        chat_render::mark_continuation(continue_content, continue_reasoning);
+    }
+    return true;
 }
 
 fn apply_current() -> bool {

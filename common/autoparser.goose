@@ -229,9 +229,12 @@ fn assistant_reasoning(content: const u8[:]) -> u8[>..] {
     return str("{\"role\":\"assistant\",\"content\":\"", content, "\",\"reasoning_content\":\"", THINKING_CONTENT, "\"}");
 }
 
-// build_tool_call: args a JSON object's text
+// build_tool_call: args a JSON object's text, passed as a JSON string to a
+// template that does not take object arguments
 fn tool_call(name: const u8[:], args: const u8[:], id: const u8[:]) -> u8[>..] {
-    return str("{\"id\":\"", id, "\",\"type\":\"function\",\"function\":{\"name\":\"", name, "\",\"arguments\":", args, "}}");
+    var arguments: u8[>..] = [];
+    if tmpl.caps.supports_object_arguments { arguments.append(args); } else { json_schema::json_string(arguments, args); }
+    return str("{\"id\":\"", id, "\",\"type\":\"function\",\"function\":{\"name\":\"", name, "\",\"arguments\":", arguments, "}}");
 }
 
 fn two_args() -> u8[>..] { str("{\"", ARG_FIRST, "\":\"XXXX\",\"", ARG_SECOND, "\":\"YYYY\"}") }
@@ -1414,6 +1417,7 @@ fn analyze_tmpl() -> bool {
 // what the parser depends on of the generation_params, and its JSON read
 // into json_schema values
 var g_tool_choice = chat_render::ToolChoice.Auto;
+fn tool_choice_arg() -> chat_peg::ToolChoiceArg { chat_peg::ToolChoiceArg { filter: true, none: g_tool_choice == chat_render::ToolChoice.None } }
 var g_parallel = true;
 var g_reasoning_format = chat_render::ReasoningFormat.None;
 var tools_v = -1;
@@ -1497,12 +1501,12 @@ fn build_tools_json_native() -> i64 {
     var tools_parser = peg::eps();
     if section_start.len == 0 && per_call_start.len > 0 {
         let single = chat_peg::standard_json_tools(per_call_start, per_call_end, tools_v, g_parallel, required, nf, af,
-            tools_array_wrapped, fun_name_is_key, id_field, gen_id_field, order, openai_wrapper_trigger);
+            tools_array_wrapped, fun_name_is_key, id_field, gen_id_field, order, openai_wrapper_trigger, tool_choice_arg());
         let s = peg::space();
         tools_parser = peg::trigger_rule("tool-calls", peg::one_or_more(peg::seq2(single, s)));
     } else {
         tools_parser = chat_peg::standard_json_tools(section_start, section_end, tools_v, g_parallel, required, nf, af,
-            tools_array_wrapped, fun_name_is_key, id_field, gen_id_field, order, openai_wrapper_trigger);
+            tools_array_wrapped, fun_name_is_key, id_field, gen_id_field, order, openai_wrapper_trigger, tool_choice_arg());
     }
     if content_always_wrapped() {
         let wrapped = build_optional_wrapped();
@@ -1611,6 +1615,7 @@ fn build_tools_tag_json() -> i64 {
         guard is_function_tool(tool) else { continue; }
         let func = chat_peg::jget(tool, "function");
         let name = str(chat_peg::jstr(chat_peg::jget(func, "name")));
+        guard chat_peg::tool_allowed(g_tool_choice == chat_render::ToolChoice.None, name) else { continue; }
         var have_call_id = false;
         var call_id_section = peg::eps();
         let cid = call_id_parser(false);
@@ -1667,6 +1672,7 @@ fn build_tools_tag_tagged() -> i64 {
         guard is_function_tool(tool) else { continue; }
         let func = chat_peg::jget(tool, "function");
         let name = str(chat_peg::jstr(chat_peg::jget(func, "name")));
+        guard chat_peg::tool_allowed(g_tool_choice == chat_render::ToolChoice.None, name) else { continue; }
         var required: i64[>..] = [];
         var optional: i64[>..] = [];
         let root = chat_peg::params_schema(func);
@@ -1857,7 +1863,7 @@ fn generate(g: chat_render::Gen) {
             if g.continue_final_message == chat_render::Continue.Content { gp.append(r_end); }
         }
         if g.continue_final_message == chat_render::Continue.Content { gp.append(g.continue_content); }
-        chat_render::append_part(gp, false);
+        chat_render::append_part(gp, 0);
     }
     chat_render::gen_prompt.append(gp);
     chat_render::parser = build_parser(parser_gp);

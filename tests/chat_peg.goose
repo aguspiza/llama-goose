@@ -231,6 +231,9 @@ fn main() {
         if sp_ids.len > 0 { peg::set_tokens(sp_pieces, sp_ids); } else { peg::clear_tokens(); }
         let tool_choice = match jint(jget(iv, "tool_choice")) {
             0 => chat_render::ToolChoice.Auto, 1 => chat_render::ToolChoice.Required, _ => chat_render::ToolChoice.None };
+        var allowed_names: u8[>..] = [];
+        let av = jget(iv, "tool_choice_allowed");
+        for i in json_schema::json_len(av) { allowed_names.append(jstr(json_schema::json_at(av, i))); allowed_names.push(0); }
         let parallel = jbool(jget(iv, "parallel_tool_calls"));
         let reasoning_format = match jint(jget(iv, "reasoning_format")) {
             0 => chat_render::ReasoningFormat.None, 1 => chat_render::ReasoningFormat.Auto,
@@ -257,7 +260,7 @@ fn main() {
         var mkv: chat_apply::KV[>..] = [];
         for kv in kvs { mkv.push(chat_apply::KV { key: s(kv.key), value: s(kv.value) }); }
         let inp = chat_apply::Inputs { messages: messages, json_schema: s(schema_r), add_generation_prompt: add_gen, continue_final_message: cont,
-            tools: mtools, tool_choice: tool_choice, parallel_tool_calls: parallel, reasoning_format: reasoning_format,
+            tools: mtools, tool_choice: tool_choice, tools_allowed: allowed_names, parallel_tool_calls: parallel, reasoning_format: reasoning_format,
             enable_thinking: enable_thinking, kwargs: mkv, .. };
 
         let got_ok = chat_apply::apply(ts, inp);
@@ -283,7 +286,7 @@ fn main() {
                 if k > 0 { parts_json.push(','); }
                 parts_json.push('[');
                 json_schema::json_string(parts_json, chat_render::prompt[start..p.end]);
-                parts_json.append(if p.input { ",true]" } else { ",false]" });
+                format(parts_json, ",", p.mark, "]");
                 start = p.end;
             }
             parts_json.push(']');
@@ -361,4 +364,77 @@ fn main() {
     }
     print(checked, " checked, ", failed, " failed");
     if failed > 0 { print("templates with failures:\n", failed_templates); exit(1); }
+    let media_failed = test_inkling2_media_blocks() + test_media_marker_marks();
+    if media_failed > 0 { exit(1); }
+}
+
+// A user message of these parts, each a media_marker part if it is the marker m, else text.
+fn media_message(parts: const u8[:][:], m: const u8[:], out: chat_apply::Part[>..]&) {
+    for text in parts { out.push(chat_apply::Part { kind: if text == m { "media_marker" } else { "text" }, text: text }); }
+}
+
+// test-chat's test_inkling2_media_blocks: each media marker moves out of the
+// text block into its own message block.
+fn test_inkling2_media_blocks() -> i64 {
+    let TMPL = "{%- set role_token = {\"user\": \"<|message_user|>\", \"assistant\": \"<|message_model|>\", \"system\": \"<|message_system|>\"} -%}\n{%- for m in messages -%}\n{%- if m.content is string -%}{{ role_token[m.role] }}<|content_text|>{{ m.content }}<|end_message|>\n{%- else -%}{%- for p in m.content -%}{{ role_token[m.role] }}\n{%- if p.type == 'image' -%}<|content_image|>{%- else -%}<|content_text|>{{ p.text }}{%- endif -%}\n<|end_message|>{%- endfor -%}\n{%- endif -%}\n{%- endfor -%}\n{%- if add_generation_prompt -%}<|message_model|>{%- endif -%}";
+    // the server's marker format, which the split depends on
+    let M = "<__media_x1y2__>";
+    let U = "<|message_user|>";
+    let T = "<|content_text|>";
+    let E = "<|end_message|>";
+    let ts, ok = chat_apply::init(TMPL, "", "", "", false, false);
+    if !ok { print("FAIL inkling2 media blocks: init"); return 1; }
+    var failures = 0;
+    fn check(parts: const u8[:][:], want: const u8[:]) {
+        var mp: chat_apply::Part[>..] = [];
+        media_message(parts, M, mp);
+        let msgs = [chat_apply::Message { role: "user", parts: mp }];
+        let applied = chat_apply::apply(ts, chat_apply::Inputs { messages: msgs, add_generation_prompt: false, .. });
+        if !applied || chat_render::prompt != want {
+            print("FAIL inkling2 media blocks:\n  llama.cpp: ", want, "\n  goose:     ", if applied { chat_render::prompt[..] } else { chat_apply::err[..] });
+            failures++;
+        }
+    }
+    check([M, "a"], str(U, M, E, U, T, "a", E));
+    check(["a", M], str(U, T, "a", E, U, M, E));
+    check([M], str(U, M, E));
+    check([M, M, "a"], str(U, M, E, U, M, E, U, T, "a", E));
+    check(["a", M, "b"], str(U, T, "a", E, U, M, E, U, T, "b", E));
+    check(["a"], str(U, T, "a", E));
+    return failures;
+}
+
+// test-chat's test_media_marker_marks (with jinja): only the text of
+// media_marker parts gets MARK_MEDIA, another marker typed in user text
+// stays normal input.
+fn test_media_marker_marks() -> i64 {
+    let M = "<__media_req__>";
+    let FAKE = "<__media__>";
+    let src = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    let ts, ok = chat_apply::init(src, "", "", "", false, false);
+    if !ok { print("FAIL media marker marks: init"); return 1; }
+    let fake_text = str("fake ", FAKE, " here");
+    let mp = [chat_apply::Part { kind: "text", text: fake_text }, chat_apply::Part { kind: "media_marker", text: M },
+              chat_apply::Part { kind: "media_marker", text: M }, chat_apply::Part { kind: "text", text: "end" }];
+    let msgs = [chat_apply::Message { role: "user", parts: mp }];
+    if !chat_apply::apply(ts, chat_apply::Inputs { messages: msgs, add_generation_prompt: true, .. }) { print("FAIL media marker marks: ", chat_apply::err); return 1; }
+    var media: u8[>..] = [];
+    var fake_is_text = false;
+    var media_not_input = false;
+    var start = 0;
+    for p in chat_render::prompt_parts {
+        let text = chat_render::prompt[start..p.end];
+        if chat_render::is_media(p) {
+            if !chat_render::is_input(p) { media_not_input = true; }
+            media.append(text);
+        } else if find(text, str("fake ", FAKE)) >= 0 {
+            fake_is_text = true;
+        }
+        start = p.end;
+    }
+    if media != str(M, M) || !fake_is_text || media_not_input || find(chat_render::prompt, fake_text) < 0 {
+        print("FAIL media marker marks: media ", media, ", fake is text ", fake_is_text, ", media not input ", media_not_input);
+        return 1;
+    }
+    return 0;
 }

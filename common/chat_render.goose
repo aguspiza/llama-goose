@@ -90,13 +90,92 @@ struct Override {
     context: const u8[:] = "",
 }
 
-// The rendered prompt: its text, and its parts as (end offset, is_input).
-struct PromptPart { end: i64, input: bool }
+// The rendered prompt: its text, and its parts as (end offset, mark), the
+// mark 0 for template text (common_chat_prompt_part).
+struct PromptPart { end: i64, mark: u32 }
 var prompt: u8[>..<] = [];
 var prompt_parts: PromptPart[>..<] = [];
 
+// marks of the prompt's parts; bit 0 is jinja's MARK_INPUT
+let MARK_INPUT: u32 = 1;   // from the user's input, its special tokens not parsed
+let MARK_MEDIA: u32 = 2;   // one or more media markers, from media_marker content parts
+
+fn is_input(p: PromptPart) -> bool { p.mark != 0 }
+fn is_media(p: PromptPart) -> bool { (p.mark & MARK_MEDIA) != 0 }
+
+// The distinct texts of the messages' media_marker parts, joined, and where
+// each ends (generation_params::media_markers): set by the caller before a
+// render, which marks them with MARK_MEDIA.
+var media_markers: u8[>..<] = [];
+var media_marker_ends: i64[>..<] = [];
+
+fn media_marker(k: i64) -> const u8[:] {
+    let start = if k == 0 { 0 } else { media_marker_ends[k - 1] };
+    return media_markers[start..media_marker_ends[k]];
+}
+
+fn clear_media_markers() {
+    media_markers.clear();
+    media_marker_ends.clear();
+}
+
+// A marker added, unless it is there already (chat_collect_media_markers).
+fn add_media_marker(text: const u8[:]) {
+    for k in media_marker_ends.len { if media_marker(k) == text { return; } }
+    media_markers.append(text);
+    media_marker_ends.push(media_markers.len);
+}
+
+// text split at each media marker, as (offset, length, mark) in media_spans:
+// a marker gets mark | MARK_INPUT | MARK_MEDIA, the text between them mark
+// (chat_split_media_markers). Text with no marker is one span, even empty.
+struct MediaSpan { at: i64, len: i64, mark: u32 }
+var media_spans: MediaSpan[>..<] = [];
+
+fn split_media_markers(text: const u8[:], mark: u32) {
+    media_spans.clear();
+    var start = 0;
+    while true {
+        var pos = -1;
+        var hit = -1;
+        for k in media_marker_ends.len {
+            let m = media_marker(k);
+            var p = start;
+            while p + m.len <= text.len && text[p..p + m.len] != m { p++; }
+            if p + m.len <= text.len && (pos < 0 || p < pos) { pos = p; hit = k; }
+        }
+        guard hit >= 0 else { break; }
+        if pos > start { media_spans.push(MediaSpan { at: start, len: pos - start, mark: mark }); }
+        let n = media_marker(hit).len;
+        media_spans.push(MediaSpan { at: pos, len: n, mark: mark | MARK_INPUT | MARK_MEDIA });
+        start = pos + n;
+    }
+    if start == 0 || start < text.len { media_spans.push(MediaSpan { at: start, len: text.len - start, mark: mark }); }
+}
+
+// The strings inside v split at the media markers (chat_mark_media).
+recursive fn mark_media(v: i64) {
+    let k = jinja::kind(v);
+    if k == jinja::ValKind.String {
+        let x = jinja::vals[v];
+        let first = jinja::parts.len;
+        for j in x.n {
+            let p = jinja::parts[x.a + j];
+            split_media_markers(jinja::part_bytes(p), p.mark);
+            for s in media_spans { jinja::parts.push(jinja::Part { off: p.off + s.at, len: s.len, mark: s.mark }); }
+        }
+        // the same bytes, in the same place: only the parts change
+        jinja::vals[v].a = first;
+        jinja::vals[v].n = jinja::parts.len - first;
+    } else if k == jinja::ValKind.Array {
+        for j in jinja::arr_len(v) { mark_media(jinja::arr_at(v, j)); }
+    } else if k == jinja::ValKind.Object {
+        for j in jinja::obj_len(v) { mark_media(jinja::obj_value(v, j)); }
+    }
+}
+
 // messages_inp_normalizer: string or typed content, as the template takes it.
-fn normalize(t: Template, messages: i64, mark: bool) {
+fn normalize(t: Template, messages: i64, mark: u32) {
     let only_string = t.caps.supports_string_content && !t.caps.supports_typed_content;
     let only_typed = !t.caps.supports_string_content && t.caps.supports_typed_content;
     guard (only_string || only_typed) && jinja::kind(messages) == jinja::ValKind.Array else { return; }
@@ -144,7 +223,7 @@ fn concat_content_parts(parts: i64) -> u8[>..] {
 }
 
 // The keys of a JSON object's text into o, replacing those it has.
-fn merge_into(o: i64, json_text: const u8[:], mark: bool) {
+fn merge_into(o: i64, json_text: const u8[:], mark: u32) {
     guard json_text.len > 0 else { return; }
     let v = jinja::from_json(json_text, mark);
     guard jinja::kind(v) == jinja::ValKind.Object else { return; }
@@ -158,7 +237,7 @@ fn merge_into(o: i64, json_text: const u8[:], mark: bool) {
 fn direct_apply(t: Template, g: Gen, ov: Override) {
     jinja::reset();
     let c = jinja::new_ctx();
-    let mark = g.mark_input;
+    let mark: u32 = if g.mark_input { jinja::MARK_INPUT } else { 0 };
     // the variables, in llama.cpp's order: later ones replace earlier ones
     let inp = jinja::mk_object();
     var messages = -1;
@@ -184,12 +263,16 @@ fn direct_apply(t: Template, g: Gen, ov: Override) {
     if re >= 0 && jinja::kind(re) == jinja::ValKind.String && jinja::sbytes(re).len > 0 {
         jinja::caps_apply_reasoning_effort(c, jinja::sbytes(re));
     }
+    if media_marker_ends.len > 0 {
+        let msgs = jinja::obj_get_name(inp, "messages");
+        if msgs >= 0 { mark_media(msgs); }
+    }
     for k in jinja::obj_len(inp) {
         jinja::set_var(c, jinja::sbytes(jinja::obj_key(inp, k)), jinja::obj_value(inp, k));
     }
     // bos and eos are the model's, not the user's
-    jinja::set_var(c, "bos_token", jinja::mk_str(bos(t), false));
-    jinja::set_var(c, "eos_token", jinja::mk_str(eos(t), false));
+    jinja::set_var(c, "bos_token", jinja::mk_str(bos(t), 0));
+    jinja::set_var(c, "eos_token", jinja::mk_str(eos(t), 0));
     let r = jinja::render(t.prog, c);
 
     prompt.clear();
@@ -199,10 +282,10 @@ fn direct_apply(t: Template, g: Gen, ov: Override) {
         let p = jinja::parts[v.a + k];
         var text = jinja::part_bytes(p);
         // the vocabulary adds them itself
-        if k == 0 && g.add_bos && !p.input && starts_with(text, bos(t)) { text = text[t.bos_len..]; }
-        if k == v.n - 1 && g.add_eos && !p.input && ends_with(text, eos(t)) { text = text[..text.len - t.eos_len]; }
+        if k == 0 && g.add_bos && p.mark == 0 && starts_with(text, bos(t)) { text = text[t.bos_len..]; }
+        if k == v.n - 1 && g.add_eos && p.mark == 0 && ends_with(text, eos(t)) { text = text[..text.len - t.eos_len]; }
         prompt.append(text);
-        prompt_parts.push(PromptPart { end: prompt.len, input: p.input });
+        prompt_parts.push(PromptPart { end: prompt.len, mark: p.mark });
     }
 }
 
@@ -225,12 +308,12 @@ fn tts_prompt(t: Template, text: const u8[:], language: const u8[:], voice: cons
     fn body() {
         jinja::reset();
         let c = jinja::new_ctx();
-        let inp = jinja::from_json(vars, false);
+        let inp = jinja::from_json(vars, 0);
         for k in jinja::obj_len(inp) {
             jinja::set_var(c, jinja::sbytes(jinja::obj_key(inp, k)), jinja::obj_value(inp, k));
         }
-        jinja::set_var(c, "bos_token", jinja::mk_str(bos(t), false));
-        jinja::set_var(c, "eos_token", jinja::mk_str(eos(t), false));
+        jinja::set_var(c, "bos_token", jinja::mk_str(bos(t), 0));
+        jinja::set_var(c, "eos_token", jinja::mk_str(eos(t), 0));
         let r = jinja::render(t.prog, c);
         out.clear();
         let v = jinja::vals[r];
@@ -254,15 +337,54 @@ fn json_empty(s: const u8[:]) -> bool {
 }
 
 // The prompt's parts appended, in the shape common_chat_prompt::append keeps
-// them: a part next to one of the same kind joins it.
-fn append_part(text: const u8[:], input: bool) {
+// them: a part next to one of the same mark joins it.
+fn append_part(text: const u8[:], mark: u32) {
     guard text.len > 0 else { return; }
     prompt.append(text);
-    if prompt_parts.len > 0 && prompt_parts[prompt_parts.len - 1].input == input {
+    if prompt_parts.len > 0 && prompt_parts[prompt_parts.len - 1].mark == mark {
         prompt_parts[prompt_parts.len - 1].end = prompt.len;
     } else {
-        prompt_parts.push(PromptPart { end: prompt.len, input: input });
+        prompt_parts.push(PromptPart { end: prompt.len, mark: mark });
     }
+}
+
+// The parsers append the continued message to the prompt in the generation
+// prompt, with mark 0: its reasoning and content marked as input again
+// (chat_mark_continuation).
+fn mark_continuation(content: const u8[:], reasoning: const u8[:]) {
+    guard prompt_parts.len > 0 && gen_prompt.len > 0 else { return; }
+    let n = prompt_parts.len;
+    let start = if n > 1 { prompt_parts[n - 2].end } else { 0 };
+    guard prompt_parts[n - 1].mark == 0 && ends_with(prompt[start..], gen_prompt) else { return; }
+    var gp: u8[>..] = [];
+    gp.append(gen_prompt);
+    // the spans from the end, last first: [tmpl] reasoning [tmpl] content [tmpl]
+    var span_at: i64[>..] = [];
+    var span_len: i64[>..] = [];
+    var end = gp.len;
+    for text in [content, reasoning] {
+        if text.len == 0 || end < text.len { continue; }
+        var pos = end - text.len;
+        while pos >= 0 && gp[pos..pos + text.len] != text { pos--; }
+        if pos >= 0 {
+            span_at.push(pos);
+            span_len.push(text.len);
+            end = pos;
+        }
+    }
+    guard span_at.len > 0 else { return; }
+    prompt.resize(prompt.len - gp.len);
+    prompt_parts[n - 1].end = prompt.len;
+    if prompt.len == start { prompt_parts.pop(); }
+    var at = 0;
+    var k = span_at.len;
+    while k > 0 {
+        k--;
+        append_part(gp[at..span_at[k]], 0);
+        append_part(gp[span_at[k]..span_at[k] + span_len[k]], MARK_INPUT);
+        at = span_at[k] + span_len[k];
+    }
+    append_part(gp[at..], 0);
 }
 
 // What the generation prompt adds: the render with it, past the common
@@ -324,7 +446,7 @@ enum Handler {
     None,       // the autoparser's
     Ministral3, LlmJpHarmony, HarmonyXml, GptOss, MuseSpark, MuseGlimmer, FunctionaryV3_2,
     KimiK2, KimiK3, K2Horizon, Ling3, Cohere2moe, Lfm2, Lfm2_5, GigachatV3, MinimaxM3,
-    DeepseekV3_2, Gemma4, Minicpm5, TranslateGemma, Qwen3Coder, Inkling,
+    DeepseekV3_2, Gemma4, Minicpm5, TranslateGemma, Qwen3Coder, Inkling, Apertus1_5, Olala,
 }
 
 enum Trigger { Token, Word, Pattern, PatternFull }

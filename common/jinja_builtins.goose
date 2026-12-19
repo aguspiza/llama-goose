@@ -400,7 +400,7 @@ fn call_other(id: i64, a: Args) -> i64 {
         var buf: u8[100] = [0; 100];
         let n = number::c_strftime(buf[..], sbytes(arg(a, 0)), now);
         if n == 0 { fail("strftime_now: failed to format time"); }
-        return mk_str(buf[..n], false);
+        return mk_str(buf[..n], 0);
     }
     if id == B_RANGE { return range(a); }
     if id == B_TOJSON { return tojson(a); }
@@ -430,7 +430,7 @@ fn call_other(id: i64, a: Args) -> i64 {
         ensure_count(a, 1, 2);
         return mk_empty();
     }
-    if id == B_NONE_STRING { return mk_str("None", false); }
+    if id == B_NONE_STRING { return mk_str("None", 0); }
     if id == B_INT_ABS { ensure_vals(a, "I", 1); return mk_int(abs(vals[arg(a, 0)].i)); }
     if id == B_INT_INT { ensure_vals(a, "I", 1); return mk_int(vals[arg(a, 0)].i); }
     if id == B_INT_FLOAT { ensure_vals(a, "I", 1); return mk_float(vals[arg(a, 0)].i); }
@@ -445,11 +445,11 @@ fn call_other(id: i64, a: Args) -> i64 {
         ensure_vals(a, "F", 1);
         var out: u8[>..] = [];
         number::float_repr(out, vals[arg(a, 0)].f);
-        return mk_str(out, false);
+        return mk_str(out, 0);
     }
     if id == B_BOOL_INT { ensure_vals(a, "B", 1); return mk_int(vals[arg(a, 0)].i); }
     if id == B_BOOL_FLOAT { ensure_vals(a, "B", 1); return mk_float(vals[arg(a, 0)].i); }
-    if id == B_BOOL_STRING { ensure_vals(a, "B", 1); return mk_str(if vals[arg(a, 0)].i != 0 { "True" } else { "False" }, false); }
+    if id == B_BOOL_STRING { ensure_vals(a, "B", 1); return mk_str(if vals[arg(a, 0)].i != 0 { "True" } else { "False" }, 0); }
     if id == B_ARR_LIST {
         ensure_vals(a, "A", 1);
         let v = arg(a, 0);
@@ -764,12 +764,60 @@ fn tojson(a: Args) -> i64 {
     if ns > 1 { key_sep.append(sbytes(as_string(arr_at(seps, 1)))); } else { key_sep.append(": "); }
     var out: u8[>..] = [];
     to_json(out, get_pos(a, 0), 0, indent, item_sep, key_sep, truthy(sort));
+    var res = -1;
     if ensure_ascii {
         var esc: u8[>..] = [];
         ensure_ascii_json(esc, out);
-        return mk_str(esc, false);
+        res = mk_str(esc, 0);
+    } else {
+        res = mk_str(out, 0);
     }
-    return mk_str(out, false);
+    var mark: u32 = 0xFFFFFFFF;
+    var has_string = false;
+    common_string_mark(get_pos(a, 0), mark, has_string, false, 0);
+    // a separator of any type is written into the result, so input text nested in it counts too
+    for i in min(ns, 2) { common_string_mark(arr_at(seps, i), mark, has_string, true, 0); }
+    if has_string && mark != 0 { parts[vals[res].a].mark = mark_normalize(mark); }
+    return res;
+}
+
+// Unmarked text is structure and is skipped; text with any input part
+// counts like any other string (add_input_text_mark).
+fn add_input_text_mark(s: i64, mark: u32&, has_string: bool&) {
+    let v = vals[s];
+    var any = false;
+    for k in v.n { if parts[v.a + k].mark != 0 { any = true; } }
+    if any {
+        has_string = true;
+        mark &= common_mark(s);
+    }
+}
+
+// Many-to-one: only the bits common to every string inside v kept in mark;
+// numbers and other scalars carry no text. With input_only, unmarked
+// strings are structure and are skipped, as object keys are
+// (common_string_mark).
+recursive fn common_string_mark(v: i64, mark: u32&, has_string: bool&, input_only: bool, depth: i64) {
+    let k = kind(v);
+    if k == ValKind.String {
+        if input_only {
+            add_input_text_mark(v, mark, has_string);
+        } else {
+            has_string = true;
+            mark &= common_mark(v);
+        }
+        return;
+    }
+    if (is_array(v) || k == ValKind.Object) && depth >= LIMIT { fail_plain(str("value is nested more than ", LIMIT, " levels deep")); }
+    if is_array(v) {
+        for j in arr_len(v) { common_string_mark(arr_at(v, j), mark, has_string, input_only, depth + 1); }
+    } else if k == ValKind.Object {
+        for j in obj_len(v) {
+            let key = obj_key(v, j);
+            if kind(key) == ValKind.String { add_input_text_mark(key, mark, has_string); }
+            common_string_mark(obj_value(v, j), mark, has_string, input_only, depth + 1);
+        }
+    }
 }
 
 // The non-ASCII characters in the strings of JSON s as \u escapes, the
@@ -1076,19 +1124,24 @@ fn array_join(a: Args) -> i64 {
     let delim_v = get_kwarg_or_pos(a, "d", 1);
     let attribute = get_kwarg_or_pos(a, "attribute", 2);
     let undef = mk_undef();
-    var delim: u8[>..] = [];
-    if kind(delim_v) != ValKind.Undef { delim.append(sbytes(as_string(delim_v))); }
-    var out: u8[>..] = [];
+    // join is a concatenation, like ~: every item and delimiter keeps the marks of its own parts
+    let delim = if kind(delim_v) != ValKind.Undef { as_string(delim_v) } else { mk_empty() };
+    let mark = gather.len;
     let n = arr_len(v);
     for i in n {
         var item = arr_at(v, i);
         if kind(attribute) != ValKind.Undef { item = get_attribute(item, attribute, undef); }
         let k = kind(item);
         if k != ValKind.String && k != ValKind.Int && k != ValKind.Float { fail("join() can only join arrays of strings or numerics"); }
-        out.append(sbytes(as_string(item)));
-        if i < n - 1 { out.append(delim); }
+        let sv = as_string(item);
+        let s = vals[sv];
+        for j in s.n { gather.push(parts[s.a + j]); }
+        if i < n - 1 {
+            let d = vals[delim];
+            for j in d.n { gather.push(parts[d.a + j]); }
+        }
     }
-    return mk_str(out, false);
+    return take_gathered(mark);
 }
 
 //
@@ -1194,7 +1247,7 @@ fn call_string(id: i64, a: Args) -> i64 {
             if i >= 0 && i < s.len { out.push(s[i]); }
             i += step;
         }
-        let r = mk_str(out, false);
+        let r = mk_str(out, 0);
         mark_input_based_on(r, input);
         return r;
     }
@@ -1226,7 +1279,7 @@ fn transform(s: i64, id: i64) -> i64 {
             }
             text.push(c);
         }
-        parts.push(Part { off: off, len: p.len, input: p.input });
+        parts.push(Part { off: off, len: p.len, mark: p.mark });
     }
     return mk_parts(first);
 }
@@ -1319,7 +1372,9 @@ fn split(a: Args, from_right: bool) -> i64 {
             if maxsplit == 0 { break; }
             let p = find(s[lo..hi], delim[..]);
             if p < 0 { break; }
-            arr_push(out, mk_str(s[lo..lo + p], false));
+            let tok = mk_str(s[lo..lo + p], 0);
+            mark_input_based_on(tok, input);
+            arr_push(out, tok);
             lo += p + delim.len;
             maxsplit--;
         }
@@ -1328,12 +1383,14 @@ fn split(a: Args, from_right: bool) -> i64 {
             if maxsplit == 0 { break; }
             let p = rfind(s[lo..hi], delim[..]);
             if p < 0 { break; }
-            arr_push(out, mk_str(s[lo + p + delim.len..hi], false));
+            let tok = mk_str(s[lo + p + delim.len..hi], 0);
+            mark_input_based_on(tok, input);
+            arr_push(out, tok);
             hi = lo + p;
             maxsplit--;
         }
     }
-    let rest = mk_str(s[lo..hi], false);
+    let rest = mk_str(s[lo..hi], 0);
     mark_input_based_on(rest, input);
     arr_push(out, rest);
     if from_right {
@@ -1372,7 +1429,7 @@ fn replace(a: Args) -> i64 {
         }
         out.append(s[pos..]);
     }
-    let r = mk_str(out, false);
+    let r = mk_str(out, 0);
     mark_input_based_on(r, arg(a, 0));
     return r;
 }
@@ -1381,7 +1438,7 @@ fn replace(a: Args) -> i64 {
 fn format_string(a: Args) -> i64 {
     let fmt = get_pos(a, 0);
     if kind(fmt) != ValKind.String { fail("format() first argument must be a string"); }
-    let fmt_input = all_input(fmt);
+    let fmt_mark = common_mark(fmt);
     let s = sbytes(fmt);
     // the parts are gathered aside, as the arguments' text makes parts too
     let mark = gather.len;
@@ -1391,7 +1448,7 @@ fn format_string(a: Args) -> i64 {
     while i < s.len {
         if s[i] != '{' { i++; continue; }
         if i + 1 >= s.len || s[i + 1] != '}' { not_implemented("format() only supports simple '{}' placeholders"); }
-        if i > lit { gather_bytes(s[lit..i], fmt_input); }
+        if i > lit { gather_bytes(s[lit..i], fmt_mark); }
         let sv = as_string(get_pos(a, next_arg));
         let v = vals[sv];
         next_arg++;
@@ -1399,15 +1456,15 @@ fn format_string(a: Args) -> i64 {
         i += 2;
         lit = i;
     }
-    if s.len > lit { gather_bytes(s[lit..], fmt_input); }
+    if s.len > lit { gather_bytes(s[lit..], fmt_mark); }
     return take_gathered(mark);
 }
 
 // A part of new text, onto gather.
-fn gather_bytes(b: const u8[:], input: bool) {
+fn gather_bytes(b: const u8[:], mark: u32) {
     let off = text.len;
     for c in b { text.push(c); }
-    gather.push(Part { off: off, len: b.len, input: input });
+    gather.push(Part { off: off, len: b.len, mark: mark });
 }
 
 // indent(width=4, first=false, blank=false): every line but the first (and
@@ -1442,7 +1499,7 @@ fn indent(a: Args) -> i64 {
         out.push('\n');
         if blank { out.append(ind); }
     }
-    let r = mk_str(out, false);
+    let r = mk_str(out, 0);
     mark_input_based_on(r, input);
     return r;
 }

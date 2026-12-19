@@ -28,8 +28,6 @@ common/ngram-mod.cpp       n-gram speculative decoding: not ported yet
 common/preset.cpp          the server's model presets: not ported yet
 common/reasoning-budget.cpp  the reasoning budget: not ported yet
 common/speculative.cpp     speculative decoding: not ported yet
-common/parsers/apertus.cpp  Apertus's chat format: not ported yet
-common/parsers/olala.cpp   Olala's chat format: not ported yet
 
 # tools/server
 tools/server/server-connect.cpp     the server's outgoing connections (MCP, router): not ported yet
