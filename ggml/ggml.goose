@@ -176,6 +176,7 @@ extern fn flash_attn_ext(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor
 // a learned sink per head, in the softmax's denominator
 extern fn flash_attn_ext_add_sinks(a: Tensor, sinks: Tensor) = "ggml_flash_attn_ext_add_sinks";
 extern fn flash_attn_ext_set_n_kv_max(a: Tensor, n_kv_max: i32) = "ggml_flash_attn_ext_set_n_kv_max";
+extern fn flash_attn_ext_set_bias(a: Tensor, bias: Tensor, bias_idxs: Tensor) = "ggml_flash_attn_ext_set_bias";
 extern fn soft_max_add_sinks(a: Tensor, sinks: Tensor) = "ggml_soft_max_add_sinks";
 // flash_attn_ext where each slice of q attends to its own list of k and v rows (kv_rows: [n_kv, n_slices], -1 for padding)
 extern fn flash_attn_ext_rows(ctx: Ctx, q: Tensor, k: Tensor, v: Tensor, mask: Tensor, kv_rows: Tensor,

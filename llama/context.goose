@@ -1041,7 +1041,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
              kq_b: ggml::Tensor = ggml::NONE, sinks: ggml::Tensor = ggml::NONE,
              v_mla: ggml::Tensor = ggml::NONE, mask_in: ggml::Tensor = ggml::NONE,
-             n_kv_max: i64 = -1) -> ggml::Tensor {
+             n_kv_max: i64 = -1, bias: ggml::Tensor = ggml::NONE, bias_idxs: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -1114,9 +1114,23 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     // DSA: the mask of the indexer's top k
     let mask = if mask_in.p != 0 { mask_in } else if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
     // grok: no flash attention (llama_init_from_model turns it off); nor with it off
-    if kq_b.p != 0 || hp.arch == model::Arch.Grok || !c.flash_attn {
+    // a bias by index (inkling2's relative positions) goes into flash attention, a dense one does not
+    if kq_b.p != 0 || hp.arch == model::Arch.Grok || !c.flash_attn || (bias.p != 0 && bias_idxs.p == 0) {
         guard rows.p == 0 else { abort("attention over K/V rows needs flash attention"); }
-        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask, kq_scale, sinks, v_mla, v_trans);
+        var mask_b = mask;
+        if bias.p != 0 {
+            // the bias added to the mask, the indexed one made dense: bias[idx[key, query], head, query]
+            var dense = bias;
+            if bias_idxs.p != 0 {
+                let table = ggml::cont(ctx, ggml::permute(ctx, bias, 1, 0, 2, 3));
+                dense = ggml::get_rows(ctx, table, bias_idxs);
+                dense = ggml::reshape_4d(ctx, dense, ggml::ne(qp, 2), ggml::ne(bias_idxs, 0), ggml::ne(qp, 1), n_slices);
+                dense = ggml::permute(ctx, dense, 2, 0, 1, 3);
+            }
+            dense = ggml::cast(ctx, dense, ggml::tensor_type(mask));
+            mask_b = ggml::add(ctx, dense, mask);
+        }
+        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask_b, kq_scale, sinks, v_mla, v_trans);
         if il == 0 { trace(b, "kqv_out-0", out); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
         ggml::build_forward_expand(b.gf, out);
         return out;
@@ -1127,6 +1141,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     fa_nodes.push(cur);
     fa_layers.push(il);
     fa_rows.push(rows.p != 0);
+    if bias.p != 0 { ggml::flash_attn_ext_set_bias(cur, bias, bias_idxs); }
     if sinks.p != 0 { ggml::flash_attn_ext_add_sinks(cur, sinks); }
     ggml::prec_set_acc(cur, ggml::PREC_F32);
     if n_kv_max >= 0 { ggml::flash_attn_ext_set_n_kv_max(cur, n_kv_max as i32); }
@@ -6722,16 +6737,51 @@ fn ink_clip(ctx: ggml::Ctx, cur_in: ggml::Tensor, scale: ggml::Tensor, threshold
     return ggml::scale(ctx, ggml::l2_norm(ctx, cur, threshold), threshold);
 }
 
+// The stacks mix_stack made in this graph: each list's tensors (their
+// pointers, in ink_stack_keys from ink_stack_at[k], ink_stack_n[k] of them)
+// and its stack.
+var ink_stack_keys: i64[>..] = [];
+var ink_stack_at: i64[>..] = [];
+var ink_stack_n: i64[>..] = [];
+var ink_stack_val: ggml::Tensor[>..] = [];
+
+// The RMS-normed states of list, last first: [norm(l_n-1), ..., norm(l_0)];
+// kept per graph, so each block is normed and copied once (mix_stack).
+recursive fn ink_mix_stack(b: Build&, m: model::Model&, list: const ggml::Tensor[:]) -> ggml::Tensor {
+    for k in ink_stack_at.len {
+        guard ink_stack_n[k] == list.len else { continue; }
+        var same = true;
+        for i in list.len { if ink_stack_keys[ink_stack_at[k] + i] != list[i].p { same = false; } }
+        if same { return ink_stack_val[k]; }
+    }
+    let ctx = b.ctx;
+    let n_embd = m.hp.n_embd as i64;
+    var res = ggml::rms_norm(ctx, ggml::reshape_3d(ctx, list[list.len - 1], n_embd, 1, b.n_tokens), 1e-6);
+    if list.len > 1 {
+        let rest = ink_mix_stack(b, m, list[..list.len - 1]);
+        res = ggml::concat(ctx, res, rest, 1);
+    }
+    ink_stack_at.push(ink_stack_keys.len);
+    ink_stack_n.push(list.len);
+    for t in list { ink_stack_keys.push(t.p); }
+    ink_stack_val.push(res);
+    return res;
+}
+
 // inkling2's residual mix: the queries' softmax attention over the RMS-normed
 // inputs of the blocks so far and cur, [n_queries, n_embd, n_tokens].
 fn ink_mix(b: Build&, m: model::Model&, blocks: const ggml::Tensor[:], cur: ggml::Tensor, query: ggml::Tensor) -> ggml::Tensor {
     let ctx = b.ctx;
     let n_embd = m.hp.n_embd as i64;
     let n_tokens = b.n_tokens;
-    var states = ggml::reshape_3d(ctx, cur, n_embd, 1, n_tokens);
-    for blk in blocks { states = ggml::concat(ctx, ggml::reshape_3d(ctx, blk, n_embd, 1, n_tokens), states, 1); }
-    states = ggml::rms_norm(ctx, states, 1e-6);
-    let queries = ggml::repeat(ctx, query, ggml::new_tensor_3d(ctx, ggml::TYPE_F32, n_embd, ggml::ne(query, 1), n_tokens));
+    // [norm(b_n-1), ..., norm(b_0), norm(cur)]
+    var states = ink_mix_stack(b, m, [cur]);
+    if blocks.len > 0 {
+        let stack = ink_mix_stack(b, m, blocks);
+        states = ggml::concat(ctx, stack, states, 1);
+    }
+    // one token needs no copy of the queries
+    let queries = if n_tokens == 1 { query } else { ggml::repeat(ctx, query, ggml::new_tensor_3d(ctx, ggml::TYPE_F32, n_embd, ggml::ne(query, 1), n_tokens)) };
     var scores = ggml::mul_mat(ctx, states, queries);
     let n_embd_f: f32 = n_embd;
     scores = ggml::soft_max_ext(ctx, scores, ggml::NONE, 1.0 / sqrt(n_embd_f), 0.0);
@@ -6741,13 +6791,16 @@ fn ink_mix(b: Build&, m: model::Model&, blocks: const ggml::Tensor[:], cur: ggml
 // inkling2's causal convolution of cur, [channels, n_tokens], over the
 // layer's last l_cache - 1 inputs (its slice of the state at offset
 // channels), with a dynamic part per head (its taps from dynamic); the
-// result a residual scaled down.
+// result a residual scaled down. The taps' input goes into the graph
+// first and the result right after the state store, so the conv ops are
+// consecutive (and a backend can fuse them).
 fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Tensor, dynamic_in: ggml::Tensor, state: ggml::Tensor,
                 history: ggml::Tensor, offset: i64) -> ggml::Tensor {
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
     let n_conv = m.hp.n_shortconv_l_cache as i64;
     let n_channels = ggml::ne(cur, 0);
+    if dynamic_in.p != 0 { ggml::build_forward_expand(b.gf, dynamic_in); }
     let past = ggml::view_3d(ctx, history, n_conv - 1, n_channels, 1, ggml::nb(history, 1), ggml::nb(history, 2), offset * ggml::nb(history, 1));
     var x = ggml::transpose(ctx, ggml::reshape_3d(ctx, cur, n_channels, n_tokens, 1));
     x = ggml::concat(ctx, past, x, 0);
@@ -6771,35 +6824,46 @@ fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Te
         }
     }
     let k: f32 = (if dynamic_in.p != 0 { 2 } else { 1 }) * n_conv + 1;
-    return ggml::scale(ctx, ggml::add(ctx, cur, out), 1.0 / sqrt(k));
+    out = ggml::scale(ctx, ggml::add(ctx, cur, out), 1.0 / sqrt(k));
+    ggml::build_forward_expand(b.gf, out);
+    return out;
 }
 
 // models/inkling2.cpp: attention whose scores carry a learned bias per
 // relative distance and head (sinks from the input subtracted, the softmax
-// with a zero sink), Q and K l2-clipped, K and V convolved over the previous
-// tokens (a dynamic part per head in the full layers), the full layers' Q
-// scaled by the position's log; each sublayer's input a softmax mix of the
-// blocks' inputs; routed experts with SiTU, convolved outputs; the logits
-// softcapped, the padded vocabulary cut.
+// with a zero sink), given to the attention by index; Q and K l2-clipped,
+// K and V convolved over the previous tokens (a dynamic part per head in
+// the full layers), the full layers' Q scaled by the position's log; each
+// sublayer's input a softmax mix of the blocks' inputs; routed experts with
+// SiTU, convolved outputs; the logits softcapped, the padded vocabulary cut.
 fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_layer = hp.n_layer as i64;
     let n_tokens = b.n_tokens;
     let n_embd = hp.n_embd as i64;
+    ink_stack_keys.clear();
+    ink_stack_at.clear();
+    ink_stack_n.clear();
+    ink_stack_val.clear();
 
-    // the relative positions' inputs, the positions' log scale
+    // the relative positions' inputs
     b.inp.rel_pos = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, b.n_kv, n_tokens);
     ggml::set_input(b.inp.rel_pos);
     b.inp.rel_pos_swa = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, b.n_kv_swa, n_tokens);
     ggml::set_input(b.inp.rel_pos_swa);
+    var cur = inp_embd(b, m);
+    if !b.embd_in { cur = build_norm_rms(b, m, cur, m.tok_norm, -1); }     // the token rows only
+    // log-scaled positions: 1 + alpha*log(max(1, (pos + 1)/floor)), times q and r of the full layers
     var tau = ggml::scale_bias(ctx, ggml::cast(ctx, b.inp.pos, ggml::TYPE_F32), 1.0, 1.0);
     let floor_f: f32 = hp.n_log_scale_floor;
     tau = ggml::log(ctx, ggml::clamp(ctx, ggml::scale(ctx, tau, 1.0 / floor_f), 1.0, 1.0 / 0.0));
     tau = ggml::reshape_3d(ctx, ggml::scale_bias(ctx, tau, hp.f_log_scale_alpha, 1.0), 1, 1, n_tokens);
-    var cur = inp_embd(b, m);
-    if !b.embd_in { cur = build_norm_rms(b, m, cur, m.tok_norm, -1); }     // the token rows only
+    ggml::build_forward_expand(b.gf, tau);
 
+    // one zero sink tensor per head count for the whole graph
+    var zero_heads: i64[>..] = [];
+    var zero_sinks: ggml::Tensor[>..] = [];
     var blocks: ggml::Tensor[>..] = [];
     for il in n_layer {
         let ly = m.layers[il];
@@ -6842,29 +6906,31 @@ fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             q = ggml::mul(ctx, q, tau);
             r = ggml::mul(ctx, r, tau);
         }
+        let sinks_in = ggml::reshape_3d(ctx, mm(b, ly.attn_sink_proj, in0), 1, n_head, n_tokens);
+        // r and the sinks first, so the PAD, MUL_MAT and SUB below are consecutive (a backend can fuse them)
+        ggml::build_forward_expand(b.gf, r);
+        ggml::build_forward_expand(b.gf, sinks_in);
+        var bias = ggml::mul_mat(ctx, ggml::pad_ext(ctx, ly.attn_rel_bias, 0, 1, 0, 0), r);
+        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+        bias = ggml::sub(ctx, bias, sinks_in);
+        // before the KV stores, so the attention stays with its KV cache under partial offload
+        ggml::build_forward_expand(b.gf, bias);
+        var sinks = ggml::NONE;
+        for h, zi in zero_heads { if h == n_head { sinks = zero_sinks[zi]; } }
+        if sinks.p == 0 {
+            sinks = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_head), 0.0);
+            zero_heads.push(n_head);
+            zero_sinks.push(sinks);
+        }
         let rel_pos = if swa { b.inp.rel_pos_swa } else { b.inp.rel_pos };
-        let base_mask = if swa { b.inp.mask_swa } else { b.inp.mask };
-        let n_stream = ggml::ne(base_mask, 3);
-        let n_kv = ggml::ne(rel_pos, 0);
-        let sinks_in = mm(b, ly.attn_sink_proj, in0);
-        var table = ggml::mul_mat(ctx, ggml::pad_ext(ctx, ly.attn_rel_bias, 0, 1, 0, 0), r);
-        table = ggml::sub(ctx, table, ggml::reshape_3d(ctx, sinks_in, 1, n_head, n_tokens));
-        table = ggml::cont(ctx, ggml::permute(ctx, table, 1, 0, 2, 3));
-        var kq_b = ggml::get_rows(ctx, table, rel_pos);
-        kq_b = ggml::reshape_4d(ctx, kq_b, n_head, n_kv, n_tokens / n_stream, n_stream);
-        kq_b = ggml::cont(ctx, ggml::permute(ctx, kq_b, 2, 0, 1, 3));
-        let sinks = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_head), 0.0);
-        // a mask per head: the cells' mask plus the bias (in F16 for flash attention)
-        var kq_mask = ggml::cast(ctx, base_mask, ggml::TYPE_F32);
-        kq_mask = ggml::add(ctx, kq_b, kq_mask);
-        kq_mask = ggml::cast(ctx, kq_mask, ggml::TYPE_F16);
-        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32), ggml::NONE, sinks, ggml::NONE, kq_mask);
+        cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32), ggml::NONE, sinks, ggml::NONE, ggml::NONE, -1, bias, rel_pos);
         cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, mm(b, ly.attn_gate, in0)));
         cur = ink_convolve(b, m, mm(b, ly.wo, cur), ly.attn_post_conv, ggml::NONE, state, history, 2 * n_embd_k_gqa);
         if il % hp.attn_res_block_size == 0 {
             blocks.push(inpSA);
         } else {
             cur = ggml::add(ctx, inpSA, cur);
+            ggml::build_forward_expand(b.gf, cur);     // right after the conv, so a backend can fuse the add into it
         }
         let ffn_inp = cur;
         cur = ggml::reshape_2d(ctx, ink_mix(b, m, blocks, cur, ly.ffn_res_query), n_embd, n_tokens);
@@ -6872,7 +6938,9 @@ fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_moe_ffn(b, m, ly, cur, Ffn.Situ, true, hp.expert_weights_scale, model::Gating.Sigmoid,
                             ggml::NONE, ggml::NONE, -1, -1, il);
         cur = ink_convolve(b, m, cur, ly.ffn_post_conv, ggml::NONE, state, history, 2 * n_embd_k_gqa + n_embd);
-        cur = l_out(b, ggml::add(ctx, ffn_inp, cur), il);
+        cur = ggml::add(ctx, ffn_inp, cur);
+        ggml::build_forward_expand(b.gf, cur);
+        cur = l_out(b, cur, il);
     }
     cur = ggml::reshape_2d(ctx, ink_mix(b, m, blocks, cur, m.output_res_query), n_embd, n_tokens);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
