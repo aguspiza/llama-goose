@@ -1181,6 +1181,21 @@ window of 32), then 4 tokens one at a time, each call's logits hashed.
 `tests/arch_logits` runs a model the same way (4 threads, as there) and
 compares; `scripts/test.sh` runs it on the models of
 `tests/data/arch_logits_passing.txt` when `LLAMA_TINY_MODELS` holds them.
+At llama.cpp 8f3abefc7 the tiny models and `tests/data/arch_logits.txt`
+were made again (test-llama-archs makes new ones: gemma4 with experts
+among them), and 158 give llama.cpp's logits, every architecture ported;
+what the new ones found is in the sync's commits: command-r's and
+cohere2's untied lm_head, exaone4's sliding window from the GGUF,
+qwen2vl's RMS epsilon, grovemoe's adjugate experts, llama4's rope
+pattern, spark2_5's erf GELU, gemma4's experts, inkling2's relative bias
+given to flash attention by index (`ggml_flash_attn_ext_set_bias`),
+qwen4exp's biases, direct depthwise PLE conv and QSA over lists of cells
+(`ggml_flash_attn_ext_rows`, a list per group of tokens, when the cache
+has one sequence), and kolibri1 renamed bienenelfe1. The op that reads
+each weight (`llama/tensor_info.goose`, how the loader picks its buffer
+type) is now written by `scripts/gen-tensor-info.py` from llama.cpp's
+`LLM_TENSOR_INFOS`. llama.cpp's im2col fallback of the PLE conv for a
+device without `conv_2d_dw` is not ported.
 After the 4 tokens both write the context's state (`llama_state_get_data`)
 and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
 memory, set sequence 0's state back and decode one more token. On the 157

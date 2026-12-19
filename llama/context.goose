@@ -354,7 +354,9 @@ fn resolve_fused_attn(c: Context&, m: model::Model&, quiet: bool) {
         c.flash_attn = resolve_probe(c, m, quiet, false);
         c.flash_attn_auto = false;
     }
-    if c.unified {
+    // a unified cache attends to the cells of each sequence only; the k-pool (QSA) selection
+    // attends through row lists whenever the cache has a single stream
+    if c.unified || (m.hp.indexer_kpool > 0 && c.n_seq_max == 1) {
         c.fused_kv_rows = c.flash_attn;
         if c.fused_kv_rows { c.fused_kv_rows = resolve_probe(c, m, quiet, true); }
     }
@@ -385,6 +387,7 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, rows: bool) -> bool
         rs_z: 0,
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
+        kp_n_group: kp_sel_group(c, m, n_seqs, n_seqs),
     };
     kept_slice_outputs = sh.n_slice_outputs;
     build_graph(c, m, sh, false, false, true);
@@ -512,7 +515,23 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
         // the k-pool's largest: every pool the cache can hold
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
+        kp_n_group: kp_sel_group(t, m, n_tokens, n_seqs),
     };
+}
+
+// The tokens per list of QSA's cells (llm_graph_input_kpool::sel_group): 0,
+// the mask over the cells, without flash attention over rows; else a list
+// each with few tokens per sequence (decode, drafts), and one per 8 tokens
+// (the flash attention kernels' query tile) for a prompt.
+fn kp_sel_group(c: Context&, m: model::Model&, n_tokens: i64, n_seqs_unq: i64) -> i64 {
+    guard m.hp.indexer_kpool > 0 && c.flash_attn && c.fused_kv_rows else { return 0; }
+    return if n_tokens <= 8 * n_seqs_unq && n_tokens <= 64 { 1 } else { 8 };
+}
+
+fn seqs_all(seqs: const u64[:]) -> u64 {
+    var all: u64 = 0;
+    for s in seqs { all |= s; }
+    return all;
 }
 
 // sched_reserve: the compute buffers allocated for the worst case when the
@@ -644,6 +663,7 @@ struct Build {
     msa_n_ps: i64 = 0,           // minimax-m3: the positions its sparse attention spans, whole blocks
     kp_n_pool: i64 = 0,          // glm5-next: the pools the indexer scores, padded, and those pooled again
     kp_n_new: i64 = 0,
+    kp_n_group: i64 = 0,         // qwen4exp: tokens per list of QSA's cells, 0 for the mask
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
@@ -1041,7 +1061,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
              kq_b: ggml::Tensor = ggml::NONE, sinks: ggml::Tensor = ggml::NONE,
              v_mla: ggml::Tensor = ggml::NONE, mask_in: ggml::Tensor = ggml::NONE,
-             n_kv_max: i64 = -1, bias: ggml::Tensor = ggml::NONE, bias_idxs: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+             n_kv_max: i64 = -1, bias: ggml::Tensor = ggml::NONE, bias_idxs: ggml::Tensor = ggml::NONE,
+             rows_in: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -1102,7 +1123,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
                                  ggml::row_size(tv, hv), ggml::row_size(tv, n_embd_v),
                                  ggml::row_size(tv, n_embd_v * n_cells), ggml::row_size(tv, n_embd_v * n_cells) * b.s0) };
 
-    let rows = if hp.is_swa[il] { b.inp.rows_swa } else { b.inp.rows };
+    // qwen4exp's QSA: a list of cells per group of tokens
+    let rows = if rows_in.p != 0 { rows_in } else if hp.is_swa[il] { b.inp.rows_swa } else { b.inp.rows };
     // with rows, or streams, the tokens split into slices, each attending to its own cells
     let n_slices = if rows.p != 0 { ggml::ne(rows, 1) } else { b.n_stream };
     let n_tps = ggml::ne(q, 2) / n_slices;
@@ -5688,7 +5710,12 @@ fn q4_hc_combine(b: Build&, residual: ggml::Tensor, block_out: ggml::Tensor, inj
 // blocks this ubatch completes pooled (their mean, normed, rotated to the
 // first member), the top blocks by the lightning indexer (every head
 // weighed 1/sqrt(head_dim)) and the mask keeping their cells and the tail
-fn build_qsa_sel(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+extern fn qsa_top_k_rows(ctx: ggml::Ctx, top_k: ggml::Tensor, score: ggml::Tensor, blocks: ggml::Tensor, extra: ggml::Tensor,
+                         n_kv: i64, n_res: i64, n_group: i64, ty: i64) -> ggml::Tensor = "lg_qsa_top_k_rows";
+
+// The cells QSA keeps: the mask over the cells, or with lists (b.kp_n_group > 0)
+// the mask of each token over its group's list, and the lists (else NONE).
+fn build_qsa_sel(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64, n_sel: i64) -> ggml::Tensor, ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
@@ -5735,8 +5762,16 @@ fn build_qsa_sel(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     let score = ggml::lightning_indexer(ctx, q, pooled, weights, b.inp.kp_pool_mask);
     let n_top_pool = min(n_pool, hp.indexer_top_k / kpool);
     let top_k = ggml::top_k(ctx, score, n_top_pool as i32);
+    if b.kp_n_group > 0 {
+        // the lists in whole flash attention tiles: n_group times one token's selection (n_sel_rows)
+        let n_group = b.kp_n_group;
+        let n_res = n_group * pad_to(n_sel, 256);
+        let sel_rows = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_I32 as i64);
+        let sel = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_F16 as i64);
+        return sel, sel_rows;
+    }
     let keep = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F16, b.n_kv), 0.0);
-    return ggml::top_k_mask(ctx, keep, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs);
+    return ggml::top_k_mask(ctx, keep, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs), ggml::NONE;
 }
 
 // qwen4exp's build_ple: the n-gram embedding's value gated per stream by
@@ -5777,19 +5812,15 @@ fn build_ple(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, emb: gg
     let last = ggml::view_3d(ctx, padded, hist, hc_dim, 1, ggml::nb(padded, 1), ggml::nb(padded, 2),
                              ggml::row_size(ggml::tensor_type(padded), ggml::ne(padded, 0) - hist));
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, ggml::view_2d(ctx, states_all, hist * hc_dim, 1, ggml::nb(states_all, 1), 0)));
-    var conv_out = ggml::NONE;
-    for k in kern {
-        let start = hist - (kern - 1 - k) * dil;
-        let shifted = ggml::cont(ctx, ggml::transpose(ctx, ggml::view_3d(ctx, padded, n_tokens, hc_dim, 1, ggml::nb(padded, 1), ggml::nb(padded, 2),
-                                                                         ggml::row_size(ggml::tensor_type(padded), start))));
-        var wk = ggml::cont(ctx, ggml::view_2d(ctx, ly.ple_conv1d, 1, hc_dim, ggml::nb(ly.ple_conv1d, 1), k * ggml::nb(ly.ple_conv1d, 0)));
-        wk = ggml::reshape_1d(ctx, wk, hc_dim);
-        if ggml::tensor_type(wk) != ggml::TYPE_F32 { wk = ggml::cast(ctx, wk, ggml::TYPE_F32); }
-        let term = ggml::mul(ctx, shifted, wk);
-        conv_out = if conv_out.p != 0 { ggml::add(ctx, conv_out, term) } else { term };
-    }
+    // the direct depthwise conv (cparams.fused_conv_2d_dw): each channel an image of one row
+    // (llama.cpp's im2col + mul_mat fallback for a device without the op is not ported)
+    let img = ggml::reshape_4d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim, 1);
+    let knl = ggml::reshape_4d(ctx, ly.ple_conv1d, kern, 1, 1, hc_dim);
+    let y = ggml::conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, dil as i32, 1);
+    // [n_tokens, hc_dim, 1] -> [hc_dim, n_tokens, 1]
+    var conv_out = ggml::cont(ctx, ggml::transpose(ctx, ggml::reshape_3d(ctx, y, n_tokens, hc_dim, 1)));
     conv_out = ggml::silu(ctx, conv_out);
-    conv_out = ggml::reshape_3d(ctx, ggml::cont(ctx, conv_out), n_embd, hc, n_tokens);
+    conv_out = ggml::reshape_3d(ctx, conv_out, n_embd, hc, n_tokens);
     return ggml::add(ctx, hidden, ggml::add(ctx, gated, conv_out));
 }
 
@@ -5854,10 +5885,18 @@ fn build_qwen4exp(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_gated_delta_net(b, m, c, ly, cur, il);
         } else {
             let qsa = kpool > 0 && hp.compress_ratios[il] > 0;
-            let sel = if qsa { build_qsa_sel(b, m, c, ly, cur, il) } else { ggml::NONE };
+            var sel = ggml::NONE;
+            var sel_rows = ggml::NONE;
+            if qsa { sel, sel_rows = build_qsa_sel(b, m, c, ly, cur, il, n_sel); }
             var sel4 = ggml::NONE;
-            if sel.p != 0 { sel4 = ggml::reshape_4d(ctx, sel, ggml::ne(sel, 0), ggml::ne(sel, 1) / b.n_stream, 1, b.n_stream); }
-            cur = build_qwen35_attn(b, m, c, ly, cur, il, sel4, if qsa { n_sel } else { -1 });
+            if sel_rows.p != 0 {
+                // one slice per group of tokens over the group's list of cells
+                let n_groups = ggml::ne(sel_rows, 1);
+                sel4 = ggml::reshape_4d(ctx, sel, ggml::ne(sel, 0), ggml::ne(sel, 1) / n_groups, 1, n_groups);
+            } else if sel.p != 0 {
+                sel4 = ggml::reshape_4d(ctx, sel, ggml::ne(sel, 0), ggml::ne(sel, 1) / b.n_stream, 1, b.n_stream);
+            }
+            cur = build_qwen35_attn(b, m, c, ly, cur, il, sel4, if qsa { n_sel } else { -1 }, sel_rows);
         }
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9031,7 +9070,7 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
 // per value, with IMROPE (build_layer_attn).
 // sel: qwen4exp's QSA mask in place of the cells' (n_sel: its cells per token)
 fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64,
-                     sel: ggml::Tensor = ggml::NONE, n_sel: i64 = -1) -> ggml::Tensor {
+                     sel: ggml::Tensor = ggml::NONE, n_sel: i64 = -1, sel_rows: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_head = hp.n_embd_head_v as i64;
@@ -9040,9 +9079,7 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     let n_head_kv = hp.n_head_kv[il] as i64;
     let n_tokens = b.n_tokens;
 
-    // qwen4exp's projections without the biases its file may carry
-    let ly_qkv = if hp.arch == model::Arch.Qwen4exp { model::Layer { wq: ly.wq, wk: ly.wk, wv: ly.wv, .. } } else { ly };
-    let q_full, k0, v0 = build_qkv_2d(b, m, ly_qkv, cur, il, 2);
+    let q_full, k0, v0 = build_qkv_2d(b, m, ly, cur, il, 2);
     var k = k0;
     var v = v0;
     let es = ggml::element_size(q_full);
@@ -9050,16 +9087,27 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
     k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens);
     k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-    var gate = ggml::view_3d(ctx, q_full, n_embd_head, n_head, n_tokens, es * n_embd_head * 2, es * n_embd_head * 2 * n_head,
+    let gate = ggml::view_3d(ctx, q_full, n_embd_head, n_head, n_tokens, es * n_embd_head * 2, es * n_embd_head * 2 * n_head,
                              es * n_embd_head);
-    gate = ggml::cont_2d(ctx, gate, n_embd_head * n_head, n_tokens);
     v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens);
 
     q = rope_multi(b, m, q);
     k = rope_multi(b, m, k);
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
-    var attn = build_kqv(b, m, c, il, q, k, v, kq_scale, ggml::NONE, ggml::NONE, ggml::NONE, sel, n_sel);
+    var attn = ggml::NONE;
+    if sel_rows.p != 0 {
+        // the queries padded to whole groups, the padding rows see no cells and are dropped
+        let n_group = ggml::ne(sel, 1);
+        q = ggml::zero_pad(ctx, q, 0, 0, (n_group * ggml::ne(sel_rows, 1) - n_tokens) as i32, 0);
+        attn = build_kqv(b, m, c, il, q, k, v, kq_scale, ggml::NONE, ggml::NONE, ggml::NONE, sel, 0, ggml::NONE, ggml::NONE, sel_rows);
+        attn = ggml::view_2d(ctx, attn, ggml::ne(attn, 0), n_tokens, ggml::nb(attn, 1), 0);
+    } else {
+        attn = build_kqv(b, m, c, il, q, k, v, kq_scale, ggml::NONE, ggml::NONE, ggml::NONE, sel, n_sel);
+    }
+    // the sigmoid reads the strided gate view in place: the output gated per head
+    attn = ggml::reshape_3d(ctx, attn, n_embd_head, n_head, n_tokens);
     attn = ggml::mul(ctx, attn, ggml::sigmoid(ctx, gate));
+    attn = ggml::reshape_2d(ctx, attn, n_embd_head * n_head, n_tokens);
     return mm(b, ly.wo, attn);
 }
 
@@ -10069,6 +10117,7 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
                kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
                kp_n_new: i64 = 0,
+               kp_n_group: i64 = 0,     // qwen4exp: tokens per list of QSA's cells, 0 for the mask (sel_group)
                // deepseek4: its plans' sizes that shape the graph (llm_graph_input_dsv4::can_reuse):
                // the persisted rows, the written blocks and the cells the mask spans, of csa, hca and lid
                ds_csa_np: i64 = 0, ds_csa_nw: i64 = 0, ds_csa_nkv: i64 = 0,
@@ -10135,6 +10184,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         msa_n_ps: sh.msa_n_ps,
         kp_n_pool: sh.kp_n_pool,
         kp_n_new: sh.kp_n_new,
+        kp_n_group: sh.kp_n_group,
         inp: Inputs {
             tokens: ggml::new_tensor_1d(gctx, ggml::TYPE_I32, n_tokens),
             embd: ggml::NONE,
@@ -10451,6 +10501,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         msa_n_ps: msa_positions(c, m),
         kp_n_pool: kp_n_pool,
         kp_n_new: kp_n_new,
+        kp_n_group: kp_sel_group(c, m, n_tokens, popcount(seqs_all(seqs))),
         ds_csa_np: ds_csa.persist_src.len, ds_csa_nw: ds_csa.write_idxs.len, ds_csa_nkv: ds_csa.n_kv,
         ds_hca_np: ds_hca.persist_src.len, ds_hca_nw: ds_hca.write_idxs.len, ds_hca_nkv: ds_hca.n_kv,
         ds_lid_np: ds_lid.persist_src.len, ds_lid_nw: ds_lid.write_idxs.len, ds_lid_nkv: ds_lid.n_kv,

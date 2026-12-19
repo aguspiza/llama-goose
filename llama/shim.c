@@ -293,3 +293,21 @@ bool lg_dev_mmap_support(int64_t i) {
     return props.caps.mmap_support;
 }
 
+
+// qwen4exp's qsa_top_k_rows (models/qwen4exp.cpp): the cells ggml_top_k_mask
+// keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
+// (type I32: [n_res, ceil(ne1/n_group), ne2, ne3], dead picks and padding -1),
+// or the mask of each row over its group's list (F16, F32), through ggml-cpu's
+// internal op "ggml_internal_top_k_rows".
+struct ggml_tensor * lg_qsa_top_k_rows(struct ggml_context * ctx, struct ggml_tensor * top_k, struct ggml_tensor * score,
+                                       struct ggml_tensor * blocks, struct ggml_tensor * extra, int64_t n_kv, int64_t n_res,
+                                       int64_t n_group, int64_t type) {
+    const int64_t n_grp1 = (top_k->ne[1] + n_group - 1) / n_group;
+    const int64_t ne1 = type == GGML_TYPE_I32 ? n_grp1 : n_grp1 * n_group;
+    struct ggml_tensor * args[] = { top_k, score, blocks, extra };
+    struct ggml_tensor * res = ggml_custom_4d(ctx, (enum ggml_type) type, n_res, ne1, top_k->ne[2], top_k->ne[3], args, 4,
+                                              NULL, GGML_N_TASKS_MAX, (void *) "ggml_internal_top_k_rows");
+    const int32_t params[2] = { (int32_t) n_kv, (int32_t) n_group };
+    memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+    return res;
+}
