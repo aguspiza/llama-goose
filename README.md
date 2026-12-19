@@ -352,7 +352,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | kimi-k3 | kimi delta attention and MLA without rope, SiTU feed-forwards, latent experts, residuals mixed over banked inputs |
 | kimi-k31 | kimi-k3 with DSA's indexer in the MLA layers (checked with a variant keeping 8 cells) |
 | kimi-linear | MLA attention without rope, kimi delta attention, experts and a shared expert |
-| kolibri1 | sliding windows with rope, full layers without; experts chosen by a biased router, a shared expert |
+| bienenelfe1 (was kolibri1) | sliding windows with rope, full layers without; experts chosen by a biased router, a shared expert |
 | laguna | a softplus gate on the attention's output, sliding windows roped without YaRN, experts with a selection bias and a shared expert |
 | lfm2moe | lfm2's layers, experts with a selection bias after the leading dense ones |
 | llama4 | chunked attention with rope and full layers without, temperature-scaled queries, experts weighing their input |

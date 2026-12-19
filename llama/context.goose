@@ -890,17 +890,17 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     var selection_probs = if ly.ffn_exp_probs_b.p != 0 && selected_in.p == 0 { ggml::add(ctx, probs, ly.ffn_exp_probs_b) } else { probs };
     if weight_before_ffn { selection_probs = logits; }       // llama4 chooses by the logits, sigmoid after
     if grove { selection_probs = ggml::sigmoid(ctx, logits); }
-    // the experts chosen, or those given (kolibri1)
+    // the experts chosen, or those given (bienenelfe1)
     var selected = if selected_in.p != 0 { selected_in } else { ggml::argsort_top_k(ctx, selection_probs, n_expert_used as i32) };
-    if grove && n_expert != hp.n_expert {
-        // grovemoe's chunk experts: an expert's group, the probabilities all the experts'
+    // grovemoe's chunk experts: the probabilities all the experts'
+    let chunks = grove && n_expert != hp.n_expert;
+    probs = ggml::reshape_3d(ctx, probs, 1, if chunks { hp.n_expert as i64 } else { n_expert }, n_tokens);
+    var weights = ggml::get_rows(ctx, probs, selected);                         // [1, n_expert_used, n_tokens]
+    if chunks {
+        // the weights are indexed by the experts, the ids below select an expert's group (the adjugate experts)
         let f_sel = ggml::cast(ctx, selected, ggml::TYPE_F32);
         selected = ggml::cast(ctx, ggml::scale(ctx, f_sel, 1.0 / hp.n_group_experts), ggml::TYPE_I32);
-        probs = ggml::reshape_3d(ctx, probs, 1, hp.n_expert, n_tokens);
-    } else {
-        probs = ggml::reshape_3d(ctx, probs, 1, n_expert, n_tokens);
     }
-    var weights = ggml::get_rows(ctx, probs, selected);                         // [1, n_expert_used, n_tokens]
     if gating == model::Gating.SoftmaxWeight {
         weights = ggml::reshape_2d(ctx, weights, n_expert_used, n_tokens);
         weights = ggml::soft_max(ctx, weights);
@@ -3276,7 +3276,7 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         let up = mm(b, ly.ffn_up, cur);
         let gate_ffn = mm(b, ly.ffn_gate, cur);
-        cur = mm(b, ly.ffn_down, ggml::geglu_split(ctx, gate_ffn, up));
+        cur = mm(b, ly.ffn_down, ggml::geglu_erf_split(ctx, gate_ffn, up));
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
@@ -8013,11 +8013,13 @@ fn build_grovemoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         let probs = mm(b, ly.ffn_gate_inp, cur);       // [n_expert, n_tokens]
-        cur = build_moe_ffn(b, m, ly, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs);
+        // the adjugate experts take the same input as the experts, not their output
+        let moe_inp = cur;
+        cur = build_moe_ffn(b, m, ly, moe_inp, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs);
         let chunks = model::Layer { ffn_up_exps: ly.ffn_up_chexps, ffn_gate_exps: ly.ffn_gate_chexps,
                                     ffn_down_exps: ly.ffn_down_chexps, .. };
-        let moe_out = build_moe_ffn(b, m, chunks, cur, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs,
-                                    ggml::NONE, n_chunk_expert, if n_used > n_chunk_expert { n_chunk_expert } else { n_used });
+        let moe_out = build_moe_ffn(b, m, chunks, moe_inp, Ffn.Silu, true, hp.expert_weights_scale, model::Gating.Softmax, probs,
+                                    ggml::NONE, n_chunk_expert, n_used);
         cur = ggml::add(ctx, cur, ggml::scale(ctx, moe_out, hp.expert_group_scale));
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
@@ -8025,10 +8027,10 @@ fn build_grovemoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
-// models/kolibri1.cpp: sliding windows (with rope) and full layers
+// models/bienenelfe1.cpp: sliding windows (with rope) and full layers
 // (without), norms after the attention and the feed-forward, the experts
 // chosen by the biased router's logits, a shared expert.
-fn build_kolibri1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+fn build_bienenelfe1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_layer = hp.n_layer as i64;
@@ -8763,10 +8765,28 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let attn_out = ggml::add(ctx, cur, inpL);
-        cur = build_norm_rms(b, m, attn_out, ly.ffn_norm, il);
-        let up = mm(b, ly.ffn_up, cur);
-        let gate = mm(b, ly.ffn_gate, cur);
-        cur = mm(b, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
+        if ly.ffn_gate_inp.p != 0 {
+            // the shared expert
+            var cur_mlp = build_norm_rms(b, m, attn_out, ly.ffn_norm, il);
+            let up = mm(b, ly.ffn_up, cur_mlp);
+            let gate = mm(b, ly.ffn_gate, cur_mlp);
+            cur_mlp = mm(b, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
+            cur_mlp = build_norm_rms(b, m, cur_mlp, ly.ffn_post_norm_1, il);
+            // the experts, whose router reads attn_out normed without a weight, scaled
+            var cur_moe = build_norm_rms(b, m, attn_out, ly.ffn_pre_norm_2, il);
+            var tmp = ggml::rms_norm(ctx, attn_out, m.hp.f_norm_rms_eps);
+            tmp = ggml::scale(ctx, tmp, 1.0 / sqrt(m.hp.n_embd as f32));
+            tmp = ggml::mul(ctx, tmp, ly.ffn_gate_inp_s);
+            let logits = mm(b, ly.ffn_gate_inp, tmp);       // [n_expert, n_rows]
+            cur_moe = build_moe_ffn(b, m, ly, cur_moe, Ffn.Gelu, true, 1.0, model::Gating.Softmax, logits);
+            cur_moe = build_norm_rms(b, m, cur_moe, ly.ffn_post_norm_2, il);
+            cur = ggml::add(ctx, cur_mlp, cur_moe);
+        } else {
+            cur = build_norm_rms(b, m, attn_out, ly.ffn_norm, il);
+            let up = mm(b, ly.ffn_up, cur);
+            let gate = mm(b, ly.ffn_gate, cur);
+            cur = mm(b, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
+        }
         cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
         cur = ggml::add(ctx, cur, attn_out);
         // the per-layer input
@@ -9440,11 +9460,11 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Afmoe { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; }
     if a == model::Arch.Smallthinker { return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0; }
     if a == model::Arch.Cohere2 { return hp.is_swa[il]; }
-    if a == model::Arch.Exaone4 { return hp.n_layer != 64 || hp.is_swa[il]; }
+    if a == model::Arch.Exaone4 { return hp.swa_type == model::Swa.None || hp.is_swa[il]; }
     if a == model::Arch.Granite || a == model::Arch.GraniteHybrid { return hp.rope_finetuned; }
     if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
-    if a == model::Arch.Kolibri1 { return hp.is_swa[il]; }
-    if a == model::Arch.Llama4 { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; }
+    if a == model::Arch.Bienenelfe1 { return hp.is_swa[il]; }
+    if a == model::Arch.Llama4 { return hp.rope_pattern[il]; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.DomynEdge || a == model::Arch.MaionCoder ||
        a == model::Arch.MistralLarge4 { return hp.rope_pattern[il]; }
     if a == model::Arch.Maple { return hp.is_swa[il]; }
@@ -10134,7 +10154,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         ggml::set_input(b.inp.cross_embd);
         ggml::set_input(b.inp.cross_mask);
     }
-    if m.hp.f_attn_temp_scale != 0.0 {
+    // llama4 builds it only with a layer that does not rope: without, the scale is 1
+    var nope = m.hp.arch != model::Arch.Llama4;
+    for il in m.hp.n_layer as i64 { if !nope && !has_rope(m.hp, il) { nope = true; } }
+    if m.hp.f_attn_temp_scale != 0.0 && nope {
         b.inp.attn_scale = ggml::new_tensor_3d(gctx, ggml::TYPE_F32, 1, 1, n_tokens);
         ggml::set_input(b.inp.attn_scale);
     }
@@ -10154,7 +10177,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Grok => build_grok(b, m, c),
         Arctic => build_arctic(b, m, c),
         Cogvlm => build_cogvlm(b, m, c),
-        Kolibri1 => build_kolibri1(b, m, c),
+        Bienenelfe1 => build_bienenelfe1(b, m, c),
         Grovemoe => build_grovemoe(b, m, c),
         Maple => build_maple(b, m, c),
         Ricursive => build_ricursive(b, m, c),

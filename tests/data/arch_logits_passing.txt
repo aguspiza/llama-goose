@@ -41,6 +41,7 @@ gemma-dense.gguf
 gemma2-dense.gguf
 gemma3-dense.gguf
 gemma4-dense.gguf
+gemma4-moe.gguf
 glm-dsa-moe.gguf
 glm-dsa-topk8-moe.gguf
 glm4-dense.gguf
@@ -76,7 +77,7 @@ kimi-k3-moe.gguf
 kimi-k31-moe.gguf
 kimi-k31-topk8-moe.gguf
 kimi-linear-moe.gguf
-kolibri1-moe.gguf
+bienenelfe1-moe.gguf
 laguna-moe.gguf
 lfm2-dense.gguf
 lfm2moe-moe.gguf

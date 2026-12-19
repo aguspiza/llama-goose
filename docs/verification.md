@@ -1260,7 +1260,7 @@ bailingmoe: llama's with shared experts in every layer;
 arctic: a dense feed-forward and experts side by side;
 hunyuan-moe: hunyuan-dense's graph with experts and a shared expert. cogvlm:
 the text's weights or, for embeddings, the visual expert's, with a plain
-rope also when the cache is shifted (its `get_rope_params`). kolibri1: its
+rope also when the cache is shifted (its `get_rope_params`). bienenelfe1 (kolibri1 until llama.cpp renamed it): its
 experts chosen outside `build_moe_ffn`, by the router's logits plus a bias.
 grovemoe: its experts, then its chunk experts (one per group of experts)
 on their output, as `build_moe_ffn`'s grovemoe branch picks them. flint: attention
