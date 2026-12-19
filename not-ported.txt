@@ -12,6 +12,7 @@ src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-io.cpp           saving and loading a context's state: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
+src/llama-vocab-regex.cpp  the pre-tokenizers' regex engine: not ported yet
 
 # common/
 common/base64.hpp          replaced by Goose's standard library (base64)
@@ -29,6 +30,8 @@ common/ngram-mod.cpp       n-gram speculative decoding: not ported yet
 common/preset.cpp          the server's model presets: not ported yet
 common/reasoning-budget.cpp  the reasoning budget: not ported yet
 common/speculative.cpp     speculative decoding: not ported yet
+common/parsers/apertus.cpp  Apertus's chat format: not ported yet
+common/parsers/olala.cpp   Olala's chat format: not ported yet
 
 # tools/server
 tools/server/server-connect.cpp     the server's outgoing connections (MCP, router): not ported yet
@@ -41,11 +44,13 @@ tools/server/server-queue.cpp       replaced by Plod's lanes and the engine loop
 tools/server/server-stream.cpp      replaced by goose-http's chunked replies
 tools/server/server-realtime.cpp    the realtime audio API: not ported yet
 tools/server/server-tools.cpp       the server's built-in tools: not ported yet
+tools/server/server-service.cpp     the service mode (a control socket): not ported yet
 
 # tools/mtmd
 tools/mtmd/mtmd-helper-video-ffmpeg.cpp  video input: not ported yet
 tools/mtmd/mtmd-helper-common.h      the video and audio helpers: not ported yet
 tools/mtmd/mtmd-internal.h           the video and audio helpers: not ported yet
+tools/mtmd/mtmd-helper-impl.h        the audio helpers' resampling: not ported yet
 tools/mtmd/debug/mtmd-debug.cpp      llama-mtmd-debug: not ported yet
 tools/mtmd/deprecation-warning.cpp   the old programs' names: not needed
 
@@ -55,6 +60,15 @@ tools/tuning/fa-vec.cpp                not needed: the Metal backend's kernel tu
 tools/tuning/main.cpp                  not needed: the Metal backend's kernel tuner (ggml-metal-tuning); the port has no Metal backend
 
 # architectures not ported yet (README.md: Architectures)
+src/models/aion.cpp                 not ported yet
+src/models/clef-omni.cpp            not ported yet
+src/models/clef2.cpp                not ported yet
+src/models/cohere-asr-v2.cpp        not ported yet
+src/models/ergo.cpp                 not ported yet
+src/models/hy-v4-flash.cpp          not ported yet
+src/models/minicpm5-moe.cpp         not ported yet
+src/models/nemochonk.cpp            not ported yet
+src/models/raon1-mini.cpp           not ported yet
 src/models/apertus.cpp               not ported yet
 src/models/arwkv7.cpp                not ported yet
 src/models/bert.cpp                  not ported yet
@@ -95,6 +109,10 @@ src/models/vllm-decision2.cpp        not ported yet
 src/models/wavtokenizer-dec.cpp      not ported yet
 
 # vision and audio encoders not ported yet
+tools/mtmd/models/cohere-asr-v2.cpp     not ported yet
+tools/mtmd/models/fish-rt-a.cpp         not ported yet
+tools/mtmd/models/hy-v4.cpp             not ported yet
+tools/mtmd/models/reverb.cpp            not ported yet
 tools/mtmd/models/chatterbox-gen.cpp not ported yet
 tools/mtmd/models/chatterbox-spkenc.cpp not ported yet
 tools/mtmd/models/cogvlm.cpp         not ported yet

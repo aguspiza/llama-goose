@@ -12,7 +12,7 @@
 #                     ggml-vulkan's CMake with the same gcc as a library of
 #                     its own (GGML_VULKAN_SHADERC_SHARED, decisions/0017);
 #                     the compile flags CMake gave ggml-vulkan.cpp, the Vulkan
-#                     headers and the Vulkan loader's import library.
+#                     and SPIR-V headers and the Vulkan loader's import library.
 #   llama-cpp-rpc     ggml-rpc-server and llama-completion built the same way
 #                     but on the CPU alone and with the RPC backend
 #                     (GGML_RPC): the server to compare the port's with, and
@@ -42,7 +42,9 @@ jobs:
           msystem: MINGW64
           suppress-deprecation-warnings: msystem-mingw64
           update: true
-          # python: the configure of ggml-vulkan's own Shaderc build
+          # python: the configure of ggml-vulkan's own Shaderc build; spirv-headers:
+          # ggml-vulkan's SPIR-V constants, which its CMake takes from that build
+          # only when Shaderc is linked in, not as a library of its own
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
@@ -50,6 +52,7 @@ jobs:
             mingw-w64-x86_64-vulkan-headers
             mingw-w64-x86_64-vulkan-loader
             mingw-w64-x86_64-python
+            mingw-w64-x86_64-spirv-headers
             git
             zip
             p7zip
@@ -69,9 +72,9 @@ jobs:
             https://github.com/niXman/mingw-builds-binaries/releases/download/15.2.0-rt_v13-rev0/x86_64-15.2.0-release-win32-seh-msvcrt-rt_v13-rev0.7z
           7z x -bd -o"$HOME/gcc15" gcc.7z > /dev/null
           "$HOME/gcc15/mingw64/bin/gcc" --version | head -1
-          # the Vulkan headers apart from MSYS2's other headers, which that gcc does not take
+          # the Vulkan and SPIR-V headers apart from MSYS2's other headers, which that gcc does not take
           mkdir -p "$HOME/vkinc"
-          cp -r /mingw64/include/vulkan /mingw64/include/vk_video "$HOME/vkinc/"
+          cp -r /mingw64/include/vulkan /mingw64/include/vk_video /mingw64/include/spirv "$HOME/vkinc/"
 
       - name: Build
         run: |
@@ -139,6 +142,7 @@ jobs:
           # the commands CMake compiled with: ggml-vulkan.cpp's defines
           cp build/compile_commands.json "$gen/"
           cp -r /mingw64/include/vulkan /mingw64/include/vk_video "$gen/include/"
+          cp -r /mingw64/include/spirv "$gen/include/"
           cp /mingw64/lib/libvulkan-1.dll.a "$gen/lib/"
           # Shaderc with the shader sources, which the port's programs load when they open a device
           cp build/bin/ggml-vulkan-shaderc.dll "$gen/lib/"
