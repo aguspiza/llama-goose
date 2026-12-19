@@ -22,6 +22,14 @@ done is in [README.md](README.md); how each part is checked, in
   say which upstream changes have to be converted again, so a missing one
   hides an upstream fix.
 
+## Writing the Goose
+
+- The idiomatic Goose for the job, unless it costs performance (measured,
+  not guessed; then say so in a comment): a `match` over an enum or a set
+  of values, not a chain of `if x.kind == ... else if x.kind == ...`; the
+  standard library before hand-written loops; types that say what a value
+  is. The C++ it ports is the reference for behaviour, not for style.
+
 ## Checking a change
 
 - The target is llama.cpp's output byte for byte: the same text, logits, JSON
