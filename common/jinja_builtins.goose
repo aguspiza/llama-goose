@@ -242,6 +242,7 @@ fn type_builtin(v: i64, name: const u8[:]) -> i64 {
     if k == ValKind.Object { return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 }; }
     if k == ValKind.None { return lookup(NONE_METHODS[..], name); }
     if k == ValKind.Undef { return lookup(UNDEFINED_METHODS[..], name); }
+    if k == ValKind.Func { return -1; }    // no attributes: func.foo and func['foo'] are undefined
     fail(str(tname(v), " has no builtins"));
     return -1;
 }
@@ -629,7 +630,8 @@ fn test_is_in(needle: i64, haystack: i64) -> bool {
 enum Cmp { Eq, Ge, Gt, Lt, Ne }
 
 // value_compare: numbers as floats, strings (and a string with a number) by
-// their text, bools for equality only; anything else is not equal.
+// their text, bools for equality only; any other pair is equal as == says,
+// and not ordered.
 fn compare(a: i64, b: i64, op: Cmp) -> bool {
     let ka = kind(a);
     let kb = kind(b);
@@ -649,6 +651,9 @@ fn compare(a: i64, b: i64, op: Cmp) -> bool {
         if op == Cmp.Ne { return vals[a].i != vals[b].i; }
         fail("Unsupported comparison operator for bool type");
     }
+    // any other pair: equality follows == and !=, ordering is not defined
+    if op == Cmp.Eq { return equiv(a, b); }
+    if op == Cmp.Ne { return !equiv(a, b); }
     return false;
 }
 
@@ -974,7 +979,15 @@ recursive fn object_dictsort(a: Args) -> i64 {
             items[base + 2 * j + 1] = xv;
         }
     }
-    return out;
+    // a list of (key, value) tuples
+    let res = mk_array();
+    for k in n {
+        let t = mk_tuple();
+        arr_push(t, items[vals[out].a + 2 * k]);
+        arr_push(t, items[vals[out].a + 2 * k + 1]);
+        arr_push(res, t);
+    }
+    return res;
 }
 
 // Python's slice of a sequence of len items: the indices, in order.
@@ -1089,15 +1102,18 @@ fn call_string(id: i64, a: Args) -> i64 {
         ensure_vals(a, "S", 1);
         return transform(arg(a, 0), id);
     }
-    if id == B_STR_STRIP {
+    if id == B_STR_STRIP || id == B_STR_RSTRIP || id == B_STR_LSTRIP {
+        // string_strip_impl
+        let name = if id == B_STR_STRIP { "strip" } else if id == B_STR_RSTRIP { "rstrip" } else { "lstrip" };
         ensure_kwargs(a, "chars", "");
         ensure_count(a, 1, 2);
-        if kind(get_pos(a, 0)) != ValKind.String { fail("strip() first argument must be a string"); }
-        return strip(arg(a, 0), true, true, get_kwarg_or_pos(a, "chars", 1));
-    }
-    if id == B_STR_RSTRIP || id == B_STR_LSTRIP {
-        ensure_vals(a, "S", 1);
-        return strip(arg(a, 0), id == B_STR_LSTRIP, id == B_STR_RSTRIP, get_kwarg_or_pos(a, "chars", 1));
+        if kind(get_pos(a, 0)) != ValKind.String { fail(str(name, "() first argument must be a string")); }
+        let chars = get_kwarg_or_pos(a, "chars", 1);
+        if kind(chars) != ValKind.Undef && kind(chars) != ValKind.None && kind(chars) != ValKind.String {
+            fail(str(name, "() argument must be None or str"));
+        }
+        let c = if kind(chars) == ValKind.String { chars } else { mk_undef() };
+        return strip(arg(a, 0), id != B_STR_RSTRIP, id != B_STR_LSTRIP, c);
     }
     if id == B_STR_LENGTH { ensure_vals(a, "S", 1); return mk_int(vals[arg(a, 0)].i); }
     if id == B_STR_STARTSWITH || id == B_STR_ENDSWITH {
@@ -1116,9 +1132,45 @@ fn call_string(id: i64, a: Args) -> i64 {
         let base = if kind(base_v) == ValKind.Undef { 10 } else { as_int(base_v) };
         if base != 0 && (base < 2 || base > 36) { fail("int() base must be 0 or between 2 and 36"); }
         if kind(input) != ValKind.String { fail("int() first argument must be a string"); }
-        var ok = 0;
-        let v = number::c_stoi(sbytes(input), base, ok);
-        if ok != 0 { return mk_int(v); }
+        // without leading and trailing whitespace, so the parsers must use the whole string
+        let stripped = strip(input, true, true, mk_undef());
+        let str = sbytes(stripped);
+        // in base 0, Python takes the 0x, 0o and 0b prefixes, and a leading 0 as decimal,
+        // not octal; a matching prefix is also allowed in base 16, 8 or 2
+        var int_str: u8[>..] = [];
+        int_str.append(str);
+        var parse_base = if base == 0 { 10 } else { base };
+        let prefix_pos: i64 = if str.len > 0 && (str[0] == '+' || str[0] == '-') { 1 } else { 0 };
+        if prefix_pos + 2 < str.len && str[prefix_pos] == '0' {
+            let ch = str[prefix_pos + 1];
+            let prefix_base = if ch == 'x' || ch == 'X' { 16 } else if ch == 'o' || ch == 'O' { 8 }
+                              else if ch == 'b' || ch == 'B' { 2 } else { 0 };
+            if prefix_base != 0 && (base == 0 || base == prefix_base) {
+                parse_base = prefix_base;
+                // stoll does not know the 0o prefix: "0o" or "0b" goes, the sign stays,
+                // only if a digit or letter follows, else "0o-17" would turn into "-17"
+                let next = str[prefix_pos + 2];
+                let alnum = (next >= '0' && next <= '9') || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z');
+                if prefix_base != 16 && alnum {
+                    int_str.clear();
+                    int_str.append(str[..prefix_pos]);
+                    int_str.append(str[prefix_pos + 2..]);
+                }
+            }
+        }
+        var used = 0;
+        let v = number::c_stoll(int_str, parse_base, used);
+        if used == int_str.len { return mk_int(v); }
+        // as jinja2, int(float(str)): "1e3"|int is 1000; strtod reads hex floats, Python does not
+        if find(str, "x") < 0 && find(str, "X") < 0 {
+            var fused = 0;
+            let f = number::c_strtod(str, fused);
+            // stod throws when it reads nothing; the range check is false for nan,
+            // and keeps the conversion safe
+            if fused > 0 && fused == str.len && f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                return mk_int(float_to_int(f));
+            }
+        }
         return mk_int(if kind(d) == ValKind.Undef { 0 } else { as_int(d) });
     }
     if id == B_STR_FLOAT {
@@ -1180,42 +1232,73 @@ fn transform(s: i64, id: i64) -> i64 {
 }
 
 // Whether c is one of chars (a string), or white space when chars is undefined.
-fn strip_match(c: u8, chars: i64) -> bool {
-    if kind(chars) == ValKind.Undef { return c == ' ' || (c >= 9 && c <= 13); }
-    for x in sbytes(chars) { if x == c { return true; } }
-    return false;
+fn is_unicode_whitespace(cp: i64) -> bool {
+    return (cp >= 0x0009 && cp <= 0x000D) || (cp >= 0x001C && cp <= 0x0020) || cp == 0x0085 || cp == 0x00A0 ||
+           cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+           cp == 0x205F || cp == 0x3000;
 }
 
-// string::strip: the parts at the ends lose what matches, and go when
-// that empties them.
-fn strip(s: i64, left: bool, right: bool, chars_v: i64) -> i64 {
-    let chars = if kind(chars_v) == ValKind.Undef { chars_v } else { as_string(chars_v) };
-    let first = parts.len;
-    push_parts(s);
-    var lo = first;
-    var hi = parts.len;
+// string::strip: the codepoints at the ends that are whitespace, or among
+// chars (a string, or undefined for whitespace), removed from the parts,
+// which keep their marks; an invalid byte is never removed.
+fn strip(s: i64, left: bool, right: bool, chars: i64) -> i64 {
+    if vals[s].n == 0 { return s; }
+    var char_cpts: i64[>..] = [];
+    if kind(chars) != ValKind.Undef {
+        let cs = sbytes(chars);
+        var pos = 0;
+        while pos < cs.len {
+            let cp, n = utf8::decode(cs, pos);
+            // invalid bytes are skipped, so they never match raw bytes of the input
+            if n == 0 { pos += 1; } else { char_cpts.push(cp); pos += n; }
+        }
+    }
+    fn match_cp(cp: i64) -> bool {
+        if kind(chars) != ValKind.Undef { return contains(char_cpts, cp); }
+        return is_unicode_whitespace(cp);
+    }
+    let full = sbytes(s);
+    var start = 0;
+    var end = full.len;
     if left {
-        while lo < hi {
-            while parts[lo].len > 0 && strip_match(text[parts[lo].off], chars) {
-                parts[lo].off += 1;
-                parts[lo].len -= 1;
-            }
-            if parts[lo].len > 0 { break; }
-            lo++;
+        while start < end {
+            let cp, n = utf8::decode(full, start);
+            if n == 0 || !match_cp(cp) { break; }
+            start += n;
         }
     }
     if right {
-        while hi > lo {
-            let p = hi - 1;
-            while parts[p].len > 0 && strip_match(text[parts[p].off + parts[p].len - 1], chars) { parts[p].len -= 1; }
-            if parts[p].len > 0 { break; }
-            hi--;
+        var new_end = start;
+        var pos = start;
+        while pos < end {
+            let cp, n = utf8::decode(full, pos);
+            if n == 0 {
+                pos += 1;
+                new_end = pos;
+            } else {
+                pos += n;
+                if !match_cp(cp) { new_end = pos; }
+            }
+        }
+        end = new_end;
+    }
+    let first = parts.len;
+    let v = vals[s];
+    var offset = 0;
+    for k in v.n {
+        let p = parts[v.a + k];
+        let part_start = offset;
+        let part_end = offset + p.len;
+        offset = part_end;
+        let keep_start = max(part_start, start);
+        let keep_end = min(part_end, end);
+        if keep_start < keep_end {
+            var q = p;
+            q.off = p.off + keep_start - part_start;
+            q.len = keep_end - keep_start;
+            parts.push(q);
         }
     }
-    // the parts kept, moved down to first
-    let n = hi - lo;
-    for k in n { parts[first + k] = parts[lo + k]; }
-    parts.resize(first + n);
     return mk_parts(first);
 }
 
@@ -1273,7 +1356,7 @@ fn replace(a: Args) -> i64 {
     let count = if a.n > 3 { as_int(arg(a, 3)) } else { -1 };
     if count > 0 { not_implemented("String replace with count argument not implemented"); }
     var out: u8[>..] = [];
-    if old == new {
+    if count == 0 || old == new {
         out.append(s);
     } else if old.len == 0 {
         out.append(new);
@@ -1343,14 +1426,16 @@ fn indent(a: Args) -> i64 {
     let s = sbytes(input);
     var out: u8[>..] = [];
     var lo = 0;
+    var is_first_line = true;
     // the lines std::getline reads: a last newline ends a line, it does not start one
     while lo < s.len {
         var hi = lo;
         while hi < s.len && s[hi] != '\n' { hi++; }
         let line = s[lo..hi];
-        if out.len > 0 { out.push('\n'); }
-        if (if out.len == 0 { first } else { line.len > 0 || blank }) { out.append(ind); }
+        if !is_first_line { out.push('\n'); }
+        if (if is_first_line { first } else { line.len > 0 || blank }) { out.append(ind); }
         out.append(line);
+        is_first_line = false;
         lo = hi + 1;
     }
     if s.len > 0 && s[s.len - 1] == '\n' {

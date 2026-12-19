@@ -541,6 +541,34 @@ ok
 yes
 1
 T
+18
+function is truthy
+35
+{{ 'yes' if p['items'] else 'no' }}
+22
+{"p":{"type":"array"}}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+36
+subscript on a function is undefined
+65
+{% if p['items'] %}{{ p['items']['type'] is defined }}{% endif %}
+22
+{"p":{"type":"array"}}
+5
+False
+2
+ok
+5
+False
+1
+T
 10
 simple for
 39
@@ -609,6 +637,132 @@ loop.length
 ok
 2
 22
+1
+T
+15
+for over string
+39
+{% for c in 'abc' %}{{ c }}{% endfor %}
+2
+{}
+3
+abc
+2
+ok
+3
+abc
+1
+T
+34
+for over string with loop metadata
+65
+{% for c in 'abc' %}{{ loop.index }}{{ loop.length }}{% endfor %}
+2
+{}
+6
+132333
+2
+ok
+6
+132333
+1
+T
+21
+for over empty string
+51
+{% for c in '' %}{{ c }}{% else %}empty{% endfor %}
+2
+{}
+5
+empty
+2
+ok
+5
+empty
+1
+T
+25
+for over multipart string
+42
+{% for c in a + 'bc' %}{{ c }}{% endfor %}
+9
+{"a":"a"}
+3
+abc
+2
+ok
+3
+abc
+1
+T
+42
+for over string: loop.length and loop.last
+80
+{% for c in 'abcd' %}{{ loop.length }}{% if loop.last %}!{% endif %}{% endfor %}
+2
+{}
+5
+4444!
+2
+ok
+5
+4444!
+1
+T
+40
+for over string: loop.first and revindex
+67
+{% for c in 'abc' %}{{ loop.first }}{{ loop.revindex }}{% endfor %}
+2
+{}
+17
+True3False2False1
+2
+ok
+17
+True3False2False1
+1
+T
+40
+for over multibyte string iterates bytes
+48
+{% for c in 'é' %}{{ loop.length }}{% endfor %}
+2
+{}
+2
+22
+2
+ok
+2
+22
+1
+T
+29
+for over string: nested loops
+92
+{% for a in 'ab' %}{% for b in '12' %}{{ a }}{{ b }}{{ loop.index }}{% endfor %}{% endfor %}
+2
+{}
+12
+a11a22b11b22
+2
+ok
+12
+a11a22b11b22
+1
+T
+45
+for over string with filter recomputes length
+68
+{% for c in 'abc' if c != 'b' %}{{ c }}{{ loop.length }}{% endfor %}
+2
+{}
+4
+a2c2
+2
+ok
+4
+a2c2
 1
 T
 19
@@ -793,6 +947,20 @@ ok
 True
 1
 T
+14
+array in array
+93
+{{ x in ['number', 'integer'] }}|{{ x not in ['number', 'integer'] }}|{{ [1] in [[1], [2]] }}
+23
+{"x":["string","null"]}
+15
+False|True|True
+2
+ok
+15
+False|True|True
+1
+T
 12
 dot notation
 15
@@ -833,6 +1001,20 @@ k
 ok
 1
 k
+1
+T
+27
+dot notation (nested index)
+14
+{{ user.1.0 }}
+30
+{"user":[["a","b"],["c","d"]]}
+1
+c
+2
+ok
+1
+c
 1
 T
 33
@@ -1157,6 +1339,48 @@ ok
 fedc
 1
 T
+21
+string index negative
+45
+{{ 'abc'[-1] }}{{ 'abc'[-2] }}{{ 'abc'[-3] }}
+2
+{}
+3
+cba
+2
+ok
+3
+cba
+1
+T
+34
+string index negative out of range
+55
+{{ 'abc'[-4] is undefined }}{{ 'abc'[3] is undefined }}
+2
+{}
+8
+TrueTrue
+2
+ok
+8
+TrueTrue
+1
+T
+41
+string index negative on multipart string
+44
+{% set s = a + 'bc' %}{{ s[-1] }}{{ s[-3] }}
+9
+{"a":"a"}
+2
+ca
+2
+ok
+2
+ca
+1
+T
 42
 string slice negative start, stop and step
 24
@@ -1197,6 +1421,34 @@ floor division
 ok
 13
 3,-4,-4,3.0,3
+1
+T
+6
+modulo
+101
+{{ 7 % 3 }},{{ a % 3 }},{{ 7 % b }},{{ a % b }},{{ (a // 2) * 2 + a % 2 }},{{ 9007199254740993 % 2 }}
+15
+{"a":-7,"b":-3}
+14
+1,2,-2,-1,-7,1
+2
+ok
+14
+1,2,-2,-1,-7,1
+1
+T
+12
+float modulo
+65
+{{ 7.5 % 2 }},{{ c % 2 }},{{ 7.5 % b }},{{ c % 3 }},{{ 6.0 % b }}
+17
+{"b":-2,"c":-7.5}
+21
+1.5,0.5,-0.5,1.5,-0.0
+2
+ok
+21
+1.5,0.5,-0.5,1.5,-0.0
 1
 T
 17
@@ -2103,6 +2355,67 @@ While executing FilterExpression at line 1, column 11 in source:
 Error: Function 'strip' expected between 1 and 2 arguments, got 3
 1
 T
+33
+trim and strip unicode whitespace
+70
+[{{ s|trim }}]|[{{ s.strip() }}]|[{{ s.lstrip() }}]|[{{ s.rstrip() }}]
+24
+{"s":"　 hello  "}
+42
+[hello]|[hello]|[hello  ]|[　 hello]
+2
+ok
+42
+[hello]|[hello]|[hello  ]|[　 hello]
+1
+T
+37
+trim and strip multibyte custom chars
+54
+[{{ t|trim(c) }}]|[{{ t.strip(c) }}]|[{{ u|trim(c) }}]
+44
+{"t":"、hi。","u":"　、hi　","c":"　"}
+29
+[、hi。]|[、hi。]|[、hi]
+2
+ok
+29
+[、hi。]|[、hi。]|[、hi]
+1
+T
+24
+trim and strip with none
+115
+[{{ s|trim(none) }}]|[{{ s|trim(chars=none) }}]|[{{ s.strip(none) }}]|[{{ s.lstrip(none) }}]|[{{ s.rstrip(none) }}]
+18
+{"s":"　hello "}
+44
+[hello]|[hello]|[hello]|[hello ]|[　hello]
+2
+ok
+44
+[hello]|[hello]|[hello]|[hello ]|[　hello]
+1
+E
+39
+strip rejects non-string non-none chars
+24
+{{ 'hello'.strip(123) }}
+0
+
+36
+strip() argument must be None or str
+5
+error
+172
+
+------------
+While executing CallExpression at line 1, column 17 in source:
+...{{ 'hello'.strip(123) }}...
+                   ^
+Error: strip() argument must be None or str
+1
+T
 13
 length string
 20
@@ -2129,6 +2442,48 @@ hello jinja
 ok
 11
 hello jinja
+1
+T
+26
+replace count 0 is a no-op
+48
+{{ 'hello world'|replace('world', 'llama', 0) }}
+2
+{}
+11
+hello world
+2
+ok
+11
+hello world
+1
+T
+30
+replace count 0 with empty old
+31
+{{ 'abc'|replace('', '-', 0) }}
+2
+{}
+3
+abc
+2
+ok
+3
+abc
+1
+T
+35
+replace count negative replaces all
+36
+{{ 'banana'|replace('a', 'X', -1) }}
+2
+{}
+6
+bXnXnX
+2
+ok
+6
+bXnXnX
 1
 T
 25
@@ -2451,6 +2806,160 @@ int from string with base
 ok
 1
 3
+1
+T
+30
+int from string beyond 32 bits
+72
+{{ '3000000000'|int }} {{ '-3000000000'|int }} {{ '1733500000000'|int }}
+2
+{}
+36
+3000000000 -3000000000 1733500000000
+2
+ok
+36
+3000000000 -3000000000 1733500000000
+1
+T
+37
+int from string with trailing garbage
+57
+{{ '12abc'|int }} {{ '12abc'|int(7) }} {{ '1 2'|int(7) }}
+2
+{}
+5
+0 7 7
+2
+ok
+5
+0 7 7
+1
+T
+52
+int from string with surrounding whitespace and sign
+46
+{{ ' 42 '|int }} {{ '+5'|int }} {{ '-0'|int }}
+2
+{}
+6
+42 5 0
+2
+ok
+6
+42 5 0
+1
+T
+29
+int from string with hex base
+106
+{{ 'ff'|int(base=16) }} {{ '0xff'|int(base=16) }} {{ '0xff'|int(base=0) }} {{ 'ffffffffff'|int(base=16) }}
+2
+{}
+25
+255 255 255 1099511627775
+2
+ok
+25
+255 255 255 1099511627775
+1
+T
+21
+int from float string
+94
+{{ '42.9'|int }} {{ '-42.9'|int }} {{ '1e3'|int }} {{ '1.5e2'|int }} {{ '10000000000.0'|int }}
+2
+{}
+27
+42 -42 1000 150 10000000000
+2
+ok
+27
+42 -42 1000 150 10000000000
+1
+T
+36
+int from string that is not a number
+95
+{{ 'nan'|int(5) }} {{ 'inf'|int(5) }} {{ '1e400'|int(5) }} {{ '0x10'|int(5) }} {{ '.'|int(5) }}
+2
+{}
+9
+5 5 5 5 5
+2
+ok
+9
+5 5 5 5 5
+1
+T
+44
+int from string with base 0 and leading zero
+117
+{{ '010'|int(base=0) }} {{ '077'|int(base=0) }} {{ '00'|int(base=0) }} {{ '0'|int(base=0) }} {{ '-010'|int(base=0) }}
+2
+{}
+13
+10 77 0 0 -10
+2
+ok
+13
+10 77 0 0 -10
+1
+T
+36
+int from string with base 0 prefixes
+124
+{{ '0o17'|int(base=0) }} {{ '0b11'|int(base=0) }} {{ '0x10'|int(base=0) }} {{ '0o17'|int(base=8) }} {{ '0b11'|int(base=2) }}
+2
+{}
+12
+15 3 16 15 3
+2
+ok
+12
+15 3 16 15 3
+1
+T
+52
+int from string with sign or space after base prefix
+202
+{{ '0o-17'|int(5, base=0) }} {{ '0o 17'|int(5, base=0) }} {{ '0b+11'|int(5, base=0) }} {{ '0x-1f'|int(5, base=0) }} {{ '0x 1f'|int(5, base=0) }} {{ '0x+1f'|int(5, base=0) }} {{ '-0x1f'|int(5, base=0) }}
+2
+{}
+15
+5 5 5 5 5 5 -31
+2
+ok
+15
+5 5 5 5 5 5 -31
+1
+T
+34
+int from float string at int64 min
+75
+{{ '-9223372036854775808.0'|int(5) }} {{ '-9223372036854775809.0'|int(5) }}
+2
+{}
+41
+-9223372036854775808 -9223372036854775808
+2
+ok
+41
+-9223372036854775808 -9223372036854775808
+1
+T
+47
+int from string with leading unicode whitespace
+52
+{{ ' 1'|int }} {{ ' 42 '|int }} {{ ' '|int(5) }}
+2
+{}
+6
+1 42 5
+2
+ok
+6
+1 42 5
 1
 T
 17
@@ -2779,6 +3288,148 @@ foo
     
 1
 T
+27
+indent with leading newline
+20
+{{ data|indent(2) }}
+16
+{"data":"\nfoo"}
+6
+
+  foo
+2
+ok
+6
+
+  foo
+1
+T
+31
+indent with leading blank lines
+20
+{{ data|indent(2) }}
+23
+{"data":"\n\nfoo\nbar"}
+13
+
+
+  foo
+  bar
+2
+ok
+13
+
+
+  foo
+  bar
+1
+T
+37
+indent blank with leading blank lines
+32
+{{ data|indent(2, blank=true) }}
+18
+{"data":"\n\nfoo"}
+9
+
+  
+  foo
+2
+ok
+9
+
+  
+  foo
+1
+T
+33
+indent first with leading newline
+32
+{{ data|indent(2, first=true) }}
+16
+{"data":"\nfoo"}
+8
+  
+  foo
+2
+ok
+8
+  
+  foo
+1
+T
+47
+indent first and blank with leading blank lines
+44
+{{ data|indent(2, first=true, blank=true) }}
+18
+{"data":"\n\nfoo"}
+11
+  
+  
+  foo
+2
+ok
+11
+  
+  
+  foo
+1
+T
+25
+indent with only newlines
+20
+{{ data|indent(2) }}
+15
+{"data":"\n\n"}
+2
+
+
+
+2
+ok
+2
+
+
+
+1
+T
+31
+indent blank with only newlines
+32
+{{ data|indent(2, blank=true) }}
+15
+{"data":"\n\n"}
+6
+
+  
+  
+2
+ok
+6
+
+  
+  
+1
+T
+31
+indent first with only newlines
+32
+{{ data|indent(2, first=true) }}
+15
+{"data":"\n\n"}
+4
+  
+
+
+2
+ok
+4
+  
+
+
+1
+T
 18
 indent with string
 31
@@ -2954,6 +3605,78 @@ ok
 123
 1
 T
+34
+tuple literals and trailing commas
+116
+{{ ()|string }}|{{ ()|length }}|{{ 'a' in () }}|{{ (1,)|string }}|{{ 'medium' in ('medium',) }}|{{ (1, 2,)|string }}
+2
+{}
+27
+()|0|False|(1,)|True|(1, 2)
+2
+ok
+27
+()|0|False|(1,)|True|(1, 2)
+1
+T
+35
+single-element tuple set and unpack
+141
+{% set x = 1, %}{% set y = 1, 2, %}{% set (a,) = [42] %}{{ x|string }}|{{ y|string }}|{{ a }}|{% for (v,) in [[7], [8]] %}{{ v }}{% endfor %}
+2
+{}
+17
+(1,)|(1, 2)|42|78
+2
+ok
+17
+(1,)|(1, 2)|42|78
+1
+E
+24
+invalid lone comma tuple
+9
+{{ (,) }}
+0
+
+19
+Unexpected token: ,
+5
+error
+30
+Unexpected token: , of type 16
+1
+E
+26
+invalid double comma tuple
+11
+{{ (1,,) }}
+0
+
+19
+Unexpected token: ,
+5
+error
+30
+Unexpected token: , of type 16
+1
+E
+22
+empty expression block
+5
+{{ }}
+0
+
+19
+Expected expression
+5
+error
+70
+parser: Parser Error: Expected expression (Got }})
+...{{ }}...
+      ^
+1
+T
 12
 dict literal
 31
@@ -3122,6 +3845,20 @@ float|string
 ok
 14
 1.0 1e+308 inf
+1
+T
+12
+float output
+105
+{{ a }} {{ b }} {{ c }} {{ d }} {{ e }} {{ f }} {{ 'x=' ~ b }} {{ [b, a]|string }} {{ [a, b]|join(',') }}
+77
+{"a":5e-07,"b":40.6892494,"c":0.30000000000000004,"d":1e+20,"e":1.0,"f":-0.0}
+101
+5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494
+2
+ok
+101
+5e-07 40.6892494 0.30000000000000004 1e+20 1.0 -0.0 x=40.6892494 [40.6892494, 5e-07] 5e-07,40.6892494
 1
 T
 11
@@ -3839,6 +4576,132 @@ ok
 yes
 1
 T
+13
+is eq on none
+31
+{{ 'yes' if none is eq(none) }}
+2
+{}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+13
+is ne on none
+28
+{{ 'yes' if none is ne(1) }}
+2
+{}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+18
+is ne on undefined
+25
+{{ 'yes' if x is ne(1) }}
+2
+{}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+14
+is eq on array
+30
+{{ 'yes' if x is eq([1, 2]) }}
+11
+{"x":[1,2]}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+14
+is ne on array
+27
+{{ 'yes' if x is ne([1]) }}
+8
+{"x":[]}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+15
+is eq on object
+32
+{{ 'yes' if x is eq({'a': 1}) }}
+13
+{"x":{"a":1}}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+15
+is ne on object
+32
+{{ 'yes' if x is ne({'a': 1}) }}
+8
+{"x":{}}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+23
+is ne matches is not eq
+47
+{{ 'yes' if (x is ne(1)) == (x is not eq(1)) }}
+2
+{}
+3
+yes
+2
+ok
+3
+yes
+1
+T
+16
+is ne on boolean
+25
+{{ 'yes' if x is ne(2) }}
+10
+{"x":true}
+3
+yes
+2
+ok
+3
+yes
+1
+T
 12
 is lt and gt
 38
@@ -4525,6 +5388,20 @@ skip
 NotImplemented: String replace with count argument not implemented
 1
 T
+35
+string.replace() count 0 is a no-op
+48
+{{ 'hello world'.replace('world', 'llama', 0) }}
+2
+{}
+11
+hello world
+2
+ok
+11
+hello world
+1
+T
 30
 string.format() auto numbering
 29
@@ -4747,6 +5624,34 @@ z y
 ok
 4
 z y 
+1
+T
+53
+array|selectattr ne keeps items without the attribute
+72
+{{ items|selectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}
+70
+{"items":[{"name":"a","value":5},{"name":"b"},{"name":"c","value":3}]}
+3
+b,c
+2
+ok
+3
+b,c
+1
+T
+53
+array|rejectattr ne drops items without the attribute
+72
+{{ items|rejectattr('value', 'ne', 5)|map(attribute='name')|join(',') }}
+70
+{"items":[{"name":"a","value":5},{"name":"b"},{"name":"c","value":3}]}
+1
+a
+2
+ok
+1
+a
 1
 T
 22
@@ -5752,6 +6657,20 @@ object.values()
 ok
 4
 1 2 
+1
+T
+21
+dictsort sanity check
+53
+{% set o_s = obj|dictsort %}{{ o_s.0[1] }}{{ obj.a }}
+27
+{"obj":{"z":2,"a":3,"m":1}}
+2
+33
+2
+ok
+2
+33
 1
 T
 25

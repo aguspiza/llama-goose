@@ -6,7 +6,6 @@ import std;
 
 namespace number;
 
-extern fn c_fmt_fixed(out: u8[:], v: f64) -> i64 = "jinja_fmt_fixed";
 extern fn c_fmt_exp(out: u8[:], prec: i64, v: f64) -> i64 = "jinja_fmt_exp";
 extern fn c_fmt_f(out: u8[:], width: i64, prec: i64, v: f64) -> i64 = "common_fmt_f";
 
@@ -19,21 +18,11 @@ fn fmt_f(out: u8[>..]&, width: i64, prec: i64, v: f64) {
 }
 extern fn c_strtod(s: const u8[:], used: i64&) -> f64 = "jinja_strtod";
 extern fn c_stoi(s: const u8[:], base: i64, ok: i64&) -> i64 = "jinja_stoi";
+extern fn c_stoll(s: const u8[:], base: i64, used: i64&) -> i64 = "jinja_stoll";
 extern fn c_time() -> i64 = "jinja_time";
 extern fn c_strftime(out: u8[:], fmt: const u8[:], t: i64) -> i64 = "jinja_strftime";
 extern fn c_strftime_utc(out: u8[:], fmt: const u8[:], t: i64) -> i64 = "common_strftime_utc";
 extern fn c_fmt_g(out: u8[:], v: f64) -> i64 = "common_fmt_g";
-
-// value_float_t::as_string: std::to_string's six decimals, less the
-// trailing zeros, but one.
-fn format_float(out: u8[>..]&, v: f64) {
-    var buf: u8[400] = [0; 400];
-    let n = c_fmt_fixed(buf[..], v);
-    var end = n;
-    while end > 0 && buf[end - 1] == '0' { end--; }
-    out.append(buf[..end]);
-    if end > 0 && buf[end - 1] == '.' { out.push('0'); }
-}
 
 // A float as Python's repr() writes it: the fewest digits that read back as
 // the same value (value.cpp float_repr).

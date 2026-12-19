@@ -202,7 +202,7 @@ recursive fn parse_any() -> i64 {
     else if t.t == TokType.OpenStmt { r = parse_statement(); }
     else if t.t == TokType.OpenExpr {
         expect(TokType.OpenExpr, "Expected {{");
-        r = parse_expression();
+        r = parse_sequence(false);
         expect(TokType.CloseExpr, "Expected }}");
     }
     else { fail_plain("Unexpected token type"); }
@@ -351,17 +351,31 @@ recursive fn parse_if(start: i64) -> i64 {
     return r;
 }
 
-// One expression, or several separated by commas: a tuple.
-recursive fn parse_sequence(primary: bool) -> i64 {
+fn is_tuple_end() -> bool { is(TokType.CloseExpr) || is(TokType.CloseStmt) || is(TokType.CloseParen) }
+
+// One expression, or several separated by commas: a tuple, which may end
+// in a comma, and may be empty between parentheses.
+recursive fn parse_sequence(primary: bool, explicit_parentheses: bool = false) -> i64 {
     let start = cur;
-    let first = if primary { parse_primary() } else { parse_expression() };
-    if !is(TokType.Comma) { return first; }
     let mark = pstack.len;
-    pstack.push(first);
-    while is(TokType.Comma) {
-        cur++;
+    var is_tuple = false;
+    while true {
+        if pstack.len > mark { expect(TokType.Comma, "Expected ,"); }
+        if is_tuple_end() { break; }
         let e = if primary { parse_primary() } else { parse_expression() };
         pstack.push(e);
+        if is(TokType.Comma) { is_tuple = true; } else { break; }
+    }
+    if !is_tuple {
+        if pstack.len > mark {
+            let first = pstack[mark];
+            pstack.resize(mark);
+            return first;
+        }
+        if !explicit_parentheses {
+            let t = peek(0);
+            parse_fail(str("Parser Error: Expected expression (Got ", tok_text(t), ")"), t.pos);
+        }
     }
     let l, n = take_list(mark);
     let r = mk_node(NodeKind.Tuple, start);
@@ -739,7 +753,7 @@ recursive fn parse_primary() -> i64 {
     }
     if t.t == TokType.Ident { return mk_text_node(NodeKind.Ident, start, t); }
     if t.t == TokType.OpenParen {
-        let e = parse_sequence(false);
+        let e = parse_sequence(false, true);
         expect(TokType.CloseParen, "Expected )");
         return e;
     }

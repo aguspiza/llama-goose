@@ -444,6 +444,7 @@ fn truthy(v: i64) -> bool {
     if x.kind == ValKind.String { return x.i > 0; }
     if x.kind == ValKind.Array || x.kind == ValKind.Tuple || x.kind == ValKind.Object { return x.n > 0; }
     if x.kind == ValKind.None || x.kind == ValKind.Undef { return false; }
+    if x.kind == ValKind.Func { return true; }    // like Python, a function is truthy
     fail(str(tname(v), " is not a bool value"));
     return false;
 }
@@ -597,7 +598,7 @@ recursive fn write_text(out: u8[>..]&, v: i64) {
     let x = vals[v];
     if x.kind == ValKind.String { out.append(sbytes(v)); return; }
     if x.kind == ValKind.Int { format(out, x.i); return; }
-    if x.kind == ValKind.Float { number::format_float(out, x.f); return; }
+    if x.kind == ValKind.Float { number::float_repr(out, x.f); return; }
     if x.kind == ValKind.Bool { out.append(if x.i != 0 { "True" } else { "False" }); return; }
     if x.kind == ValKind.None { out.append("None"); return; }
     if x.kind == ValKind.Array || x.kind == ValKind.Tuple {

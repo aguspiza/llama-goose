@@ -148,10 +148,11 @@ fn consume_while(lx: Lexer&, what: Want, quote: u8) -> i64, i64 {
     return start, atext.len - start;
 }
 
-// Digits, and a fraction if a digit follows the point.
-fn consume_numeric(lx: Lexer&) -> i64, i64 {
+// Digits, and a fraction if a digit follows the point, but not for a
+// member (user.1.0 is two indexes).
+fn consume_numeric(lx: Lexer&, is_member: bool) -> i64, i64 {
     let start, digits = consume_while(lx, Want.Digits, 0);
-    if lx.pos < lx.src.len && lx.src[lx.pos] == '.' && lx.pos + 1 < lx.src.len && c_digit(lx.src[lx.pos + 1]) {
+    if !is_member && lx.pos < lx.src.len && lx.src[lx.pos] == '.' && lx.pos + 1 < lx.src.len && c_digit(lx.src[lx.pos + 1]) {
         lx.pos++;
         atext.push('.');
         consume_while(lx, Want.Digits, 0);
@@ -298,7 +299,7 @@ fn lex(source: const u8[:], src: const u8[:]) {
         }
         if c_digit(ch) {
             start_pos = lx.pos;
-            let s, n = consume_numeric(lx);
+            let s, n = consume_numeric(lx, last_type() == TokType.Dot);
             push_tok(TokType.Number, s, n, start_pos);
             continue;
         }

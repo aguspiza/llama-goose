@@ -87,11 +87,6 @@ static const char * lg_cstr(lg_text s, char * buf, size_t size) {
     return buf;
 }
 
-// snprintf(out, "%f", v), what std::to_string(double) writes: the length.
-int64_t jinja_fmt_fixed(lg_buf out, double v) {
-    return snprintf(out.data, (size_t) out.len, "%f", v);
-}
-
 // snprintf(out, "%*.*f", width, prec, v), a printf %W.Pf: the length.
 int64_t common_fmt_f(lg_buf out, int64_t width, int64_t prec, double v) {
     return snprintf(out.data, (size_t) out.len, "%*.*f", (int) width, (int) prec, v);
@@ -122,6 +117,18 @@ int64_t jinja_stoi(lg_text s, int64_t base, int64_t * ok) {
     char * end = NULL;
     long long v = strtoll(c, &end, (int) base);
     *ok = end != c && v >= -2147483648LL && v <= 2147483647LL;
+    return v;
+}
+
+// std::stoll(s, &pos, base): the value, and in used how many bytes it read,
+// or -1 where stoll throws (nothing read, or out of range).
+int64_t jinja_stoll(lg_text s, int64_t base, int64_t * used) {
+    char buf[512];
+    const char * c = lg_cstr(s, buf, sizeof buf);
+    char * end = NULL;
+    errno = 0;
+    long long v = strtoll(c, &end, (int) base);
+    *used = (end == c || errno == ERANGE) ? -1 : end - c;
     return v;
 }
 

@@ -358,8 +358,24 @@ fn binary(c: Ctx, op: const u8[:], left: i64, right: i64) -> i64 {
             return mk_float(floor(a / b));
         }
         if op == "%" {
-            let r = fmod(a, b);
-            return if is_float { mk_float(r) } else { mk_int(float_to_int(r)) };
+            // Python's: the result has the sign of the divisor
+            if lk == ValKind.Int && rk == ValKind.Int {
+                let x = vals[left].i;
+                let y = vals[right].i;
+                if y == 0 { fail("integer modulo by zero"); }
+                // INT64_MIN % -1 is UB
+                if y == -1 { return mk_int(0); }
+                var r = x % y;
+                if r != 0 && (r < 0) != (y < 0) { r += y; }
+                return mk_int(r);
+            }
+            var rem = fmod(a, b);
+            if rem != 0.0 {
+                if (rem < 0.0) != (b < 0.0) { rem += b; }
+            } else {
+                rem = copysign(0.0, b);
+            }
+            return mk_float(rem);
         }
         if op == "<" { return mk_bool(a < b); }
         if op == ">" { return mk_bool(a > b); }
@@ -376,7 +392,8 @@ fn binary(c: Ctx, op: const u8[:], left: i64, right: i64) -> i64 {
             for i in arr_len(right) { arr_push(r, arr_at(right, i)); }
             return r;
         }
-    } else if ra && is_in {
+    }
+    if ra && is_in {
         let member = test_is_in(left, right);
         return mk_bool(if op == "in" { member } else { !member });
     }
@@ -509,11 +526,22 @@ recursive fn exec_for(n: i64, c: Ctx) -> i64 {
         vals[iterable].ops |= OP_ARRAY_ACCESS;
     }
     if kind(iterable) == ValKind.Undef { iterable = mk_array(); }
-    let ik = kind(iterable);
-    let is_obj = ik == ValKind.Object;
-    if !is_obj && ik != ValKind.Array && ik != ValKind.Tuple {
+    if kind(iterable) != ValKind.Array && kind(iterable) != ValKind.Tuple && kind(iterable) != ValKind.Object &&
+       kind(iterable) != ValKind.String {
         fail(str("Expected iterable or object type in for loop: got ", tname(iterable)));
     }
+    if kind(iterable) == ValKind.String {
+        // a string is iterated byte by byte (llama.cpp splits a multibyte codepoint too)
+        let chars = mk_array();
+        for i in vals[iterable].i {
+            let b = sbytes(iterable)[i];
+            let ch = mk_str([b], false);
+            arr_push(chars, ch);
+        }
+        iterable = chars;
+    }
+    let ik = kind(iterable);
+    let is_obj = ik == ValKind.Object;
     // the items, as they are now: a body that changes the array does not
     // change the loop
     let snap = mk_array();
@@ -776,8 +804,16 @@ fn member(c: Ctx, object: i64, property: i64) -> i64 {
         if pk == ValKind.Int || pk == ValKind.Bool {
             var index = vals[property].i;
             if ok == ValKind.String {
-                let s = sbytes(object);
-                if index >= 0 && index < s.len { v = mk_str(s[index..index + 1], false); }
+                let len = vals[object].i;
+                if index < 0 {
+                    // without negating INT64_MIN
+                    let distance = ((-(index + 1)) as! u64) + 1;
+                    index = if distance <= (len as! u64) { len - (distance as! i64) } else { -1 };
+                }
+                if index >= 0 && index < len {
+                    let b = sbytes(object)[index];
+                    v = mk_str([b], false);
+                }
             } else {
                 let len = arr_len(object);
                 if index < 0 { index += len; }
