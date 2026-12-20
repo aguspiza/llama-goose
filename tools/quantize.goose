@@ -23,16 +23,16 @@ import common.imatrix_loader;
 
 // QUANT_OPTIONS: name, llama_ftype, description
 let QUANT_NAMES = ["Q1_0", "Q2_0", "Q4_0", "Q4_1", "MXFP4_MOE", "Q5_0", "Q5_1", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ1_S",
-                   "IQ1_M", "TQ1_0", "TQ2_0", "Q2_K", "Q2_K_S", "IQ3_XXS", "IQ3_S", "IQ3_M", "Q3_K", "IQ3_XS", "Q3_K_S", "Q3_K_M",
+                   "IQ1_M", "TQ1_0", "TQ2_0", "PTQ1_0", "Q2_K", "Q2_K_S", "IQ3_XXS", "IQ3_S", "IQ3_M", "Q3_K", "IQ3_XS", "Q3_K_S", "Q3_K_M",
                    "Q3_K_L", "IQ4_NL", "IQ4_XS", "Q4_K", "Q4_K_S", "Q4_K_M", "Q5_K", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "F16",
                    "BF16", "F32", "COPY"];
-let QUANT_FTYPES = [40, 41, 2, 3, 38, 8, 9, 19, 20, 28, 29, 24, 31, 36, 37, 10, 21, 23, 26, 27, 12, 22, 11, 12, 13, 25, 30, 15, 14,
+let QUANT_FTYPES = [40, 41, 2, 3, 38, 8, 9, 19, 20, 28, 29, 24, 31, 36, 37, 143, 10, 21, 23, 26, 27, 12, 22, 11, 12, 13, 25, 30, 15, 14,
                     15, 17, 16, 17, 18, 7, 1, 32, 0, 0];
 let QUANT_DESCS = [" 1.125 bpw quantization", " 2.25 bpw quantization (group 64)", " 4.34G, +0.4685 ppl @ Llama-3-8B",
                    " 4.78G, +0.4511 ppl @ Llama-3-8B", " MXFP4 MoE", " 5.21G, +0.1316 ppl @ Llama-3-8B",
                    " 5.65G, +0.1062 ppl @ Llama-3-8B", " 2.06 bpw quantization", " 2.31 bpw quantization",
                    " 2.5  bpw quantization", " 2.7  bpw quantization", " 1.56 bpw quantization", " 1.75 bpw quantization",
-                   " 1.69 bpw ternarization", " 2.06 bpw ternarization", " 2.96G, +3.5199 ppl @ Llama-3-8B",
+                   " 1.69 bpw ternarization", " 2.06 bpw ternarization", " 1.75 bpw ternarization (group 128)", " 2.96G, +3.5199 ppl @ Llama-3-8B",
                    " 2.96G, +3.1836 ppl @ Llama-3-8B", " 3.06 bpw quantization", " 3.44 bpw quantization",
                    " 3.66 bpw quantization mix", "alias for Q3_K_M", " 3.3 bpw quantization", " 3.41G, +1.6321 ppl @ Llama-3-8B",
                    " 3.74G, +0.6569 ppl @ Llama-3-8B", " 4.03G, +0.5562 ppl @ Llama-3-8B", " 4.50 bpw non-linear quantization",

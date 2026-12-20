@@ -56,6 +56,7 @@ extern fn type_name(typ: i32) -> u64 = "ggml_type_name";
 extern fn blck_size(typ: i32) -> i64 = "ggml_blck_size";
 extern fn type_size(typ: i32) -> i64 = "ggml_type_size";
 extern fn is_quantized(typ: i32) -> bool = "ggml_is_quantized";
+extern fn needs_scale(typ: i32) -> bool = "ggml_needs_scale";
 extern fn set_input(t: Tensor) = "ggml_set_input";
 extern fn set_output(t: Tensor) = "ggml_set_output";
 

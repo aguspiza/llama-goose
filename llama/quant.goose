@@ -56,6 +56,7 @@ let FT_TQ2_0 = 37;
 let FT_MXFP4_MOE = 38;
 let FT_Q1_0 = 40;
 let FT_Q2_0 = 41;
+let FT_PTQ1_0 = 143;
 
 // ggml_type
 let T_F32: i32 = 0;
@@ -86,7 +87,8 @@ let T_MXFP4: i32 = 39;
 let T_Q1_0: i32 = 41;
 let T_Q2_0: i32 = 42;
 let T_F8_E4M3: i32 = 43;
-let T_COUNT: i32 = 44;
+let T_PTQ1_0: i32 = 143;
+let T_COUNT: i32 = 144;
 
 let GGML_QNT_VERSION: u32 = 2;
 let GGUF_DEFAULT_ALIGNMENT = 32;
@@ -473,7 +475,7 @@ fn allows_quantization(m: Model&, t: ggml::Tensor, name: const u8[:]) -> bool {
 fn fallback_type_for(t: i32) -> i32 {
     if t == T_IQ1_S || t == T_IQ1_M || t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S ||
        t == T_IQ4_XS { return T_IQ4_NL; }
-    if t == T_Q2_0 || t == T_Q2_K || t == T_Q3_K || t == T_TQ1_0 || t == T_TQ2_0 { return T_Q4_0; }
+    if t == T_Q2_0 || t == T_Q2_K || t == T_Q3_K || t == T_TQ1_0 || t == T_TQ2_0 || t == T_PTQ1_0 { return T_Q4_0; }
     if t == T_Q4_K { return T_Q5_0; }
     if t == T_Q5_K { return T_Q5_1; }
     if t == T_Q6_K { return T_Q8_0; }
@@ -517,6 +519,13 @@ fn use_more_bits(i_layer: i64, n_layers: i64) -> bool {
 // layer_info: with experts, the layer from the name ("blk.%d.")
 fn layer_info(m: Model&, i_layer: i64, n_layer: i64, name: const u8[:]) -> i64 {
     if m.n_expert <= 1 { return i_layer; }
+    // the blocks of a decision head have their own numbering: block N is treated as backbone layer N
+    if starts_with(name, "dec.blk.") {
+        var j = 8;
+        var d: i64 = 0;
+        while j < name.len && name[j] >= '0' && name[j] <= '9' { d = d * 10 + (name[j] - '0'); j++; }
+        if j > 8 && j < name.len && name[j] == '.' { return d; }
+    }
     var ok = starts_with(name, "blk.");
     var i = 4;
     var neg = false;
@@ -564,7 +573,7 @@ fn get_type_impl(qs: State&, m: Model&, new_type0: i32, t: ggml::Tensor, name: c
             if ft_in(ftype, [FT_IQ2_XXS, FT_IQ2_XS, FT_IQ1_S, FT_IQ1_M]) { new_type = T_Q2_K; }
             else if ftype == FT_IQ2_S || ftype == FT_IQ2_M { new_type = T_IQ3_S; }
             else if ftype == FT_IQ3_XXS { new_type = T_IQ3_S; }
-            else if ft_in(ftype, [FT_TQ1_0, FT_TQ2_0, FT_Q2_0]) { new_type = T_Q4_K; }
+            else if ft_in(ftype, [FT_TQ1_0, FT_TQ2_0, FT_Q2_0, FT_PTQ1_0]) { new_type = T_Q4_K; }
         }
     } else if ft_in(ftype, [FT_IQ2_XXS, FT_IQ2_XS, FT_IQ1_S, FT_IQ2_S, FT_IQ2_M, FT_IQ1_M]) {
         if is_attn_v(cat) {
@@ -703,7 +712,7 @@ fn default_type_of(ftype: i64) -> i32 {
         2 => T_Q4_0, 3 => T_Q4_1, 8 => T_Q5_0, 9 => T_Q5_1, 7 => T_Q8_0, 1 => T_F16, 32 => T_BF16, 0 => T_F32,
         40 => T_Q1_0, 41 => T_Q2_0, 38 => T_MXFP4,
         21, 10 => T_Q2_K, 22 => T_IQ3_S, 11, 12, 13 => T_Q3_K, 14, 15 => T_Q4_K, 16, 17 => T_Q5_K, 18 => T_Q6_K,
-        36 => T_TQ1_0, 37 => T_TQ2_0,
+        36 => T_TQ1_0, 37 => T_TQ2_0, 143 => T_PTQ1_0,
         19 => T_IQ2_XXS, 20 => T_IQ2_XS, 28 => T_IQ2_XS, 29 => T_IQ2_S, 23 => T_IQ3_XXS, 24 => T_IQ1_S, 31 => T_IQ1_M,
         25 => T_IQ4_NL, 30 => T_IQ4_XS, 26, 27 => T_IQ3_S,
         _ => T_COUNT,
@@ -972,6 +981,9 @@ fn quantize_impl(fname_inp: const u8[:], fname_out: const u8[:]) {
             log(str("llama_model_quantize_impl: unused tensor (", tname, " shares an earlier layer's kv cache) - converting to ",
                     type_name(target), "\n"));
         }
+        if target != ggml::tensor_type(t) && ggml::needs_scale(target) {
+            fail(str("cannot quantize ", tname, " to ", type_name(target), ": this type needs a weight scale that llama-quantize does not compute"));
+        }
         ws[k].allows = allows;
         ws[k].target = target;
         ws[k].needs_imatrix = requires_imatrix(tname, target, ftype);
@@ -1107,7 +1119,7 @@ fn quantize_impl(fname_inp: const u8[:], fname_out: const u8[:]) {
             o.push(' ');
             log(o);
             // llama_tensor_dequantize_impl's check
-            if cur_type != T_F32 && cur_type != T_F16 && cur_type != T_BF16 && !ggml::is_quantized(cur_type) && cur_type != T_F8_E4M3 {
+            if cur_type != T_F32 && cur_type != T_F16 && cur_type != T_BF16 && !ggml::is_quantized(cur_type) && !ggml::needs_scale(cur_type) {
                 fail(str("cannot dequantize/convert tensor type ", type_name(cur_type)));
             }
             new_size = quantize_tensor(fin, offset, cur_type, ggml::ne(w.t, 0), ggml::ne(w.t, 1), ggml::ne(w.t, 2), ggml::ne(w.t, 3),
