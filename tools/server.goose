@@ -934,14 +934,84 @@ fn effort_none_known() -> bool {
     return false;
 }
 
+// nlohmann's at(key) on an object without it, as llama.cpp's errors say it
+fn json_at(v: i64, key: const u8[:]) -> i64 {
+    let c = jdoc::get(v, key);
+    if c < 0 { fail(ErrorKind.InvalidRequest, str("[json.exception.out_of_range.403] key '", key, "' not found")); }
+    return c;
+}
+
+// get<std::string>() of a value that must be a string
+fn json_str(v: i64) -> const u8[:] {
+    if !jdoc::is_str(v) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be string, but is ", jdoc::type_name(v))); }
+    return jdoc::str_of(v);
+}
+
+// common_chat_tool_choice_parse_oaicompat: "none", "required", a function
+// by name ({"type": "function", ...}) or a subset ({"type":
+// "allowed_tools", ...}); the names the model may call, NUL-terminated,
+// into allowed.
+fn parse_tool_choice(tc: i64, tools: const chat_apply::Tool[:], allowed: u8[>..]&) -> chat_render::ToolChoice {
+    if jdoc::is_str(tc) && jdoc::str_of(tc) == "none" { return chat_render::ToolChoice.None; }
+    if jdoc::is_str(tc) && jdoc::str_of(tc) == "required" { return chat_render::ToolChoice.Required; }
+    var mode = chat_render::ToolChoice.Auto;
+    let ty = if jdoc::is_obj(tc) { jdoc::get(tc, "type") } else { -1 };
+    let ty_name = if jdoc::is_str(ty) { jdoc::str_of(ty) } else { "" };
+    var n_allowed = 0;
+    if ty_name == "function" {
+        mode = chat_render::ToolChoice.Required;
+        allowed.append(json_str(json_at(json_at(tc, "function"), "name")));
+        allowed.push(0);
+        n_allowed = 1;
+    } else if ty_name == "allowed_tools" {
+        let at = json_at(tc, "allowed_tools");
+        let m = json_at(at, "mode");
+        let list = json_at(at, "tools");
+        let m_name = if jdoc::is_str(m) { jdoc::str_of(m) } else { "" };
+        if (m_name != "auto" && m_name != "required") || !jdoc::is_arr(list) {
+            fail(ErrorKind.InvalidRequest, "allowed_tools requires mode auto or required and a tools array");
+        }
+        mode = if m_name == "required" { chat_render::ToolChoice.Required } else { chat_render::ToolChoice.Auto };
+        for i in jdoc::len(list) {
+            let tool = jdoc::at(list, i);
+            let tt = if jdoc::is_obj(tool) { jdoc::get(tool, "type") } else { -1 };
+            if !jdoc::is_str(tt) || jdoc::str_of(tt) != "function" { fail(ErrorKind.InvalidRequest, "allowed_tools entries must have type function"); }
+            allowed.append(json_str(json_at(json_at(tool, "function"), "name")));
+            allowed.push(0);
+            n_allowed++;
+        }
+        if n_allowed == 0 {
+            if mode == chat_render::ToolChoice.Required { fail(ErrorKind.InvalidRequest, "Required allowed_tools must contain at least one function"); }
+            mode = chat_render::ToolChoice.None;
+        }
+    } else {
+        var dumped: u8[>..] = [];
+        jdoc::dump(dumped, tc);
+        fail(ErrorKind.InvalidRequest, str("Invalid tool_choice: ", dumped));
+    }
+    // each name a supplied tool's, exactly one
+    var at = 0;
+    for i in allowed.len {
+        guard allowed[i] == 0 else { continue; }
+        let name = allowed[at..i];
+        var n_matching = 0;
+        for t in tools { if t.name == name { n_matching++; } }
+        if name.len == 0 || n_matching != 1 { fail(ErrorKind.InvalidRequest, str("tool_choice function name must match exactly one supplied tool: ", name)); }
+        at = i + 1;
+    }
+    return mode;
+}
+
 fn chat_prompt(body: i64, prompt: u8[>..]&) {
     let tools_v = jdoc::get(body, "tools");
     let has_tools = jdoc::is_arr(tools_v) && jdoc::len(tools_v) > 0;
     let stream = jdoc::get_bool(body, "stream", false);
-    let tool_choice_name = jdoc::get_str(body, "tool_choice", "auto");
+    // json_value(body, "tool_choice", json("auto")): a null one is "auto"
+    let tool_choice_v = jdoc::get(body, "tool_choice");
+    let tool_choice_auto = jdoc::is_null(tool_choice_v) || (jdoc::is_str(tool_choice_v) && jdoc::str_of(tool_choice_v) == "auto");
     if !use_jinja {
         if has_tools { fail(ErrorKind.InvalidRequest, "tools param requires --jinja flag"); }
-        if tool_choice_name != "auto" { fail(ErrorKind.InvalidRequest, "tool_choice param requires --jinja flag"); }
+        if !tool_choice_auto { fail(ErrorKind.InvalidRequest, "tool_choice param requires --jinja flag"); }
     }
     var json_schema_text: u8[>..] = [];
     var has_schema = false;
@@ -1078,10 +1148,9 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
     var tool_views: chat_apply::Tool[>..] = [];
     for tr in tools { tool_views.push(chat_apply::Tool { name: txt(tr.name), description: txt(tr.description), parameters: txt(tr.parameters) }); }
 
-    let tool_choice = if tool_choice_name == "auto" { chat_render::ToolChoice.Auto }
-        else if tool_choice_name == "none" { chat_render::ToolChoice.None }
-        else if tool_choice_name == "required" { chat_render::ToolChoice.Required }
-        else { fail(ErrorKind.InvalidRequest, str("Invalid tool_choice: ", tool_choice_name)); chat_render::ToolChoice.Auto };
+    var tools_allowed: u8[>..] = [];
+    let tool_choice = if tool_choice_auto { chat_render::ToolChoice.Auto }
+                      else { parse_tool_choice(tool_choice_v, tool_views, tools_allowed) };
     let caps = if ts.has_tool_use { ts.tool_use.caps } else { ts.main.caps };
     var add_gen = jdoc::get_bool(body, "add_generation_prompt", true);
     var cont = chat_render::Continue.None;
@@ -1194,6 +1263,7 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
         continue_final_message: cont,
         tools: tool_views,
         tool_choice: tool_choice,
+        tools_allowed: tools_allowed,
         parallel_tool_calls: jdoc::get_bool(body, "parallel_tool_calls", caps.supports_parallel_tool_calls),
         reasoning_format: rfmt,
         enable_thinking: thinking,

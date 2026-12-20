@@ -97,6 +97,10 @@ fn is_num(v: i64) -> bool { kind(v) == Kind.Int || kind(v) == Kind.Float }
 fn is_int(v: i64) -> bool { kind(v) == Kind.Int }
 fn is_arr(v: i64) -> bool { kind(v) == Kind.Array }
 fn is_obj(v: i64) -> bool { kind(v) == Kind.Object }
+// nlohmann's type_name(), as its errors write it
+fn type_name(v: i64) -> const u8[:] {
+    return match kind(v) { Null => "null", Bool => "boolean", Int, Float => "number", String => "string", Array => "array", Object => "object" };
+}
 
 // Elements or members.
 fn len(v: i64) -> i64 { if is_arr(v) || is_obj(v) { vals[v].n } else { 0 } }

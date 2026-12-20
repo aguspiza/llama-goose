@@ -407,6 +407,14 @@ Nine of them ran again with `--cache-ram 2048`: with the default 8192 MiB,
 each server reaches about 7.7 GB with minicpm3 4B, llama-server as much as
 the port, and the two of them together outgrew the runner's 16 GB.
 
+`tool_choice` takes, as llama.cpp at 8f3abefc7 does, a function by name
+(`{"type": "function", "function": {"name": ...}}`) or a subset of the
+tools (`{"type": "allowed_tools", ...}`, auto or required), which restrict
+the tool rules of the parsers. Fifteen requests against llama-server
+(Qwen3 0.6B, thinking on and off: the strings, both forms, the
+validation errors and json's own for a missing key) give the same
+responses and tool calls.
+
 ### Slot files (--slot-save-path)
 
 `POST /slots/:id?action=save` with `{"filename": ...}` writes what
