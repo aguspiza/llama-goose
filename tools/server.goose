@@ -135,6 +135,12 @@ var media_embd = slice_pool<f32> {};
 
 fn embd_of(md: Media) -> f32[:] { media_embd.items[md.embd_at..md.embd_at + md.embd_len] }
 
+// Whether slot s's tokens hold an image (n_media).
+fn has_media(s: i64) -> bool {
+    for md in medias { if md.slot == s { return true; } }
+    return false;
+}
+
 // The one of list (of slot s's) that starts at pos, or -1.
 fn media_at(list: const Media[:], s: i64, pos: i64) -> i64 {
     for md, i in list { if md.slot == s && md.at == pos { return i; } }
@@ -257,6 +263,11 @@ struct Slot {
     state_len: i64 = 0,
     task: i64 = -1,                 // its request's number
     last_user: i64 = -1,            // where the prompt's last user message starts, -1 for none
+    // paused because the unified KV cache was full: its first preempt_n tokens to decode again,
+    // then it goes on; preempt_epoch the releases seen when it was paused
+    paused: bool = false,
+    preempt_n: i64 = 0,
+    preempt_epoch: i64 = 0,
 }
 var slots: Slot[>..] = [];
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
@@ -1963,8 +1974,10 @@ fn release(s: i64) {
     if loaded == s { loaded = -1; } else { states.free_slice(state_of(s)); }
     slots[s].busy = false;
     slots[s].generating = false;
+    slots[s].paused = false;
     slots[s].out = -1;
     slots[s].used_at = clock_ns();
+    n_slot_release++;
 }
 
 // The end of the response of slot s, whose state is loaded.
@@ -1990,6 +2003,94 @@ fn any_busy() -> bool {
 fn any_free() -> bool {
     for sl in slots { if !sl.busy { return true; } }
     return false;
+}
+
+// a new request would take the cells a paused one needs to resume, so it waits
+fn any_paused() -> bool {
+    for sl in slots { if sl.paused { return true; } }
+    return false;
+}
+
+// a request that runs, able to give back its cells when it ends (can_release_cells)
+fn can_release_cells(s: i64) -> bool { slots[s].busy && (!slots[s].paused || slots[s].n_kv > 0) }
+
+// can_resume: a paused request recomputes its tokens when the others leave
+// room for them, after a release since it was paused
+fn can_resume(s: i64) -> bool {
+    if slots[s].n_kv > 0 { return true; }   // the recompute is under way
+    // the cells of the requests at work, each one's next token too; a paused one holds all its tokens again
+    var n_others = 0;
+    for o in slots.len {
+        guard o != s && can_release_cells(o) else { continue; }
+        n_others += (if slots[o].paused { slots[o].preempt_n } else { slots[o].n_kv }) + 1;
+    }
+    if n_others == 0 { return true; }
+    // a recompute that would fill the cache again pauses a request again, the work wasted
+    return slots[s].preempt_epoch != n_slot_release && n_others + slots[s].preempt_n + 1 <= c.n_ctx;
+}
+
+// preempt_slot: the unified KV cache is full at the batch's token i. The
+// newest request that holds cells and can be recomputed (select_preempt_victim:
+// text only, at work) is paused: its tokens of the batch from i on dropped,
+// its cells freed, its tokens kept to decode again. False when none can.
+fn preempt_slot(i: i64, tokens: i32[>..]&, pos: i64[>..]&, seqs: u64[>..]&, want: i64[>..]&) -> bool {
+    let failed = ctz(seqs[i]);
+    var victim = -1;
+    var n_cached_victim = 0;
+    var n_candidates = 0;
+    for s in slots.len {
+        guard slots[s].busy else { continue; }
+        // a paused request only while it recomputes, else it holds no cells; images are not replayed
+        guard (if slots[s].paused { slots[s].n_kv > 0 } else { slots[s].generating || slots[s].n_kv > 0 }) else { continue; }
+        guard !has_media(s) else { continue; }
+        let bit: u64 = 1 << s;
+        var n_undecoded = 0;
+        for j in i..seqs.len { if seqs[j] == bit { n_undecoded++; } }
+        let n_cached = slots[s].n_kv - n_undecoded;
+        guard n_cached > 0 else { continue; }
+        n_candidates++;
+        if victim < 0 || slots[s].task > slots[victim].task { victim = s; n_cached_victim = n_cached; }
+    }
+    guard victim >= 0 else { return false; }
+    // the request that cannot get a cell is the only one that can be paused: it waits for the others,
+    // unless there are none, and then it does not fit on its own
+    if n_candidates == 1 && victim == failed {
+        var has_others = false;
+        for o in slots.len { if o != victim && can_release_cells(o) { has_others = true; } }
+        if !has_others { return false; }
+    }
+    log(str("slot select_preem: id  ", victim, " | task ", slots[victim].task, " | KV cache is full, pausing the request to recompute it later, n_tokens = ",
+            n_cached_victim, ", n_slots_busy = ", n_candidates));
+    // the victim's entries from i on dropped, the others' output indices moved back
+    let vbit: u64 = 1 << victim;
+    var n_removed = 0;
+    var keep = i;
+    for j in i..tokens.len {
+        if seqs[j] == vbit {
+            n_removed++;
+            continue;
+        }
+        for s in slots.len { if slots[s].out == j { slots[s].out = keep; } }
+        tokens[keep] = tokens[j];
+        pos[keep] = pos[j];
+        seqs[keep] = seqs[j];
+        keep++;
+    }
+    tokens.resize(keep, 0);
+    pos.resize(keep, 0);
+    seqs.resize(keep, 0);
+    slots[victim].out = -1;
+    var w = 0;
+    for s in want { if s != victim { want[w] = s; w++; } }
+    want.resize(w, 0);
+    slots[victim].n_kv -= n_removed;
+    if !slots[victim].paused { slots[victim].preempt_n = slots[victim].n_kv; }
+    // its cells freed, its tokens and checkpoints kept
+    context::keep_first(c, m, victim, 0);
+    slots[victim].n_kv = 0;
+    slots[victim].paused = true;
+    slots[victim].preempt_epoch = n_slot_release;
+    return true;
 }
 
 // get_available_slot: of the slots free, the one whose tokens start most
@@ -2372,10 +2473,16 @@ fn step() {
             release(s);
         }
     }
+    // a paused request whose tokens are decoded again goes on where it was (pre_decode)
+    for s in slots.len {
+        guard slots[s].paused && slots[s].n_kv == slots[s].preempt_n else { continue; }
+        log(str("slot   operator(): id  ", s, " | task ", slots[s].task, " | recomputed ", slots[s].n_kv, " tokens, resuming the request"));
+        slots[s].paused = false;
+    }
     // context shift (pre_decode): a slot whose next token does not fit keeps
     // its n_keep first tokens and drops n_discard, half the rest by default, after them
     for s in slots.len {
-        guard ctx_shift && slots[s].busy && slots[s].generating && slots[s].n_kv + 1 >= n_ctx_slot() else { continue; }
+        guard ctx_shift && slots[s].busy && slots[s].generating && !slots[s].paused && slots[s].n_kv + 1 >= n_ctx_slot() else { continue; }
         load(s);
         var n_keep = if t_n_keep < 0 { n_prompt } else { t_n_keep };
         if vocab::add_bos { n_keep += 1; }
@@ -2397,7 +2504,7 @@ fn step() {
     var seqs: u64[>..] = [];
     var want: i64[>..] = [];        // the slots to sample for, in the batch's order
     for s in slots.len {
-        guard slots[s].busy && slots[s].generating else { continue; }
+        guard slots[s].busy && slots[s].generating && !slots[s].paused else { continue; }
         let bit: u64 = 1 << s;
         slots[s].out = tokens.len;
         want.push(s);
@@ -2407,7 +2514,18 @@ fn step() {
         slots[s].n_kv++;
     }
     for s in slots.len {
-        if slots[s].busy && !slots[s].generating {
+        if slots[s].busy && slots[s].paused {
+            // the tokens it had, decoded again; not prompt tokens: no output, no checkpoint
+            if can_resume(s) {
+                let bit: u64 = 1 << s;
+                while slots[s].n_kv < slots[s].preempt_n && tokens.len < n_batch {
+                    tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
+                    pos.push(slots[s].n_kv);
+                    seqs.push(bit);
+                    slots[s].n_kv++;
+                }
+            }
+        } else if slots[s].busy && !slots[s].generating {
             let bit: u64 = 1 << s;
             var do_checkpoint = checkpointing();
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
@@ -2482,7 +2600,9 @@ fn step() {
     while i < tokens.len {
         let n = min(nb, tokens.len - i);
         if !context::fits(seqs[i..i + n]) {
-            // llama_decode's 1: no room. A slot not at work gives up its cells; else a smaller part is tried
+            // llama_decode's 1: no room. With one token, a unified cache: a slot not at work gives up its
+            // cells, else a request is paused; then the error. A slot not at work gives up its cells; else a smaller part is tried
+            if nb == 1 && kv_preempt && unified_kv && (purge_idle_slot() || preempt_slot(i, tokens, pos, seqs, want)) { continue; }
             if nb == 1 { fail_all("Context size has been exceeded."); return; }
             if !purge_idle_slot() { nb /= 2; }
             continue;
@@ -3030,6 +3150,8 @@ var cache_on = false;               // --cache-ram not 0
 var cache_limit_size = 0;           // in bytes, 0 no limit
 var cache_limit_tokens = 0;         // the context's cells, 0 no limit
 var cache_idle = true;              // --cache-idle-slots
+var kv_preempt = true;              // --kv-unified-preempt
+var n_slot_release = 0;             // the requests ended, a paused one retries only after this changes
 var unified_kv = false;
 
 fn entry_tokens(e: CacheEntry) -> const i32[:] { cache_tokens.items[e.tok_at..e.tok_at + e.tok_len] }
@@ -3624,7 +3746,7 @@ fn engine(box: http::Box) {
         if !any_busy() { http::mail_wait(box, -1); }
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => run(u, a); }; };
         var served = 0;
-        while served < waiting.len && any_free() { serve(waiting[served]); served++; }
+        while served < waiting.len && any_free() && !any_paused() { serve(waiting[served]); served++; }
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }
         waiting.resize(waiting.len - served);
         serve_deferred();
@@ -3773,6 +3895,7 @@ fn setup() {
     cache_on = p.cache_ram_mib != 0;
     cache_limit_size = if p.cache_ram_mib < 0 { 0 } else { p.cache_ram_mib * 1024 * 1024 };
     cache_idle = p.cache_idle_slots;
+    kv_preempt = p.kv_unified_preempt;
     use_jinja = p.use_jinja;
     chat_input_special = p.chat_input_special;
     if !chat_input_special {

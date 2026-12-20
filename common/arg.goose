@@ -109,6 +109,7 @@ root struct Params {
     kv_unified: bool = false,
     cache_ram_mib: i64 = 8192,          // --cache-ram: the server's prompt cache in RAM, -1 no limit, 0 none
     cache_idle_slots: bool = true,
+    kv_unified_preempt: bool = true,  // pause and recompute a request when the unified KV cache is full
     warmup: bool = true,
     input_prefix_bos: bool = false,
     verbose_prompt: bool = false,
@@ -613,6 +614,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         KvUnified => { params.kv_unified = b; },
         CacheRam => { params.cache_ram_mib = n; },
         CacheIdleSlots => { params.cache_idle_slots = b; },
+        KvUnifiedPreempt => { params.kv_unified_preempt = b; },
         Warmup => { params.warmup = b; },
         ContextShift => { params.ctx_shift = b; },
         Chunks => { params.n_chunks = n; },

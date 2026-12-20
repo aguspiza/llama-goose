@@ -450,6 +450,19 @@ grammar; chats with thinking on and off, tools with `auto` and `none`,
 `/props` give the same responses with `-j`, with `--grammar` and with
 neither.
 
+When the unified KV cache is full at a batch of one token
+(`--kv-unified-preempt`, on by default, a537382b2), a slot at rest gives up
+its cells, else the newest request that holds cells and has no image is
+paused: its tokens of the batch dropped, its cells freed, its tokens
+decoded again once the others leave room (after a request has ended) and
+it goes on where it was; new requests wait while one is paused. llama.cpp's
+test cases (Qwen3 0.6B, `-c 256 -np 4 -kvu`, 4 requests at once of 70, 90,
+40 and 80 tokens) pause as many requests (1, 1, 2 and 0) on both sides,
+all answered; with `--no-kv-unified-preempt` all four fail with "Context
+size has been exceeded." on both. The texts depend on which requests share
+a batch, which changes with their arrival from one run to the next in
+llama-server too; the port's are among llama-server's.
+
 ### Slot files (--slot-save-path)
 
 `POST /slots/:id?action=save` with `{"filename": ...}` writes what

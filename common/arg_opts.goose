@@ -16,7 +16,7 @@ enum Opt {
     Threads, ThreadsBatch, CpuMask, CpuRange, CpuStrict, Prio, Poll, CpuMaskBatch, CpuRangeBatch,
     CpuStrictBatch, PrioBatch, PollBatch, LookupCacheStatic, LookupCacheDynamic, CtxSize,
     KvUnifiedPerSlot, Predict, BatchSize, UbatchSize, Keep, SwaFull, CtxCheckpoints,
-    CheckpointMinStep, CacheRam, KvUnified, CacheIdleSlots, ContextShift, Chunks, FlashAttn, Prompt,
+    CheckpointMinStep, CacheRam, KvUnified, CacheIdleSlots, KvUnifiedPreempt, ContextShift, Chunks, FlashAttn, Prompt,
     SystemPrompt, Perf, ShowTimings, File, SystemPromptFile, BinaryFile, Escape, PrintTokenCount,
     PromptCache, PromptCacheAll, PromptCacheRo, ReversePrompt, Special, Conversation, SingleTurn,
     Interactive, InteractiveFirst, MultilineInput, InPrefixBos, InPrefix, InSuffix, Warmup,
@@ -222,6 +222,11 @@ fn add_options(ex: Example) {
     }
     if add(Opt.CacheIdleSlots, Kind.Bool, "--cache-idle-slots", "--no-cache-idle-slots", "", "", "LLAMA_ARG_CACHE_IDLE_SLOTS", EX_SERVER, 0, 0) {
         h("save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)");
+    }
+    if add(Opt.KvUnifiedPreempt, Kind.Bool, "--kv-unified-preempt", "--no-kv-unified-preempt", "", "", "LLAMA_ARG_KV_UNIFIED_PREEMPT", EX_SERVER, 0, 0) {
+        h("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: ");
+        h(if params.kv_unified_preempt { "enabled" } else { "disabled" });
+        h(", requires unified KV)");
     }
     if add(Opt.ContextShift, Kind.Bool, "--context-shift", "--no-context-shift", "", "", "LLAMA_ARG_CONTEXT_SHIFT", EX_COMPLETION | EX_CLI | EX_SERVER | EX_IMATRIX | EX_PERPLEXITY, 0, 0) {
         h("whether to use context shift on infinite text generation (default: ");
