@@ -727,63 +727,68 @@ recursive fn parse_member_arguments() -> i64 {
 recursive fn parse_primary() -> i64 {
     let start = cur;
     let t = next();
-    if t.t == TokType.Number {
-        let s = tok_text(t);
-        if find(s, ".") >= 0 {
-            let r = mk_node(NodeKind.Float, start);
-            var used = 0;
-            nodes[r].f = number::c_strtod(s, used);
+    match t.t {
+        Number => {
+            let s = tok_text(t);
+            if find(s, ".") >= 0 {
+                let r = mk_node(NodeKind.Float, start);
+                var used = 0;
+                nodes[r].f = number::c_strtod(s, used);
+                return r;
+            }
+            let v, ok = parse_int(s);
+            if !ok { fail_plain("stoll"); }
+            let r = mk_node(NodeKind.Int, start);
+            nodes[r].i = v;
             return r;
-        }
-        let v, ok = parse_int(s);
-        if !ok { fail_plain("stoll"); }
-        let r = mk_node(NodeKind.Int, start);
-        nodes[r].i = v;
-        return r;
-    }
-    if t.t == TokType.String {
-        // adjacent literals are one: 'a' 'b' is 'ab'
-        let r = mk_text_node(NodeKind.String, start, t);
-        while is(TokType.String) {
-            let more = next();
-            for i in more.n { atext.push(atext[more.s + i]); }
-            nodes[r].sn += more.n;
-        }
-        return r;
-    }
-    if t.t == TokType.Ident { return mk_text_node(NodeKind.Ident, start, t); }
-    if t.t == TokType.OpenParen {
-        let e = parse_sequence(false, true);
-        expect(TokType.CloseParen, "Expected )");
-        return e;
-    }
-    if t.t == TokType.OpenSquare {
-        let mark = pstack.len;
-        while !is(TokType.CloseSquare) {
-            pstack.push(parse_expression());
-            if is(TokType.Comma) { cur++; }
-        }
-        cur++;
-        let l, n = take_list(mark);
-        let r = mk_node(NodeKind.Array, start);
-        nodes[r].l0 = l;
-        nodes[r].n0 = n;
-        return r;
-    }
-    if t.t == TokType.OpenCurly {
-        let mark = pstack.len;
-        while !is(TokType.CloseCurly) {
-            pstack.push(parse_expression());
-            expect(TokType.Colon, "Expected :");
-            pstack.push(parse_expression());
-            if is(TokType.Comma) { cur++; }
-        }
-        cur++;
-        let l, n = take_list(mark);
-        let r = mk_node(NodeKind.Object, start);
-        nodes[r].l0 = l;
-        nodes[r].n0 = n / 2;
-        return r;
+        },
+        String => {
+            // adjacent literals are one: 'a' 'b' is 'ab'
+            let r = mk_text_node(NodeKind.String, start, t);
+            while is(TokType.String) {
+                let more = next();
+                for i in more.n { atext.push(atext[more.s + i]); }
+                nodes[r].sn += more.n;
+            }
+            return r;
+        },
+        Ident => {
+            return mk_text_node(NodeKind.Ident, start, t);
+        },
+        OpenParen => {
+            let e = parse_sequence(false, true);
+            expect(TokType.CloseParen, "Expected )");
+            return e;
+        },
+        OpenSquare => {
+            let mark = pstack.len;
+            while !is(TokType.CloseSquare) {
+                pstack.push(parse_expression());
+                if is(TokType.Comma) { cur++; }
+            }
+            cur++;
+            let l, n = take_list(mark);
+            let r = mk_node(NodeKind.Array, start);
+            nodes[r].l0 = l;
+            nodes[r].n0 = n;
+            return r;
+        },
+        OpenCurly => {
+            let mark = pstack.len;
+            while !is(TokType.CloseCurly) {
+                pstack.push(parse_expression());
+                expect(TokType.Colon, "Expected :");
+                pstack.push(parse_expression());
+                if is(TokType.Comma) { cur++; }
+            }
+            cur++;
+            let l, n = take_list(mark);
+            let r = mk_node(NodeKind.Object, start);
+            nodes[r].l0 = l;
+            nodes[r].n0 = n / 2;
+            return r;
+        },
+        _ => {},
     }
     fail_plain(str("Unexpected token: ", tok_text(t), " of type ", type_number(t.t)));
     return -1;

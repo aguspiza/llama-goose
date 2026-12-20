@@ -1096,30 +1096,81 @@ fn init_handler(t: chat_render::Template, g: chat_render::Gen) {
     tools_v = if g.tools.len > 0 { json_schema::json_value(g.tools) } else { -1 };
     schema_v = if g.json_schema.len > 0 { json_schema::json_value(g.json_schema) } else { -1 };
     let h = t.handler;
-    if h == chat_render::Handler.Lfm2 { init_lfm2(t, g, true); return; }
-    if h == chat_render::Handler.Lfm2_5 { init_lfm2(t, g, false); return; }
-    if h == chat_render::Handler.Minicpm5 { init_minicpm5(t, g); return; }
-    if h == chat_render::Handler.Qwen3Coder { init_qwen3_coder(t, g); return; }
-    if h == chat_render::Handler.Gemma4 { init_gemma4(t, g); return; }
-    if h == chat_render::Handler.Inkling { init_inkling(t, g); return; }
-    if h == chat_render::Handler.TranslateGemma { init_translate_gemma(t, g); return; }
-    if h == chat_render::Handler.GigachatV3 { init_gigachat_v3(t, g); return; }
-    if h == chat_render::Handler.FunctionaryV3_2 { init_functionary_v3_2(t, g); return; }
-    if h == chat_render::Handler.Cohere2moe { init_cohere2moe(t, g); return; }
-    if h == chat_render::Handler.KimiK2 { init_kimi_k2(t, g); return; }
-    if h == chat_render::Handler.KimiK3 { init_kimi_k3(t, g); return; }
-    if h == chat_render::Handler.Ministral3 { init_ministral_3(t, g); return; }
-    if h == chat_render::Handler.GptOss { init_gpt_oss(t, g); return; }
-    if h == chat_render::Handler.LlmJpHarmony { init_llm_jp_harmony(t, g); return; }
-    if h == chat_render::Handler.DeepseekV3_2 { init_deepseek_v3_2(t, g); return; }
-    if h == chat_render::Handler.Ling3 { init_ling3(t, g); return; }
-    if h == chat_render::Handler.K2Horizon { init_k2_horizon(t, g); return; }
-    if h == chat_render::Handler.MinimaxM3 { init_minimax_m3(t, g); return; }
-    if h == chat_render::Handler.MuseGlimmer { init_muse_glimmer(t, g); return; }
-    if h == chat_render::Handler.MuseSpark { init_muse_spark(t, g); return; }
-    if h == chat_render::Handler.HarmonyXml { init_harmony_xml(t, g); return; }
-    if h == chat_render::Handler.Apertus1_5 { init_apertus_1_5(t, g); return; }
-    if h == chat_render::Handler.Olala { init_olala(t, g); return; }
+    match h {
+        Lfm2 => {
+            init_lfm2(t, g, true); return;
+        },
+        Lfm2_5 => {
+            init_lfm2(t, g, false); return;
+        },
+        Minicpm5 => {
+            init_minicpm5(t, g); return;
+        },
+        Qwen3Coder => {
+            init_qwen3_coder(t, g); return;
+        },
+        Gemma4 => {
+            init_gemma4(t, g); return;
+        },
+        Inkling => {
+            init_inkling(t, g); return;
+        },
+        TranslateGemma => {
+            init_translate_gemma(t, g); return;
+        },
+        GigachatV3 => {
+            init_gigachat_v3(t, g); return;
+        },
+        FunctionaryV3_2 => {
+            init_functionary_v3_2(t, g); return;
+        },
+        Cohere2moe => {
+            init_cohere2moe(t, g); return;
+        },
+        KimiK2 => {
+            init_kimi_k2(t, g); return;
+        },
+        KimiK3 => {
+            init_kimi_k3(t, g); return;
+        },
+        Ministral3 => {
+            init_ministral_3(t, g); return;
+        },
+        GptOss => {
+            init_gpt_oss(t, g); return;
+        },
+        LlmJpHarmony => {
+            init_llm_jp_harmony(t, g); return;
+        },
+        DeepseekV3_2 => {
+            init_deepseek_v3_2(t, g); return;
+        },
+        Ling3 => {
+            init_ling3(t, g); return;
+        },
+        K2Horizon => {
+            init_k2_horizon(t, g); return;
+        },
+        MinimaxM3 => {
+            init_minimax_m3(t, g); return;
+        },
+        MuseGlimmer => {
+            init_muse_glimmer(t, g); return;
+        },
+        MuseSpark => {
+            init_muse_spark(t, g); return;
+        },
+        HarmonyXml => {
+            init_harmony_xml(t, g); return;
+        },
+        Apertus1_5 => {
+            init_apertus_1_5(t, g); return;
+        },
+        Olala => {
+            init_olala(t, g); return;
+        },
+        _ => {},
+    }
     json_schema::fail(str("the dedicated handler ", handler_name(h), " is not ported yet"));
 }
 
@@ -1253,12 +1304,19 @@ fn g4_child_name(at: i64, len: i64, suffix: const u8[:]) -> i64, i64 {
 recursive fn g4_shaped(node: i64) -> bool {
     let nd = json_schema::nodes[node];
     let k = nd.kind;
-    if k == json_schema::Kind.Ref { return nd.target >= 0; }
-    if k == json_schema::Kind.AnyOf {
-        for i in nd.kids_n { if g4_shaped(json_schema::kids[nd.kids_at + i]) { return true; } }
-        return false;
+    match k {
+        Ref => {
+            return nd.target >= 0;
+        },
+        AnyOf => {
+            for i in nd.kids_n { if g4_shaped(json_schema::kids[nd.kids_at + i]) { return true; } }
+            return false;
+        },
+        AllOf => {
+            return nd.kids_n == 1 && g4_shaped(json_schema::kids[nd.kids_at]);
+        },
+        _ => {},
     }
-    if k == json_schema::Kind.AllOf { return nd.kids_n == 1 && g4_shaped(json_schema::kids[nd.kids_at]); }
     return k == json_schema::Kind.Array || k == json_schema::Kind.Tuple || k == json_schema::Kind.Object;
 }
 

@@ -103,9 +103,18 @@ fn at(lx: Lexer&, p: i64) -> u8 { if p < lx.src.len { lx.src[p] } else { 0 } }
 
 fn wanted(lx: Lexer&, what: Want, quote: u8) -> bool {
     let c = at(lx, lx.pos);
-    if what == Want.Digits { return c_digit(c); }
-    if what == Want.Word { return c_word(c); }
-    if what == Want.Space { return c_space(c); }
+    match what {
+        Digits => {
+            return c_digit(c);
+        },
+        Word => {
+            return c_word(c);
+        },
+        Space => {
+            return c_space(c);
+        },
+        _ => {},
+    }
     return c != quote;
 }
 

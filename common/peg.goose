@@ -939,50 +939,55 @@ fn dset_add(run_at: i64, node: i64) {
 recursive fn insert_delimiter(id: i64, at: i64, n: i64) -> i64, i64 {
     let p = ps[id];
     let k = p.kind;
-    if k == Parser.Tag || k == Parser.Atomic { return insert_delimiter(p.child, at, n); }
-    if k == Parser.Literal || k == Parser.Token {
-        let out = dset.len;
-        for i in n {
-            var node = dset[at + i];
-            if k == Parser.Token {
-                node = trie_child(node, sym_tok(p.lo));
-            } else {
-                let lt = t(p.s);
-                var pos = 0;
-                while pos < lt.len {
-                    let st, cp, m = utf8_at(lt, pos);
-                    if st != Utf8Status.Success { break; }
-                    node = trie_child(node, sym_cp(cp));
-                    pos += m;
+    match k {
+        Tag, Atomic => {
+            return insert_delimiter(p.child, at, n);
+        },
+        Literal, Token => {
+            let out = dset.len;
+            for i in n {
+                var node = dset[at + i];
+                if k == Parser.Token {
+                    node = trie_child(node, sym_tok(p.lo));
+                } else {
+                    let lt = t(p.s);
+                    var pos = 0;
+                    while pos < lt.len {
+                        let st, cp, m = utf8_at(lt, pos);
+                        if st != Utf8Status.Success { break; }
+                        node = trie_child(node, sym_cp(cp));
+                        pos += m;
+                    }
                 }
+                dset_add(out, node);
             }
-            dset_add(out, node);
-        }
-        return out, dset.len - out;
-    }
-    if k == Parser.Choice {
-        let rmark = druns.len;
-        for j in p.kids_n {
-            let a2, n2 = insert_delimiter(kids[p.kids_at + j], at, n);
-            druns.push(DRun { at: a2, n: n2 });
-        }
-        let out = dset.len;
-        for r in rmark..druns.len {
-            let dr = druns[r];
-            for i in dr.n { dset_add(out, dset[dr.at + i]); }
-        }
-        druns.resize(rmark);
-        return out, dset.len - out;
-    }
-    if k == Parser.Sequence {
-        var fa = at;
-        var fnn = n;
-        for j in p.kids_n {
-            let a2, n2 = insert_delimiter(kids[p.kids_at + j], fa, fnn);
-            fa = a2;
-            fnn = n2;
-        }
-        return fa, fnn;
+            return out, dset.len - out;
+        },
+        Choice => {
+            let rmark = druns.len;
+            for j in p.kids_n {
+                let a2, n2 = insert_delimiter(kids[p.kids_at + j], at, n);
+                druns.push(DRun { at: a2, n: n2 });
+            }
+            let out = dset.len;
+            for r in rmark..druns.len {
+                let dr = druns[r];
+                for i in dr.n { dset_add(out, dset[dr.at + i]); }
+            }
+            druns.resize(rmark);
+            return out, dset.len - out;
+        },
+        Sequence => {
+            var fa = at;
+            var fnn = n;
+            for j in p.kids_n {
+                let a2, n2 = insert_delimiter(kids[p.kids_at + j], fa, fnn);
+                fa = a2;
+                fnn = n2;
+            }
+            return fa, fnn;
+        },
+        _ => {},
     }
     fail("a delimiter may only be a sequence of literals, tokens, and choices of them, possibly wrapped in tags and atomics");
     return at, n;
@@ -1126,137 +1131,152 @@ recursive fn exec(id: i64, pos: i64) -> Res {
     let k = p.kind;
     let nmark = rn.len;
     let imark = ri.len;
-    if k == Parser.Epsilon { return res(ResultKind.Success, pos, pos); }
-    if k == Parser.Start { return res(if pos == 0 { ResultKind.Success } else { ResultKind.Fail }, pos, pos); }
-    if k == Parser.End { return res(if pos >= input.len { ResultKind.Success } else { ResultKind.Fail }, pos, pos); }
-    if k == Parser.Literal {
-        let s = t(p.s);
-        var q = pos;
-        for c in s {
-            if q >= input.len {
+    match k {
+        Epsilon => {
+            return res(ResultKind.Success, pos, pos);
+        },
+        Start => {
+            return res(if pos == 0 { ResultKind.Success } else { ResultKind.Fail }, pos, pos);
+        },
+        End => {
+            return res(if pos >= input.len { ResultKind.Success } else { ResultKind.Fail }, pos, pos);
+        },
+        Literal => {
+            let s = t(p.s);
+            var q = pos;
+            for c in s {
+                if q >= input.len {
+                    if !lenient() { return res(ResultKind.Fail, pos, pos); }
+                    return res(ResultKind.NeedMoreInput, pos, q);
+                }
+                if input[q] != c { return res(ResultKind.Fail, pos, pos); }
+                q++;
+            }
+            return res(ResultKind.Success, pos, q);
+        },
+        Token, TokenNot => {
+            if pos >= input.len {
                 if !lenient() { return res(ResultKind.Fail, pos, pos); }
-                return res(ResultKind.NeedMoreInput, pos, q);
+                return res(ResultKind.NeedMoreInput, pos, pos);
             }
-            if input[q] != c { return res(ResultKind.Fail, pos, pos); }
-            q++;
-        }
-        return res(ResultKind.Success, pos, q);
-    }
-    if k == Parser.Token || k == Parser.TokenNot {
-        if pos >= input.len {
-            if !lenient() { return res(ResultKind.Fail, pos, pos); }
-            return res(ResultKind.NeedMoreInput, pos, pos);
-        }
-        let id: i64 = if pos < itok.len { itok[pos] } else { -1 };
-        var ok = false;
-        if k == Parser.Token {
-            ok = id == p.lo;
-        } else {
-            ok = id >= 0;
-            for j in p.kids_n { if kids[p.kids_at + j] == id { ok = false; } }
-        }
-        if !ok { return res(ResultKind.Fail, pos, pos); }
-        // the rest of the piece, up to the next token or the end
-        var q = pos + 1;
-        while q < input.len && itok[q] < 0 { q++; }
-        return res(ResultKind.Success, pos, q);
-    }
-    if k == Parser.Sequence {
-        var q = pos;
-        for j in p.kids_n {
-            let r = exec(kids[p.kids_at + j], q);
-            if r.kind == ResultKind.Fail { drop_to(nmark, imark); return res(ResultKind.Fail, pos, r.end); }
-            if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, r.end); }
-            q = r.end;
-        }
-        return res(ResultKind.Success, pos, q);
-    }
-    if k == Parser.Choice {
-        for j in p.kids_n {
-            let r = exec(kids[p.kids_at + j], pos);
-            if r.kind != ResultKind.Fail { return r; }
-        }
-        return res(ResultKind.Fail, pos, pos);
-    }
-    if k == Parser.Repetition {
-        var q = pos;
-        var count = 0;
-        while p.hi == -1 || count < p.hi {
-            if q >= input.len { break; }
-            let cm = rn.len;
-            let ci = ri.len;
-            let r = exec(p.child, q);
-            if r.kind == ResultKind.Success {
-                // an empty match ends it
-                if r.end == q { drop_to(cm, ci); break; }
+            let id: i64 = if pos < itok.len { itok[pos] } else { -1 };
+            var ok = false;
+            if k == Parser.Token {
+                ok = id == p.lo;
+            } else {
+                ok = id >= 0;
+                for j in p.kids_n { if kids[p.kids_at + j] == id { ok = false; } }
+            }
+            if !ok { return res(ResultKind.Fail, pos, pos); }
+            // the rest of the piece, up to the next token or the end
+            var q = pos + 1;
+            while q < input.len && itok[q] < 0 { q++; }
+            return res(ResultKind.Success, pos, q);
+        },
+        Sequence => {
+            var q = pos;
+            for j in p.kids_n {
+                let r = exec(kids[p.kids_at + j], q);
+                if r.kind == ResultKind.Fail { drop_to(nmark, imark); return res(ResultKind.Fail, pos, r.end); }
+                if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, r.end); }
                 q = r.end;
-                count++;
-                continue;
             }
-            if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, r.end); }
-            break;
-        }
-        if p.lo > 0 && count < p.lo {
-            if q >= input.len && lenient() { return res(ResultKind.NeedMoreInput, pos, q); }
+            return res(ResultKind.Success, pos, q);
+        },
+        Choice => {
+            for j in p.kids_n {
+                let r = exec(kids[p.kids_at + j], pos);
+                if r.kind != ResultKind.Fail { return r; }
+            }
+            return res(ResultKind.Fail, pos, pos);
+        },
+        Repetition => {
+            var q = pos;
+            var count = 0;
+            while p.hi == -1 || count < p.hi {
+                if q >= input.len { break; }
+                let cm = rn.len;
+                let ci = ri.len;
+                let r = exec(p.child, q);
+                if r.kind == ResultKind.Success {
+                    // an empty match ends it
+                    if r.end == q { drop_to(cm, ci); break; }
+                    q = r.end;
+                    count++;
+                    continue;
+                }
+                if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, r.end); }
+                break;
+            }
+            if p.lo > 0 && count < p.lo {
+                if q >= input.len && lenient() { return res(ResultKind.NeedMoreInput, pos, q); }
+                drop_to(nmark, imark);
+                return res(ResultKind.Fail, pos, q);
+            }
+            return res(ResultKind.Success, pos, q);
+        },
+        And => {
+            let r = exec(p.child, pos);
             drop_to(nmark, imark);
-            return res(ResultKind.Fail, pos, q);
-        }
-        return res(ResultKind.Success, pos, q);
-    }
-    if k == Parser.And {
-        let r = exec(p.child, pos);
-        drop_to(nmark, imark);
-        return res(r.kind, pos, pos);
-    }
-    if k == Parser.Not {
-        let r = exec(p.child, pos);
-        drop_to(nmark, imark);
-        if r.kind == ResultKind.Success { return res(ResultKind.Fail, pos, pos); }
-        if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, pos); }
-        return res(ResultKind.Success, pos, pos);
-    }
-    if k == Parser.Any {
-        let st, cp, n = utf8_at(input, pos);
-        if st == Utf8Status.Incomplete {
-            if !lenient() { return res(ResultKind.Fail, pos, pos); }
-            return res(ResultKind.NeedMoreInput, pos, pos);
-        }
-        if st == Utf8Status.Invalid { return res(ResultKind.Fail, pos, pos); }
-        return res(ResultKind.Success, pos, pos + n);
-    }
-    if k == Parser.Space {
-        var q = pos;
-        while q < input.len && ascii::is_space(input[q]) { q++; }
-        return res(ResultKind.Success, pos, q);
-    }
-    if k == Parser.Chars { return exec_chars(p, pos); }
-    if k == Parser.String { return exec_string(p, pos); }
-    if k == Parser.Until { return exec_until(p, pos); }
-    if k == Parser.Rule {
-        // only rules recurse, a recursive rule is entered once per input level
-        if rule_depth[p.child - pbase] >= RULE_RECURSIVE_LIMIT {
-            fail(str("input is nested more than ", RULE_RECURSIVE_LIMIT, " levels deep"));
-        }
-        rule_depth[p.child - pbase] += 1;
-        let r = exec(p.child, pos);
-        rule_depth[p.child - pbase] -= 1;
-        if r.kind != ResultKind.Fail { add_node(p.s, S { .. }, r, nmark, imark); }
-        return r;
-    }
-    if k == Parser.Tag {
-        let r = exec(p.child, pos);
-        if r.kind != ResultKind.Fail { add_node(S { .. }, p.s, r, nmark, imark); }
-        return r;
-    }
-    if k == Parser.Ref {
-        let rk = find_rule(cur_parse, t(p.s));
-        if rk < 0 { fail(str("Rule not found: ", t(p.s))); }
-        return exec(rules[rk].id, pos);
-    }
-    if k == Parser.Atomic {
-        let r = exec(p.child, pos);
-        if r.kind == ResultKind.NeedMoreInput { rn.resize(nmark); }
-        return r;
+            return res(r.kind, pos, pos);
+        },
+        Not => {
+            let r = exec(p.child, pos);
+            drop_to(nmark, imark);
+            if r.kind == ResultKind.Success { return res(ResultKind.Fail, pos, pos); }
+            if r.kind == ResultKind.NeedMoreInput { return res(ResultKind.NeedMoreInput, pos, pos); }
+            return res(ResultKind.Success, pos, pos);
+        },
+        Any => {
+            let st, cp, n = utf8_at(input, pos);
+            if st == Utf8Status.Incomplete {
+                if !lenient() { return res(ResultKind.Fail, pos, pos); }
+                return res(ResultKind.NeedMoreInput, pos, pos);
+            }
+            if st == Utf8Status.Invalid { return res(ResultKind.Fail, pos, pos); }
+            return res(ResultKind.Success, pos, pos + n);
+        },
+        Space => {
+            var q = pos;
+            while q < input.len && ascii::is_space(input[q]) { q++; }
+            return res(ResultKind.Success, pos, q);
+        },
+        Chars => {
+            return exec_chars(p, pos);
+        },
+        String => {
+            return exec_string(p, pos);
+        },
+        Until => {
+            return exec_until(p, pos);
+        },
+        Rule => {
+            // only rules recurse, a recursive rule is entered once per input level
+            if rule_depth[p.child - pbase] >= RULE_RECURSIVE_LIMIT {
+                fail(str("input is nested more than ", RULE_RECURSIVE_LIMIT, " levels deep"));
+            }
+            rule_depth[p.child - pbase] += 1;
+            let r = exec(p.child, pos);
+            rule_depth[p.child - pbase] -= 1;
+            if r.kind != ResultKind.Fail { add_node(p.s, S { .. }, r, nmark, imark); }
+            return r;
+        },
+        Tag => {
+            let r = exec(p.child, pos);
+            if r.kind != ResultKind.Fail { add_node(S { .. }, p.s, r, nmark, imark); }
+            return r;
+        },
+        Ref => {
+            let rk = find_rule(cur_parse, t(p.s));
+            if rk < 0 { fail(str("Rule not found: ", t(p.s))); }
+            return exec(rules[rk].id, pos);
+        },
+        Atomic => {
+            let r = exec(p.child, pos);
+            if r.kind == ResultKind.NeedMoreInput { rn.resize(nmark); }
+            return r;
+        },
+        _ => {},
     }
     // schema, gbnf: their child parses
     return exec(p.child, pos);
@@ -1655,91 +1675,108 @@ var gbase = 0;
 recursive fn to_gbnf(id: i64) -> json_schema::Str {
     let p = ps[id];
     let k = p.kind;
-    if k == Parser.Epsilon || k == Parser.Start || k == Parser.End || k == Parser.And || k == Parser.Not { return jlit(""); }
-    if k == Parser.Literal { return json_schema::format_literal(jlit(t(p.s))); }
-    if k == Parser.Token { return jlit(str("<[", p.lo, "]>")); }
-    if k == Parser.TokenNot {
-        var out: u8[>..] = [];
-        token_set(out, kids[p.kids_at..p.kids_at + p.kids_n], true);
-        return jlit(out);
-    }
-    if k == Parser.Sequence || k == Parser.Choice {
-        let mark = gstack.len;
-        for j in p.kids_n {
-            let g = to_gbnf(kids[p.kids_at + j]);
-            gstack.push(g);
-        }
-        var out: u8[>..] = [];
-        for j in p.kids_n {
-            let child = kids[p.kids_at + j];
-            let g = jt(gstack[mark + j]);
-            if k == Parser.Sequence {
-                if g.len == 0 { continue; }
-                if out.len > 0 { out.push(' '); }
-                if is_group(child) { out.push('('); out.append(g); out.push(')'); } else { out.append(g); }
-            } else {
-                if j > 0 { out.append(" | "); }
-                if effective(child) == Parser.Choice { out.push('('); out.append(g); out.push(')'); } else { out.append(g); }
+    match k {
+        Epsilon, Start, End, And, Not => {
+            return jlit("");
+        },
+        Literal => {
+            return json_schema::format_literal(jlit(t(p.s)));
+        },
+        Token => {
+            return jlit(str("<[", p.lo, "]>"));
+        },
+        TokenNot => {
+            var out: u8[>..] = [];
+            token_set(out, kids[p.kids_at..p.kids_at + p.kids_n], true);
+            return jlit(out);
+        },
+        Sequence, Choice => {
+            let mark = gstack.len;
+            for j in p.kids_n {
+                let g = to_gbnf(kids[p.kids_at + j]);
+                gstack.push(g);
             }
-        }
-        gstack.resize(mark);
-        return jlit(out);
-    }
-    if k == Parser.Repetition {
-        let g = to_gbnf(p.child);
-        var out: u8[>..] = [];
-        if is_group(p.child) { out.push('('); out.append(jt(g)); out.push(')'); } else { out.append(jt(g)); }
-        repetition_suffix(out, p.lo, p.hi);
-        return jlit(out);
-    }
-    if k == Parser.Any { return jlit("."); }
-    if k == Parser.Space { return jlit("space"); }
-    if k == Parser.Chars {
-        var out: u8[>..] = [];
-        out.append(t(p.s));
-        repetition_suffix(out, p.lo, p.hi);
-        return jlit(out);
-    }
-    if k == Parser.String {
-        var out: u8[>..] = [];
-        out.append("( [^");
-        out.push(p.delim);
-        out.append("\\\\] | \"\\\\\" ( [");
-        out.push(p.delim);
-        out.append("\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )*");
-        return jlit(out);
-    }
-    if k == Parser.Until {
-        if !p.incl {
-            if p.kids_n == 0 { return jlit(".*"); }
+            var out: u8[>..] = [];
+            for j in p.kids_n {
+                let child = kids[p.kids_at + j];
+                let g = jt(gstack[mark + j]);
+                if k == Parser.Sequence {
+                    if g.len == 0 { continue; }
+                    if out.len > 0 { out.push(' '); }
+                    if is_group(child) { out.push('('); out.append(g); out.push(')'); } else { out.append(g); }
+                } else {
+                    if j > 0 { out.append(" | "); }
+                    if effective(child) == Parser.Choice { out.push('('); out.append(g); out.push(')'); } else { out.append(g); }
+                }
+            }
+            gstack.resize(mark);
+            return jlit(out);
+        },
+        Repetition => {
+            let g = to_gbnf(p.child);
+            var out: u8[>..] = [];
+            if is_group(p.child) { out.push('('); out.append(jt(g)); out.push(')'); } else { out.append(jt(g)); }
+            repetition_suffix(out, p.lo, p.hi);
+            return jlit(out);
+        },
+        Any => {
+            return jlit(".");
+        },
+        Space => {
+            return jlit("space");
+        },
+        Chars => {
+            var out: u8[>..] = [];
+            out.append(t(p.s));
+            repetition_suffix(out, p.lo, p.hi);
+            return jlit(out);
+        },
+        String => {
+            var out: u8[>..] = [];
+            out.append("( [^");
+            out.push(p.delim);
+            out.append("\\\\] | \"\\\\\" ( [");
+            out.push(p.delim);
+            out.append("\\\\/ bfnrt] | \"u\" [0-9a-fA-F]{4} ) )*");
+            return jlit(out);
+        },
+        Until => {
+            if !p.incl {
+                if p.kids_n == 0 { return jlit(".*"); }
+                build_matcher(p);
+                var none: json_schema::Str[>..] = [];
+                return ac_grammar(str("until-", id - gbase), false, false, none);
+            }
+            // the rests first: their grammar may build other matchers
+            let mark = grests.len;
+            for b in p.kids_n {
+                let r = kids[p.kids_at + 2 * b + 1];
+                if r < 0 {
+                    grests.push(jlit(""));
+                } else {
+                    let g = to_gbnf(r);
+                    let rname = json_schema::add_rule(jlit(str("until-", id - gbase, "-rest-", b)), g);
+                    grests.push(rname);
+                }
+            }
+            var rs: json_schema::Str[>..] = [];
+            for k2 in mark..grests.len { rs.push(grests[k2]); }
+            grests.resize(mark);
             build_matcher(p);
-            var none: json_schema::Str[>..] = [];
-            return ac_grammar(str("until-", id - gbase), false, false, none);
-        }
-        // the rests first: their grammar may build other matchers
-        let mark = grests.len;
-        for b in p.kids_n {
-            let r = kids[p.kids_at + 2 * b + 1];
-            if r < 0 {
-                grests.push(jlit(""));
-            } else {
-                let g = to_gbnf(r);
-                let rname = json_schema::add_rule(jlit(str("until-", id - gbase, "-rest-", b)), g);
-                grests.push(rname);
-            }
-        }
-        var rs: json_schema::Str[>..] = [];
-        for k2 in mark..grests.len { rs.push(grests[k2]); }
-        grests.resize(mark);
-        build_matcher(p);
-        return ac_grammar(str("until-", id - gbase), true, p.opt, rs);
+            return ac_grammar(str("until-", id - gbase), true, p.opt, rs);
+        },
+        Schema => {
+            if schema_delegates(p) { return to_gbnf(p.child); }
+            return json_schema::add_schema(jlit(t(p.s)), p.node);
+        },
+        Rule, Ref => {
+            return jlit(t(p.s));
+        },
+        Gbnf => {
+            return jlit(t(p.s));
+        },
+        _ => {},
     }
-    if k == Parser.Schema {
-        if schema_delegates(p) { return to_gbnf(p.child); }
-        return json_schema::add_schema(jlit(t(p.s)), p.node);
-    }
-    if k == Parser.Rule || k == Parser.Ref { return jlit(t(p.s)); }
-    if k == Parser.Gbnf { return jlit(t(p.s)); }
     // tag, atomic
     return to_gbnf(p.child);
 }

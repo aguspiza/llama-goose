@@ -442,40 +442,41 @@ recursive fn hashable(v: i64) -> bool {
 recursive fn equiv(a: i64, b: i64) -> bool {
     let x = vals[a];
     let y = vals[b];
-    if x.kind == ValKind.Int || x.kind == ValKind.Float || x.kind == ValKind.Bool {
-        return numeric(b) && x.i == y.i && x.f == y.f;
+    match x.kind {
+        Int, Float, Bool => { return numeric(b) && x.i == y.i && x.f == y.f; },
+        String => { return y.kind == ValKind.String && x.i == y.i && sbytes(a) == sbytes(b); },
+        Array, Tuple => {
+            if y.kind != x.kind || !hashable(a) || !hashable(b) || x.n != y.n { return false; }
+            for k in x.n {
+                if !equiv(items[x.a + k], items[y.a + k]) { return false; }
+            }
+            return true;
+        },
+        Object => {
+            if y.kind != ValKind.Object || !hashable(a) || !hashable(b) || x.n != y.n { return false; }
+            for k in x.n {
+                if !equiv(items[x.a + 2 * k], items[y.a + 2 * k]) { return false; }
+                if !equiv(items[x.a + 2 * k + 1], items[y.a + 2 * k + 1]) { return false; }
+            }
+            return true;
+        },
+        Kwarg => { return y.kind == ValKind.Kwarg && equiv(x.a, y.a) && x.b == y.b; },
+        Undef, None, Func => { return x.kind == y.kind; },
     }
-    if x.kind == ValKind.String { return y.kind == ValKind.String && x.i == y.i && sbytes(a) == sbytes(b); }
-    if x.kind == ValKind.Array || x.kind == ValKind.Tuple {
-        if y.kind != x.kind || !hashable(a) || !hashable(b) || x.n != y.n { return false; }
-        for k in x.n {
-            if !equiv(items[x.a + k], items[y.a + k]) { return false; }
-        }
-        return true;
-    }
-    if x.kind == ValKind.Object {
-        if y.kind != ValKind.Object || !hashable(a) || !hashable(b) || x.n != y.n { return false; }
-        for k in x.n {
-            if !equiv(items[x.a + 2 * k], items[y.a + 2 * k]) { return false; }
-            if !equiv(items[x.a + 2 * k + 1], items[y.a + 2 * k + 1]) { return false; }
-        }
-        return true;
-    }
-    if x.kind == ValKind.Kwarg { return y.kind == ValKind.Kwarg && equiv(x.a, y.a) && x.b == y.b; }
-    return x.kind == y.kind;
 }
 
 // as_bool(): what `if` makes of a value. A function or keyword argument has none.
 fn truthy(v: i64) -> bool {
     let x = vals[v];
-    if x.kind == ValKind.Bool || x.kind == ValKind.Int { return x.i != 0; }
-    if x.kind == ValKind.Float { return x.f != 0.0; }
-    if x.kind == ValKind.String { return x.i > 0; }
-    if x.kind == ValKind.Array || x.kind == ValKind.Tuple || x.kind == ValKind.Object { return x.n > 0; }
-    if x.kind == ValKind.None || x.kind == ValKind.Undef { return false; }
-    if x.kind == ValKind.Func { return true; }    // like Python, a function is truthy
-    fail(str(tname(v), " is not a bool value"));
-    return false;
+    match x.kind {
+        Bool, Int => { return x.i != 0; },
+        Float => { return x.f != 0.0; },
+        String => { return x.i > 0; },
+        Array, Tuple, Object => { return x.n > 0; },
+        None, Undef => { return false; },
+        Func => { return true; },    // like Python, a function is truthy
+        Kwarg => { fail(str(tname(v), " is not a bool value")); return false; },
+    }
 }
 
 // as_int(), for the values that have one.
@@ -562,13 +563,17 @@ var json_order: i64[>..<] = [];
 // indent < 0 writes one line; otherwise each item on a line of its own.
 recursive fn to_json(out: u8[>..]&, v: i64, lvl: i64, indent: i64, item_sep: const u8[:], key_sep: const u8[:], sort_keys: bool = false) {
     let x = vals[v];
-    if x.kind == ValKind.None || x.kind == ValKind.Undef { out.append("null"); return; }
-    if x.kind == ValKind.Bool { out.append(if x.i != 0 { "true" } else { "false" }); return; }
-    if x.kind == ValKind.Int { format(out, x.i); return; }
-    if x.kind == ValKind.Float { number::float_json(out, x.f); return; }
-    if x.kind == ValKind.String { json_string(out, sbytes(v)); return; }
-    let is_arr = x.kind == ValKind.Array || x.kind == ValKind.Tuple;
-    if !is_arr && x.kind != ValKind.Object { out.append("null"); return; }
+    var is_arr = false;
+    match x.kind {
+        Bool => { out.append(if x.i != 0 { "true" } else { "false" }); return; },
+        Int => { format(out, x.i); return; },
+        Float => { number::float_json(out, x.f); return; },
+        String => { json_string(out, sbytes(v)); return; },
+        Array, Tuple => { is_arr = true; },
+        Object => {},
+        None, Undef, Func, Kwarg => { out.append("null"); return; },
+    }
+
     if lvl >= LIMIT { fail(str("value is nested more than ", LIMIT, " levels deep")); }
     out.push(if is_arr { '[' } else { '{' });
     let mark = json_order.len;
@@ -625,51 +630,55 @@ recursive fn write_repr(out: u8[>..]&, v: i64) {
 // as_string() for what is not a string, as_repr() for what has no string.
 recursive fn write_text(out: u8[>..]&, v: i64) {
     let x = vals[v];
-    if x.kind == ValKind.String { out.append(sbytes(v)); return; }
-    if x.kind == ValKind.Int { format(out, x.i); return; }
-    if x.kind == ValKind.Float { number::float_repr(out, x.f); return; }
-    if x.kind == ValKind.Bool { out.append(if x.i != 0 { "True" } else { "False" }); return; }
-    if x.kind == ValKind.None { out.append("None"); return; }
-    if x.kind == ValKind.Array || x.kind == ValKind.Tuple {
-        let t = x.kind == ValKind.Tuple;
-        out.push(if t { '(' } else { '[' });
-        for k in x.n {
-            if k > 0 { out.append(", "); }
-            write_repr(out, items[x.a + k]);
-        }
-        if t && x.n == 1 { out.push(','); }
-        out.push(if t { ')' } else { ']' });
-        return;
+    match x.kind {
+        String => out.append(sbytes(v)),
+        Int => format(out, x.i),
+        Float => number::float_repr(out, x.f),
+        Bool => out.append(if x.i != 0 { "True" } else { "False" }),
+        None => out.append("None"),
+        Array, Tuple => {
+            let t = x.kind == ValKind.Tuple;
+            out.push(if t { '(' } else { '[' });
+            for k in x.n {
+                if k > 0 { out.append(", "); }
+                write_repr(out, items[x.a + k]);
+            }
+            if t && x.n == 1 { out.push(','); }
+            out.push(if t { ')' } else { ']' });
+        },
+        Object => {
+            out.push('{');
+            for k in x.n {
+                if k > 0 { out.append(", "); }
+                write_repr(out, items[x.a + 2 * k]);
+                out.append(": ");
+                write_repr(out, items[x.a + 2 * k + 1]);
+            }
+            out.push('}');
+        },
+        Func => {
+            out.append("Function<");
+            if x.name >= 0 { out.append(sbytes(x.name)); }
+            out.append(">(");
+            if x.b >= 0 { write_text(out, x.b); }
+            out.push(')');
+        },
+        Undef, Kwarg => {
+            let t = tname(v);
+            out.append(t);
+        },
     }
-    if x.kind == ValKind.Object {
-        out.push('{');
-        for k in x.n {
-            if k > 0 { out.append(", "); }
-            write_repr(out, items[x.a + 2 * k]);
-            out.append(": ");
-            write_repr(out, items[x.a + 2 * k + 1]);
-        }
-        out.push('}');
-        return;
-    }
-    if x.kind == ValKind.Func {
-        out.append("Function<");
-        if x.name >= 0 { out.append(sbytes(x.name)); }
-        out.append(">(");
-        if x.b >= 0 { write_text(out, x.b); }
-        out.push(')');
-        return;
-    }
-    let t = tname(v);
-    out.append(t);
 }
 
 // as_string(): the value itself for a string, a new string of its text for
 // the rest; undefined, functions and keyword arguments have none.
 fn as_string(v: i64) -> i64 {
-    let k = vals[v].kind;
-    if k == ValKind.String { return v; }
-    if k == ValKind.Undef || k == ValKind.Func || k == ValKind.Kwarg { fail(str(tname(v), " is not a string value")); }
+    match vals[v].kind {
+        String => { return v; },
+        Undef, Func, Kwarg => fail(str(tname(v), " is not a string value")),
+        _ => {},
+    }
+
     var out: u8[>..] = [];
     write_text(out, v);
     return mk_str(out, 0);

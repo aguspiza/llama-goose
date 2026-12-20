@@ -408,29 +408,40 @@ fn generation_prompt(t: Template, g: Gen, ov: Override, out) {
 recursive fn dump(out: u8[>..]&, v: i64) {
     let x = jinja::vals[v];
     let k = x.kind;
-    if k == jinja::ValKind.Bool { out.append(if x.i != 0 { "true" } else { "false" }); return; }
-    if k == jinja::ValKind.Int { format(out, x.i); return; }
-    if k == jinja::ValKind.Float { number::float_json(out, x.f); return; }
-    if k == jinja::ValKind.String { jinja::json_string(out, jinja::sbytes(v)); return; }
-    if k == jinja::ValKind.Array {
-        out.push('[');
-        for i in x.n {
-            if i > 0 { out.push(','); }
-            dump(out, jinja::arr_at(v, i));
-        }
-        out.push(']');
-        return;
-    }
-    if k == jinja::ValKind.Object {
-        out.push('{');
-        for i in jinja::obj_len(v) {
-            if i > 0 { out.push(','); }
-            jinja::json_string(out, jinja::sbytes(jinja::obj_key(v, i)));
-            out.push(':');
-            dump(out, jinja::obj_value(v, i));
-        }
-        out.push('}');
-        return;
+    match k {
+        Bool => {
+            out.append(if x.i != 0 { "true" } else { "false" }); return;
+        },
+        Int => {
+            format(out, x.i); return;
+        },
+        Float => {
+            number::float_json(out, x.f); return;
+        },
+        String => {
+            jinja::json_string(out, jinja::sbytes(v)); return;
+        },
+        Array => {
+            out.push('[');
+            for i in x.n {
+                if i > 0 { out.push(','); }
+                dump(out, jinja::arr_at(v, i));
+            }
+            out.push(']');
+            return;
+        },
+        Object => {
+            out.push('{');
+            for i in jinja::obj_len(v) {
+                if i > 0 { out.push(','); }
+                jinja::json_string(out, jinja::sbytes(jinja::obj_key(v, i)));
+                out.push(':');
+                dump(out, jinja::obj_value(v, i));
+            }
+            out.push('}');
+            return;
+        },
+        _ => {},
     }
     out.append("null");
 }

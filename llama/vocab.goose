@@ -472,31 +472,38 @@ fn load(ctx: gguf::Ctx) {
     }
 
     // for now, only BPE models have pre-tokenizers
-    if vtype == Type.Bpe {
-        add_space_prefix = false;
-        escape_whitespaces = false;
-        clean_spaces = true;
-        if tokenizer_pre.len == 0 {
-            log(str("load: missing pre-tokenizer type, using: 'default'"));
-            log(str("load: GENERATION QUALITY WILL BE DEGRADED! CONSIDER REGENERATING THE MODEL"));
+    match vtype {
+        Bpe => {
+            add_space_prefix = false;
+            escape_whitespaces = false;
+            clean_spaces = true;
+            if tokenizer_pre.len == 0 {
+                log(str("load: missing pre-tokenizer type, using: 'default'"));
+                log(str("load: GENERATION QUALITY WILL BE DEGRADED! CONSIDER REGENERATING THE MODEL"));
+                pre_type = Pre.Default;
+            } else if !apply_pre_name(tokenizer_pre) {
+                abort(str("unknown pre-tokenizer type: '", tokenizer_pre, "'"));
+            }
+        },
+        Spm => {
             pre_type = Pre.Default;
-        } else if !apply_pre_name(tokenizer_pre) {
-            abort(str("unknown pre-tokenizer type: '", tokenizer_pre, "'"));
-        }
-    } else if vtype == Type.Spm {
-        pre_type = Pre.Default;
-        add_space_prefix = true; clean_spaces = false; add_bos = true; add_eos = false;
-    } else if vtype == Type.Wpm {
-        pre_type = Pre.Default;
-        add_space_prefix = false; clean_spaces = true; add_bos = true; add_eos = false; add_sep = true;
-    } else if vtype == Type.Ugm {
-        pre_type = Pre.Default;
-        add_bos = false; add_eos = true;
-    } else if vtype == Type.Rwkv {
-        pre_type = Pre.Default;
-        add_space_prefix = false; clean_spaces = false; add_bos = false; add_eos = false;
-    } else {
-        pre_type = Pre.Default;
+            add_space_prefix = true; clean_spaces = false; add_bos = true; add_eos = false;
+        },
+        Wpm => {
+            pre_type = Pre.Default;
+            add_space_prefix = false; clean_spaces = true; add_bos = true; add_eos = false; add_sep = true;
+        },
+        Ugm => {
+            pre_type = Pre.Default;
+            add_bos = false; add_eos = true;
+        },
+        Rwkv => {
+            pre_type = Pre.Default;
+            add_space_prefix = false; clean_spaces = false; add_bos = false; add_eos = false;
+        },
+        _ => {
+            pre_type = Pre.Default;
+        },
     }
 
     get_bool(ctx, "tokenizer.ggml.add_space_prefix", add_space_prefix);
@@ -507,34 +514,40 @@ fn load(ctx: gguf::Ctx) {
     init_tokenizer();
 
     // the newline token: LLaMA "<0x0A>" == 10 == '\n', Falcon 193 == '\n'
-    if vtype == Type.Spm {
-        var buf: u8[..6] = [];
-        byte_token_text(buf, '\n');
-        let id = text_to_token(buf);
-        let id2 = text_to_token("\n");
-        if id != TOKEN_NULL { linefeed_id = id; }
-        else if id2 != TOKEN_NULL { linefeed_id = id2; }
-        else {
-            log(str("load: SPM vocabulary, but newline token not found! Using special_pad_id instead."));
+    match vtype {
+        Spm => {
+            var buf: u8[..6] = [];
+            byte_token_text(buf, '\n');
+            let id = text_to_token(buf);
+            let id2 = text_to_token("\n");
+            if id != TOKEN_NULL { linefeed_id = id; }
+            else if id2 != TOKEN_NULL { linefeed_id = id2; }
+            else {
+                log(str("load: SPM vocabulary, but newline token not found! Using special_pad_id instead."));
+                linefeed_id = special_pad_id;
+            }
+        },
+        Wpm => {
             linefeed_id = special_pad_id;
-        }
-    } else if vtype == Type.Wpm {
-        linefeed_id = special_pad_id;
-    } else if vtype == Type.Rwkv {
-        var ids: i32[>..] = [];
-        tokenize("\n", false, false, ids);
-        guard ids.len > 0 else { abort("GGML_ASSERT(!ids.empty() && \"model vocab missing newline token\") failed"); }
-        linefeed_id = ids[0];
-    } else if vtype == Type.Bpe || vtype == Type.Plamo2 || vtype == Type.Plamo3 || vtype == Type.Ugm {
-        // (llama.cpp tokenizes "\n" for the other types too, which are not ported yet)
-        var ids: i32[>..] = [];
-        tokenize("\n", false, false, ids);
-        if ids.len == 0 {
-            log(str("load: model vocab missing newline token, using special_pad_id instead"));
-            linefeed_id = special_pad_id;
-        } else {
+        },
+        Rwkv => {
+            var ids: i32[>..] = [];
+            tokenize("\n", false, false, ids);
+            guard ids.len > 0 else { abort("GGML_ASSERT(!ids.empty() && \"model vocab missing newline token\") failed"); }
             linefeed_id = ids[0];
-        }
+        },
+        Bpe, Plamo2, Plamo3, Ugm => {
+            // (llama.cpp tokenizes "\n" for the other types too, which are not ported yet)
+            var ids: i32[>..] = [];
+            tokenize("\n", false, false, ids);
+            if ids.len == 0 {
+                log(str("load: model vocab missing newline token, using special_pad_id instead"));
+                linefeed_id = special_pad_id;
+            } else {
+                linefeed_id = ids[0];
+            }
+        },
+        _ => {},
     }
 
     load_special_tokens(ctx);
@@ -1075,30 +1088,35 @@ fn bpe_word(text: const u8[:], word_start: i64, word_end: i64, symbols: Symbol[>
 fn bpe_tokenize(raw: const u8[:], out: i32[>..]&) {
     // the text the regexes split
     var text: u8[>..] = [];
-    if pre_type == Pre.Nemotron3_5Embd {
-        let zwnj = "\xe2\x80\x8c";
-        format_replaced(text, raw, str("[", zwnj), "[");
-        var t2: u8[>..] = [];
-        format_replaced(t2, text, str("<", zwnj), "<");
-        text.clear();
-        text.append(t2);
-    } else if pre_type == Pre.Soprano {
-        var space = false;
-        for cpt in unicode::cpts_from_utf8(raw) {
-            if unicode::is(unicode::flags(cpt), unicode::WHITESPACE) {
-                if !space { text.push(' '); }
-                space = true;
-            } else {
-                // Unicode full lowercase expands LATIN CAPITAL LETTER I WITH DOT ABOVE.
-                if cpt == 0x0130 { text.append("i\xcc\x87"); } else { unicode::cpt_to_utf8(text, unicode::tolower(cpt)); }
-                space = false;
+    match pre_type {
+        Nemotron3_5Embd => {
+            let zwnj = "\xe2\x80\x8c";
+            format_replaced(text, raw, str("[", zwnj), "[");
+            var t2: u8[>..] = [];
+            format_replaced(t2, text, str("<", zwnj), "<");
+            text.clear();
+            text.append(t2);
+        },
+        Soprano => {
+            var space = false;
+            for cpt in unicode::cpts_from_utf8(raw) {
+                if unicode::is(unicode::flags(cpt), unicode::WHITESPACE) {
+                    if !space { text.push(' '); }
+                    space = true;
+                } else {
+                    // Unicode full lowercase expands LATIN CAPITAL LETTER I WITH DOT ABOVE.
+                    if cpt == 0x0130 { text.append("i\xcc\x87"); } else { unicode::cpt_to_utf8(text, unicode::tolower(cpt)); }
+                    space = false;
+                }
             }
-        }
-    } else if pre_type == Pre.Raon {
-        // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization
-        unicode::cpts_to_utf8(text, unicode::normalize_nfc(unicode::cpts_from_utf8(raw)));
-    } else {
-        text.append(raw);
+        },
+        Raon => {
+            // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization
+            unicode::cpts_to_utf8(text, unicode::normalize_nfc(unicode::cpts_from_utf8(raw)));
+        },
+        _ => {
+            text.append(raw);
+        },
     }
 
     var words: u8[>..] = [];

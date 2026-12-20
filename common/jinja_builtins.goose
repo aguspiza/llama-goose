@@ -234,14 +234,33 @@ fn test_builtin(name: const u8[:]) -> i64 {
 // The method name of v, or -1. A function or keyword argument has none.
 fn type_builtin(v: i64, name: const u8[:]) -> i64 {
     let k = kind(v);
-    if k == ValKind.Int { return lookup(INT_METHODS[..], name); }
-    if k == ValKind.Float { return lookup(FLOAT_METHODS[..], name); }
-    if k == ValKind.String { return lookup(STRING_METHODS[..], name); }
-    if k == ValKind.Bool { return lookup(BOOL_METHODS[..], name); }
-    if k == ValKind.Array || k == ValKind.Tuple { return lookup(ARRAY_METHODS[..], name); }
-    if k == ValKind.Object { return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 }; }
-    if k == ValKind.None { return lookup(NONE_METHODS[..], name); }
-    if k == ValKind.Undef { return lookup(UNDEFINED_METHODS[..], name); }
+    match k {
+        Int => {
+            return lookup(INT_METHODS[..], name);
+        },
+        Float => {
+            return lookup(FLOAT_METHODS[..], name);
+        },
+        String => {
+            return lookup(STRING_METHODS[..], name);
+        },
+        Bool => {
+            return lookup(BOOL_METHODS[..], name);
+        },
+        Array, Tuple => {
+            return lookup(ARRAY_METHODS[..], name);
+        },
+        Object => {
+            return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 };
+        },
+        None => {
+            return lookup(NONE_METHODS[..], name);
+        },
+        Undef => {
+            return lookup(UNDEFINED_METHODS[..], name);
+        },
+        _ => {},
+    }
     if k == ValKind.Func { return -1; }    // no attributes: func.foo and func['foo'] are undefined
     fail(str(tname(v), " has no builtins"));
     return -1;
@@ -611,18 +630,25 @@ fn call_test(id: i64, a: Args) -> i64 {
 // needle in haystack (test_is_in).
 fn test_is_in(needle: i64, haystack: i64) -> bool {
     let k = kind(haystack);
-    if k == ValKind.Undef { return false; }
-    if k == ValKind.Array || k == ValKind.Tuple {
-        for i in arr_len(haystack) { if equiv(needle, arr_at(haystack, i)) { return true; } }
-        return false;
+    match k {
+        Undef => {
+            return false;
+        },
+        Array, Tuple => {
+            for i in arr_len(haystack) { if equiv(needle, arr_at(haystack, i)) { return true; } }
+            return false;
+        },
+        String => {
+            if kind(needle) != ValKind.String {
+                fail(str("'in' test expects args[1] as string when args[0] is string, got args[1] as ", tname(needle)));
+            }
+            return find(sbytes(haystack), sbytes(needle)) >= 0;
+        },
+        Object => {
+            return obj_find(haystack, needle) >= 0;
+        },
+        _ => {},
     }
-    if k == ValKind.String {
-        if kind(needle) != ValKind.String {
-            fail(str("'in' test expects args[1] as string when args[0] is string, got args[1] as ", tname(needle)));
-        }
-        return find(sbytes(haystack), sbytes(needle)) >= 0;
-    }
-    if k == ValKind.Object { return obj_find(haystack, needle) >= 0; }
     fail(str("'in' test expects iterable as first argument, got ", tname(haystack)));
     return false;
 }

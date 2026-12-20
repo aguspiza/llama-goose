@@ -114,15 +114,18 @@ fn gather_string_parts(v: i64) -> i64 {
 // array's items in turn; nothing for the rest.
 recursive fn gather_value(v: i64, depth: i64) {
     let x = vals[v];
-    if x.kind == ValKind.String {
-        for k in x.n { gather.push(parts[x.a + k]); }
-    } else if x.kind == ValKind.Int || x.kind == ValKind.Float || x.kind == ValKind.Bool {
-        let s = as_string(v);
-        let y = vals[s];
-        for k in y.n { gather.push(parts[y.a + k]); }
-    } else if x.kind == ValKind.Array || x.kind == ValKind.Tuple {
-        if depth >= LIMIT { fail(str("value is nested more than ", LIMIT, " levels deep")); }
-        for k in x.n { gather_value(items[x.a + k], depth + 1); }
+    match x.kind {
+        String => { for k in x.n { gather.push(parts[x.a + k]); } },
+        Int, Float, Bool => {
+            let s = as_string(v);
+            let y = vals[s];
+            for k in y.n { gather.push(parts[y.a + k]); }
+        },
+        Array, Tuple => {
+            if depth >= LIMIT { fail(str("value is nested more than ", LIMIT, " levels deep")); }
+            for k in x.n { gather_value(items[x.a + k], depth + 1); }
+        },
+        _ => {},
     }
 }
 
@@ -158,79 +161,80 @@ recursive fn exec(n: i64, c: Ctx) -> i64 {
 recursive fn exec_impl(n: i64, c: Ctx) -> i64 {
     let nd = nodes[n];
     let k = nd.kind;
-    if k == NodeKind.String { return mk_str(node_text(n), 0); }
-    if k == NodeKind.Int { return mk_int(nd.i); }
-    if k == NodeKind.Float { return mk_float(nd.f); }
-    if k == NodeKind.Ident { return exec_identifier(n, c); }
-    if k == NodeKind.Comment || k == NodeKind.Noop || k == NodeKind.Blank { return mk_undef(); }
-    if k == NodeKind.Array || k == NodeKind.Tuple {
-        let arr = if k == NodeKind.Array { mk_array() } else { mk_tuple() };
-        for i in nd.n0 {
-            let item = exec(list_item(nd.l0, i), c);
-            arr_push(arr, item);
-        }
-        return arr;
+    match k {
+        String => { return mk_str(node_text(n), 0); },
+        Int => { return mk_int(nd.i); },
+        Float => { return mk_float(nd.f); },
+        Ident => { return exec_identifier(n, c); },
+        Comment, Noop, Blank => { return mk_undef(); },
+        Array, Tuple => {
+            let arr = if k == NodeKind.Array { mk_array() } else { mk_tuple() };
+            for i in nd.n0 {
+                let item = exec(list_item(nd.l0, i), c);
+                arr_push(arr, item);
+            }
+            return arr;
+        },
+        Object => {
+            let obj = mk_object();
+            for i in nd.n0 {
+                let key = exec(list_item(nd.l0, 2 * i), c);
+                let v = exec(list_item(nd.l0, 2 * i + 1), c);
+                obj_set(obj, key, v);
+            }
+            return obj;
+        },
+        Binary => { return exec_binary(n, c); },
+        Chain => { return exec_chain(n, c); },
+        Unary => { return exec_unary(n, c); },
+        Filter => {
+            let input = exec(nd.x, c);
+            return apply_filter(c, nd.y, input);
+        },
+        FilterStmt => {
+            let body = exec_list(nd.l0, nd.n0, c);
+            return apply_filter(c, nd.x, body);
+        },
+        Test => { return exec_test(n, c); },
+        If => {
+            let test = exec(nd.x, c);
+            if truthy(test) { return exec_list(nd.l0, nd.n0, c); }
+            return exec_list(nd.l1, nd.n1, c);
+        },
+        For => { return exec_for(n, c); },
+        Set => { return exec_set(n, c); },
+        Macro => {
+            if nodes[nd.x].kind != NodeKind.Ident { fail("Macro name must be an identifier"); }
+            let name = mk_str(node_text(nd.x), 0);
+            let f = new_val(Val { kind: ValKind.Func, a: FN_MACRO, c: n, name: name, .. });
+            set_var(c, node_text(nd.x), f);
+            return mk_undef();
+        },
+        CallStmt => { return exec_call_statement(n, c); },
+        Member => { return exec_member(n, c); },
+        Call => { return exec_call(n, c); },
+        Kwarg => {
+            if nodes[nd.x].kind != NodeKind.Ident { fail("Keyword argument key must be identifiers"); }
+            let v = exec(nd.y, c);
+            let key = mk_str(node_text(nd.x), 0);
+            return new_val(Val { kind: ValKind.Kwarg, a: key, b: v, .. });
+        },
+        Select => {
+            // the test and the value are executed in place, not as statements
+            let pred = exec_impl(nd.y, c);
+            if !truthy(pred) { return mk_undef(); }
+            return exec_impl(nd.x, c);
+        },
+        Ternary => {
+            let cond = exec(nd.x, c);
+            return if truthy(cond) { exec(nd.y, c) } else { exec(nd.z, c) };
+        },
+        Break => { signal = Signal.Break; return mk_undef(); },
+        Continue => { signal = Signal.Continue; return mk_undef(); },
+        Slice => { fail("must be handled by MemberExpression"); return -1; },
+        Program => { fail("Cannot execute program directly, use jinja::runtime instead"); return -1; },
+        _ => { fail(str("cannot exec ", node_type(k))); return -1; },
     }
-    if k == NodeKind.Object {
-        let obj = mk_object();
-        for i in nd.n0 {
-            let key = exec(list_item(nd.l0, 2 * i), c);
-            let v = exec(list_item(nd.l0, 2 * i + 1), c);
-            obj_set(obj, key, v);
-        }
-        return obj;
-    }
-    if k == NodeKind.Binary { return exec_binary(n, c); }
-    if k == NodeKind.Chain { return exec_chain(n, c); }
-    if k == NodeKind.Unary { return exec_unary(n, c); }
-    if k == NodeKind.Filter {
-        let input = exec(nd.x, c);
-        return apply_filter(c, nd.y, input);
-    }
-    if k == NodeKind.FilterStmt {
-        let body = exec_list(nd.l0, nd.n0, c);
-        return apply_filter(c, nd.x, body);
-    }
-    if k == NodeKind.Test { return exec_test(n, c); }
-    if k == NodeKind.If {
-        let test = exec(nd.x, c);
-        if truthy(test) { return exec_list(nd.l0, nd.n0, c); }
-        return exec_list(nd.l1, nd.n1, c);
-    }
-    if k == NodeKind.For { return exec_for(n, c); }
-    if k == NodeKind.Set { return exec_set(n, c); }
-    if k == NodeKind.Macro {
-        if nodes[nd.x].kind != NodeKind.Ident { fail("Macro name must be an identifier"); }
-        let name = mk_str(node_text(nd.x), 0);
-        let f = new_val(Val { kind: ValKind.Func, a: FN_MACRO, c: n, name: name, .. });
-        set_var(c, node_text(nd.x), f);
-        return mk_undef();
-    }
-    if k == NodeKind.CallStmt { return exec_call_statement(n, c); }
-    if k == NodeKind.Member { return exec_member(n, c); }
-    if k == NodeKind.Call { return exec_call(n, c); }
-    if k == NodeKind.Kwarg {
-        if nodes[nd.x].kind != NodeKind.Ident { fail("Keyword argument key must be identifiers"); }
-        let v = exec(nd.y, c);
-        let key = mk_str(node_text(nd.x), 0);
-        return new_val(Val { kind: ValKind.Kwarg, a: key, b: v, .. });
-    }
-    if k == NodeKind.Select {
-        // the test and the value are executed in place, not as statements
-        let pred = exec_impl(nd.y, c);
-        if !truthy(pred) { return mk_undef(); }
-        return exec_impl(nd.x, c);
-    }
-    if k == NodeKind.Ternary {
-        let cond = exec(nd.x, c);
-        return if truthy(cond) { exec(nd.y, c) } else { exec(nd.z, c) };
-    }
-    if k == NodeKind.Break { signal = Signal.Break; return mk_undef(); }
-    if k == NodeKind.Continue { signal = Signal.Continue; return mk_undef(); }
-    if k == NodeKind.Slice { fail("must be handled by MemberExpression"); }
-    if k == NodeKind.Program { fail("Cannot execute program directly, use jinja::runtime instead"); }
-    fail(str("cannot exec ", node_type(k)));
-    return -1;
 }
 
 recursive fn exec_identifier(n: i64, c: Ctx) -> i64 {
@@ -493,14 +497,18 @@ recursive fn exec_test(n: i64, c: Ctx) -> i64 {
     argstack.push(input);
     let t = nodes[nd.y];
     var id = -1;
-    if t.kind == NodeKind.Ident {
-        id = nd.y;
-    } else if t.kind == NodeKind.Call {
-        if nodes[t.x].kind != NodeKind.Ident { fail("Test callee must be an identifier"); }
-        id = t.x;
-        exec_call_args(t.l0, t.n0, c);
-    } else {
-        fail("Invalid test expression");
+    match t.kind {
+        Ident => {
+            id = nd.y;
+        },
+        Call => {
+            if nodes[t.x].kind != NodeKind.Ident { fail("Test callee must be an identifier"); }
+            id = t.x;
+            exec_call_args(t.l0, t.n0, c);
+        },
+        _ => {
+            fail("Invalid test expression");
+        },
     }
     let b = test_builtin(node_text(id));
     if b < 0 { fail(str("Unknown test '", node_text(id), "'")); }
@@ -564,15 +572,19 @@ recursive fn exec_for(n: i64, c: Ctx) -> i64 {
     for i in arr_len(snap) {
         let item = arr_at(snap, i);
         var current = item;
-        if lv.kind == NodeKind.Ident {
-            if is_obj { current = arr_at(item, 0); }
-        } else if lv.kind == NodeKind.Tuple {
-            if !is_array(current) { fail(str("Cannot unpack non-iterable type: ", tname(current))); }
-            if lv.n0 != arr_len(current) {
-                fail(str("Too ", if lv.n0 > arr_len(current) { "few" } else { "many" }, " items to unpack"));
-            }
-        } else {
-            fail(str("Invalid loop variable(s): ", node_type(lv.kind)));
+        match lv.kind {
+            Ident => {
+                if is_obj { current = arr_at(item, 0); }
+            },
+            Tuple => {
+                if !is_array(current) { fail(str("Cannot unpack non-iterable type: ", tname(current))); }
+                if lv.n0 != arr_len(current) {
+                    fail(str("Too ", if lv.n0 > arr_len(current) { "few" } else { "many" }, " items to unpack"));
+                }
+            },
+            _ => {
+                fail(str("Invalid loop variable(s): ", node_type(lv.kind)));
+            },
         }
         if is_select && it.y >= 0 {
             let ls = scope(sc);
@@ -641,27 +653,32 @@ recursive fn exec_set(n: i64, c: Ctx) -> i64 {
     let nd = nodes[n];
     let rhs = if nd.y >= 0 { exec(nd.y, c) } else { exec_list(nd.l0, nd.n0, c) };
     let a = nodes[nd.x];
-    if a.kind == NodeKind.Ident {
-        set_var(c, node_text(nd.x), rhs);
-    } else if a.kind == NodeKind.Tuple {
-        if !is_array(rhs) { fail(str("Cannot unpack non-iterable type in set: ", tname(rhs))); }
-        if arr_len(rhs) != a.n0 {
-            fail(str("Too ", if a.n0 > arr_len(rhs) { "few" } else { "many" }, " items to unpack in set"));
-        }
-        for i in a.n0 {
-            let e = list_item(a.l0, i);
-            if nodes[e].kind != NodeKind.Ident { fail(str("Cannot unpack to non-identifier in set: ", node_type(nodes[e].kind))); }
-            set_var(c, node_text(e), arr_at(rhs, i));
-        }
-    } else if a.kind == NodeKind.Member {
-        // {% set ns.x = value %}
-        if a.flag { fail("Cannot assign to computed member"); }
-        if nodes[a.y].kind != NodeKind.Ident { fail("Cannot assign to member with non-identifier property"); }
-        let obj = exec(a.x, c);
-        if kind(obj) != ValKind.Object { fail("Cannot assign to member of non-object"); }
-        obj_set_name(obj, node_text(a.y), rhs);
-    } else {
-        fail(str("Invalid LHS inside assignment expression: ", node_type(a.kind)));
+    match a.kind {
+        Ident => {
+            set_var(c, node_text(nd.x), rhs);
+        },
+        Tuple => {
+            if !is_array(rhs) { fail(str("Cannot unpack non-iterable type in set: ", tname(rhs))); }
+            if arr_len(rhs) != a.n0 {
+                fail(str("Too ", if a.n0 > arr_len(rhs) { "few" } else { "many" }, " items to unpack in set"));
+            }
+            for i in a.n0 {
+                let e = list_item(a.l0, i);
+                if nodes[e].kind != NodeKind.Ident { fail(str("Cannot unpack to non-identifier in set: ", node_type(nodes[e].kind))); }
+                set_var(c, node_text(e), arr_at(rhs, i));
+            }
+        },
+        Member => {
+            // {% set ns.x = value %}
+            if a.flag { fail("Cannot assign to computed member"); }
+            if nodes[a.y].kind != NodeKind.Ident { fail("Cannot assign to member with non-identifier property"); }
+            let obj = exec(a.x, c);
+            if kind(obj) != ValKind.Object { fail("Cannot assign to member of non-object"); }
+            obj_set_name(obj, node_text(a.y), rhs);
+        },
+        _ => {
+            fail(str("Invalid LHS inside assignment expression: ", node_type(a.kind)));
+        },
     }
     return mk_undef();
 }
@@ -674,14 +691,18 @@ recursive fn bind_parameters(name: const u8[:], l: i64, nparams: i64, a: Args, c
         let p = list_item(l, i);
         let pk = nodes[p].kind;
         if i < a.n {
-            if pk == NodeKind.Ident {
-                set_var(c, node_text(p), get_kwarg_or_pos(a, node_text(p), i));
-            } else if pk == NodeKind.Kwarg {
-                let key = nodes[p].x;
-                if nodes[key].kind != NodeKind.Ident { fail(str("Keyword argument key must be an identifier in '", name, "'")); }
-                set_var(c, node_text(key), get_kwarg_or_pos(a, node_text(key), i));
-            } else {
-                fail(str("Invalid parameter type in '", name, "'"));
+            match pk {
+                Ident => {
+                    set_var(c, node_text(p), get_kwarg_or_pos(a, node_text(p), i));
+                },
+                Kwarg => {
+                    let key = nodes[p].x;
+                    if nodes[key].kind != NodeKind.Ident { fail(str("Keyword argument key must be an identifier in '", name, "'")); }
+                    set_var(c, node_text(key), get_kwarg_or_pos(a, node_text(key), i));
+                },
+                _ => {
+                    fail(str("Invalid parameter type in '", name, "'"));
+                },
             }
         } else {
             if pk != NodeKind.Kwarg { fail(str("Not enough arguments provided to '", name, "'")); }
@@ -795,36 +816,40 @@ fn member(c: Ctx, object: i64, property: i64) -> i64 {
     let ok = kind(object);
     let pk = kind(property);
     if ok == ValKind.Undef { return v; }
-    if ok == ValKind.Object {
-        let key = as_string(property);
-        let got = obj_get(object, property);
-        if got >= 0 { v = got; }
-        if kind(v) == ValKind.Undef { v = try_builtin_func(c, sbytes(key), object, true); }
-    } else if ok == ValKind.Array || ok == ValKind.Tuple || ok == ValKind.String {
-        if pk == ValKind.Int || pk == ValKind.Bool {
-            var index = vals[property].i;
-            if ok == ValKind.String {
-                let len = vals[object].i;
-                if index < 0 {
-                    // without negating INT64_MIN
-                    let distance = ((-(index + 1)) as! u64) + 1;
-                    index = if distance <= (len as! u64) { len - (distance as! i64) } else { -1 };
+    match ok {
+        Object => {
+            let key = as_string(property);
+            let got = obj_get(object, property);
+            if got >= 0 { v = got; }
+            if kind(v) == ValKind.Undef { v = try_builtin_func(c, sbytes(key), object, true); }
+        },
+        Array, Tuple, String => {
+            if pk == ValKind.Int || pk == ValKind.Bool {
+                var index = vals[property].i;
+                if ok == ValKind.String {
+                    let len = vals[object].i;
+                    if index < 0 {
+                        // without negating INT64_MIN
+                        let distance = ((-(index + 1)) as! u64) + 1;
+                        index = if distance <= (len as! u64) { len - (distance as! i64) } else { -1 };
+                    }
+                    if index >= 0 && index < len {
+                        let b = sbytes(object)[index];
+                        v = mk_str([b], 0);
+                    }
+                } else {
+                    let len = arr_len(object);
+                    if index < 0 { index += len; }
+                    if index >= 0 && index < len { v = arr_at(object, index); }
                 }
-                if index >= 0 && index < len {
-                    let b = sbytes(object)[index];
-                    v = mk_str([b], 0);
-                }
-            } else {
-                let len = arr_len(object);
-                if index < 0 { index += len; }
-                if index >= 0 && index < len { v = arr_at(object, index); }
+            } else if pk == ValKind.String {
+                v = try_builtin_func(c, sbytes(property), object, true);
             }
-        } else if pk == ValKind.String {
+        },
+        _ => {
+            if pk != ValKind.String { fail(str("Cannot access property with non-string: got ", tname(property))); }
             v = try_builtin_func(c, sbytes(property), object, true);
-        }
-    } else {
-        if pk != ValKind.String { fail(str("Cannot access property with non-string: got ", tname(property))); }
-        v = try_builtin_func(c, sbytes(property), object, true);
+        },
     }
     if stats {
         mark_used(v, false, 0);

@@ -104,54 +104,70 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
     let ne0 = ggml::ne(w, 0);
     let ne1 = ggml::ne(w, 1);
     var t = ggml::NONE;
-    if op == WeightOp.GetRows {
-        t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512));
-    } else if op == WeightOp.SetRows {
-        // w holds the row indices (eagle3's d2t)
-        t = ggml::set_rows(c, ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), w);
-    } else if op == WeightOp.MulMat {
-        t = ggml::mul_mat(c, w, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, 512, ggml::ne(w, 2), ggml::ne(w, 3)));
-    } else if op == WeightOp.MulMatId {
-        let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
-        t = ggml::mul_mat_id(c, w, b, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
-    } else if op == WeightOp.Add {
-        t = ggml::add(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
-    } else if op == WeightOp.AddId {
-        let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
-        t = ggml::add_id(c, a, w, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
-    } else if op == WeightOp.Mul {
-        t = ggml::mul(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
-    } else if op == WeightOp.Div {
-        t = ggml::div(c, ggml::new_tensor_1d(c, ggml::TYPE_F32, ne0), w);
-    } else if op == WeightOp.Rope {
-        let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, wo.n_embd_head_v, wo.n_head, 512);
-        t = ggml::rope_ext(c, a, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512), w, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    } else if op == WeightOp.SsmConv {
-        t = ggml::ssm_conv(c, ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0 - 1 + 512, ne1, 3), w);
-    } else if op == WeightOp.SsmScan {
-        // w is ssm_a, whose shape tells Mamba-1 (d_state wide) from Mamba-2 (1)
-        let d_state = if ne0 == 1 { wo.ssm_d_state } else { ne0 };
-        let n_head = ne1;
-        let head_dim = wo.ssm_d_inner / n_head;
-        let n_group = if wo.ssm_n_group != 0 { wo.ssm_n_group } else { 1 };
-        let s = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, head_dim, n_head, 3);
-        let x = ggml::new_tensor_4d(c, ggml::TYPE_F32, head_dim, n_head, 512, 3);
-        let dt = ggml::new_tensor_3d(c, ggml::TYPE_F32, n_head, 512, 3);
-        let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
-        let cc = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
-        t = ggml::ssm_scan(c, s, x, dt, w, b, cc, ggml::new_tensor_1d(c, ggml::TYPE_I32, 3), 1);
-    } else if op == WeightOp.RwkvWkv6 {
-        // llama.cpp's made-up sizes (its FIXME)
-        let k = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
-        let v = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
-        let r = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
-        let td = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
-        t = ggml::rwkv_wkv6(c, k, v, r, w, td, ggml::new_tensor_4d(c, ggml::TYPE_F32, 123, 123, 123, 123));
-    } else if op == WeightOp.Im2col {
-        let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, wo.n_embd_inp, ne1, 1, 1);
-        t = ggml::im2col(c, w, b, 1, 0, 0, 0, 1, 0, false, ggml::TYPE_F16);
-    } else if op == WeightOp.Scale {
-        t = ggml::scale(c, w, 1.0);
+    match op {
+        GetRows => {
+            t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512));
+        },
+        SetRows => {
+            // w holds the row indices (eagle3's d2t)
+            t = ggml::set_rows(c, ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), w);
+        },
+        MulMat => {
+            t = ggml::mul_mat(c, w, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, 512, ggml::ne(w, 2), ggml::ne(w, 3)));
+        },
+        MulMatId => {
+            let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
+            t = ggml::mul_mat_id(c, w, b, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
+        },
+        Add => {
+            t = ggml::add(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
+        },
+        AddId => {
+            let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
+            t = ggml::add_id(c, a, w, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
+        },
+        Mul => {
+            t = ggml::mul(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
+        },
+        Div => {
+            t = ggml::div(c, ggml::new_tensor_1d(c, ggml::TYPE_F32, ne0), w);
+        },
+        Rope => {
+            let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, wo.n_embd_head_v, wo.n_head, 512);
+            t = ggml::rope_ext(c, a, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512), w, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        },
+        SsmConv => {
+            t = ggml::ssm_conv(c, ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0 - 1 + 512, ne1, 3), w);
+        },
+        SsmScan => {
+            // w is ssm_a, whose shape tells Mamba-1 (d_state wide) from Mamba-2 (1)
+            let d_state = if ne0 == 1 { wo.ssm_d_state } else { ne0 };
+            let n_head = ne1;
+            let head_dim = wo.ssm_d_inner / n_head;
+            let n_group = if wo.ssm_n_group != 0 { wo.ssm_n_group } else { 1 };
+            let s = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, head_dim, n_head, 3);
+            let x = ggml::new_tensor_4d(c, ggml::TYPE_F32, head_dim, n_head, 512, 3);
+            let dt = ggml::new_tensor_3d(c, ggml::TYPE_F32, n_head, 512, 3);
+            let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
+            let cc = ggml::new_tensor_4d(c, ggml::TYPE_F32, d_state, n_group, 512, 3);
+            t = ggml::ssm_scan(c, s, x, dt, w, b, cc, ggml::new_tensor_1d(c, ggml::TYPE_I32, 3), 1);
+        },
+        RwkvWkv6 => {
+            // llama.cpp's made-up sizes (its FIXME)
+            let k = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+            let v = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+            let r = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+            let td = ggml::new_tensor_3d(c, ggml::TYPE_F32, 123, 123, 123);
+            t = ggml::rwkv_wkv6(c, k, v, r, w, td, ggml::new_tensor_4d(c, ggml::TYPE_F32, 123, 123, 123, 123));
+        },
+        Im2col => {
+            let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, wo.n_embd_inp, ne1, 1, 1);
+            t = ggml::im2col(c, w, b, 1, 0, 0, 0, 1, 0, false, ggml::TYPE_F16);
+        },
+        Scale => {
+            t = ggml::scale(c, w, 1.0);
+        },
+        _ => {},
     }
     let ok = supported_on(w, t, buft, dev);
     ggml::free(c);

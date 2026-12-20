@@ -3126,14 +3126,27 @@ fn load_hparams_refact(m: Model&) {
 fn load_hparams_classic(m: Model&) {
     let hp .= m.hp;
     get_f32(m, "attention.layer_norm_epsilon", hp.f_norm_eps);
-    if hp.arch == Arch.Olmo || hp.arch == Arch.Mpt { get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false); }
-    if hp.arch == Arch.Mpt || hp.arch == Arch.Jais { get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false); }
-    if hp.arch == Arch.Gptneox {
-        guard vocab::get_bool(m.meta, akey(m, "use_parallel_residual"), hp.use_par_res) else {
-            abort(str("key not found in model: ", akey(m, "use_parallel_residual")));
-        }
+    match hp.arch {
+        Olmo => {
+            get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false);
+        },
+        Mpt => {
+            get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false);
+            get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false);
+        },
+        Jais => {
+            get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false);
+        },
+        Gptneox => {
+            guard vocab::get_bool(m.meta, akey(m, "use_parallel_residual"), hp.use_par_res) else {
+                abort(str("key not found in model: ", akey(m, "use_parallel_residual")));
+            }
+        },
+        Bloom => {
+            hp.f_max_alibi_bias = 8.0;
+        },
+        _ => {},
     }
-    if hp.arch == Arch.Bloom { hp.f_max_alibi_bias = 8.0; }
     hp.rope_type = if hp.arch == Arch.Gptneox || hp.arch == Arch.Starcoder2 || hp.arch == Arch.Nemotron { ggml::ROPE_TYPE_NEOX }
                    else if hp.arch == Arch.Olmo { ggml::ROPE_TYPE_NORMAL } else { -1 };
 }

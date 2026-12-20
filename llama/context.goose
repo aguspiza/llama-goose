@@ -9573,20 +9573,44 @@ fn seq_div(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
 // of each architecture).
 fn has_rope(hp: model::HParams&, il: i64) -> bool {
     let a = hp.arch;
-    if a == model::Arch.Smollm3 { return (il + 1) % hp.n_no_rope_layer_step != 0; }
-    if a == model::Arch.Afmoe { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; }
-    if a == model::Arch.Smallthinker { return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0; }
-    if a == model::Arch.Cohere2 { return hp.is_swa[il]; }
-    if a == model::Arch.Exaone4 { return hp.swa_type == model::Swa.None || hp.is_swa[il]; }
-    if a == model::Arch.Granite || a == model::Arch.GraniteHybrid { return hp.rope_finetuned; }
+    match a {
+        Smollm3 => {
+            return (il + 1) % hp.n_no_rope_layer_step != 0;
+        },
+        Afmoe => {
+            return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0;
+        },
+        Smallthinker => {
+            return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0;
+        },
+        Cohere2 => {
+            return hp.is_swa[il];
+        },
+        Exaone4 => {
+            return hp.swa_type == model::Swa.None || hp.is_swa[il];
+        },
+        Granite, GraniteHybrid => {
+            return hp.rope_finetuned;
+        },
+        _ => {},
+    }
     if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
     if a == model::Arch.Bienenelfe1 { return hp.is_swa[il]; }
     if a == model::Arch.Llama4 { return hp.rope_pattern[il]; }
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.DomynEdge || a == model::Arch.MaionCoder ||
        a == model::Arch.MistralLarge4 { return hp.rope_pattern[il]; }
-    if a == model::Arch.Maple { return hp.is_swa[il]; }
-    if a == model::Arch.Ricursive || a == model::Arch.GraniteSwa || a == model::Arch.Cohere2moe { return hp.rope_pattern[il]; }
-    if a == model::Arch.MuseGlimmer || a == model::Arch.MuseSpark { return hp.is_swa[il]; }
+    match a {
+        Maple => {
+            return hp.is_swa[il];
+        },
+        Ricursive, GraniteSwa, Cohere2moe => {
+            return hp.rope_pattern[il];
+        },
+        MuseGlimmer, MuseSpark => {
+            return hp.is_swa[il];
+        },
+        _ => {},
+    }
     return true;
 }
 

@@ -1573,53 +1573,57 @@ fn chat_chunk(o: u8[>..]&, delta: const u8[:], finish: const u8[:]) {
 fn send_partial(tok: i32, text: const u8[:]) {
     let with_stats = stop_type != Stop.None || t_timings_per_token;
     if with_stats { finish_stats(); }
-    if t_res_type == ResponseKind.None {
-        var o: u8[>..] = [];
-        o.push('{');
-        ki(o, "index", 0);
-        ks(o, "content", text);
-        k(o, "tokens");
-        o.push('[');
-        ei(o, tok);
-        o.push(']');
-        kb(o, "stop", false);
-        ki(o, "id_slot", -1);
-        ki(o, "tokens_predicted", n_gen);
-        ki(o, "tokens_evaluated", n_prompt);
-        if with_stats { k(o, "timings"); stats_json(o); }
-        o.push('}');
-        send(o);
-    } else if t_res_type == ResponseKind.OaiCmpl {
-        var o: u8[>..] = [];
-        o.push('{');
-        k(o, "choices");
-        o.append("[{");
-        ks(o, "text", text);
-        ki(o, "index", 0);
-        kraw(o, "logprobs", "null");
-        kraw(o, "finish_reason", "null");
-        o.append("}]");
-        ki(o, "created", unix_time());
-        ks(o, "model", model_name);
-        ks(o, "system_fingerprint", BUILD_INFO);
-        ks(o, "object", "text_completion");
-        ks(o, "id", t_cmpl_id);
-        if with_stats { k(o, "timings"); stats_json(o); }
-        o.push('}');
-        send(o);
-    } else {
-        var deltas: u8[>..] = [];
-        if n_gen == 1 { deltas.append("{\"role\":\"assistant\",\"content\":null}"); deltas.push(0); }
-        fed.append(text);
-        if parse_chat(fed, true) { chat_diffs(deltas); }
-        let n = list_count(deltas);
-        for i in n {
+    match t_res_type {
+        None => {
             var o: u8[>..] = [];
-            chat_chunk(o, nth(deltas, i), "");
-            if i == n - 1 && with_stats { k(o, "timings"); stats_json(o); }
+            o.push('{');
+            ki(o, "index", 0);
+            ks(o, "content", text);
+            k(o, "tokens");
+            o.push('[');
+            ei(o, tok);
+            o.push(']');
+            kb(o, "stop", false);
+            ki(o, "id_slot", -1);
+            ki(o, "tokens_predicted", n_gen);
+            ki(o, "tokens_evaluated", n_prompt);
+            if with_stats { k(o, "timings"); stats_json(o); }
             o.push('}');
             send(o);
-        }
+        },
+        OaiCmpl => {
+            var o: u8[>..] = [];
+            o.push('{');
+            k(o, "choices");
+            o.append("[{");
+            ks(o, "text", text);
+            ki(o, "index", 0);
+            kraw(o, "logprobs", "null");
+            kraw(o, "finish_reason", "null");
+            o.append("}]");
+            ki(o, "created", unix_time());
+            ks(o, "model", model_name);
+            ks(o, "system_fingerprint", BUILD_INFO);
+            ks(o, "object", "text_completion");
+            ks(o, "id", t_cmpl_id);
+            if with_stats { k(o, "timings"); stats_json(o); }
+            o.push('}');
+            send(o);
+        },
+        _ => {
+            var deltas: u8[>..] = [];
+            if n_gen == 1 { deltas.append("{\"role\":\"assistant\",\"content\":null}"); deltas.push(0); }
+            fed.append(text);
+            if parse_chat(fed, true) { chat_diffs(deltas); }
+            let n = list_count(deltas);
+            for i in n {
+                var o: u8[>..] = [];
+                chat_chunk(o, nth(deltas, i), "");
+                if i == n - 1 && with_stats { k(o, "timings"); stats_json(o); }
+                o.push('}');
+                send(o);
+            }
+        },
     }
 }
 

@@ -686,19 +686,32 @@ fn dump(v: i64) -> Str {
 recursive fn dump_into(out: u8[>..]&, v: i64) {
     let x = jv[v];
     let k = x.kind;
-    if k == JsonKind.Null { out.append("null"); return; }
-    if k == JsonKind.Bool { out.append(if x.i != 0 { "true" } else { "false" }); return; }
-    if k == JsonKind.Int { format(out, x.i); return; }
-    if k == JsonKind.Float { number::float_json(out, x.f); return; }
-    if k == JsonKind.String { json_string(out, sbytes(v)); return; }
-    if k == JsonKind.Array {
-        out.push('[');
-        for i in x.n {
-            if i > 0 { out.push(','); }
-            dump_into(out, arr_at(v, i));
-        }
-        out.push(']');
-        return;
+    match k {
+        Null => {
+            out.append("null"); return;
+        },
+        Bool => {
+            out.append(if x.i != 0 { "true" } else { "false" }); return;
+        },
+        Int => {
+            format(out, x.i); return;
+        },
+        Float => {
+            number::float_json(out, x.f); return;
+        },
+        String => {
+            json_string(out, sbytes(v)); return;
+        },
+        Array => {
+            out.push('[');
+            for i in x.n {
+                if i > 0 { out.push(','); }
+                dump_into(out, arr_at(v, i));
+            }
+            out.push(']');
+            return;
+        },
+        _ => {},
     }
     out.push('{');
     for i in x.n {
@@ -1576,118 +1589,133 @@ recursive fn visit_impl(node: i64, name: Str) -> Str {
     let sub_name = if name.len == 0 { name } else { cat2(name, "-") };
     let nd = nodes[node];
     let k = nd.kind;
-    if k == Kind.Ref { return add_rule(rule_name, resolve_ref_rule(node)); }
-    if k == Kind.AnyOf {
-        let mark = onames.len;
-        for i in nd.kids_n {
+    match k {
+        Ref => {
+            return add_rule(rule_name, resolve_ref_rule(node));
+        },
+        AnyOf => {
+            let mark = onames.len;
+            for i in nd.kids_n {
+                let s0 = sb.len;
+                put(name);
+                put_b(if name.len == 0 { "alternative-" } else { "-" });
+                put_i(i);
+                let alt_name = fin(s0);
+                let r = visit(kids[nd.kids_at + i], alt_name);
+                onames.push(r);
+            }
             let s0 = sb.len;
-            put(name);
-            put_b(if name.len == 0 { "alternative-" } else { "-" });
-            put_i(i);
-            let alt_name = fin(s0);
-            let r = visit(kids[nd.kids_at + i], alt_name);
-            onames.push(r);
-        }
-        let s0 = sb.len;
-        for i in mark..onames.len {
-            if i > mark { put_b(" | "); }
-            put(onames[i]);
-        }
-        let union = fin(s0);
-        onames.resize(mark);
-        return add_rule(rule_name, union);
-    }
-    if k == Kind.AllOf { return visit_all_of(node, name, rule_name); }
-    if k == Kind.Const { return add_rule(rule_name, constant_rule(nd.value)); }
-    if k == Kind.Enum {
-        let mark = onames.len;
-        for i in nd.kids_n { onames.push(constant_rule(kids[nd.kids_at + i])); }
-        let s0 = sb.len;
-        sb.push('(');
-        for i in mark..onames.len {
-            if i > mark { put_b(" | "); }
-            put(onames[i]);
-        }
-        sb.push(')');
-        onames.resize(mark);
-        return add_rule(rule_name, fin(s0));
-    }
-    if k == Kind.Object {
-        if nd.kids_n == 0 && nd.additional >= 0 && nodes[nd.additional].kind == Kind.Any {
-            return add_rule(rule_name, add_primitive_b("object"));
-        }
-        let first = oprops.len;
-        for i in nd.kids_n {
-            let p = props[nd.kids_at + i];
-            oprops.push(OProp { name: p.name, node: p.node, required: p.required, kv: Str { .. } });
-        }
-        let r = build_object_rule(first, nd.kids_n, name, nd.additional);
-        oprops.resize(first);
-        return add_rule(rule_name, r);
-    }
-    if k == Kind.Tuple {
-        let mark = onames.len;
-        for i in nd.kids_n {
+            for i in mark..onames.len {
+                if i > mark { put_b(" | "); }
+                put(onames[i]);
+            }
+            let union = fin(s0);
+            onames.resize(mark);
+            return add_rule(rule_name, union);
+        },
+        AllOf => {
+            return visit_all_of(node, name, rule_name);
+        },
+        Const => {
+            return add_rule(rule_name, constant_rule(nd.value));
+        },
+        Enum => {
+            let mark = onames.len;
+            for i in nd.kids_n { onames.push(constant_rule(kids[nd.kids_at + i])); }
             let s0 = sb.len;
-            put(sub_name);
-            put_b("tuple-");
-            put_i(i);
-            let nm = fin(s0);
-            let r = visit(kids[nd.kids_at + i], nm);
-            onames.push(r);
-        }
-        let s0 = sb.len;
-        put_b("\"[\" space ");
-        for i in mark..onames.len {
-            if i > mark { put_b(" \",\" space "); }
-            put(onames[i]);
-        }
-        put_b(" space \"]\"");
-        onames.resize(mark);
-        return add_rule(rule_name, fin(s0));
-    }
-    if k == Kind.Array {
-        if nodes[nd.items].kind == Kind.Any && nd.lo == 0 && nd.hi < 0 { return primitive_rule(rule_name, "array"); }
-        let item = visit(nd.items, cat2(sub_name, "item"));
-        let hi = if nd.hi < 0 { I32_MAX } else { nd.hi };
-        let rep = build_repetition(item, nd.lo, hi, lit("\",\" space"));
-        let s0 = sb.len;
-        put_b("\"[\" space ");
-        put(rep);
-        put_b(" space \"]\"");
-        return add_rule(rule_name, fin(s0));
-    }
-    if k == Kind.String {
-        if nd.has_pattern { return visit_pattern(nd.pattern, rule_name); }
-        if nd.format == Format.Uuid { return primitive_rule(rule_name, "uuid"); }
-        if nd.format != Format.None {
-            let prim = if nd.format == Format.Date { "date-string" } else if nd.format == Format.Time { "time-string" } else { "date-time-string" };
-            return add_rule(rule_name, add_primitive_b(prim));
-        }
-        if nd.lo > 0 || nd.hi >= 0 {
-            let char_rule = add_primitive_b("char");
-            let hi = if nd.hi < 0 { I32_MAX } else { nd.hi };
-            let rep = build_repetition(char_rule, nd.lo, hi, lit(""));
-            let s0 = sb.len;
-            put_b("\"\\\"\" ");
-            put(rep);
-            put_b(" \"\\\"\"");
+            sb.push('(');
+            for i in mark..onames.len {
+                if i > mark { put_b(" | "); }
+                put(onames[i]);
+            }
+            sb.push(')');
+            onames.resize(mark);
             return add_rule(rule_name, fin(s0));
-        }
-        return primitive_rule(rule_name, "string");
+        },
+        Object => {
+            if nd.kids_n == 0 && nd.additional >= 0 && nodes[nd.additional].kind == Kind.Any {
+                return add_rule(rule_name, add_primitive_b("object"));
+            }
+            let first = oprops.len;
+            for i in nd.kids_n {
+                let p = props[nd.kids_at + i];
+                oprops.push(OProp { name: p.name, node: p.node, required: p.required, kv: Str { .. } });
+            }
+            let r = build_object_rule(first, nd.kids_n, name, nd.additional);
+            oprops.resize(first);
+            return add_rule(rule_name, r);
+        },
+        Tuple => {
+            let mark = onames.len;
+            for i in nd.kids_n {
+                let s0 = sb.len;
+                put(sub_name);
+                put_b("tuple-");
+                put_i(i);
+                let nm = fin(s0);
+                let r = visit(kids[nd.kids_at + i], nm);
+                onames.push(r);
+            }
+            let s0 = sb.len;
+            put_b("\"[\" space ");
+            for i in mark..onames.len {
+                if i > mark { put_b(" \",\" space "); }
+                put(onames[i]);
+            }
+            put_b(" space \"]\"");
+            onames.resize(mark);
+            return add_rule(rule_name, fin(s0));
+        },
+        Array => {
+            if nodes[nd.items].kind == Kind.Any && nd.lo == 0 && nd.hi < 0 { return primitive_rule(rule_name, "array"); }
+            let item = visit(nd.items, cat2(sub_name, "item"));
+            let hi = if nd.hi < 0 { I32_MAX } else { nd.hi };
+            let rep = build_repetition(item, nd.lo, hi, lit("\",\" space"));
+            let s0 = sb.len;
+            put_b("\"[\" space ");
+            put(rep);
+            put_b(" space \"]\"");
+            return add_rule(rule_name, fin(s0));
+        },
+        String => {
+            if nd.has_pattern { return visit_pattern(nd.pattern, rule_name); }
+            if nd.format == Format.Uuid { return primitive_rule(rule_name, "uuid"); }
+            if nd.format != Format.None {
+                let prim = if nd.format == Format.Date { "date-string" } else if nd.format == Format.Time { "time-string" } else { "date-time-string" };
+                return add_rule(rule_name, add_primitive_b(prim));
+            }
+            if nd.lo > 0 || nd.hi >= 0 {
+                let char_rule = add_primitive_b("char");
+                let hi = if nd.hi < 0 { I32_MAX } else { nd.hi };
+                let rep = build_repetition(char_rule, nd.lo, hi, lit(""));
+                let s0 = sb.len;
+                put_b("\"\\\"\" ");
+                put(rep);
+                put_b(" \"\\\"\"");
+                return add_rule(rule_name, fin(s0));
+            }
+            return primitive_rule(rule_name, "string");
+        },
+        Integer => {
+            if nd.lo == I64_MIN && nd.hi == I64_MAX { return primitive_rule(rule_name, "integer"); }
+            nb.clear();
+            let s0 = sb.len;
+            sb.push('(');
+            min_max_int(nd.lo, nd.hi, 16, true);
+            sb.push(')');
+            return add_rule(rule_name, fin(s0));
+        },
+        Number => {
+            return primitive_rule(rule_name, "number");
+        },
+        Boolean => {
+            return primitive_rule(rule_name, "boolean");
+        },
+        Null => {
+            return primitive_rule(rule_name, "null");
+        },
+        _ => {},
     }
-    if k == Kind.Integer {
-        if nd.lo == I64_MIN && nd.hi == I64_MAX { return primitive_rule(rule_name, "integer"); }
-        nb.clear();
-        let s0 = sb.len;
-        sb.push('(');
-        min_max_int(nd.lo, nd.hi, 16, true);
-        sb.push(')');
-        return add_rule(rule_name, fin(s0));
-    }
-    if k == Kind.Number { return primitive_rule(rule_name, "number"); }
-    if k == Kind.Boolean { return primitive_rule(rule_name, "boolean"); }
-    if k == Kind.Null { return primitive_rule(rule_name, "null"); }
     return add_rule(rule_name, add_primitive_b("value"));
 }
 
@@ -1790,35 +1818,42 @@ fn may_be_string(node: i64) -> bool {
 recursive fn may_be_string_impl(node: i64, visited: i64[>..]&, d: i64) -> bool {
     let nd = nodes[node];
     let k = nd.kind;
-    if k == Kind.String { return true; }
-    if k == Kind.Const { return kind(nd.value) == JsonKind.String; }
-    if k == Kind.Enum {
-        for i in nd.kids_n { if kind(kids[nd.kids_at + i]) == JsonKind.String { return true; } }
-        return false;
-    }
-    if k == Kind.Ref {
-        // a cycle is taken as not a string, to be safe
-        if nd.target < 0 { return false; }
-        for v in visited { if v == nd.target { return false; } }
-        visited.push(nd.target);
-        let r = may_be_string_impl(nd.target, visited, d + 1);
-        visited.pop();
-        return r;
-    }
-    if k == Kind.AnyOf {
-        for i in nd.kids_n { if may_be_string_impl(kids[nd.kids_at + i], visited, d + 1) { return true; } }
-        return false;
-    }
-    if k == Kind.AllOf {
-        // every child must allow a string, an any child constrains nothing
-        var any_string = false;
-        for i in nd.kids_n {
-            let c = kids[nd.kids_at + i];
-            guard nodes[c].kind != Kind.Any else { continue; }
-            if !may_be_string_impl(c, visited, d + 1) { return false; }
-            any_string = true;
-        }
-        return any_string;
+    match k {
+        String => {
+            return true;
+        },
+        Const => {
+            return kind(nd.value) == JsonKind.String;
+        },
+        Enum => {
+            for i in nd.kids_n { if kind(kids[nd.kids_at + i]) == JsonKind.String { return true; } }
+            return false;
+        },
+        Ref => {
+            // a cycle is taken as not a string, to be safe
+            if nd.target < 0 { return false; }
+            for v in visited { if v == nd.target { return false; } }
+            visited.push(nd.target);
+            let r = may_be_string_impl(nd.target, visited, d + 1);
+            visited.pop();
+            return r;
+        },
+        AnyOf => {
+            for i in nd.kids_n { if may_be_string_impl(kids[nd.kids_at + i], visited, d + 1) { return true; } }
+            return false;
+        },
+        AllOf => {
+            // every child must allow a string, an any child constrains nothing
+            var any_string = false;
+            for i in nd.kids_n {
+                let c = kids[nd.kids_at + i];
+                guard nodes[c].kind != Kind.Any else { continue; }
+                if !may_be_string_impl(c, visited, d + 1) { return false; }
+                any_string = true;
+            }
+            return any_string;
+        },
+        _ => {},
     }
     return false;
 }
@@ -1878,12 +1913,27 @@ let TYPES_ALL = 127;
 
 fn json_type(v: i64) -> i64 {
     let k = kind(v);
-    if k == JsonKind.Null { return TYPE_NULL; }
-    if k == JsonKind.Bool { return TYPE_BOOLEAN; }
-    if k == JsonKind.Int { return TYPE_INTEGER; }
-    if k == JsonKind.Float { return TYPE_NUMBER; }
-    if k == JsonKind.String { return TYPE_STRING; }
-    if k == JsonKind.Array { return TYPE_ARRAY; }
+    match k {
+        Null => {
+            return TYPE_NULL;
+        },
+        Bool => {
+            return TYPE_BOOLEAN;
+        },
+        Int => {
+            return TYPE_INTEGER;
+        },
+        Float => {
+            return TYPE_NUMBER;
+        },
+        String => {
+            return TYPE_STRING;
+        },
+        Array => {
+            return TYPE_ARRAY;
+        },
+        _ => {},
+    }
     return TYPE_OBJECT;
 }
 
@@ -1895,38 +1945,59 @@ fn value_types(node: i64) -> i64 {
 recursive fn value_types_impl(node: i64, visited: i64[>..]&) -> i64 {
     let nd = nodes[node];
     let k = nd.kind;
-    if k == Kind.Any { return TYPES_ALL; }
-    if k == Kind.Null { return 1 << TYPE_NULL; }
-    if k == Kind.Boolean { return 1 << TYPE_BOOLEAN; }
-    if k == Kind.Number { return (1 << TYPE_NUMBER) | (1 << TYPE_INTEGER); }
-    if k == Kind.Integer { return 1 << TYPE_INTEGER; }
-    if k == Kind.String { return 1 << TYPE_STRING; }
-    if k == Kind.Array || k == Kind.Tuple { return 1 << TYPE_ARRAY; }
-    if k == Kind.Object { return 1 << TYPE_OBJECT; }
-    if k == Kind.Const { return 1 << json_type(nd.value); }
-    if k == Kind.Enum {
-        var types = 0;
-        for i in nd.kids_n { types |= 1 << json_type(kids[nd.kids_at + i]); }
-        return types;
-    }
-    if k == Kind.Ref {
-        // a cycle contributes no type, to be safe
-        if nd.target < 0 { return 0; }
-        for v in visited { if v == nd.target { return 0; } }
-        visited.push(nd.target);
-        let r = value_types_impl(nd.target, visited);
-        visited.pop();
-        return r;
-    }
-    if k == Kind.AnyOf {
-        var types = 0;
-        for i in nd.kids_n { types |= value_types_impl(kids[nd.kids_at + i], visited); }
-        return types;
-    }
-    if k == Kind.AllOf {
-        var types = TYPES_ALL;
-        for i in nd.kids_n { types &= value_types_impl(kids[nd.kids_at + i], visited); }
-        return types;
+    match k {
+        Any => {
+            return TYPES_ALL;
+        },
+        Null => {
+            return 1 << TYPE_NULL;
+        },
+        Boolean => {
+            return 1 << TYPE_BOOLEAN;
+        },
+        Number => {
+            return (1 << TYPE_NUMBER) | (1 << TYPE_INTEGER);
+        },
+        Integer => {
+            return 1 << TYPE_INTEGER;
+        },
+        String => {
+            return 1 << TYPE_STRING;
+        },
+        Array, Tuple => {
+            return 1 << TYPE_ARRAY;
+        },
+        Object => {
+            return 1 << TYPE_OBJECT;
+        },
+        Const => {
+            return 1 << json_type(nd.value);
+        },
+        Enum => {
+            var types = 0;
+            for i in nd.kids_n { types |= 1 << json_type(kids[nd.kids_at + i]); }
+            return types;
+        },
+        Ref => {
+            // a cycle contributes no type, to be safe
+            if nd.target < 0 { return 0; }
+            for v in visited { if v == nd.target { return 0; } }
+            visited.push(nd.target);
+            let r = value_types_impl(nd.target, visited);
+            visited.pop();
+            return r;
+        },
+        AnyOf => {
+            var types = 0;
+            for i in nd.kids_n { types |= value_types_impl(kids[nd.kids_at + i], visited); }
+            return types;
+        },
+        AllOf => {
+            var types = TYPES_ALL;
+            for i in nd.kids_n { types &= value_types_impl(kids[nd.kids_at + i], visited); }
+            return types;
+        },
+        _ => {},
     }
     return 0;
 }

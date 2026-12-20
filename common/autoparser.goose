@@ -1770,9 +1770,18 @@ fn build_tools_tag_tagged() -> i64 {
 
 // analyze_tools::build_parser
 fn build_tools() -> i64 {
-    if f_mode == Tools.JsonNative { return build_tools_json_native(); }
-    if f_mode == Tools.TagWithJson { return build_tools_tag_json(); }
-    if f_mode == Tools.TagWithTagged { return build_tools_tag_tagged(); }
+    match f_mode {
+        JsonNative => {
+            return build_tools_json_native();
+        },
+        TagWithJson => {
+            return build_tools_tag_json();
+        },
+        TagWithTagged => {
+            return build_tools_tag_tagged();
+        },
+        _ => {},
+    }
     write_stderr("[ERROR] Template seems to support tool calls, but failed to determine tool format. Tool calling will not work properly.\n");
     return peg::eps();
 }
