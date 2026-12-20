@@ -9572,28 +9572,17 @@ fn seq_div(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
 // Whether a layer ropes its keys (llama_hparams::has_rope, the rope_pattern
 // of each architecture).
 fn has_rope(hp: model::HParams&, il: i64) -> bool {
-    let a = hp.arch;
-    match a {
-        Smollm3 => { return (il + 1) % hp.n_no_rope_layer_step != 0; },
-        Afmoe => { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; },
-        Smallthinker => { return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0; },
-        Cohere2 => { return hp.is_swa[il]; },
-        Exaone4 => { return hp.swa_type == model::Swa.None || hp.is_swa[il]; },
-        Granite, GraniteHybrid => { return hp.rope_finetuned; },
-        _ => {},
-    }
-    if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
-    if a == model::Arch.Bienenelfe1 { return hp.is_swa[il]; }
-    if a == model::Arch.Llama4 { return hp.rope_pattern[il]; }
-    if a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.DomynEdge || a == model::Arch.MaionCoder ||
-       a == model::Arch.MistralLarge4 { return hp.rope_pattern[il]; }
-    match a {
-        Maple => { return hp.is_swa[il]; },
-        Ricursive, GraniteSwa, Cohere2moe => { return hp.rope_pattern[il]; },
-        MuseGlimmer, MuseSpark => { return hp.is_swa[il]; },
-        _ => {},
-    }
-    return true;
+    return match hp.arch {
+        Smollm3 => (il + 1) % hp.n_no_rope_layer_step != 0,
+        Afmoe => hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0,
+        Smallthinker => hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0,
+        Exaone4 => hp.swa_type == model::Swa.None || hp.is_swa[il],
+        Granite, GraniteHybrid => hp.rope_finetuned,
+        Baichuan => hp.n_layer == 32,      // only the 7B
+        Cohere2, Bienenelfe1, Maple, MuseGlimmer, MuseSpark => hp.is_swa[il],
+        Llama4, Flint, ExaoneMoe, DomynEdge, MaionCoder, MistralLarge4, Ricursive, GraniteSwa, Cohere2moe => hp.rope_pattern[il],
+        _ => true,
+    };
 }
 
 // A layer's rope, as a K-shift rotates its keys (llama_model::get_rope_params

@@ -233,21 +233,18 @@ fn test_builtin(name: const u8[:]) -> i64 {
 
 // The method name of v, or -1. A function or keyword argument has none.
 fn type_builtin(v: i64, name: const u8[:]) -> i64 {
-    let k = kind(v);
-    match k {
-        Int => { return lookup(INT_METHODS[..], name); },
-        Float => { return lookup(FLOAT_METHODS[..], name); },
-        String => { return lookup(STRING_METHODS[..], name); },
-        Bool => { return lookup(BOOL_METHODS[..], name); },
-        Array, Tuple => { return lookup(ARRAY_METHODS[..], name); },
-        Object => { return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 }; },
-        None => { return lookup(NONE_METHODS[..], name); },
-        Undef => { return lookup(UNDEFINED_METHODS[..], name); },
-        _ => {},
-    }
-    if k == ValKind.Func { return -1; }    // no attributes: func.foo and func['foo'] are undefined
-    fail(str(tname(v), " has no builtins"));
-    return -1;
+    return match kind(v) {
+        Int => lookup(INT_METHODS[..], name),
+        Float => lookup(FLOAT_METHODS[..], name),
+        String => lookup(STRING_METHODS[..], name),
+        Bool => lookup(BOOL_METHODS[..], name),
+        Array, Tuple => lookup(ARRAY_METHODS[..], name),
+        Object => if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 },
+        None => lookup(NONE_METHODS[..], name),
+        Undef => lookup(UNDEFINED_METHODS[..], name),
+        Func => -1,    // no attributes: func.foo and func['foo'] are undefined
+        Kwarg => { fail(str(tname(v), " has no builtins")); -1 },
+    };
 }
 
 // input's method name bound to input; undefined when it has none and

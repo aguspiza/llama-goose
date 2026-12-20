@@ -799,8 +799,8 @@ fn member(c: Ctx, object: i64, property: i64) -> i64 {
     if !hashable(property) { fail(str("Type: ", tname(property), " is not allowed as object key")); }
     let ok = kind(object);
     let pk = kind(property);
-    if ok == ValKind.Undef { return v; }
     match ok {
+        Undef => { return v; },
         Object => {
             let key = as_string(property);
             let got = obj_get(object, property);
