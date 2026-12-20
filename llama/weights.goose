@@ -105,9 +105,7 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
     let ne1 = ggml::ne(w, 1);
     var t = ggml::NONE;
     match op {
-        GetRows => {
-            t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512));
-        },
+        GetRows => { t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512)); },
         SetRows => {
             // w holds the row indices (eagle3's d2t)
             t = ggml::set_rows(c, ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), w);
@@ -129,16 +127,12 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
         Mul => {
             t = ggml::mul(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
         },
-        Div => {
-            t = ggml::div(c, ggml::new_tensor_1d(c, ggml::TYPE_F32, ne0), w);
-        },
+        Div => { t = ggml::div(c, ggml::new_tensor_1d(c, ggml::TYPE_F32, ne0), w); },
         Rope => {
             let a = ggml::new_tensor_3d(c, ggml::TYPE_F32, wo.n_embd_head_v, wo.n_head, 512);
             t = ggml::rope_ext(c, a, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512), w, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         },
-        SsmConv => {
-            t = ggml::ssm_conv(c, ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0 - 1 + 512, ne1, 3), w);
-        },
+        SsmConv => { t = ggml::ssm_conv(c, ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0 - 1 + 512, ne1, 3), w); },
         SsmScan => {
             // w is ssm_a, whose shape tells Mamba-1 (d_state wide) from Mamba-2 (1)
             let d_state = if ne0 == 1 { wo.ssm_d_state } else { ne0 };
@@ -164,9 +158,7 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
             let b = ggml::new_tensor_4d(c, ggml::TYPE_F32, wo.n_embd_inp, ne1, 1, 1);
             t = ggml::im2col(c, w, b, 1, 0, 0, 0, 1, 0, false, ggml::TYPE_F16);
         },
-        Scale => {
-            t = ggml::scale(c, w, 1.0);
-        },
+        Scale => { t = ggml::scale(c, w, 1.0); },
         _ => {},
     }
     let ok = supported_on(w, t, buft, dev);

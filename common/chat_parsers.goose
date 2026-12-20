@@ -1097,78 +1097,30 @@ fn init_handler(t: chat_render::Template, g: chat_render::Gen) {
     schema_v = if g.json_schema.len > 0 { json_schema::json_value(g.json_schema) } else { -1 };
     let h = t.handler;
     match h {
-        Lfm2 => {
-            init_lfm2(t, g, true); return;
-        },
-        Lfm2_5 => {
-            init_lfm2(t, g, false); return;
-        },
-        Minicpm5 => {
-            init_minicpm5(t, g); return;
-        },
-        Qwen3Coder => {
-            init_qwen3_coder(t, g); return;
-        },
-        Gemma4 => {
-            init_gemma4(t, g); return;
-        },
-        Inkling => {
-            init_inkling(t, g); return;
-        },
-        TranslateGemma => {
-            init_translate_gemma(t, g); return;
-        },
-        GigachatV3 => {
-            init_gigachat_v3(t, g); return;
-        },
-        FunctionaryV3_2 => {
-            init_functionary_v3_2(t, g); return;
-        },
-        Cohere2moe => {
-            init_cohere2moe(t, g); return;
-        },
-        KimiK2 => {
-            init_kimi_k2(t, g); return;
-        },
-        KimiK3 => {
-            init_kimi_k3(t, g); return;
-        },
-        Ministral3 => {
-            init_ministral_3(t, g); return;
-        },
-        GptOss => {
-            init_gpt_oss(t, g); return;
-        },
-        LlmJpHarmony => {
-            init_llm_jp_harmony(t, g); return;
-        },
-        DeepseekV3_2 => {
-            init_deepseek_v3_2(t, g); return;
-        },
-        Ling3 => {
-            init_ling3(t, g); return;
-        },
-        K2Horizon => {
-            init_k2_horizon(t, g); return;
-        },
-        MinimaxM3 => {
-            init_minimax_m3(t, g); return;
-        },
-        MuseGlimmer => {
-            init_muse_glimmer(t, g); return;
-        },
-        MuseSpark => {
-            init_muse_spark(t, g); return;
-        },
-        HarmonyXml => {
-            init_harmony_xml(t, g); return;
-        },
-        Apertus1_5 => {
-            init_apertus_1_5(t, g); return;
-        },
-        Olala => {
-            init_olala(t, g); return;
-        },
+        Lfm2 => { init_lfm2(t, g, true); return; },
+        Lfm2_5 => { init_lfm2(t, g, false); return; },
+        Minicpm5 => { init_minicpm5(t, g); return; },
+        Qwen3Coder => { init_qwen3_coder(t, g); return; },
+        Gemma4 => { init_gemma4(t, g); return; },
+        Inkling => { init_inkling(t, g); return; },
+        TranslateGemma => { init_translate_gemma(t, g); return; },
+        GigachatV3 => { init_gigachat_v3(t, g); return; },
+        FunctionaryV3_2 => { init_functionary_v3_2(t, g); return; },
+        Cohere2moe => { init_cohere2moe(t, g); return; },
+        KimiK2 => { init_kimi_k2(t, g); return; },
+        KimiK3 => { init_kimi_k3(t, g); return; },
+        Ministral3 => { init_ministral_3(t, g); return; },
+        GptOss => { init_gpt_oss(t, g); return; },
+        LlmJpHarmony => { init_llm_jp_harmony(t, g); return; },
+        DeepseekV3_2 => { init_deepseek_v3_2(t, g); return; },
+        Ling3 => { init_ling3(t, g); return; },
+        K2Horizon => { init_k2_horizon(t, g); return; },
+        MinimaxM3 => { init_minimax_m3(t, g); return; },
+        MuseGlimmer => { init_muse_glimmer(t, g); return; },
+        MuseSpark => { init_muse_spark(t, g); return; },
+        HarmonyXml => { init_harmony_xml(t, g); return; },
+        Apertus1_5 => { init_apertus_1_5(t, g); return; },
+        Olala => { init_olala(t, g); return; },
         _ => {},
     }
     json_schema::fail(str("the dedicated handler ", handler_name(h), " is not ported yet"));
@@ -1305,16 +1257,12 @@ recursive fn g4_shaped(node: i64) -> bool {
     let nd = json_schema::nodes[node];
     let k = nd.kind;
     match k {
-        Ref => {
-            return nd.target >= 0;
-        },
+        Ref => { return nd.target >= 0; },
         AnyOf => {
             for i in nd.kids_n { if g4_shaped(json_schema::kids[nd.kids_at + i]) { return true; } }
             return false;
         },
-        AllOf => {
-            return nd.kids_n == 1 && g4_shaped(json_schema::kids[nd.kids_at]);
-        },
+        AllOf => { return nd.kids_n == 1 && g4_shaped(json_schema::kids[nd.kids_at]); },
         _ => {},
     }
     return k == json_schema::Kind.Array || k == json_schema::Kind.Tuple || k == json_schema::Kind.Object;
@@ -1368,16 +1316,18 @@ recursive fn g4_visit(node: i64, at: i64, len: i64) -> i64 {
     }
     let k = json_schema::nodes[node].kind;
     var r = -1;
-    if k == json_schema::Kind.Ref { r = g4_visit_ref(node); }
-    else if k == json_schema::Kind.AnyOf { r = g4_visit_any_of(node, at, len); }
-    else if k == json_schema::Kind.AllOf {
-        let nd = json_schema::nodes[node];
-        r = if nd.kids_n == 1 { g4_visit(json_schema::kids[nd.kids_at], at, len) } else { peg::ref("gemma4-value") };
+    match k {
+        Ref => { r = g4_visit_ref(node); },
+        AnyOf => { r = g4_visit_any_of(node, at, len); },
+        AllOf => {
+            let nd = json_schema::nodes[node];
+            r = if nd.kids_n == 1 { g4_visit(json_schema::kids[nd.kids_at], at, len) } else { peg::ref("gemma4-value") };
+        },
+        Array => { r = g4_visit_array(node, at, len); },
+        Tuple => { r = g4_visit_tuple(node, at, len); },
+        Object => { r = g4_visit_object(node, at, len); },
+        _ => { r = peg::ref("gemma4-value"); },
     }
-    else if k == json_schema::Kind.Array { r = g4_visit_array(node, at, len); }
-    else if k == json_schema::Kind.Tuple { r = g4_visit_tuple(node, at, len); }
-    else if k == json_schema::Kind.Object { r = g4_visit_object(node, at, len); }
-    else { r = peg::ref("gemma4-value"); }
     g4_depth--;
     return r;
 }

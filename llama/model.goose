@@ -3127,24 +3127,18 @@ fn load_hparams_classic(m: Model&) {
     let hp .= m.hp;
     get_f32(m, "attention.layer_norm_epsilon", hp.f_norm_eps);
     match hp.arch {
-        Olmo => {
-            get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false);
-        },
+        Olmo => { get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false); },
         Mpt => {
             get_f32(m, "attention.clamp_kqv", hp.f_clamp_kqv, false);
             get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false);
         },
-        Jais => {
-            get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false);
-        },
+        Jais => { get_f32(m, "attention.max_alibi_bias", hp.f_max_alibi_bias, false); },
         Gptneox => {
             guard vocab::get_bool(m.meta, akey(m, "use_parallel_residual"), hp.use_par_res) else {
                 abort(str("key not found in model: ", akey(m, "use_parallel_residual")));
             }
         },
-        Bloom => {
-            hp.f_max_alibi_bias = 8.0;
-        },
+        Bloom => { hp.f_max_alibi_bias = 8.0; },
         _ => {},
     }
     hp.rope_type = if hp.arch == Arch.Gptneox || hp.arch == Arch.Starcoder2 || hp.arch == Arch.Nemotron { ggml::ROPE_TYPE_NEOX }

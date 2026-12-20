@@ -104,15 +104,9 @@ fn at(lx: Lexer&, p: i64) -> u8 { if p < lx.src.len { lx.src[p] } else { 0 } }
 fn wanted(lx: Lexer&, what: Want, quote: u8) -> bool {
     let c = at(lx, lx.pos);
     match what {
-        Digits => {
-            return c_digit(c);
-        },
-        Word => {
-            return c_word(c);
-        },
-        Space => {
-            return c_space(c);
-        },
+        Digits => { return c_digit(c); },
+        Word => { return c_word(c); },
+        Space => { return c_space(c); },
         _ => {},
     }
     return c != quote;
@@ -288,9 +282,12 @@ fn lex(source: const u8[:], src: const u8[:]) {
                 let s = atext.len;
                 atext.append(seq.s);
                 push_tok(seq.t, s, seq.s.len, start_pos);
-                if seq.t == TokType.OpenExpr { curly_depth = 0; }
-                else if seq.t == TokType.OpenCurly { curly_depth++; }
-                else if seq.t == TokType.CloseCurly { curly_depth--; }
+                match seq.t {
+                    OpenExpr => { curly_depth = 0; },
+                    OpenCurly => { curly_depth++; },
+                    CloseCurly => { curly_depth--; },
+                    _ => {},
+                }
                 lx.pos += seq.s.len;
                 matched = true;
                 break;

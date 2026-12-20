@@ -9574,24 +9574,12 @@ fn seq_div(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
 fn has_rope(hp: model::HParams&, il: i64) -> bool {
     let a = hp.arch;
     match a {
-        Smollm3 => {
-            return (il + 1) % hp.n_no_rope_layer_step != 0;
-        },
-        Afmoe => {
-            return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0;
-        },
-        Smallthinker => {
-            return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0;
-        },
-        Cohere2 => {
-            return hp.is_swa[il];
-        },
-        Exaone4 => {
-            return hp.swa_type == model::Swa.None || hp.is_swa[il];
-        },
-        Granite, GraniteHybrid => {
-            return hp.rope_finetuned;
-        },
+        Smollm3 => { return (il + 1) % hp.n_no_rope_layer_step != 0; },
+        Afmoe => { return hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0; },
+        Smallthinker => { return hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0; },
+        Cohere2 => { return hp.is_swa[il]; },
+        Exaone4 => { return hp.swa_type == model::Swa.None || hp.is_swa[il]; },
+        Granite, GraniteHybrid => { return hp.rope_finetuned; },
         _ => {},
     }
     if a == model::Arch.Baichuan { return hp.n_layer == 32; }      // only the 7B
@@ -9600,15 +9588,9 @@ fn has_rope(hp: model::HParams&, il: i64) -> bool {
     if a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.DomynEdge || a == model::Arch.MaionCoder ||
        a == model::Arch.MistralLarge4 { return hp.rope_pattern[il]; }
     match a {
-        Maple => {
-            return hp.is_swa[il];
-        },
-        Ricursive, GraniteSwa, Cohere2moe => {
-            return hp.rope_pattern[il];
-        },
-        MuseGlimmer, MuseSpark => {
-            return hp.is_swa[il];
-        },
+        Maple => { return hp.is_swa[il]; },
+        Ricursive, GraniteSwa, Cohere2moe => { return hp.rope_pattern[il]; },
+        MuseGlimmer, MuseSpark => { return hp.is_swa[il]; },
         _ => {},
     }
     return true;

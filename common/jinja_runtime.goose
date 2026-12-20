@@ -498,17 +498,13 @@ recursive fn exec_test(n: i64, c: Ctx) -> i64 {
     let t = nodes[nd.y];
     var id = -1;
     match t.kind {
-        Ident => {
-            id = nd.y;
-        },
+        Ident => { id = nd.y; },
         Call => {
             if nodes[t.x].kind != NodeKind.Ident { fail("Test callee must be an identifier"); }
             id = t.x;
             exec_call_args(t.l0, t.n0, c);
         },
-        _ => {
-            fail("Invalid test expression");
-        },
+        _ => { fail("Invalid test expression"); },
     }
     let b = test_builtin(node_text(id));
     if b < 0 { fail(str("Unknown test '", node_text(id), "'")); }
@@ -573,18 +569,14 @@ recursive fn exec_for(n: i64, c: Ctx) -> i64 {
         let item = arr_at(snap, i);
         var current = item;
         match lv.kind {
-            Ident => {
-                if is_obj { current = arr_at(item, 0); }
-            },
+            Ident => { if is_obj { current = arr_at(item, 0); } },
             Tuple => {
                 if !is_array(current) { fail(str("Cannot unpack non-iterable type: ", tname(current))); }
                 if lv.n0 != arr_len(current) {
                     fail(str("Too ", if lv.n0 > arr_len(current) { "few" } else { "many" }, " items to unpack"));
                 }
             },
-            _ => {
-                fail(str("Invalid loop variable(s): ", node_type(lv.kind)));
-            },
+            _ => { fail(str("Invalid loop variable(s): ", node_type(lv.kind))); },
         }
         if is_select && it.y >= 0 {
             let ls = scope(sc);
@@ -654,9 +646,7 @@ recursive fn exec_set(n: i64, c: Ctx) -> i64 {
     let rhs = if nd.y >= 0 { exec(nd.y, c) } else { exec_list(nd.l0, nd.n0, c) };
     let a = nodes[nd.x];
     match a.kind {
-        Ident => {
-            set_var(c, node_text(nd.x), rhs);
-        },
+        Ident => { set_var(c, node_text(nd.x), rhs); },
         Tuple => {
             if !is_array(rhs) { fail(str("Cannot unpack non-iterable type in set: ", tname(rhs))); }
             if arr_len(rhs) != a.n0 {
@@ -676,9 +666,7 @@ recursive fn exec_set(n: i64, c: Ctx) -> i64 {
             if kind(obj) != ValKind.Object { fail("Cannot assign to member of non-object"); }
             obj_set_name(obj, node_text(a.y), rhs);
         },
-        _ => {
-            fail(str("Invalid LHS inside assignment expression: ", node_type(a.kind)));
-        },
+        _ => { fail(str("Invalid LHS inside assignment expression: ", node_type(a.kind))); },
     }
     return mk_undef();
 }
@@ -692,17 +680,13 @@ recursive fn bind_parameters(name: const u8[:], l: i64, nparams: i64, a: Args, c
         let pk = nodes[p].kind;
         if i < a.n {
             match pk {
-                Ident => {
-                    set_var(c, node_text(p), get_kwarg_or_pos(a, node_text(p), i));
-                },
+                Ident => { set_var(c, node_text(p), get_kwarg_or_pos(a, node_text(p), i)); },
                 Kwarg => {
                     let key = nodes[p].x;
                     if nodes[key].kind != NodeKind.Ident { fail(str("Keyword argument key must be an identifier in '", name, "'")); }
                     set_var(c, node_text(key), get_kwarg_or_pos(a, node_text(key), i));
                 },
-                _ => {
-                    fail(str("Invalid parameter type in '", name, "'"));
-                },
+                _ => { fail(str("Invalid parameter type in '", name, "'")); },
             }
         } else {
             if pk != NodeKind.Kwarg { fail(str("Not enough arguments provided to '", name, "'")); }

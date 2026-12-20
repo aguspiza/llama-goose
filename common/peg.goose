@@ -940,9 +940,7 @@ recursive fn insert_delimiter(id: i64, at: i64, n: i64) -> i64, i64 {
     let p = ps[id];
     let k = p.kind;
     match k {
-        Tag, Atomic => {
-            return insert_delimiter(p.child, at, n);
-        },
+        Tag, Atomic => { return insert_delimiter(p.child, at, n); },
         Literal, Token => {
             let out = dset.len;
             for i in n {
@@ -1132,15 +1130,9 @@ recursive fn exec(id: i64, pos: i64) -> Res {
     let nmark = rn.len;
     let imark = ri.len;
     match k {
-        Epsilon => {
-            return res(ResultKind.Success, pos, pos);
-        },
-        Start => {
-            return res(if pos == 0 { ResultKind.Success } else { ResultKind.Fail }, pos, pos);
-        },
-        End => {
-            return res(if pos >= input.len { ResultKind.Success } else { ResultKind.Fail }, pos, pos);
-        },
+        Epsilon => { return res(ResultKind.Success, pos, pos); },
+        Start => { return res(if pos == 0 { ResultKind.Success } else { ResultKind.Fail }, pos, pos); },
+        End => { return res(if pos >= input.len { ResultKind.Success } else { ResultKind.Fail }, pos, pos); },
         Literal => {
             let s = t(p.s);
             var q = pos;
@@ -1241,15 +1233,9 @@ recursive fn exec(id: i64, pos: i64) -> Res {
             while q < input.len && ascii::is_space(input[q]) { q++; }
             return res(ResultKind.Success, pos, q);
         },
-        Chars => {
-            return exec_chars(p, pos);
-        },
-        String => {
-            return exec_string(p, pos);
-        },
-        Until => {
-            return exec_until(p, pos);
-        },
+        Chars => { return exec_chars(p, pos); },
+        String => { return exec_string(p, pos); },
+        Until => { return exec_until(p, pos); },
         Rule => {
             // only rules recurse, a recursive rule is entered once per input level
             if rule_depth[p.child - pbase] >= RULE_RECURSIVE_LIMIT {
@@ -1676,15 +1662,9 @@ recursive fn to_gbnf(id: i64) -> json_schema::Str {
     let p = ps[id];
     let k = p.kind;
     match k {
-        Epsilon, Start, End, And, Not => {
-            return jlit("");
-        },
-        Literal => {
-            return json_schema::format_literal(jlit(t(p.s)));
-        },
-        Token => {
-            return jlit(str("<[", p.lo, "]>"));
-        },
+        Epsilon, Start, End, And, Not => { return jlit(""); },
+        Literal => { return json_schema::format_literal(jlit(t(p.s))); },
+        Token => { return jlit(str("<[", p.lo, "]>")); },
         TokenNot => {
             var out: u8[>..] = [];
             token_set(out, kids[p.kids_at..p.kids_at + p.kids_n], true);
@@ -1719,12 +1699,8 @@ recursive fn to_gbnf(id: i64) -> json_schema::Str {
             repetition_suffix(out, p.lo, p.hi);
             return jlit(out);
         },
-        Any => {
-            return jlit(".");
-        },
-        Space => {
-            return jlit("space");
-        },
+        Any => { return jlit("."); },
+        Space => { return jlit("space"); },
         Chars => {
             var out: u8[>..] = [];
             out.append(t(p.s));
@@ -1769,12 +1745,8 @@ recursive fn to_gbnf(id: i64) -> json_schema::Str {
             if schema_delegates(p) { return to_gbnf(p.child); }
             return json_schema::add_schema(jlit(t(p.s)), p.node);
         },
-        Rule, Ref => {
-            return jlit(t(p.s));
-        },
-        Gbnf => {
-            return jlit(t(p.s));
-        },
+        Rule, Ref => { return jlit(t(p.s)); },
+        Gbnf => { return jlit(t(p.s)); },
         _ => {},
     }
     // tag, atomic

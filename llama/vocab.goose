@@ -501,9 +501,7 @@ fn load(ctx: gguf::Ctx) {
             pre_type = Pre.Default;
             add_space_prefix = false; clean_spaces = false; add_bos = false; add_eos = false;
         },
-        _ => {
-            pre_type = Pre.Default;
-        },
+        _ => { pre_type = Pre.Default; },
     }
 
     get_bool(ctx, "tokenizer.ggml.add_space_prefix", add_space_prefix);
@@ -527,9 +525,7 @@ fn load(ctx: gguf::Ctx) {
                 linefeed_id = special_pad_id;
             }
         },
-        Wpm => {
-            linefeed_id = special_pad_id;
-        },
+        Wpm => { linefeed_id = special_pad_id; },
         Rwkv => {
             var ids: i32[>..] = [];
             tokenize("\n", false, false, ids);
@@ -1114,9 +1110,7 @@ fn bpe_tokenize(raw: const u8[:], out: i32[>..]&) {
             // Raon-1 mini's HF tokenizer applies an NFC normalizer before pre-tokenization
             unicode::cpts_to_utf8(text, unicode::normalize_nfc(unicode::cpts_from_utf8(raw)));
         },
-        _ => {
-            text.append(raw);
-        },
+        _ => { text.append(raw); },
     }
 
     var words: u8[>..] = [];

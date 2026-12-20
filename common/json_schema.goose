@@ -687,21 +687,11 @@ recursive fn dump_into(out: u8[>..]&, v: i64) {
     let x = jv[v];
     let k = x.kind;
     match k {
-        Null => {
-            out.append("null"); return;
-        },
-        Bool => {
-            out.append(if x.i != 0 { "true" } else { "false" }); return;
-        },
-        Int => {
-            format(out, x.i); return;
-        },
-        Float => {
-            number::float_json(out, x.f); return;
-        },
-        String => {
-            json_string(out, sbytes(v)); return;
-        },
+        Null => { out.append("null"); return; },
+        Bool => { out.append(if x.i != 0 { "true" } else { "false" }); return; },
+        Int => { format(out, x.i); return; },
+        Float => { number::float_json(out, x.f); return; },
+        String => { json_string(out, sbytes(v)); return; },
         Array => {
             out.push('[');
             for i in x.n {
@@ -1590,9 +1580,7 @@ recursive fn visit_impl(node: i64, name: Str) -> Str {
     let nd = nodes[node];
     let k = nd.kind;
     match k {
-        Ref => {
-            return add_rule(rule_name, resolve_ref_rule(node));
-        },
+        Ref => { return add_rule(rule_name, resolve_ref_rule(node)); },
         AnyOf => {
             let mark = onames.len;
             for i in nd.kids_n {
@@ -1613,12 +1601,8 @@ recursive fn visit_impl(node: i64, name: Str) -> Str {
             onames.resize(mark);
             return add_rule(rule_name, union);
         },
-        AllOf => {
-            return visit_all_of(node, name, rule_name);
-        },
-        Const => {
-            return add_rule(rule_name, constant_rule(nd.value));
-        },
+        AllOf => { return visit_all_of(node, name, rule_name); },
+        Const => { return add_rule(rule_name, constant_rule(nd.value)); },
         Enum => {
             let mark = onames.len;
             for i in nd.kids_n { onames.push(constant_rule(kids[nd.kids_at + i])); }
@@ -1705,15 +1689,9 @@ recursive fn visit_impl(node: i64, name: Str) -> Str {
             sb.push(')');
             return add_rule(rule_name, fin(s0));
         },
-        Number => {
-            return primitive_rule(rule_name, "number");
-        },
-        Boolean => {
-            return primitive_rule(rule_name, "boolean");
-        },
-        Null => {
-            return primitive_rule(rule_name, "null");
-        },
+        Number => { return primitive_rule(rule_name, "number"); },
+        Boolean => { return primitive_rule(rule_name, "boolean"); },
+        Null => { return primitive_rule(rule_name, "null"); },
         _ => {},
     }
     return add_rule(rule_name, add_primitive_b("value"));
@@ -1819,12 +1797,8 @@ recursive fn may_be_string_impl(node: i64, visited: i64[>..]&, d: i64) -> bool {
     let nd = nodes[node];
     let k = nd.kind;
     match k {
-        String => {
-            return true;
-        },
-        Const => {
-            return kind(nd.value) == JsonKind.String;
-        },
+        String => { return true; },
+        Const => { return kind(nd.value) == JsonKind.String; },
         Enum => {
             for i in nd.kids_n { if kind(kids[nd.kids_at + i]) == JsonKind.String { return true; } }
             return false;
@@ -1914,24 +1888,12 @@ let TYPES_ALL = 127;
 fn json_type(v: i64) -> i64 {
     let k = kind(v);
     match k {
-        Null => {
-            return TYPE_NULL;
-        },
-        Bool => {
-            return TYPE_BOOLEAN;
-        },
-        Int => {
-            return TYPE_INTEGER;
-        },
-        Float => {
-            return TYPE_NUMBER;
-        },
-        String => {
-            return TYPE_STRING;
-        },
-        Array => {
-            return TYPE_ARRAY;
-        },
+        Null => { return TYPE_NULL; },
+        Bool => { return TYPE_BOOLEAN; },
+        Int => { return TYPE_INTEGER; },
+        Float => { return TYPE_NUMBER; },
+        String => { return TYPE_STRING; },
+        Array => { return TYPE_ARRAY; },
         _ => {},
     }
     return TYPE_OBJECT;
@@ -1946,33 +1908,15 @@ recursive fn value_types_impl(node: i64, visited: i64[>..]&) -> i64 {
     let nd = nodes[node];
     let k = nd.kind;
     match k {
-        Any => {
-            return TYPES_ALL;
-        },
-        Null => {
-            return 1 << TYPE_NULL;
-        },
-        Boolean => {
-            return 1 << TYPE_BOOLEAN;
-        },
-        Number => {
-            return (1 << TYPE_NUMBER) | (1 << TYPE_INTEGER);
-        },
-        Integer => {
-            return 1 << TYPE_INTEGER;
-        },
-        String => {
-            return 1 << TYPE_STRING;
-        },
-        Array, Tuple => {
-            return 1 << TYPE_ARRAY;
-        },
-        Object => {
-            return 1 << TYPE_OBJECT;
-        },
-        Const => {
-            return 1 << json_type(nd.value);
-        },
+        Any => { return TYPES_ALL; },
+        Null => { return 1 << TYPE_NULL; },
+        Boolean => { return 1 << TYPE_BOOLEAN; },
+        Number => { return (1 << TYPE_NUMBER) | (1 << TYPE_INTEGER); },
+        Integer => { return 1 << TYPE_INTEGER; },
+        String => { return 1 << TYPE_STRING; },
+        Array, Tuple => { return 1 << TYPE_ARRAY; },
+        Object => { return 1 << TYPE_OBJECT; },
+        Const => { return 1 << json_type(nd.value); },
         Enum => {
             var types = 0;
             for i in nd.kids_n { types |= 1 << json_type(kids[nd.kids_at + i]); }

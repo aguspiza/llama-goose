@@ -197,15 +197,17 @@ recursive fn parse_any() -> i64 {
     let start = cur;
     let t = peek(0);
     var r = -1;
-    if t.t == TokType.Comment { r = mk_text_node(NodeKind.Comment, start, next()); }
-    else if t.t == TokType.Text { r = mk_text_node(NodeKind.String, start, next()); }
-    else if t.t == TokType.OpenStmt { r = parse_statement(); }
-    else if t.t == TokType.OpenExpr {
-        expect(TokType.OpenExpr, "Expected {{");
-        r = parse_sequence(false);
-        expect(TokType.CloseExpr, "Expected }}");
+    match t.t {
+        Comment => { r = mk_text_node(NodeKind.Comment, start, next()); },
+        Text => { r = mk_text_node(NodeKind.String, start, next()); },
+        OpenStmt => { r = parse_statement(); },
+        OpenExpr => {
+            expect(TokType.OpenExpr, "Expected {{");
+            r = parse_sequence(false);
+            expect(TokType.CloseExpr, "Expected }}");
+        },
+        _ => { fail_plain("Unexpected token type"); },
     }
-    else { fail_plain("Unexpected token type"); }
     leave();
     return r;
 }
@@ -752,9 +754,7 @@ recursive fn parse_primary() -> i64 {
             }
             return r;
         },
-        Ident => {
-            return mk_text_node(NodeKind.Ident, start, t);
-        },
+        Ident => { return mk_text_node(NodeKind.Ident, start, t); },
         OpenParen => {
             let e = parse_sequence(false, true);
             expect(TokType.CloseParen, "Expected )");

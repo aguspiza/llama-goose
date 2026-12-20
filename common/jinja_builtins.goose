@@ -235,30 +235,14 @@ fn test_builtin(name: const u8[:]) -> i64 {
 fn type_builtin(v: i64, name: const u8[:]) -> i64 {
     let k = kind(v);
     match k {
-        Int => {
-            return lookup(INT_METHODS[..], name);
-        },
-        Float => {
-            return lookup(FLOAT_METHODS[..], name);
-        },
-        String => {
-            return lookup(STRING_METHODS[..], name);
-        },
-        Bool => {
-            return lookup(BOOL_METHODS[..], name);
-        },
-        Array, Tuple => {
-            return lookup(ARRAY_METHODS[..], name);
-        },
-        Object => {
-            return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 };
-        },
-        None => {
-            return lookup(NONE_METHODS[..], name);
-        },
-        Undef => {
-            return lookup(UNDEFINED_METHODS[..], name);
-        },
+        Int => { return lookup(INT_METHODS[..], name); },
+        Float => { return lookup(FLOAT_METHODS[..], name); },
+        String => { return lookup(STRING_METHODS[..], name); },
+        Bool => { return lookup(BOOL_METHODS[..], name); },
+        Array, Tuple => { return lookup(ARRAY_METHODS[..], name); },
+        Object => { return if vals[v].builtins { lookup(OBJECT_METHODS[..], name) } else { -1 }; },
+        None => { return lookup(NONE_METHODS[..], name); },
+        Undef => { return lookup(UNDEFINED_METHODS[..], name); },
         _ => {},
     }
     if k == ValKind.Func { return -1; }    // no attributes: func.foo and func['foo'] are undefined
@@ -631,9 +615,7 @@ fn call_test(id: i64, a: Args) -> i64 {
 fn test_is_in(needle: i64, haystack: i64) -> bool {
     let k = kind(haystack);
     match k {
-        Undef => {
-            return false;
-        },
+        Undef => { return false; },
         Array, Tuple => {
             for i in arr_len(haystack) { if equiv(needle, arr_at(haystack, i)) { return true; } }
             return false;
@@ -644,9 +626,7 @@ fn test_is_in(needle: i64, haystack: i64) -> bool {
             }
             return find(sbytes(haystack), sbytes(needle)) >= 0;
         },
-        Object => {
-            return obj_find(haystack, needle) >= 0;
-        },
+        Object => { return obj_find(haystack, needle) >= 0; },
         _ => {},
     }
     fail(str("'in' test expects iterable as first argument, got ", tname(haystack)));
@@ -1507,9 +1487,11 @@ fn indent(a: Args) -> i64 {
     let blank = truthy(get_kwarg_or_pos(a, "blank", 3));
     if kind(input) != ValKind.String { fail("indent() first argument must be a string"); }
     var ind: u8[>..] = [];
-    if kind(width) == ValKind.Int { for i in vals[width].i { ind.push(' '); } }
-    else if kind(width) == ValKind.String { ind.append(sbytes(width)); }
-    else { ind.append("    "); }
+    match kind(width) {
+        Int => { for i in vals[width].i { ind.push(' '); } },
+        String => { ind.append(sbytes(width)); },
+        _ => { ind.append("    "); },
+    }
     let s = sbytes(input);
     var out: u8[>..] = [];
     var lo = 0;

@@ -1024,16 +1024,19 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     // options (-ngl asks for the devices)
     llama::set_quiet(if llama::quiet { 1 } else { 0 });
     // per-example defaults
-    if ex == Example.Completion { params.use_jinja = false; }
-    else if ex == Example.Mtmd { params.use_jinja = false; params.sampling.temp = 0.2; }
-    else if ex == Example.Server { params.n_parallel = -1; }
-    else if ex == Example.Tokenize { params.parse_special = true; }
-    else if ex == Example.Results { params.escape = false; }
-    else if ex == Example.Tts {
-        params.out_file.clear();
-        params.out_file.append("output.wav");
-        params.sampling.penalty_repeat = 1.05;
-        params.sampling.penalty_last_n = -1;
+    match ex {
+        Completion => { params.use_jinja = false; },
+        Mtmd => { params.use_jinja = false; params.sampling.temp = 0.2; },
+        Server => { params.n_parallel = -1; },
+        Tokenize => { params.parse_special = true; },
+        Results => { params.escape = false; },
+        Tts => {
+            params.out_file.clear();
+            params.out_file.append("output.wav");
+            params.sampling.penalty_repeat = 1.05;
+            params.sampling.penalty_last_n = -1;
+        },
+        _ => {},
     }
     params.use_color = console::tty_can_use_colors();
     ex_cur = ex;

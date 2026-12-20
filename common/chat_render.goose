@@ -409,18 +409,10 @@ recursive fn dump(out: u8[>..]&, v: i64) {
     let x = jinja::vals[v];
     let k = x.kind;
     match k {
-        Bool => {
-            out.append(if x.i != 0 { "true" } else { "false" }); return;
-        },
-        Int => {
-            format(out, x.i); return;
-        },
-        Float => {
-            number::float_json(out, x.f); return;
-        },
-        String => {
-            jinja::json_string(out, jinja::sbytes(v)); return;
-        },
+        Bool => { out.append(if x.i != 0 { "true" } else { "false" }); return; },
+        Int => { format(out, x.i); return; },
+        Float => { number::float_json(out, x.f); return; },
+        String => { jinja::json_string(out, jinja::sbytes(v)); return; },
         Array => {
             out.push('[');
             for i in x.n {
