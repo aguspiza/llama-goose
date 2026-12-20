@@ -350,6 +350,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | hunyuan_vl | hunyuan-dense's graph, M-RoPE with rope sections |
 | hy_v3 | qwen3's attention, a sigmoid router with a selection bias, experts with gate and up merged or apart, a shared expert |
 | hy_v4 | hyper-connections, MLA with sinks and an output gate, DSA's indexer in some layers (checked with a variant keeping 8 cells) |
+| hy_v4_flash | hy_v4's hyper-connections around gated MLA with sinks, DSA layers picking the cells of pooled keys and sliding-window layers, sandwich norms, latent experts, M-RoPE, Engram n-gram embeddings |
 | inkling2 | relative attention bias, convolved K and V, residual mixes over blocks, SiTU experts |
 | jais2 | LayerNorms and biases, rope, squared ReLU; wo and ffn_down accumulate in BF16 |
 | kimi-k3 | kimi delta attention and MLA without rope, SiTU feed-forwards, latent experts, residuals mixed over banked inputs |

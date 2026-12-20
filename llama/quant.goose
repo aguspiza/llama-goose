@@ -429,6 +429,10 @@ fn allows_quantization(m: Model&, t: ggml::Tensor, name: const u8[:]) -> bool {
     q = q && !contains(name, "ffn_gate_inp.weight");
     q = q && !contains(name, "ffn_gate_tid2eid.weight");
     q = q && !contains(name, "engram_gate.weight");
+    if arch == "hy_v4_flash" {
+        // ggml_add operands
+        for s in ["engram_kv_b.weight", "engram_hc_scale.weight", "indexer_compressor_ape.weight"] { q = q && !contains(name, s); }
+    }
     q = q && !contains(name, "altup") && !contains(name, "laurel");
     q = q && !contains(name, "per_layer_model_proj");
     if arch == "limite" {

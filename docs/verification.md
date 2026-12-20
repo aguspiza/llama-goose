@@ -1275,7 +1275,17 @@ from Helmert coordinates; SiTU feed-forwards and experts). Its
 quantization rules (`llama-quant.cpp`: the mHC selectors and RDA gates
 kept, the MLA latents at their source type at Q6_K and Q8_0, floors for
 the attention and the shared expert) give llama-quantize's file, byte for
-byte, from its tiny model at Q4_K_M, Q3_K_M, Q6_K and Q8_0.
+byte, from its tiny model at Q4_K_M, Q3_K_M, Q6_K and Q8_0. And
+hy_v4_flash: hy_v4's hyper-connections (the fused `dsv4_hc_pre`/`post`)
+around gated MLA with sinks; its sparse layers keep the cells of the pools
+a lightning indexer picks (`llama_kv_cache::set_input_kpool`: kpool
+consecutive cells of each sequence, pooled by a softmax of their gate plus a
+position embedding, normed and roped at the first member) and the token's
+own pool, through the fused top-k mask; the sliding-window ones a cache of
+their own; sandwich norms, latent experts, M-RoPE (the weights' interleaved
+pairs reordered for the kernels, the fourth position t) and Engram (each
+row normed, its validity an input). Its quantization rules give
+llama-quantize's file at Q4_K_M and Q8_0.
 After the 4 tokens both write the context's state (`llama_state_get_data`)
 and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
 memory, set sequence 0's state back and decode one more token. On the 157

@@ -649,6 +649,13 @@ struct Inputs {
     kp_tail_idxs: ggml::Tensor = ggml::NONE,
     kp_new_pool_idxs: ggml::Tensor = ggml::NONE,
     kp_new_pool_rep: ggml::Tensor = ggml::NONE,
+    // hy_v4_flash's pooled indexer (llm_graph_input_pool): every pool's member cells and first
+    // member's position, each token's visible pools and its own pool's cells; Engram's validity
+    hf_pool_idxs: ggml::Tensor = ggml::NONE,
+    hf_pool_pos: ggml::Tensor = ggml::NONE,
+    hf_pool_mask: ggml::Tensor = ggml::NONE,
+    hf_tail_idxs: ggml::Tensor = ggml::NONE,
+    engram_valid: ggml::Tensor[..64] = [],
 }
 
 // Per graph: what the graph builders read.
@@ -969,7 +976,7 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     h = match op {
         Silu => if has_gate && limit > 1e-6 {
                     if hp.arch == model::Arch.Maple || hp.arch == model::Arch.HyV4 || hp.arch == model::Arch.Deepseek4 ||
-                       hp.arch == model::Arch.Glm5Next || hp.arch == model::Arch.Deepseek41 { ggml::swiglu_clamp(ctx, h, up, limit) }
+                       hp.arch == model::Arch.Glm5Next || hp.arch == model::Arch.Deepseek41 || hp.arch == model::Arch.HyV4Flash { ggml::swiglu_clamp(ctx, h, up, limit) }
                     else {
                         let up_c = ggml::clamp(ctx, up, -limit, limit);
                         let act = ggml::clamp(ctx, ggml::silu(ctx, h), -1.0 / 0.0, limit);
@@ -1876,6 +1883,431 @@ fn build_raon1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     return mm(b, m.output, cur);
+}
+
+// hy_v4_flash: the weights keep the reference's interleaved rope pairs,
+// the M-RoPE kernels need NeoX halves (q and k get the same reorder).
+fn hf_rope_to_neox(ctx: ggml::Ctx, x: ggml::Tensor) -> ggml::Tensor {
+    let n_rot = ggml::ne(x, 0);
+    var y = ggml::reshape_4d(ctx, ggml::cont(ctx, x), 2, n_rot / 2, ggml::ne(x, 1), ggml::ne(x, 2));
+    y = ggml::cont(ctx, ggml::permute(ctx, y, 1, 0, 2, 3));
+    return ggml::reshape_3d(ctx, y, n_rot, ggml::ne(y, 2), ggml::ne(y, 3));
+}
+
+// hy_v4_flash's rope of x at pos (M-RoPE's four planes, the last one t):
+// the layer's base, the context's scale and YaRN.
+fn hf_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, n_rot: i64, freq_base: f32) -> ggml::Tensor {
+    let hp .= m.hp;
+    if hp.rope_type == ggml::ROPE_TYPE_IMROPE {
+        return ggml::rope_multi(b.ctx, hf_rope_to_neox(b.ctx, x), pos, ggml::NONE, n_rot as i32, hp.rope_sections, hp.rope_type,
+                                hp.n_ctx_orig_yarn as i32, freq_base, hp.rope_freq_scale_train, hp.yarn_ext_factor,
+                                hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+    }
+    return ggml::rope_ext(b.ctx, ggml::cont(b.ctx, x), pos, ggml::NONE, n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
+                          freq_base, hp.rope_freq_scale_train, hp.yarn_ext_factor, hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+}
+
+// the trailing n_rot of each indexer head roped, the front left as it is (build_indexer_rope)
+fn hf_indexer_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, freq_base: f32) -> ggml::Tensor {
+    let ctx = b.ctx;
+    let n_idx = m.hp.indexer_head_size as i64;
+    let n_rot = m.hp.n_rot as i64;
+    let n_nope = n_idx - n_rot;
+    let tx = ggml::tensor_type(x);
+    let front = ggml::view_3d(ctx, x, n_nope, ggml::ne(x, 1), ggml::ne(x, 2), ggml::nb(x, 1), ggml::nb(x, 2), 0);
+    let back = ggml::view_3d(ctx, x, n_rot, ggml::ne(x, 1), ggml::ne(x, 2), ggml::nb(x, 1), ggml::nb(x, 2), ggml::row_size(tx, n_nope));
+    return ggml::concat(ctx, ggml::cont(ctx, front), hf_rope(b, m, back, pos, n_rot, freq_base), 0);
+}
+
+// the cells a token of a sparse layer attends to (build_pool_select): its
+// key's value and gate into the indexer's cache, every pool pooled from its
+// members (a per-channel softmax of the gate plus a position embedding),
+// normed and roped at its first member; the top pools by the lightning
+// indexer and the token's own pool, as the fused top-k mask
+fn hf_pool_select(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, qr: ggml::Tensor, pos: ggml::Tensor,
+                  freq_base: f32, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_ih = hp.indexer_n_head as i64;
+    let n_idx = hp.indexer_head_size as i64;
+    let kpool = hp.indexer_kpool as i64;
+    let n_pool = ggml::ne(b.inp.hf_pool_idxs, 1);
+    var iq = mm(b, ly.indexer_attn_q_b, qr);
+    iq = ggml::reshape_3d(ctx, iq, n_idx, n_ih, n_tokens);
+    iq = hf_indexer_rope(b, m, iq, pos, freq_base);
+    var ik = mm(b, ly.indexer_attn_k, cur);
+    ik = build_norm_rms(b, m, ik, ly.indexer_k_norm, il);
+    let iv = mm(b, ly.indexer_kpool_value, ik);
+    let ig = mm(b, ly.indexer_kpool_gate, ik);
+    let packed = ggml::reshape_3d(ctx, ggml::concat(ctx, iv, ig, 0), 2 * n_idx, 1, n_tokens);
+    let cache = c.k_lid[il];
+    let rows_in = ggml::view_2d(ctx, packed, 2 * n_idx, n_tokens, ggml::nb(packed, 2), 0);
+    ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, cache, rows_in, b.inp.kv_idxs));
+    let k_lid = ggml::view_2d(ctx, cache, 2 * n_idx, b.n_kv, ggml::nb(cache, 1), 0);
+    var rows = ggml::get_rows(ctx, k_lid, ggml::reshape_1d(ctx, b.inp.hf_pool_idxs, kpool * n_pool));
+    rows = ggml::reshape_3d(ctx, rows, 2 * n_idx, kpool, n_pool);
+    var pv = ggml::view_3d(ctx, rows, n_idx, kpool, n_pool, ggml::nb(rows, 1), ggml::nb(rows, 2), 0);
+    let pg = ggml::view_3d(ctx, rows, n_idx, kpool, n_pool, ggml::nb(rows, 1), ggml::nb(rows, 2), ggml::row_size(ggml::tensor_type(rows), n_idx));
+    var logits = ggml::add(ctx, pg, ly.indexer_kpool_ape);
+    logits = ggml::cont(ctx, ggml::permute(ctx, logits, 1, 0, 2, 3));
+    var probs = ggml::soft_max(ctx, ggml::reshape_2d(ctx, logits, kpool, n_idx * n_pool));
+    probs = ggml::reshape_3d(ctx, probs, kpool, n_idx, n_pool);
+    pv = ggml::cont(ctx, ggml::permute(ctx, pv, 1, 0, 2, 3));
+    var pooled = ggml::sum_rows(ctx, ggml::mul(ctx, probs, pv));
+    pooled = ggml::reshape_2d(ctx, pooled, n_idx, n_pool);
+    pooled = build_norm_rms(b, m, pooled, ly.indexer_comp_norm, il);
+    pooled = hf_indexer_rope(b, m, ggml::reshape_3d(ctx, pooled, n_idx, 1, n_pool), b.inp.hf_pool_pos, freq_base);
+    var weights = mm(b, ly.indexer_proj, cur);
+    let n_w: f32 = n_idx * n_ih;
+    weights = ggml::scale(ctx, weights, 1.0 / sqrt(n_w));
+    let score = ggml::lightning_indexer(ctx, iq, pooled, weights, b.inp.hf_pool_mask);
+    // the token's own pool is always kept, so it does not take a pick
+    let n_top_pool = min(n_pool, hp.indexer_top_k / kpool - (if hp.indexer_kpool_select_tail { 1 } else { 0 }));
+    let top_k = ggml::top_k(ctx, score, n_top_pool as i32);
+    let tail = if hp.indexer_kpool_select_tail { b.inp.hf_tail_idxs } else { ggml::NONE };
+    return ggml::top_k_mask(ctx, b.inp.mask, top_k, score, b.inp.hf_pool_idxs, tail);
+}
+
+// hy_v4_flash's Engram (build_engram): each looked-up row RMS-normed and
+// scaled by its head's weight and validity, the key-value projection with a
+// bias, deepseek41's gate per stream, the normed value times gamma, and an
+// offset per stream; nothing for a token with no valid n-gram.
+fn hf_engram(b: Build&, m: model::Model&, ly: model::Layer, x: ggml::Tensor, rows: ggml::Tensor, valid: ggml::Tensor) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let hc = hp.hc_mult as i64;
+    let n_embd = hp.n_embd as i64;
+    let nt = ggml::ne(x, 2);
+    let n_cols = hp.ple_n_heads;
+    let head_dim = hp.n_embd_per_layer as i64;
+    // the reference's norms leave eps unset: fp32's machine epsilon
+    let eps: f32 = 1.1920929e-07;
+    var r = ggml::rms_norm(ctx, rows, eps);
+    r = ggml::mul(ctx, r, ly.engram_lookup_norm);
+    r = ggml::mul(ctx, r, ggml::reshape_3d(ctx, valid, 1, n_cols, nt));
+    r = ggml::reshape_2d(ctx, r, head_dim * n_cols, nt);
+    var kv = mm(b, ly.engram_kv, r);
+    kv = ggml::add(ctx, ggml::reshape_3d(ctx, kv, n_embd, hc + 1, nt), ly.engram_kv_b);
+    let key = ggml::cont(ctx, ggml::view_3d(ctx, kv, n_embd, hc, nt, ggml::nb(kv, 1), ggml::nb(kv, 2), 0));
+    let value = ggml::cont(ctx, ggml::view_3d(ctx, kv, n_embd, 1, nt, ggml::nb(kv, 1), ggml::nb(kv, 2), hc * ggml::nb(kv, 1)));
+    let egate = if ggml::is_quantized(ggml::tensor_type(ly.engram_gate)) { ggml::cast(ctx, ly.engram_gate, ggml::TYPE_F32) } else { ly.engram_gate };
+    var dot = ggml::mul(ctx, ggml::mul(ctx, ggml::rms_norm(ctx, x, eps), ggml::rms_norm(ctx, key, eps)), egate);
+    dot = ggml::scale(ctx, ggml::sum_rows(ctx, dot), 1.0 / sqrt(n_embd as f32));
+    // sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)); sign(0) = +1
+    let mag = ggml::sqrt(ctx, ggml::clamp(ctx, ggml::abs(ctx, dot), 1e-6, 1.0 / 0.0));
+    let sign = ggml::scale_bias(ctx, ggml::step(ctx, ggml::neg(ctx, dot)), -2.0, 1.0);
+    let gate = ggml::sigmoid(ctx, ggml::mul(ctx, mag, sign));
+    let signal = ggml::mul(ctx, ggml::rms_norm(ctx, value, eps), ly.engram_pre_gamma);
+    let scale = ggml::add(ctx, ggml::repeat_4d(ctx, gate, n_embd, hc, nt, 1), ly.engram_hc_scale);
+    var delta = ggml::mul(ctx, ggml::repeat_4d(ctx, signal, n_embd, hc, nt, 1), scale);
+    var any = ggml::sum_rows(ctx, ggml::reshape_2d(ctx, valid, n_cols, nt));
+    any = ggml::step(ctx, any);
+    delta = ggml::mul(ctx, delta, ggml::reshape_3d(ctx, any, 1, 1, nt));
+    return ggml::add(ctx, x, delta);
+}
+
+// hy_v4_flash's hyper-connection before a sublayer: hy_v4's mixes, the
+// streams reduced by the fused op
+fn hf_hc_pre(b: Build&, m: model::Model&, x: ggml::Tensor, hc_fn: ggml::Tensor, hc_scale: ggml::Tensor, hc_base: ggml::Tensor,
+             post: ggml::Tensor&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let hc = hp.hc_mult as i64;
+    let n_embd = hp.n_embd as i64;
+    let nt = ggml::ne(x, 2);
+    let flat = ggml::reshape_2d(ctx, x, hc * n_embd, nt);
+    let mixes = mm(b, hc_fn, ggml::rms_norm(ctx, flat, hp.f_norm_rms_eps));
+    let ts = ggml::tensor_type(hc_scale);
+    let tb = ggml::tensor_type(hc_base);
+    let tm = ggml::tensor_type(mixes);
+    var pre = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), 0);
+    pre = ggml::mul(ctx, pre, ggml::view_1d(ctx, hc_scale, 1, 0));
+    pre = ggml::add(ctx, pre, ggml::view_1d(ctx, hc_base, hc, 0));
+    pre = ggml::scale_bias(ctx, ggml::sigmoid(ctx, pre), 1.0, hp.hc_eps);
+    var p = ggml::view_2d(ctx, mixes, hc, nt, ggml::nb(mixes, 1), ggml::row_size(tm, hc));
+    p = ggml::mul(ctx, p, ggml::view_1d(ctx, hc_scale, 1, ggml::row_size(ts, 1)));
+    p = ggml::add(ctx, p, ggml::view_1d(ctx, hc_base, hc, ggml::row_size(tb, hc)));
+    p = ggml::scale(ctx, ggml::sigmoid(ctx, p), hp.hc_magnitude);
+    post = ggml::scale_bias(ctx, p, 1.0, hp.hc_eps);
+    return ggml::dsv4_hc_pre(ctx, x, pre);
+}
+
+// models/hy-v4-flash.cpp
+fn build_hy_v4_flash(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let hc = hp.hc_mult as i64;
+    let n_embd = hp.n_embd as i64;
+    let n_embd_head_k = hp.n_embd_head_k_mla as i64;
+    let n_rot = hp.n_rot as i64;
+    let n_nope = n_embd_head_k - n_rot;
+    let kv_lora_rank = hp.n_lora_kv as i64;
+    let kq_scale = 1.0 / sqrt(n_embd_head_k as f32);
+    let kpool = hp.indexer_kpool as i64;
+    // IMROPE rotates the last pairs with the 4th position, the reference uses t there
+    var pos = b.inp.pos;
+    if hp.rope_type == ggml::ROPE_TYPE_IMROPE {
+        pos = ggml::concat(ctx, ggml::view_1d(ctx, b.inp.pos, 3 * n_tokens, 0), ggml::view_1d(ctx, b.inp.pos, n_tokens, 0), 0);
+    }
+    // the indexer's pools: every cell can start one, plus a misaligned one per sequence
+    let n_pool = b.n_kv / kpool + c.n_seq_max;
+    b.inp.hf_pool_idxs = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, kpool, n_pool);
+    b.inp.hf_pool_pos = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pool * n_pos_per_embd(m));
+    b.inp.hf_pool_mask = ggml::new_tensor_2d(ctx, ggml::TYPE_F16, n_pool, n_tokens);
+    b.inp.hf_tail_idxs = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, kpool, n_tokens);
+    ggml::set_input(b.inp.hf_pool_idxs);
+    ggml::set_input(b.inp.hf_pool_pos);
+    ggml::set_input(b.inp.hf_pool_mask);
+    ggml::set_input(b.inp.hf_tail_idxs);
+    // Engram's gathers before the token embeddings
+    var rows: ggml::Tensor[..64] = [];
+    b.inp.engram_ids.clear();
+    b.inp.engram_valid.clear();
+    if !b.embd_in && hp.ple_n_heads > 0 {
+        for il in n_layer {
+            guard hp.is_ple[il] else { continue; }
+            let ids = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, hp.ple_n_heads * n_tokens);
+            ggml::set_input(ids);
+            b.inp.engram_ids.push(ids);
+            let valid = ggml::new_tensor_1d(ctx, ggml::TYPE_F32, hp.ple_n_heads * n_tokens);
+            ggml::set_input(valid);
+            b.inp.engram_valid.push(valid);
+            var r = ggml::get_rows(ctx, m.per_layer_tok_embd, ids);
+            r = ggml::reshape_3d(ctx, r, hp.n_embd_per_layer, hp.ple_n_heads, n_tokens);
+            ggml::build_forward_expand(b.gf, r);
+            rows.push(r);
+        }
+    }
+    let inp = inp_embd(b, m);
+    var inpL = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+    inpL = ggml::repeat_4d(ctx, inpL, n_embd, hc, n_tokens, 1);
+    var e = 0;
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il] as i64;
+        // Engram writes into the streams before the attention's pre-mix reads them
+        if hp.ple_n_heads > 0 && hp.is_ple[il] && rows.len > 0 {
+            inpL = hf_engram(b, m, ly, inpL, rows[e], b.inp.engram_valid[e]);
+            e++;
+        }
+        var residual = inpL;
+        var post = ggml::NONE;
+        var cur = hf_hc_pre(b, m, inpL, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, post);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        // the attention (build_attention)
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
+        let qr = build_norm_rms(b, m, mm(b, ly.wq_a, cur), ly.attn_q_a_norm, il);
+        let q = mm(b, ly.wq_b, qr);
+        let qt = ggml::tensor_type(q);
+        var q_nope = ggml::view_3d(ctx, q, n_nope, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k), ggml::row_size(qt, n_embd_head_k) * n_head, 0);
+        var q_pe = ggml::view_3d(ctx, q, n_rot, n_head, n_tokens, ggml::row_size(qt, n_embd_head_k), ggml::row_size(qt, n_embd_head_k) * n_head,
+                                 ggml::row_size(qt, n_nope));
+        let kv_cmpr_pe = mm(b, ly.wkv_a_mqa, cur);
+        let kt = ggml::tensor_type(kv_cmpr_pe);
+        var kv_cmpr = ggml::view_2d(ctx, kv_cmpr_pe, kv_lora_rank, n_tokens, ggml::row_size(kt, kv_lora_rank + n_rot), 0);
+        var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_rot, 1, n_tokens, ggml::row_size(kt, kv_lora_rank + n_rot),
+                                 ggml::row_size(kt, kv_lora_rank + n_rot), ggml::row_size(kt, kv_lora_rank));
+        if hp.rope_type == ggml::ROPE_TYPE_IMROPE {
+            q_pe = hf_rope(b, m, q_pe, pos, n_rot, freq_base);
+            k_pe = hf_rope(b, m, k_pe, pos, n_rot, freq_base);
+        } else {
+            let rp = rope_params(m, c, il);
+            q_pe = rope_rp(b, m, q_pe, rp);
+            k_pe = rope_rp(b, m, k_pe, rp);
+        }
+        kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
+        q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+        var q_nope_absorbed = mm(b, ly.wk_b, q_nope);
+        q_nope_absorbed = ggml::permute(ctx, q_nope_absorbed, 0, 2, 1, 3);
+        let qcur = ggml::concat(ctx, q_nope_absorbed, q_pe, 0);
+        kv_cmpr = ggml::reshape_3d(ctx, kv_cmpr, kv_lora_rank, 1, n_tokens);
+        let kcur = ggml::concat(ctx, kv_cmpr, k_pe, 0);
+        var sel = ggml::NONE;
+        var n_kv_max: i64 = -1;
+        if !hp.is_swa[il] {
+            sel = hf_pool_select(b, m, c, ly, cur, qr, pos, freq_base, il);
+            n_kv_max = hp.indexer_top_k;
+        }
+        var attn = build_kqv(b, m, c, il, qcur, kcur, kv_cmpr, kq_scale, ggml::NONE, ly.attn_sinks, ly.wv_b, sel, n_kv_max);
+        attn = ggml::mul(ctx, attn, ggml::sigmoid(ctx, mm(b, ly.attn_gate, cur)));
+        cur = build_norm_rms(b, m, mm(b, ly.wo, attn), ly.attn_post_norm, il);
+        inpL = ggml::dsv4_hc_post(ctx, cur, residual, post, ggml::NONE);
+        // the FFN
+        residual = inpL;
+        var post_ffn = ggml::NONE;
+        cur = hf_hc_pre(b, m, inpL, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base, post_ffn);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = build_ffn_swiglu(b, ly, cur);
+        } else {
+            // build_latent_moe: the router scores the full-width input, the experts take the latent one
+            let logits = mm(b, ly.ffn_gate_inp, cur);
+            let routed_in = if ly.ffn_routed_down.p != 0 { mm(b, ly.ffn_routed_down, cur) } else { cur };
+            var moe_out = build_moe_ffn(b, m, ly, routed_in, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                        logits, ggml::NONE, -1, -1, il);
+            if ly.ffn_routed_up.p != 0 { moe_out = mm(b, ly.ffn_routed_up, moe_out); }
+            cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                             ffn_down: ly.ffn_down_shexp, .. }, cur));
+        }
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, il);
+        inpL = l_out(b, ggml::dsv4_hc_post(ctx, cur, residual, post_ffn, ggml::NONE), il);
+    }
+    // the outputs' rows after all streams, then the head's mix (build_hc_head, the reduce unfused)
+    var flat = ggml::reshape_2d(ctx, inpL, n_embd * hc, n_tokens);
+    flat = ggml::get_rows(ctx, flat, b.inp.out_ids);
+    let n_outputs = ggml::ne(flat, 1);
+    inpL = ggml::reshape_3d(ctx, flat, n_embd, hc, n_outputs);
+    let mixes = mm(b, m.hc_head_fn, ggml::rms_norm(ctx, ggml::reshape_2d(ctx, inpL, hc * n_embd, n_outputs), hp.f_norm_rms_eps));
+    var pre = ggml::mul(ctx, mixes, m.hc_head_scale);
+    pre = ggml::add(ctx, pre, m.hc_head_base);
+    pre = ggml::scale_bias(ctx, ggml::sigmoid(ctx, pre), 1.0, hp.hc_eps);
+    var cur = ggml::NONE;
+    for ih in hc {
+        let xh = ggml::view_2d(ctx, inpL, n_embd, n_outputs, ggml::nb(inpL, 2), ih * ggml::nb(inpL, 1));
+        let wh = ggml::view_2d(ctx, pre, 1, n_outputs, ggml::nb(pre, 1), ih * ggml::nb(pre, 0));
+        let t = ggml::mul(ctx, xh, wh);
+        cur = if cur.p != 0 { ggml::add(ctx, cur, t) } else { t };
+    }
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
+// hy_v4_flash's pools (llama_kv_cache::set_input_kpool): kpool consecutive
+// cells of each sequence of the ubatch, by position then cell, shared by
+// the sequences with the same members; the pooled key's position the first
+// member's; each token sees the full pools of its sequence before its own,
+// and its own pool's cells up to itself (its cell again for the rest).
+fn set_hf_pool_inputs(b: Build&, m: model::Model&, pos: const i64[:], seqs: const u64[:], idxs: const i64[:]) {
+    assert(n_stream == 1);
+    let k = base_cache(0);
+    let lo = caches[k].lo;
+    let row0 = caches[k].row0;
+    let kpool = m.hp.indexer_kpool as i64;
+    let n_kv = b.n_kv;
+    let n_tokens = pos.len;
+    let n_pool = ggml::ne(b.inp.hf_pool_idxs, 1);
+    let n_planes = n_pos_per_embd(m);
+    var all: u64 = 0;
+    for bits in seqs { all |= bits; }
+    let dedup = popcount(all) > 1;
+    var pidx: i32[>..] = [];
+    var first: i64[>..] = [];
+    // per sequence of the ubatch: its cells in order, each cell's rank, each group's pool
+    var order: i64[>..] = [];
+    var order_lo: i64[..64] = [];
+    var order_n: i64[..64] = [];
+    var rank: i64[>..] = [];
+    var seq_pools: i64[>..] = [];
+    var seq_pools_lo: i64[..64] = [];
+    for s in 64 { order_lo.push(0); order_n.push(0); seq_pools_lo.push(0); }
+    for s in 64 {
+        let bit: u64 = 1 << s;
+        guard all & bit != 0 else { continue; }
+        var cells: i64[>..] = [];
+        for j in n_kv {
+            if cell_pos[lo + j] >= 0 && cell_seqs[lo + j] & bit != 0 { cells.push(j); }
+        }
+        sort(cells) { a, bb => cell_pos[lo + a] < cell_pos[lo + bb] || (cell_pos[lo + a] == cell_pos[lo + bb] && a < bb) };
+        order_lo[s] = order.len;
+        order_n[s] = cells.len;
+        for j in cells { order.push(j); }
+        seq_pools_lo[s] = seq_pools.len;
+        var g = 0;
+        while (g + 1) * kpool <= cells.len {
+            var pk = first.len;
+            if dedup {
+                // a pool with the same members already made
+                for q in first.len {
+                    var same = true;
+                    for mm_i in kpool { if pidx[q * kpool + mm_i] != cells[g * kpool + mm_i] as i32 { same = false; break; } }
+                    if same { pk = q; break; }
+                }
+            }
+            if pk == first.len {
+                for mm_i in kpool { pidx.push(cells[g * kpool + mm_i] as i32); }
+                first.push(cells[g * kpool]);
+            }
+            seq_pools.push(pk);
+            g++;
+        }
+    }
+    if first.len > n_pool { abort(str("the ubatch has ", first.len, " pools, the graph has room for ", n_pool)); }
+    while pidx.len < kpool * n_pool { pidx.push(0); }
+    var ppos: i32[>..] = [];
+    for i in n_pool * n_planes { ppos.push(0); }
+    for q, i in first {
+        let t = cell_pos[lo + q] as i32;
+        ppos[i] = t;
+        // a text cell's 2D position is its position (no image is ported)
+        if n_planes == 4 { ppos[n_pool + i] = t; ppos[2 * n_pool + i] = t; ppos[3 * n_pool + i] = t; }
+    }
+    var mask: f32[>..] = [];
+    var tail: i32[>..] = [];
+    for i in n_tokens {
+        let s = ctz(seqs[i]);
+        let cell = idxs[i] - row0;
+        var r = -1;
+        for q in order_n[s] { if order[order_lo[s] + q] == cell { r = q; break; } }
+        assert(r >= 0);
+        let group = r / kpool;
+        let mrow = mask.len;
+        for q in n_pool { mask.push(-1.0 / 0.0); }
+        for g in group { mask[mrow + seq_pools[seq_pools_lo[s] + g]] = 0.0; }
+        for mm_i in kpool {
+            let rm = group * kpool + mm_i;
+            tail.push(if rm <= r { order[order_lo[s] + rm] as i32 } else { cell as i32 });
+        }
+    }
+    ggml::backend_set_i32(b.inp.hf_pool_idxs, pidx);
+    ggml::backend_set_i32(b.inp.hf_pool_pos, ppos);
+    ggml::backend_set_f16(b.inp.hf_pool_mask, mask);
+    ggml::backend_set_i32(b.inp.hf_tail_idxs, tail);
+}
+
+// hy_v4_flash's Engram inputs (engram_hash): each Engram layer's rows of its
+// table from the n-grams ending at each token (a history before the start
+// or out of the map padded), and their validity (the token itself in the map)
+fn set_hf_engram_inputs(b: Build&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:]) {
+    let hp .= m.hp;
+    let n_gram = hp.ple_ngram_size as i64;
+    let n_head = hp.ple_heads_per_ngram as i64;
+    let n_cols = hp.ple_n_heads;
+    let dead: i64 = -1;
+    let pad_c = model::engram_token_map[hp.engram_pad_id] as i64;
+    fn cid(t: i64) -> i64 { if t < 0 || t >= model::engram_token_map.len { dead } else { model::engram_token_map[t] } }
+    for e in b.inp.engram_ids.len {
+        var ids: i32[>..] = [];
+        var valid: f32[>..] = [];
+        for i in pos.len {
+            let s = ctz(seqs[i]);
+            let bit: u64 = 1 << s;
+            let k = base_cache(s);
+            var toks: u64[..16] = [];
+            let c0 = if tokens.len > 0 { cid(tokens[i]) } else { dead };
+            let is_dead = c0 == dead;
+            toks.push(if is_dead { pad_c as u64 } else { c0 as u64 });
+            for d in 1..n_gram {
+                let c = if pos[i] - d < 0 { dead } else { cid(ple_tok_le(k, bit, pos[i] - d)) };
+                toks.push(if c == dead { pad_c as u64 } else { c as u64 });
+            }
+            var rolling: u64 = toks[0] * hp.ple_mult[e * n_gram];
+            let r0 = ids.len;
+            for h in n_cols { ids.push(0); valid.push(0.0); }
+            for o in 1..n_gram {
+                rolling = rolling ^ (toks[o] * hp.ple_mult[e * n_gram + o]);
+                for h in n_head {
+                    let col = (o - 1) * n_head + h;
+                    ids[r0 + col] = (rolling % hp.ple_head_vocab[e * n_cols + col] + hp.ple_head_off[e * n_cols + col]) as i32;
+                    valid[r0 + col] = if is_dead { 0.0 } else { 1.0 };
+                }
+            }
+        }
+        ggml::backend_set_i32(b.inp.engram_ids[e], ids);
+        ggml::backend_set_f32(b.inp.engram_valid[e], valid);
+    }
 }
 
 // models/gemma3.cpp
@@ -5623,7 +6055,8 @@ fn kp_rank(s: i64, p: i64, cell: i64) -> i64 {
 var kp_tok_cell: i64[>..] = [];      // each token of the ubatch: its cell in its stream
 
 fn kp_prepare(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:], idxs: const i64[:]) -> i64, i64 {
-    guard m.hp.indexer_kpool > 0 else { return 0, 0; }
+    // hy_v4_flash's pools are made for each ubatch (set_hf_pool_inputs)
+    guard m.hp.indexer_kpool > 0 && m.hp.arch != model::Arch.HyV4Flash else { return 0, 0; }
     let kpool = m.hp.indexer_kpool as i64;
     while kp_stale.len < 64 { kp_stale.push(KP_CLEAN); }
     kp_layout(c, m);
@@ -10692,6 +11125,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Ergo => build_ergo(b, m, c),
         Minicpm5Moe => build_minicpm5_moe(b, m, c),
         Raon1 => build_raon1(b, m, c),
+        HyV4Flash => build_hy_v4_flash(b, m, c),
         Qwen35, Qwen35moe, Qwen3next, CloverMoe => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
@@ -11051,6 +11485,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
         if b.inp.msa_pos_mask.p != 0 { set_msa_inputs(b, m, pos, seqs, n_ub_streams, n_tps); }
         if b.inp.kp_pool_cells.p != 0 { set_kpool_inputs(b, c, m, pos, seqs); }
+        if b.inp.hf_pool_idxs.p != 0 { set_hf_pool_inputs(b, m, pos, seqs, idxs); }
+        if m.hp.arch == model::Arch.HyV4Flash && b.inp.engram_ids.len > 0 { set_hf_engram_inputs(b, m, tokens, pos, seqs); }
         if b.inp.ple_rows.p != 0 { set_ple_inputs(b, m, tokens, pos, seqs); }
         if m.hp.arch == model::Arch.Deepseek4 || m.hp.arch == model::Arch.Deepseek41 {
             ds_set_inputs(b, ds_csa, 0);
