@@ -261,6 +261,10 @@ fn build_ffn(g: G&, c: Clip&, cur_in: ggml::Tensor, ly: ClipLayer) -> ggml::Tens
     return cur;
 }
 
+fn to_f16(ctx: ggml::Ctx, t: ggml::Tensor) -> ggml::Tensor {
+    return if ggml::tensor_type(t) == ggml::TYPE_F16 { t } else { ggml::cast(ctx, t, ggml::TYPE_F16) };
+}
+
 // Attention over all the positions (build_attn), with flash attention or,
 // off, KQ, its softmax and KQV; q, k, v: [d_head, n_head, n_pos, 1].
 fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
@@ -271,8 +275,9 @@ fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::
     let q = ggml::permute(ctx, q_cur, 0, 2, 1, 3);
     var cur = ggml::NONE;
     if c.flash_attn {
-        let k = ggml::cast(ctx, ggml::permute(ctx, k_cur, 0, 2, 1, 3), ggml::TYPE_F16);
-        let v = ggml::cast(ctx, ggml::permute(ctx, v_cur, 0, 2, 1, 3), ggml::TYPE_F16);
+        // cast before the permutation, none when already F16
+        let k = ggml::permute(ctx, to_f16(ctx, k_cur), 0, 2, 1, 3);
+        let v = ggml::permute(ctx, to_f16(ctx, v_cur), 0, 2, 1, 3);
         cur = ggml::flash_attn_ext(ctx, q, k, v, ggml::NONE, kq_scale, 0.0, 0.0);
         ggml::prec_set_acc(cur, ggml::PREC_F32);
         cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));

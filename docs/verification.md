@@ -247,6 +247,10 @@ their one state: the state set to zero before its first ubatch (`rs_z`), the
 rows read, and the extra states (none) copied. They change nothing for one
 sequence, but without them the scheduler placed their neighbours otherwise,
 and the long prompts of plamo-2 and Falcon-H1 went on with other text.
+Since llama.cpp 8f3abefc7 (7b74cb92d) the layers read the state from the
+cache: gathered and moved into its cell first, with no rows when it is
+already there (every ubatch after the first), and RWKV's shift state is
+read before the new one is stored over it.
 With `-ngl 10` on Qwen3 and gemma-3 270M, the server's 29 requests are the
 same as llama-server's (one chat request, with no limit, goes on for over
 3000 tokens in both), and so are llama-parallel's clients (one cache, and a
@@ -421,6 +425,19 @@ EOS around the whole; refused with `--no-jinja`, and with a multimodal
 model not ported yet. Three requests against llama-server with the flag
 (special tokens typed in the user's text, and none) give the same prompt
 token counts and answers.
+
+`--grammar`, `--grammar-file`, `-j` and `-jf` are each request's default, as
+llama-server takes its sampling from the command line's: a completion
+follows them unless the request sets its own `grammar` or `json_schema`. A
+chat request with none of its own (no `response_format`, no tools in use)
+gives `-j`'s schema to the template, and a schema's grammar the template
+does not use is dropped (`apply_sampling`, 57577675a); a user's grammar is
+kept and not fed the generation prompt. Eleven requests against
+llama-server (Qwen3 0.6B: completions with no constraint, a schema and a
+grammar; chats with thinking on and off, tools with `auto` and `none`,
+`response_format` text and json_object, a grammar and a schema) and
+`/props` give the same responses with `-j`, with `--grammar` and with
+neither.
 
 ### Slot files (--slot-save-path)
 
@@ -867,6 +884,12 @@ of the table above (gemma-3's sliding window among them), and on Qwen3 0.6B
 also with a seed, without the shared prompt and with `--junk`;
 `tools/batched` writes the same 4 sequences as llama-batched.
 
+At llama.cpp 8f3abefc7 the rows of a single sequence are listed in the
+order of their positions, those of several in cell order (`get_seq_cells`):
+a freed cell taken again does not change the order of the attention sum.
+And a cell shared by several sequences is taken again once the window
+hides it from all of them, each losing the positions up to it (ce94c097b).
+
 Without `-kvu`, each sequence has a stream of `n_ctx / n_seq_max` cells
 (padded to 256) of its own, in the same tensors, one stream after another,
 as `llama_kv_cache` with `n_stream > 1`: a batch splits into ubatches of the
@@ -895,8 +918,9 @@ Trinity Nano and tiny-aya.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
-through the chat template, the images decoded by stb_image (llama.cpp's
-`vendor/`, unchanged), resized as Pillow does in fixed point, sliced, and
+through the chat template, the images decoded by Wuffs through its stb
+interface, as RGBA with the alpha dropped (llama.cpp's `vendor/wuffs`,
+unchanged), resized as Pillow does in fixed point, sliced, and
 encoded by a vision transformer whose embeddings the text model reads in
 place of tokens. So far the SigLIP encoder with the projectors of gemma3
 (the image fitted in a square, average-pooled, its tokens attending to each
@@ -904,7 +928,11 @@ other) and idefics3 (SmolVLM: a grid of slices and an overview, the pixel
 shuffle). Its embeddings are the same bytes as `MTMD_DEBUG_EMBEDDINGS` dumps,
 and its responses, greedy, are the same as llama-mtmd-cli's with SmolVLM
 256M and gemma-3 4B, on the jpeg of llama.cpp's tests and on images of
-600x600, 600x400 (padded slices) and 1300x900 (a 3x2 grid).
+600x600, 600x400 (padded slices) and 1300x900 (a 3x2 grid). With Wuffs (llama.cpp
+8f3abefc7) and the keys and values cast to F16 before their permutation in
+flash attention, SmolVLM's responses are the same on that jpeg, a
+quality-80 one, an RGB, a grey and an RGBA PNG (alpha across the width),
+and gemma-3 4B's on the jpeg and the RGBA PNG.
 
 ## tools/tts
 
