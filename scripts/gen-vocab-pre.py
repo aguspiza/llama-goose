@@ -327,29 +327,29 @@ class Translator:
     def switch(self, out, indent):
         pad = "    " * indent
         self.take("switch"), self.take("("), self.take("type"), self.take(")"), self.take("{")
-        first = True
         default = None
+        out.append(f"{pad}match t {{")
         while self.peek()[1] != "}":
             labels = []
             is_default = False
             while self.peek()[1] in ("case", "default"):
                 if self.take()[1] == "case":
-                    labels.append(goose_name(self.take()[1]))
+                    labels.append(goose_name(self.take()[1]).split(".")[-1])
                 else:
                     is_default = True
                 self.take(":")
             body = []
-            self.statements(body, indent + 1, {"case", "default", "}"})
+            self.statements(body, indent + 2, {"case", "default", "}"})
             if is_default:
                 default = body
                 continue
-            cond = " || ".join(f"t == {t}" for t in labels)
-            out.append(f"{pad}{'if' if first else '} else if'} {cond} {{")
+            out.append(f"{pad}    {', '.join(labels)} => {{")
             out += body
-            first = False
+            out.append(f"{pad}    }},")
         self.take("}")
-        out.append(f"{pad}}} else {{")
+        out.append(f"{pad}    _ => {{")
         out += default
+        out.append(f"{pad}    }},")
         out.append(f"{pad}}}")
 
 

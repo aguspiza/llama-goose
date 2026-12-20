@@ -442,129 +442,166 @@ fn get_bpe_pre(t: Pre, regexes: vocab_regex::Regex[>..]&) -> bool {
     let tekken_words_c = vocab_regex::alt(vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::star(vocab_regex::of_set(upper_ascii))), vocab_regex::plus(vocab_regex::of_set(lower_ascii))), vocab_regex::opt(contractions_i)), vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(upper_ascii))), vocab_regex::star(vocab_regex::of_set(lower_ascii))), vocab_regex::opt(contractions_i)));
     let deepseek3 = vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::of_set(ascii_punct), vocab_regex::plus(vocab_regex::of_set(ascii_alpha))), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::none_of([crlf, vocab_regex::L(), vocab_regex::P(), vocab_regex::S()]))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::L(), vocab_regex::M()))))), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::S())))), vocab_regex::star(vocab_regex::of_set(crlf)))), spaces);
     var byte_encode = true;
-    if t == Pre.Flint {
-        regexes.push(num3);
-        regexes.push(cjk_run);
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::S())))), vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.FlintWords));
-    } else if t == Pre.Llama3 || t == Pre.Dbrx || t == Pre.Smaug || t == Pre.Chatglm4 {
-        regexes.push(llama3);
-    } else if t == Pre.Jais2 {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 512, 512), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 256, 256), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 128, 128), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 64, 64), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 32, 32), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 16, 16), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 8, 8), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 4, 4), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 1, 2), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::of_set(vocab_regex::space()))));
-    } else if t == Pre.DeepseekLlm {
-        regexes.push(vocab_regex::regex_of_set(crlf));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃"))))));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("!-/:-~！-／：-～‘-‟　-。"))))));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::eol())));
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-龥ࠀ-一가-퟿")))));
-        regexes.push(num_run);
-    } else if t == Pre.Deepseek3Llm || t == Pre.HunyuanDense || t == Pre.JoyaiLlm || t == Pre.HyV4 {
-        regexes.push(num3);
-        regexes.push(cjk_run);
-        regexes.push(vocab_regex::regex(deepseek3));
-    } else if t == Pre.Spark2_5 {
-        regexes.push(num3);
-        regexes.push(cjk_run);
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::of_set(ascii_punct), vocab_regex::plus(vocab_regex::of_set(ascii_alpha))), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::none_of([crlf, vocab_regex::L(), vocab_regex::P(), vocab_regex::S()]))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::L(), vocab_regex::M()))))), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::S()))))), vocab_regex::of_set(crlf)), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
-        regexes.push(num1);
-    } else if t == Pre.Youtu {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("가-힣ㄱ-ㆎ"))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("！…“”‘’—：；，、-〿︰-﹏")))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("ㄅ-ㄯ")))), vocab_regex::plus(vocab_regex::of_set(cjk))), vocab_regex::Fast.Youtu));
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
-    } else if t == Pre.DeepseekCoder {
-        regexes.push(vocab_regex::regex_of_set(crlf));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::P())))));
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-龥ࠀ-一가-퟿")))));
-        regexes.push(num1);
-    } else if t == Pre.Falcon {
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::any_of([vocab_regex::cpt_set('$'), vocab_regex::cpt_set('+'), vocab_regex::cpt_set('<'), vocab_regex::cpt_set('='), vocab_regex::cpt_set('>'), vocab_regex::cpt_set('^'), vocab_regex::cpt_set('~'), vocab_regex::cpt_set('|'), vocab_regex::cpt_set('`')]))))));
-        regexes.push(gpt2);
-        regexes.push(vocab_regex::regex(vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("0", "9")), 3, 3)));
-    } else if t == Pre.Starcoder || t == Pre.Refact || t == Pre.CommandR || t == Pre.Smollm || t == Pre.Codeshell || t == Pre.Exaone || t == Pre.Minerva || t == Pre.Mellum2 {
-        regexes.push(num1);
-        regexes.push(gpt2);
-    } else if t == Pre.Gpt2 || t == Pre.Mpt || t == Pre.Olmo || t == Pre.Jais || t == Pre.Trillion || t == Pre.GraniteDocling {
-        regexes.push(gpt2);
-    } else if t == Pre.Stablelm2 || t == Pre.Qwen2 || t == Pre.Hunyuan || t == Pre.SolarOpen || t == Pre.Grok2 {
-        regexes.push(qwen2);
-    } else if t == Pre.Bilge {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L()))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.Llama3Nc));
-    } else if t == Pre.Raon {
-        {
-            let letters = vocab_regex::plus(vocab_regex::cat(vocab_regex::of_set(vocab_regex::set_minus(vocab_regex::L(), cjk)), vocab_regex::star(vocab_regex::of_set(vocab_regex::M()))));
-            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(cjk))), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), letters), vocab_regex::star(vocab_regex::cat(vocab_regex::of_cpt(' '), letters)))), num3_right), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces), vocab_regex::Fast.Raon));
-        }
-    } else if t == Pre.Qwen35 {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::L(), vocab_regex::M()))))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::M(), vocab_regex::N()])))), vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.Qwen35));
-    } else if t == Pre.Poro || t == Pre.Bloom || t == Pre.Gpt3Finnish || t == Pre.Viking {
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::ranges("(|.,!?…。，、।۔،)")]))))));
-        if t == Pre.Viking {
+    match t {
+        Flint => {
+            regexes.push(num3);
+            regexes.push(cjk_run);
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::S())))), vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.FlintWords));
+        },
+        Llama3, Dbrx, Smaug, Chatglm4 => {
+            regexes.push(llama3);
+        },
+        Jais2 => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 512, 512), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 256, 256), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 128, 128), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 64, 64), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 32, 32), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 16, 16), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 8, 8), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 4, 4), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::space()), 1, 2), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::of_set(vocab_regex::space()))));
+        },
+        DeepseekLlm => {
+            regexes.push(vocab_regex::regex_of_set(crlf));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃"))))));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("!-/:-~！-／：-～‘-‟　-。"))))));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::eol())));
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-龥ࠀ-一가-퟿")))));
+            regexes.push(num_run);
+        },
+        Deepseek3Llm, HunyuanDense, JoyaiLlm, HyV4 => {
+            regexes.push(num3);
+            regexes.push(cjk_run);
+            regexes.push(vocab_regex::regex(deepseek3));
+        },
+        Spark2_5 => {
+            regexes.push(num3);
+            regexes.push(cjk_run);
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::of_set(ascii_punct), vocab_regex::plus(vocab_regex::of_set(ascii_alpha))), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::none_of([crlf, vocab_regex::L(), vocab_regex::P(), vocab_regex::S()]))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::L(), vocab_regex::M()))))), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::S()))))), vocab_regex::of_set(crlf)), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
             regexes.push(num1);
-        }
-    } else if t == Pre.Tekken || t == Pre.Nemotron3_5Embd {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words, vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
-    } else if t == Pre.TekkenNum3 {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words, num3_right), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 2)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
-    } else if t == Pre.Chameleon {
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::cat(vocab_regex::lit("<sentinel:"), vocab_regex::plus(vocab_regex::of_set(vocab_regex::range_str("0", "9")))), vocab_regex::of_cpt('>'))));
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::cat(vocab_regex::lit("IMGIMG"), vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("A", "I")), 1, 4)), vocab_regex::of_cpt('Z'))));
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::cpt_set('\t'), vocab_regex::cpt_set('\n')])), vocab_regex::lit("    ")), vocab_regex::lit("  "))));
-        regexes.push(num1);
-        regexes.push(vocab_regex::regex_of_set(vocab_regex::set_or(vocab_regex::P(), ascii_punct)));
-        regexes.push(gpt2);
-    } else if t == Pre.Gpt4o || t == Pre.MinimaxM2 || t == Pre.GraniteEmbMulti {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words_c, vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
-    } else if t == Pre.TinyAya {
-        regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 1, 3), vocab_regex::ahead(vocab_regex::cat(vocab_regex::star(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 3, 3)), vocab_regex::word_b()))), vocab_regex::Fast.Afmoe));
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
-    } else if t == Pre.KimiK2 {
-        {
-            let upper_k2 = vocab_regex::set_minus(upper, vocab_regex::han());
-            let lower_k2 = vocab_regex::set_minus(lower, vocab_regex::han());
-            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::han())), vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::star(vocab_regex::of_set(upper_k2))), vocab_regex::plus(vocab_regex::of_set(lower_k2))), vocab_regex::opt(contractions_i))), vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(upper_k2))), vocab_regex::star(vocab_regex::of_set(lower_k2))), vocab_regex::opt(contractions_i))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.KimiK2));
-        }
-    } else if t == Pre.Superbpe {
-        regexes.push(num_run);
-        regexes.push(vocab_regex::regex(vocab_regex::ahead(vocab_regex::cat(vocab_regex::plus(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 3, 3)), vocab_regex::not_ahead(vocab_regex::of_set(vocab_regex::digit()))))));
-    } else if t == Pre.Bailingmoe {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::lit("'"), vocab_regex::icase(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::cpt_set('s'), vocab_regex::cpt_set('d'), vocab_regex::cpt_set('m'), vocab_regex::cpt_set('t')])), vocab_regex::lit("ll")), vocab_regex::lit("ve")), vocab_regex::lit("re")))), vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::of_set(crlf))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
-    } else if t == Pre.SeedCoder {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::N(), crlf]))))), spaces)));
-    } else if t == Pre.Ufakzeka {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L()))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces)));
-    } else if t == Pre.Afmoe {
-        regexes.push(vocab_regex::regex(num3_right, vocab_regex::Fast.Afmoe));
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ")))));
-        regexes.push(vocab_regex::regex(deepseek3));
-    } else if t == Pre.Laguna {
-        regexes.push(newlines);
-        regexes.push(qwen2);
-    } else if t == Pre.ExaoneMoe {
-        {
-            let letter = vocab_regex::cat(vocab_regex::of_set(vocab_regex::L()), vocab_regex::star(vocab_regex::of_set(vocab_regex::M())));
-            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::cat(letter, vocab_regex::star(vocab_regex::cat(vocab_regex::of_cpt(' '), letter)))))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::opt(vocab_regex::of_set(crlf_slash)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::of_set(crlf))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
-        }
-    } else if t == Pre.Gemma4 || t == Pre.SarvamMoe || t == Pre.DomynSmall || t == Pre.Mmbert {
-        regexes.push(newlines);
-        byte_encode = false;
-    } else if t == Pre.Minicpm5 {
-        regexes.push(num3);
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::N()))), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces)));
-    } else if t == Pre.K2Horizon {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::L(), vocab_regex::M(), vocab_regex::cpt_set(0x200C), vocab_regex::cpt_set(0x200D)]))))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.K2Horizon));
-    } else if t == Pre.Soprano {
-        regexes.push(num1);
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::L(), vocab_regex::N(), vocab_regex::cpt_set('_')])))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::L(), vocab_regex::N(), vocab_regex::cpt_set('_'), vocab_regex::space()]))))));
-        byte_encode = false;
-    } else if t == Pre.Zonos3 {
-        regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::rep(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::N()])), 2, -1)), vocab_regex::star(vocab_regex::of_set(crlf_slash)))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_cpt(' ')), vocab_regex::not_ahead(vocab_regex::of_set(not_space))))));
-    } else if t == Pre.Whitespace {
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(not_space))));
-        byte_encode = false;
-    } else {
-        regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::any_of([vocab_regex::cpt_set('$'), vocab_regex::cpt_set('+'), vocab_regex::cpt_set('<'), vocab_regex::cpt_set('='), vocab_regex::cpt_set('>'), vocab_regex::cpt_set('^'), vocab_regex::cpt_set('~'), vocab_regex::cpt_set('|')]))))));
-        regexes.push(gpt2);
-        regexes.push(num_run);
-        regexes.push(vocab_regex::regex(vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("0", "9")), 3, 3)));
+        },
+        Youtu => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("가-힣ㄱ-ㆎ"))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("！…“”‘’—：；，、-〿︰-﹏")))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("ㄅ-ㄯ")))), vocab_regex::plus(vocab_regex::of_set(cjk))), vocab_regex::Fast.Youtu));
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
+        },
+        DeepseekCoder => {
+            regexes.push(vocab_regex::regex_of_set(crlf));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::P())))));
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-龥ࠀ-一가-퟿")))));
+            regexes.push(num1);
+        },
+        Falcon => {
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::any_of([vocab_regex::cpt_set('$'), vocab_regex::cpt_set('+'), vocab_regex::cpt_set('<'), vocab_regex::cpt_set('='), vocab_regex::cpt_set('>'), vocab_regex::cpt_set('^'), vocab_regex::cpt_set('~'), vocab_regex::cpt_set('|'), vocab_regex::cpt_set('`')]))))));
+            regexes.push(gpt2);
+            regexes.push(vocab_regex::regex(vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("0", "9")), 3, 3)));
+        },
+        Starcoder, Refact, CommandR, Smollm, Codeshell, Exaone, Minerva, Mellum2 => {
+            regexes.push(num1);
+            regexes.push(gpt2);
+        },
+        Gpt2, Mpt, Olmo, Jais, Trillion, GraniteDocling => {
+            regexes.push(gpt2);
+        },
+        Stablelm2, Qwen2, Hunyuan, SolarOpen, Grok2 => {
+            regexes.push(qwen2);
+        },
+        Bilge => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L()))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.Llama3Nc));
+        },
+        Raon => {
+            {
+                let letters = vocab_regex::plus(vocab_regex::cat(vocab_regex::of_set(vocab_regex::set_minus(vocab_regex::L(), cjk)), vocab_regex::star(vocab_regex::of_set(vocab_regex::M()))));
+                regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(cjk))), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), letters), vocab_regex::star(vocab_regex::cat(vocab_regex::of_cpt(' '), letters)))), num3_right), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces), vocab_regex::Fast.Raon));
+            }
+        },
+        Qwen35 => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::L(), vocab_regex::M()))))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::M(), vocab_regex::N()])))), vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.Qwen35));
+        },
+        Poro, Bloom, Gpt3Finnish, Viking => {
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::ranges("(|.,!?…。，、।۔،)")]))))));
+            if t == Pre.Viking {
+                regexes.push(num1);
+            }
+        },
+        Tekken, Nemotron3_5Embd => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words, vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
+        },
+        TekkenNum3 => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words, num3_right), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 2)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
+        },
+        Chameleon => {
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::cat(vocab_regex::lit("<sentinel:"), vocab_regex::plus(vocab_regex::of_set(vocab_regex::range_str("0", "9")))), vocab_regex::of_cpt('>'))));
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::cat(vocab_regex::lit("IMGIMG"), vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("A", "I")), 1, 4)), vocab_regex::of_cpt('Z'))));
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::cpt_set('\t'), vocab_regex::cpt_set('\n')])), vocab_regex::lit("    ")), vocab_regex::lit("  "))));
+            regexes.push(num1);
+            regexes.push(vocab_regex::regex_of_set(vocab_regex::set_or(vocab_regex::P(), ascii_punct)));
+            regexes.push(gpt2);
+        },
+        Gpt4o, MinimaxM2, GraniteEmbMulti => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(tekken_words_c, vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
+        },
+        TinyAya => {
+            regexes.push(vocab_regex::regex(vocab_regex::cat(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 1, 3), vocab_regex::ahead(vocab_regex::cat(vocab_regex::star(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 3, 3)), vocab_regex::word_b()))), vocab_regex::Fast.Afmoe));
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(o200k_words, vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf_slash)))), spaces)));
+        },
+        KimiK2 => {
+            {
+                let upper_k2 = vocab_regex::set_minus(upper, vocab_regex::han());
+                let lower_k2 = vocab_regex::set_minus(lower, vocab_regex::han());
+                regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::han())), vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::star(vocab_regex::of_set(upper_k2))), vocab_regex::plus(vocab_regex::of_set(lower_k2))), vocab_regex::opt(contractions_i))), vocab_regex::cat(vocab_regex::cat(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(upper_k2))), vocab_regex::star(vocab_regex::of_set(lower_k2))), vocab_regex::opt(contractions_i))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.KimiK2));
+            }
+        },
+        Superbpe => {
+            regexes.push(num_run);
+            regexes.push(vocab_regex::regex(vocab_regex::ahead(vocab_regex::cat(vocab_regex::plus(vocab_regex::rep(vocab_regex::of_set(vocab_regex::digit()), 3, 3)), vocab_regex::not_ahead(vocab_regex::of_set(vocab_regex::digit()))))));
+        },
+        Bailingmoe => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(vocab_regex::lit("'"), vocab_regex::icase(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::cpt_set('s'), vocab_regex::cpt_set('d'), vocab_regex::cpt_set('m'), vocab_regex::cpt_set('t')])), vocab_regex::lit("ll")), vocab_regex::lit("ve")), vocab_regex::lit("re")))), vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::of_set(crlf))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
+        },
+        SeedCoder => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::N(), crlf]))))), spaces)));
+        },
+        Ufakzeka => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L()))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces)));
+        },
+        Afmoe => {
+            regexes.push(vocab_regex::regex(num3_right, vocab_regex::Fast.Afmoe));
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::ranges("一-鿿㐀-䶿豈-﫿぀-ゟ゠-ヿ･-ﾟ⼀-⿟เ-๿຀-໿ក-៿က-႟ꩠ-ꩿꧠ-꧿가-힯ᄀ-ᇿ")))));
+            regexes.push(vocab_regex::regex(deepseek3));
+        },
+        Laguna => {
+            regexes.push(newlines);
+            regexes.push(qwen2);
+        },
+        ExaoneMoe => {
+            {
+                let letter = vocab_regex::cat(vocab_regex::of_set(vocab_regex::L()), vocab_regex::star(vocab_regex::of_set(vocab_regex::M())));
+                regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::cat(letter, vocab_regex::star(vocab_regex::cat(vocab_regex::of_cpt(' '), letter)))))), vocab_regex::of_set(vocab_regex::N())), vocab_regex::cat(punct, vocab_regex::opt(vocab_regex::of_set(crlf_slash)))), vocab_regex::cat(vocab_regex::star(vocab_regex::of_set(vocab_regex::space())), vocab_regex::of_set(crlf))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::not_ahead(vocab_regex::of_set(not_space)))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())))));
+            }
+        },
+        Gemma4, SarvamMoe, DomynSmall, Mmbert => {
+            regexes.push(newlines);
+            byte_encode = false;
+        },
+        Minicpm5 => {
+            regexes.push(num3);
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::L())))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::N()))), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces)));
+        },
+        K2Horizon => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(vocab_regex::alt(contractions_i, vocab_regex::cat(prefix, vocab_regex::plus(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::L(), vocab_regex::M(), vocab_regex::cpt_set(0x200C), vocab_regex::cpt_set(0x200D)]))))), vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3)), vocab_regex::cat(punct, vocab_regex::star(vocab_regex::of_set(crlf)))), spaces), vocab_regex::Fast.K2Horizon));
+        },
+        Soprano => {
+            regexes.push(num1);
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::plus(vocab_regex::of_set(vocab_regex::space())), vocab_regex::plus(vocab_regex::of_set(vocab_regex::any_of([vocab_regex::L(), vocab_regex::N(), vocab_regex::cpt_set('_')])))), vocab_regex::plus(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::L(), vocab_regex::N(), vocab_regex::cpt_set('_'), vocab_regex::space()]))))));
+            byte_encode = false;
+        },
+        Zonos3 => {
+            regexes.push(vocab_regex::regex(vocab_regex::alt(vocab_regex::alt(vocab_regex::rep(vocab_regex::of_set(vocab_regex::N()), 1, 3), vocab_regex::cat(vocab_regex::cat(vocab_regex::opt(vocab_regex::of_cpt(' ')), vocab_regex::rep(vocab_regex::of_set(vocab_regex::none_of([vocab_regex::space(), vocab_regex::L(), vocab_regex::N()])), 2, -1)), vocab_regex::star(vocab_regex::of_set(crlf_slash)))), vocab_regex::cat(vocab_regex::plus(vocab_regex::of_cpt(' ')), vocab_regex::not_ahead(vocab_regex::of_set(not_space))))));
+        },
+        Whitespace => {
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(not_space))));
+            byte_encode = false;
+        },
+        _ => {
+            regexes.push(vocab_regex::regex(vocab_regex::plus(vocab_regex::of_set(vocab_regex::set_or(vocab_regex::P(), vocab_regex::any_of([vocab_regex::cpt_set('$'), vocab_regex::cpt_set('+'), vocab_regex::cpt_set('<'), vocab_regex::cpt_set('='), vocab_regex::cpt_set('>'), vocab_regex::cpt_set('^'), vocab_regex::cpt_set('~'), vocab_regex::cpt_set('|')]))))));
+            regexes.push(gpt2);
+            regexes.push(num_run);
+            regexes.push(vocab_regex::regex(vocab_regex::rep(vocab_regex::of_set(vocab_regex::range_str("0", "9")), 3, 3)));
+        },
     }
     return byte_encode;
 }
