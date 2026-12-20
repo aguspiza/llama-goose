@@ -1111,6 +1111,15 @@ memory breakdown from `fit_params -fitp on` is llama-fit-params' with 22 and
 same layers as llama.cpp (30, 23, 21, 15). At 13500, llama.cpp reads 15517
 MiB free and the port 15518, so 23 layers (2017 MiB) fit only here.
 
+qwen4exp's PLE conv is the direct depthwise conv when the layers' device runs
+it, as `resolve_fused_ops` probes it (llama.cpp d820375bd). When the probe
+turns it off, it falls back to im2col and a product, with llama.cpp's
+warnings: for example a GPU without a BF16 kernel, which the real model's
+conv weights need. Here no device turns it off (the tiny models' weights
+are not BF16), so the fallback is transcribed and not compared. Forced on
+the CPU, it gives other logits than the direct conv the reference used:
+the product sums in another order.
+
 Node by node (`compare-node-sums.py`, LFM3-Audio, `-ngl 10`): the same
 nodes in the same order and on the same backends as llama.cpp's
 (`GGML_SCHED_DEBUG=2`, which the port prints again when it is set: ggml's

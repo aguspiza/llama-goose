@@ -67,6 +67,7 @@ struct Context {
     unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
                                  // cells' rows when fused_kv_rows; else each has a stream of its own
     fused_kv_rows: bool = true,  // resolved by init: the cache's device runs attention over rows
+    fused_conv_2d_dw: bool = true,   // resolved by init: the layers' device runs the direct depthwise conv (qwen4exp's PLE)
     n_seq_max: i64 = 1,          // the sequences, and the tokens of a ubatch, that size
     n_outputs_max: i64 = 0,      // the most outputs of a ubatch (cparams.n_outputs_max), 0 for its every
                                  // token: only for measure's worst case
@@ -95,6 +96,8 @@ var embd_out: f32[>..] = [];
 var fa_nodes: ggml::Tensor[>..] = [];
 var fa_layers: i64[>..] = [];
 var fa_rows: bool[>..] = [];         // over the cache's rows (flash_attn_ext_rows)
+var dw_nodes: ggml::Tensor[>..] = [];   // the direct depthwise convs (LLM_FUSED_OP_CONV_2D_DW), and their layers
+var dw_layers: i64[>..] = [];
 
 // llama.cpp pads the context to 256 cells.
 fn pad_to(n: i64, to: i64) -> i64 { (n + to - 1) / to * to }
@@ -392,15 +395,17 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
 fn resolve_fused_attn(c: Context&, m: model::Model&, quiet: bool) {
     c.fused_kv_rows = false;
     if c.flash_attn_auto {
-        c.flash_attn = resolve_probe(c, m, quiet, false);
+        c.flash_attn = resolve_probe(c, m, quiet, Probe.Fa);
         c.flash_attn_auto = false;
     }
     // a unified cache attends to the cells of each sequence only; the k-pool (QSA) selection
     // attends through row lists whenever the cache has a single stream
     if c.unified || (m.hp.indexer_kpool > 0 && c.n_seq_max == 1) {
         c.fused_kv_rows = c.flash_attn;
-        if c.fused_kv_rows { c.fused_kv_rows = resolve_probe(c, m, quiet, true); }
+        if c.fused_kv_rows { c.fused_kv_rows = resolve_probe(c, m, quiet, Probe.FaRows); }
     }
+    // only the PLE conv uses the direct depthwise conv; without it, im2col and a product
+    if m.hp.ple_conv_kernel > 0 { c.fused_conv_2d_dw = resolve_probe(c, m, quiet, Probe.ConvDw); }
 }
 
 // llama_uses_kv_rows: whether the attention of a unified cache reads the
@@ -411,14 +416,20 @@ fn uses_kv_rows(c: Context&, m: model::Model&) -> bool {
            m.hp.indexer_top_k == 0 && m.hp.arch != model::Arch.Inkling2;
 }
 
+// The fused ops resolve_probe checks: flash attention over the whole
+// cache, over its rows, and the direct depthwise conv.
+enum Probe { Fa, FaRows, ConvDw }
+
 // A probe (resolve_fused_ops' resolve): a graph of one token per sequence
 // over the whole cache, over its rows or not, split by the scheduler; false
-// if one of its flash attention nodes goes to another device than its
-// layer's (model.dev_layer), with llama.cpp's warnings (none when quiet).
-fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, rows: bool) -> bool {
-    let probe_name = if rows { "Flash Attention over K/V rows" } else { "Flash Attention" };
+// if one of the op's nodes goes to another device than its layer's
+// (model.dev_layer), with llama.cpp's warnings (none when quiet).
+fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool {
+    let probe_name = match op { Fa => "Flash Attention", FaRows => "Flash Attention over K/V rows", ConvDw => "direct depthwise conv" };
     let n_seqs = c.n_seq_max;
-    let use_rows = rows;
+    let rows = op == Probe.FaRows;
+    // the probe of an op other than flash attention: with flash attention over rows as resolved
+    let use_rows = if op == Probe.ConvDw { c.fused_kv_rows } else { rows };
     let sh = Shape {
         n_tokens: n_seqs,
         n_outputs: n_seqs,
@@ -443,9 +454,10 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, rows: bool) -> bool
     var name_layer: u8[>..] = [];
     var name_fa: u8[>..] = [];
     var mismatch = false;
-    for t, k in fa_nodes {
-        guard fa_rows[k] == rows else { continue; }
-        let il = fa_layers[k];
+    let nodes = if op == Probe.ConvDw { dw_nodes[..] } else { fa_nodes[..] };
+    for t, k in nodes {
+        guard op == Probe.ConvDw || fa_rows[k] == rows else { continue; }
+        let il = if op == Probe.ConvDw { dw_layers[k] } else { fa_layers[k] };
         let on_gpu_fa = ggml::sched_get_tensor_backend(c.sched, t).p == m.gpu_backend.p;
         let on_gpu_layer = m.gpu >= 0 && il >= m.i_gpu_start && il - m.i_gpu_start < m.n_gpu_layers;
         guard on_gpu_fa != on_gpu_layer else { continue; }
@@ -6657,13 +6669,26 @@ fn build_ple(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, emb: gg
     let last = ggml::view_3d(ctx, padded, hist, hc_dim, 1, ggml::nb(padded, 1), ggml::nb(padded, 2),
                              ggml::row_size(ggml::tensor_type(padded), ggml::ne(padded, 0) - hist));
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, ggml::view_2d(ctx, states_all, hist * hc_dim, 1, ggml::nb(states_all, 1), 0)));
-    // the direct depthwise conv (cparams.fused_conv_2d_dw): each channel an image of one row
-    // (llama.cpp's im2col + mul_mat fallback for a device without the op is not ported)
-    let img = ggml::reshape_4d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim, 1);
-    let knl = ggml::reshape_4d(ctx, ly.ple_conv1d, kern, 1, 1, hc_dim);
-    let y = ggml::conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, dil as i32, 1);
-    // [n_tokens, hc_dim, 1] -> [hc_dim, n_tokens, 1]
-    var conv_out = ggml::cont(ctx, ggml::transpose(ctx, ggml::reshape_3d(ctx, y, n_tokens, hc_dim, 1)));
+    var conv_out = ggml::NONE;
+    if c.fused_conv_2d_dw {
+        // the direct depthwise conv: each channel an image of one row
+        let img = ggml::reshape_4d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim, 1);
+        let knl = ggml::reshape_4d(ctx, ly.ple_conv1d, kern, 1, 1, hc_dim);
+        let y = ggml::conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, dil as i32, 1);
+        dw_nodes.push(y);
+        dw_layers.push(il);
+        // [n_tokens, hc_dim, 1] -> [hc_dim, n_tokens, 1]
+        conv_out = ggml::cont(ctx, ggml::transpose(ctx, ggml::reshape_3d(ctx, y, n_tokens, hc_dim, 1)));
+    } else {
+        // a device without the dilated depthwise conv: im2col and a product
+        let padded2 = ggml::reshape_3d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim);
+        let kshape = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, kern, 1);
+        let im = ggml::im2col(ctx, kshape, padded2, 1, 0, 0, 0, dil as i32, 0, false, ggml::TYPE_F32);
+        let x = ggml::reshape_4d(ctx, im, kern, n_tokens, hc_dim, 1);
+        var y = ggml::mul_mat(ctx, ly.ple_conv1d, x);
+        y = ggml::cont(ctx, ggml::permute(ctx, y, 2, 1, 0, 3));
+        conv_out = ggml::reshape_3d(ctx, y, hc_dim, n_tokens, 1);
+    }
     conv_out = ggml::silu(ctx, conv_out);
     conv_out = ggml::reshape_3d(ctx, conv_out, n_embd, hc, n_tokens);
     return ggml::add(ctx, hidden, ggml::add(ctx, gated, conv_out));
@@ -11103,6 +11128,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     fa_nodes.clear();
     fa_layers.clear();
     fa_rows.clear();
+    dw_nodes.clear();
+    dw_layers.clear();
     let has_swa = m.hp.swa_type != model::Swa.None;
     // the attention's masks: F16 for flash attention, else F32 (build_attn_inp_kv)
     let mask_type: i32 = if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 };
