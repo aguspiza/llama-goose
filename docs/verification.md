@@ -415,6 +415,13 @@ the tool rules of the parsers. Fifteen requests against llama-server
 validation errors and json's own for a missing key) give the same
 responses and tool calls.
 
+`--no-chat-input-special` tokenizes each part of a chat prompt on its own,
+the user's input (Jinja's input mark) without its special tokens, BOS and
+EOS around the whole; refused with `--no-jinja`, and with a multimodal
+model not ported yet. Three requests against llama-server with the flag
+(special tokens typed in the user's text, and none) give the same prompt
+token counts and answers.
+
 ### Slot files (--slot-save-path)
 
 `POST /slots/:id?action=save` with `{"filename": ...}` writes what

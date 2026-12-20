@@ -102,6 +102,7 @@ var use_jinja = true;
 var reasoning_format = chat_render::ReasoningFormat.Deepseek;
 var enable_thinking = true;
 var prefill_assistant = true;
+var chat_input_special = true;       // false: the user input of a chat prompt tokenized without special tokens
 var ts = chat_apply::Templates { .. };
 var tmpl_src: u8[>..] = [];             // the chat templates' sources, for /props
 var tmpl_tool_src: u8[>..] = [];
@@ -3383,6 +3384,21 @@ fn has_number(v: i64) -> bool {
     return false;
 }
 
+// tokenize_chat_prompt without chat_input_special: each part of the
+// rendered prompt on its own, the user's input without its special tokens;
+// BOS and EOS around the whole sequence, not around each part.
+fn tokenize_chat_parts(out: i32[>..]&) {
+    if vocab::add_bos { out.push(vocab::special_bos_id); }
+    var start = 0;
+    for p in chat_render::prompt_parts {
+        var part: i32[>..] = [];
+        vocab::tokenize(chat_render::prompt[start..p.end], false, !chat_render::is_input(p), part);
+        out.append(part);
+        start = p.end;
+    }
+    if vocab::add_eos { out.push(vocab::special_eos_id); }
+}
+
 fn route_chat() {
     let body = body_json();
     reset_task(ResponseKind.OaiChat);
@@ -3410,7 +3426,9 @@ fn route_chat() {
     if jdoc::contains(body, "reasoning_format") { t_reasoning_format = reasoning_format_from_name(jdoc::get_str(body, "reasoning_format", "")); }
     apply_chat_session();
     var tokens: i32[>..] = [];
-    if mm { mtmd_prompt(prompt, tokens); } else { vocab::tokenize(prompt, true, true, tokens); }
+    if mm { mtmd_prompt(prompt, tokens); }
+    else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
+    else { tokenize_chat_parts(tokens); }
     start(tokens);
 }
 
@@ -3739,6 +3757,15 @@ fn setup() {
     cache_limit_size = if p.cache_ram_mib < 0 { 0 } else { p.cache_ram_mib * 1024 * 1024 };
     cache_idle = p.cache_idle_slots;
     use_jinja = p.use_jinja;
+    chat_input_special = p.chat_input_special;
+    if !chat_input_special {
+        // the legacy template engine does not mark user input
+        if !use_jinja {
+            log("srv  server_setup: --no-chat-input-special is not compatible with --no-jinja");
+            exit(1);
+        }
+        log("srv  server_setup: --no-chat-input-special is experimental and not a security feature, do not rely on it to prevent prompt injection");
+    }
     reasoning_format = match p.reasoning_format {
         None => chat_render::ReasoningFormat.None, DeepseekLegacy => chat_render::ReasoningFormat.DeepseekLegacy,
         _ => chat_render::ReasoningFormat.Deepseek,
@@ -3801,6 +3828,8 @@ fn setup() {
         }
         log(str("loaded multimodal model, '", mmproj_path, "'"));
         mm = true;
+        // its prompt's parts tokenized one by one through mtmd (tokenize_chat_prompt's media path)
+        if !chat_input_special { die("--no-chat-input-special with a multimodal model: not ported yet"); }
         if ctx_shift {
             ctx_shift = false;
             write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");

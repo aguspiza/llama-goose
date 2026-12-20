@@ -44,7 +44,7 @@ enum Opt {
     CachePrompt, CacheReuse, Metrics, Props, Slots, SlotSavePath, MediaPath, MediaAllowPrivateUrls,
     ModelsDir, ModelsPreset, ModelsMax, ModelsMemoryMargin, ModelsAutoload, Jinja, ReasoningFormat,
     Reasoning, ReasoningEffort, ReasoningBudget, ReasoningBudgetMessage, ReasoningPreserve,
-    ChatTemplate, ChatTemplateFile, SkipChatParsing, PrefillAssistant, SlotPromptSimilarity,
+    ChatTemplate, ChatTemplateFile, SkipChatParsing, PrefillAssistant, ChatInputSpecial, SlotPromptSimilarity,
     LoraInitWithoutApply, SleepIdleSeconds, SimpleIo, PositiveFile, NegativeFile, PcaBatch, PcaIter, Method, LogDisable, LogFile, LogJsonl, LogPromptsDir,
     LogColors, Verbose, Offline, Verbosity, LogPrefix, LogTimestamps, SpecDraftHf, SpecDraftThreads,
     SpecDraftThreadsBatch, SpecDraftCpuMask, SpecDraftCpuRange, SpecDraftCpuStrict, SpecDraftPrio,
@@ -1122,6 +1122,9 @@ fn add_options(ex: Example) {
     }
     if add(Opt.PrefillAssistant, Kind.Bool, "--prefill-assistant", "--no-prefill-assistant", "", "", "LLAMA_ARG_PREFILL_ASSISTANT", EX_SERVER, 0, 0) {
         h("whether to prefill the assistant's response if the last message is an assistant message (default: prefill enabled)\nwhen this flag is set, if the last message is an assistant message then it will be treated as a full message and not prefilled\n");
+    }
+    if add(Opt.ChatInputSpecial, Kind.Bool, "--chat-input-special", "--no-chat-input-special", "", "", "LLAMA_ARG_CHAT_INPUT_SPECIAL", EX_SERVER, 0, 0) {
+        h("experimental: whether to parse special tokens from user input messages in chat completions, does not affect the raw /completions endpoint (default: enabled)\nnote: this is not a security feature, do not rely on it to prevent prompt injection");
     }
     if add(Opt.SlotPromptSimilarity, Kind.Str, "-sps --slot-prompt-similarity", "", "SIMILARITY", "", "", EX_SERVER, 0, 0) {
         h("how much the prompt of a request must match the prompt of a slot in order to use that slot (default: ");

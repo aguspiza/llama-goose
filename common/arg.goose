@@ -155,6 +155,7 @@ root struct Params {
     reasoning_format: ReasonFmt = ReasonFmt.Deepseek,
     enable_reasoning: i64 = -1,
     prefill_assistant: bool = true,
+    chat_input_special: bool = true,    // false: special tokens in the user input of chats tokenized as text
     webui: bool = true,              // ui
     endpoint_slots: bool = true,
     endpoint_metrics: bool = false,
@@ -949,6 +950,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         ChatTemplate => { params.chat_template.clear(); params.chat_template.append(v); },
         ChatTemplateFile => { read_into(v, params.chat_template); },
         PrefillAssistant => { params.prefill_assistant = b; },
+        ChatInputSpecial => { params.chat_input_special = b; },
         Offline => { download::offline = true; },
         ListDevices => { print_devices(); exit(0); },
         Device => {
