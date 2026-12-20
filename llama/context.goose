@@ -363,6 +363,14 @@ fn resolve_fused_attn(c: Context&, m: model::Model&, quiet: bool) {
     }
 }
 
+// llama_uses_kv_rows: whether the attention of a unified cache reads the
+// rows of each sequence's cells (kv_rows_active: its graph's flash
+// attention is the fused one over rows), so that sequences can share cells.
+fn uses_kv_rows(c: Context&, m: model::Model&) -> bool {
+    return c.unified && c.fused_kv_rows && c.flash_attn && has_attn_cache(c, m) && m.hp.arch != model::Arch.T5 &&
+           m.hp.indexer_top_k == 0 && m.hp.arch != model::Arch.Inkling2;
+}
+
 // A probe (resolve_fused_ops' resolve): a graph of one token per sequence
 // over the whole cache, over its rows or not, split by the scheduler; false
 // if one of its flash attention nodes goes to another device than its

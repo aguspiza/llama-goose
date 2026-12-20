@@ -269,6 +269,16 @@ struct Slot {
     paused: bool = false,
     preempt_n: i64 = 0,
     preempt_epoch: i64 = 0,
+    // prompt sharing: n_task its request's prompt tokens, can_donate whether another request may copy
+    // them; donor the busy slot it waits for, until that one's task donor_task has its first n_donor
+    // tokens, then copies them; meanwhile its prompt is wait_at..wait_at + wait_len of wait_prompts
+    n_task: i64 = 0,
+    can_donate: bool = false,
+    donor: i64 = -1,
+    donor_task: i64 = -1,
+    n_donor: i64 = 0,
+    wait_at: i64 = 0,
+    wait_len: i64 = 0,
 }
 var slots: Slot[>..] = [];
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
@@ -1978,6 +1988,9 @@ fn release(s: i64) {
     slots[s].paused = false;
     slots[s].out = -1;
     slots[s].used_at = clock_ns();
+    if slots[s].donor >= 0 { wait_prompts.free_slice(waiting_prompt(s)); }
+    slots[s].donor = -1;
+    slots[s].can_donate = false;
     n_slot_release++;
 }
 
@@ -2266,6 +2279,83 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
     }
 }
 
+//
+// prompt sharing (server_slot_sched::select_donor, start_waiting_slots): a
+// request waits for a busy slot whose prompt starts as its own, until that
+// slot has processed the start they share, then takes it: its sequence gets
+// the same cells. Only with a unified cache whose attention reads each
+// sequence's cells as rows, so that the cells can be shared; not across
+// images, nor with a checkpointed model (a sliding window, a recurrent
+// state), whose memory llama-server copies whole at a split.
+//
+var can_share_prompt = false;
+let N_DONOR_MIN = 256;              // the fewest tokens a donor must give past those the slot has
+var wait_prompts = slice_pool<i32> {};
+
+fn waiting_prompt(s: i64) -> i32[:] { wait_prompts.items[slots[s].wait_at..slots[s].wait_at + slots[s].wait_len] }
+// the prompt of slot o's request
+fn task_tokens(o: i64) -> const i32[:] {
+    if slots[o].donor >= 0 { return waiting_prompt(o); }
+    return slot_tokens[o * c.n_ctx_seq..o * c.n_ctx_seq + slots[o].n_task];
+}
+
+// find_donor: the busy slot with the longest start of prompt in common, past
+// the tokens slot s has by N_DONOR_MIN (the furthest along of two); -1 none.
+fn find_donor(s: i64, prompt: const i32[:]) -> i64, i64 {
+    guard slots[s].can_donate else { return -1, 0; }
+    let n_have = lcp(slot_cached(s), prompt);
+    var best = -1;
+    var n_best = 0;
+    var n_done_best = 0;
+    for o in slots.len {
+        guard o != s && slots[o].busy && slots[o].can_donate else { continue; }
+        // what the slot has now, and what it has once its prompt is processed
+        let n_done = lcp(slot_cached(o), prompt);
+        let n_cur = max(lcp(task_tokens(o), prompt), n_done);
+        guard n_cur >= n_have + N_DONOR_MIN else { continue; }
+        if n_cur > n_best || (n_cur == n_best && n_done > n_done_best) {
+            best = o;
+            n_best = n_cur;
+            n_done_best = n_done;
+        }
+    }
+    return best, n_best;
+}
+
+// start_waiting_slots: each waiting slot whose donor has the tokens it waits
+// for, or no longer works on that request, copies what the donor has of its
+// prompt, if more than its own, and starts.
+fn start_waiting_slots() {
+    for s in slots.len {
+        guard slots[s].busy && slots[s].donor >= 0 else { continue; }
+        let d = slots[s].donor;
+        var prompt: i32[>..] = [];
+        prompt.append(waiting_prompt(s));
+        let same_task = slots[d].busy && slots[d].task == slots[s].donor_task;
+        let n_donor = if same_task { lcp(slot_cached(d), prompt) } else { 0 };
+        if same_task && !slots[d].generating && n_donor < slots[s].n_donor { continue; }
+        let n_have = lcp(slot_cached(s), prompt);
+        if n_donor > n_have {
+            log(str("slot start_waitin: id  ", s, " | task ", slots[s].task, " | copying the first ", n_donor, " tokens of the prompt from slot ",
+                    d, " (n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
+            // copy_prefix_to: the donor's tokens and cells, no data copied
+            forget(s);
+            let n_all = slots[d].n_kv;
+            for k in n_donor { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
+            if n_donor == n_all { context::seq_cp(c, d, s, -1, -1); } else { context::seq_cp(c, d, s, 0, n_donor); }
+            slots[s].n = n_donor;
+            slots[s].n_kv = n_donor;
+        } else {
+            log(str("slot start_waitin: id  ", s, " | task ", slots[s].task, " | nothing to copy from slot ", d, " (n_donor = ", n_donor,
+                    ", n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
+        }
+        wait_prompts.free_slice(waiting_prompt(s));
+        slots[s].donor = -1;
+        load(s);
+        begin_prompt(s, prompt, false);
+    }
+}
+
 // And whether the slot's prompt goes to the prompt cache, and a better one
 // comes from it (server_slot_plan's update_cache): when the request keeps
 // less than half of it, when the slot was the least recently used, or when
@@ -2386,6 +2476,36 @@ fn start(prompt: const i32[:]) {
         exceed_n_ctx = n_ctx_slot();
         fail(ErrorKind.ExceedContext, str("request (", prompt.len, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
     }
+    slots[s].n_task = prompt.len;
+    var has_media = false;
+    for t in prompt { if t == vocab::TOKEN_NULL { has_media = true; } }
+    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media;
+    let donor, n_donor = find_donor(s, prompt);
+    if donor >= 0 {
+        let run = wait_prompts.alloc_copy(prompt);
+        slots[s].wait_at = wait_prompts.items.range_index(run);
+        slots[s].wait_len = run.len;
+        slots[s].donor = donor;
+        slots[s].donor_task = slots[donor].task;
+        slots[s].n_donor = n_donor;
+        slots[s].generating = false;
+        slots[s].reply = reply_to;
+        slots[s].busy = true;
+        slots[s].task = n_tasks;
+        n_tasks++;
+        loaded = s;
+        log(str("slot process_sing: id  ", s, " | task ", slots[s].task, " | waiting for slot ", donor, " to process the first ", n_donor, " tokens of the prompt"));
+        return;
+    }
+    slots[s].task = n_tasks;
+    n_tasks++;
+    begin_prompt(s, prompt, true);
+}
+
+// The prompt of slot s's request against what its cache holds (update_slots'
+// start of a prompt): the common prefix kept, from a checkpoint if need be,
+// the rest to process in the steps to come; with_media: its images encoded.
+fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // the cache: the common prefix kept, at least one token to evaluate
     var n_past = 0;
     if t_cache_prompt { n_past = common_prefix(s, prompt); }
@@ -2440,8 +2560,6 @@ fn start(prompt: const i32[:]) {
     slots[s].generating = false;
     slots[s].reply = reply_to;
     slots[s].busy = true;
-    slots[s].task = n_tasks;
-    n_tasks++;
     find_user_starts(s, prompt);
     loaded = s;
     stats = Stats { cache_n: n_past, prompt_n: prompt.len - n_past, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
@@ -2453,7 +2571,7 @@ fn start(prompt: const i32[:]) {
     // the images the cache lacks, encoded (process_mtmd_chunk encodes them
     // as the slot reaches them), to be decoded in the steps to come
     for md in t_media {
-        guard md.at >= n_past else { continue; }
+        guard with_media && md.at >= n_past else { continue; }
         let k = mtmd::chunks[md.chunk];
         var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
         img.buf.append(mtmd::chunk_image(k));
@@ -2476,6 +2594,7 @@ fn step() {
             release(s);
         }
     }
+    start_waiting_slots();
     // a paused request whose tokens are decoded again goes on where it was (pre_decode)
     for s in slots.len {
         guard slots[s].paused && slots[s].n_kv == slots[s].preempt_n else { continue; }
@@ -2528,7 +2647,7 @@ fn step() {
                     slots[s].n_kv++;
                 }
             }
-        } else if slots[s].busy && !slots[s].generating {
+        } else if slots[s].busy && !slots[s].generating && slots[s].donor < 0 {
             let bit: u64 = 1 << s;
             var do_checkpoint = checkpointing();
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
@@ -4530,6 +4649,18 @@ fn setup() {
     if ctx_shift && !context::can_shift(c, m) {
         write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
         ctx_shift = false;
+    }
+    // prompt sharing: the copy shares cells between two slots, which a shift would move for both
+    {
+        let reason: const u8[:] = if n_slots < 2 { "single slot" }
+            else if !kv_unified { "it needs --kv-unified" }
+            else if ctx_shift { "not compatible with --context-shift" }
+            else if m.hp.n_swa > 0 { "not supported with a sliding window, it needs --swa-full" }
+            else if !context::uses_kv_rows(c, m) { "the model does not use KV rows" }
+            else { "" };
+        can_share_prompt = reason.len == 0;
+        if can_share_prompt { log("srv    load_model: prompt sharing between slots is enabled"); }
+        else { log(str("srv    load_model: prompt sharing between slots is disabled: ", reason)); }
     }
     if p.cache_disk_path.len > 0 {
         if cache_on {

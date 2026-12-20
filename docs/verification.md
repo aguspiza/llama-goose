@@ -426,6 +426,38 @@ the port, and the two of them together outgrew the runner's 16 GB.
 At llama.cpp 8f3abefc7 (`-t 4 -c 4096 -np 1 --cache-ram 2048`, all 68 on
 GitHub) the requests and chats are the same again on 67; PLM is the other.
 
+### Prompt sharing between slots
+
+With prompt sharing (llama.cpp 7de71dc21), a request whose prompt starts
+like that of a busy slot can take that start instead of processing it
+again. It waits until the busy slot has processed what they share, then
+its sequence gets those cells too (`server_slot_sched::select_donor`,
+`start_waiting_slots`). The busy slot has to give at least 256 tokens more
+than the request's slot already has.
+
+It is on, as in llama-server, with two slots or more on a unified KV cache
+whose attention reads each sequence's cells as rows. The reasons for which
+it is off are llama-server's, printed the same: a single slot, no
+`--kv-unified`, `--context-shift`, a sliding window. llama-server also
+shares a recurrent or hybrid model's prompt, copying the whole memory at a
+split of the busy slot's prompt. Here such a model has one slot, so it is
+off.
+
+Compared with `llama-server` on Qwen3 0.6B, requests sent while another
+processes a 1000 or 1500 token prompt that starts as theirs, the same
+prompt or another ending:
+
+- one request waiting, `-np 2 -kvu`;
+- two waiting for the same slot, `-np 3 -kvu`;
+- three waiting, the default 4 slots, on the CPU and on Vulkan.
+
+The lines that say a request waits and what it copies are the same, but for
+the task numbers, which the port counts differently. So are the replies and
+their cached and evaluated tokens, and the line of each disabled case:
+`-np 2` without `-kvu`, gemma-2 (a sliding window), `--context-shift`.
+
+Not shared: prompts with images.
+
 ### The prompt cache on disk (--cache-disk)
 
 `--cache-disk PATH` (llama.cpp 571cefad8) keeps the prompts the RAM cache
