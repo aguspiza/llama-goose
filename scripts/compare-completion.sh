@@ -14,7 +14,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 "$bin/llama-completion" "$@" < "$in" 2> "$tmp/ref.err" | tr -d '\r' > "$tmp/ref.out"
-"$root/tools/completion.exe" "$@" < "$in" > "$tmp/goose.out" 2> "$tmp/goose.err"
+"$root/tools/completion" "$@" < "$in" > "$tmp/goose.out" 2> "$tmp/goose.err"
 if cmp -s "$tmp/ref.out" "$tmp/goose.out"; then
     echo "same output ($(wc -c < "$tmp/ref.out") bytes)"
 else

@@ -93,6 +93,9 @@ var base_n_predict = -1;
 var base_n_keep = 0;
 var ctx_shift = false;                   // --context-shift
 var base_stops: u8[>..] = [];           // --reverse-prompt, each ended by a NUL
+var base_grammar: u8[>..] = [];         // --grammar or --json-schema's
+var base_grammar_type = arg::GrammarType.None;
+var base_json_schema: u8[>..] = [];     // --json-schema: a chat request's when it sets none
 var n_batch = 2048;
 var model_path: u8[>..] = [];
 var model_name: u8[>..] = [];
@@ -425,7 +428,7 @@ var t_stops: u8[>..] = [];              // each ended by a NUL
 var t_logit_bias: LogitBias[>..] = [];
 var t_grammar: u8[>..] = [];
 var t_grammar_lazy = false;
-var t_grammar_user = false;           // the request's own "grammar": not prefilled
+var t_grammar_type = arg::GrammarType.None;  // a user's grammar is not prefilled
 var t_trig_types: chat_render::Trigger[>..] = [];
 var t_trig_values: u8[>..] = [];        // each ended by a NUL
 var t_trig_tokens: i32[>..] = [];       // the token of a TOKEN trigger, else -1
@@ -454,8 +457,9 @@ fn reset_task(res_type: ResponseKind) {
     t_stops.append(base_stops);
     t_logit_bias.clear();
     t_grammar.clear();
+    t_grammar.append(base_grammar);
+    t_grammar_type = base_grammar_type;
     t_grammar_lazy = false;
-    t_grammar_user = false;
     t_trig_types.clear();
     t_trig_values.clear();
     t_trig_tokens.clear();
@@ -617,9 +621,15 @@ fn eval_params(data: i64) {
                 if jdoc::is_obj(v) && jdoc::len(v) == 0 { schema.append("{\"type\":\"object\"}"); } else { jdoc::dump(schema, v); }
                 t_grammar.clear();
                 if !json_schema::to_grammar(schema, t_grammar) { field_fail(name, str("\"json_schema\": ", json_schema::err)); }
+                t_grammar_type = arg::GrammarType.OutputFormat;
             } else {
                 let g = jdoc::get_str(data, "grammar", "");
-                if g.len > 0 { t_grammar.clear(); t_grammar.append(g); t_grammar_user = true; }
+                if g.len > 0 {
+                    t_grammar.clear();
+                    t_grammar.append(g);
+                    // "grammar_type" is set by the server for a template's grammar
+                    t_grammar_type = if jdoc::get_str(data, "grammar_type", "") == "tool_calls" { arg::GrammarType.ToolCalls } else { arg::GrammarType.User };
+                }
             }
         }
     }
@@ -1041,6 +1051,13 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
             fail(ErrorKind.InvalidRequest, str("response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: ", ty));
         }
     }
+    // --json-schema when the request sets no constraint of its own and uses no tools
+    let tool_choice_none = jdoc::is_str(tool_choice_v) && jdoc::str_of(tool_choice_v) == "none";
+    if base_json_schema.len > 0 && !(has_tools && !tool_choice_none) && !has_schema && grammar.len == 0 && !jdoc::contains(body, "response_format") {
+        let s = jdoc::parse(base_json_schema);
+        assert(s >= 0);   // parsed when the option was read
+        jdoc::dump(json_schema_text, s);
+    }
     if json_schema_text == "{}" { json_schema_text.clear(); json_schema_text.append("{\"type\":\"object\"}"); }
 
     guard jdoc::contains(body, "messages") else { fail(ErrorKind.InvalidRequest, "'messages' is required"); }
@@ -1278,13 +1295,23 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
     if stream && jdoc::get_bool(body, "logprobs", false) && has_tools { fail(ErrorKind.InvalidRequest, "logprobs is not supported with tools + stream"); }
 }
 
+// common_grammar_needs_prefill: a grammar of the server's own goes past the
+// generation prompt, a user's does not.
+fn needs_prefill(t: arg::GrammarType) -> bool {
+    return match t { OutputFormat, ToolCalls => true, _ => false };
+}
+
 // apply_chat_session: the template's grammar, triggers, stops and parser.
 fn apply_chat_session() {
     t_chat = true;
     if chat_render::grammar.len > 0 {
         t_grammar.clear();
         t_grammar.append(chat_render::grammar);
-        t_grammar_user = false;
+        t_grammar_type = arg::GrammarType.ToolCalls;
+    } else if t_grammar_type == arg::GrammarType.OutputFormat {
+        // a schema's grammar the template does not use would refuse the generation prompt
+        t_grammar.clear();
+        t_grammar_type = arg::GrammarType.None;
     }
     t_grammar_lazy = chat_render::grammar_lazy;
     t_gen_prompt.clear();
@@ -1806,7 +1833,7 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, t_logit_bias);
     stash::keep(st, t_grammar);
     stash::keep_value(st, t_grammar_lazy);
-    stash::keep_value(st, t_grammar_user);
+    stash::keep_value(st, t_grammar_type);
     stash::keep(st, t_trig_types);
     stash::keep(st, t_trig_values);
     stash::keep(st, t_trig_tokens);
@@ -2207,7 +2234,7 @@ fn start(prompt: const i32[:]) {
                 else if ty == chat_render::Trigger.Word { grammar::add_trigger_word(nth(t_trig_values, i)); }
                 else { fail(ErrorKind.NotSupported, "regex grammar triggers are not supported yet"); }
             }
-        } else if !t_grammar_user && t_gen_prompt.len > 0 {
+        } else if needs_prefill(t_grammar_type) && t_gen_prompt.len > 0 {
             // the generation prompt is in the prompt already: the grammar goes past it
             var ids: i32[>..] = [];
             vocab::tokenize(t_gen_prompt, false, true, ids);
@@ -3404,25 +3431,15 @@ fn route_chat() {
     reset_task(ResponseKind.OaiChat);
     var prompt: u8[>..] = [];
     chat_prompt(body, prompt);
-    // the request as a completion's: its own grammar fields give way to the template's
+    // the request as a completion's (the command line's grammar the default); the
+    // template's grammar, when it has one, takes the place of the request's
     eval_params(body);
-    t_grammar.clear();
+    // the session owns these
     t_grammar_lazy = false;
     t_trig_types.clear();
     t_trig_values.clear();
     t_trig_tokens.clear();
     t_preserved.clear();
-    let g = jdoc::get_str(body, "grammar", "");
-    if g.len > 0 { t_grammar.append(g); t_grammar_user = true; }
-    {
-        // response_format and json_schema went through the template; else a schema of the request's own
-        let s = jdoc::get(body, "json_schema");
-        if chat_render::grammar.len == 0 && !jdoc::is_null(s) && g.len == 0 {
-            var schema: u8[>..] = [];
-            jdoc::dump(schema, s);
-            if !json_schema::to_grammar(schema, t_grammar) { fail(ErrorKind.InvalidRequest, str("Field 'json_schema': \"json_schema\": ", json_schema::err)); }
-        }
-    }
     if jdoc::contains(body, "reasoning_format") { t_reasoning_format = reasoning_format_from_name(jdoc::get_str(body, "reasoning_format", "")); }
     apply_chat_session();
     var tokens: i32[>..] = [];
@@ -3773,6 +3790,9 @@ fn setup() {
     enable_thinking = p.enable_reasoning != 0;
     prefill_assistant = p.prefill_assistant;
     base_stops.append(p.antiprompt);
+    base_grammar.append(p.grammar);
+    base_grammar_type = p.grammar_type;
+    base_json_schema.append(p.json_schema);
     var sp = p.sampling;
     // the server downloads the model (common_params_handle_models) itself
     download::resolve(model_path, mmproj_path, !p.no_mmproj);

@@ -54,6 +54,7 @@ enum Kind { Void, Bool, Int, Str, StrStr }
 enum ConvMode { Auto, Disabled, Enabled }            // common_conversation_mode
 enum FaType { Auto, Disabled, Enabled }              // llama_flash_attn_type
 enum ReasonFmt { None, Auto, Deepseek, DeepseekLegacy }  // common_reasoning_format
+enum GrammarType { None, User, OutputFormat, ToolCalls }  // common_grammar_type
 
 // common_params: the fields the port's programs read. The lists hold their
 // strings each ended by a NUL.
@@ -73,6 +74,8 @@ root struct Params {
     flash_attn: FaType = FaType.Auto,
     sampling: sampler::Params = sampler::Params { .. },
     grammar: u8[>..] = [],           // sampling.grammar's text
+    grammar_type: GrammarType = GrammarType.None,
+    json_schema: u8[>..] = [],       // sampling.json_schema: what an output-format grammar was built from
     model_path: u8[>..] = [],        // model.path
     mmproj_path: u8[>..] = [],       // mmproj.path
     model_alias: u8[>..] = [],       // a set: sorted, no repeats
@@ -698,8 +701,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Mirostat => { params.sampling.mirostat = n; params.sampling.user_set |= sampler::USER_MIROSTAT; },
         MirostatLr => { params.sampling.mirostat_eta = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_ETA; },
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
-        Grammar => { params.grammar.clear(); params.grammar.append(v); },
-        GrammarFile => { read_into(v, params.grammar); },
+        Grammar => { params.grammar.clear(); params.grammar.append(v); user_grammar(); },
+        GrammarFile => { read_into(v, params.grammar); user_grammar(); },
         JsonSchema => { schema_grammar(v); },
         JsonSchemaFile => {
             var schema: u8[>..] = [];
@@ -989,6 +992,14 @@ fn schema_grammar(schema: const u8[:]) {
     if !json_schema::to_grammar(schema, g) { invalid(json_schema::err); }
     params.grammar.clear();
     params.grammar.append(g);
+    params.grammar_type = GrammarType.OutputFormat;
+    params.json_schema.clear();
+    params.json_schema.append(schema);
+}
+
+fn user_grammar() {
+    params.grammar_type = GrammarType.User;
+    params.json_schema.clear();
 }
 
 // -fitt: MiB per device, split at , and /; the first is the host's.
