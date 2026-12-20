@@ -336,7 +336,10 @@ writes its text now (greedy and with a seed, a short prompt, a translation
 and an 818-token one with `-ub 1024`, on the CPU and the GPU, with `-fa`
 auto, on and off), and a prompt longer than a ubatch stops both with
 llama.cpp's `encode` error and exit code 1 (`tools/simple` and
-`llama-simple` too). With it, 67 of the 68 models write the same text with
+`llama-simple` too). Since 8f3abefc7 a prompt longer than a batch (2048)
+aborts llama-completion in `common_batch::get_sub_batch` before the
+encoder, and tools/completion aborts there too, through `ggml_abort`
+(the same message, its path given as `common/common.cpp`). With it, 67 of the 68 models write the same text with
 `-ngl 99`; PLM is the other.
 
 Past the context, with `--context-shift` (`-c 256`, 600 tokens, greedy, 8

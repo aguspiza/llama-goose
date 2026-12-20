@@ -4,9 +4,20 @@
 #include "ggml-cpu.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 typedef struct { void * data; int64_t len; } lg_bytes;
 typedef struct { float * data; int64_t len; } lg_f32s;
+
+// ggml_abort with a message made in Goose (llama.cpp's GGML_ABORT outside
+// ggml): the message and a backtrace on stderr, then abort().
+void lg_abort(lg_bytes file, int64_t line, lg_bytes msg) {
+    char f[256];
+    char m[1024];
+    snprintf(f, sizeof f, "%.*s", (int) file.len, (const char *) file.data);
+    snprintf(m, sizeof m, "%.*s", (int) msg.len, (const char *) msg.data);
+    ggml_abort(f, (int) line, "%s", m);
+}
 
 struct ggml_context * lg_init(int64_t mem_size, bool no_alloc) {
     struct ggml_init_params p = { (size_t) mem_size, NULL, no_alloc };

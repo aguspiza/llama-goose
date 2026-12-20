@@ -340,6 +340,11 @@ fn main() {
     // an encoder-decoder model: the prompt through the encoder, the decoder
     // started from its start token
     if model::has_encoder(m) {
+        // common_batch_get_one: a batch of at most n_batch tokens (llama_batch_ext's n_tokens_max)
+        if embd_inp.len > n_batch {
+            ggml::abort_at("common/common.cpp", 2771, str("get_sub_batch: failed to add token ", embd_inp[n_batch], " at index ", n_batch,
+                                                        " (error -1, n = ", embd_inp.len, ")\n"));
+        }
         if !context::encode(c, m, embd_inp) {
             write_stderr("llama_completion : failed to eval\n");
             console::cleanup();
