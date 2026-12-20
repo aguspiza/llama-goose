@@ -507,8 +507,8 @@ fn num_i_hard(data: i64, cur: i64, lo: i64, hi: i64, a: const u8[:], b: const u8
     return x;
 }
 
-fn num_f(data: i64, cur: f32, lo: f32, hi: f32, a: const u8[:]) -> f32 {
-    let v, name = field(data, a);
+fn num_f(data: i64, cur: f32, lo: f32, hi: f32, a: const u8[:], b: const u8[:] = "") -> f32 {
+    let v, name = field(data, a, b);
     guard v >= 0 else { return cur; }
     want_num(v, name);
     let x: f32 = jdoc::num_of(v) as f32;
@@ -559,7 +559,7 @@ fn eval_params(data: i64) {
     t_sp.dynatemp_range = num_f(data, t_sp.dynatemp_range, -F_MAX, F_MAX, "dynatemp_range");
     t_sp.dynatemp_exponent = num_f(data, t_sp.dynatemp_exponent, -F_MAX, F_MAX, "dynatemp_exponent");
     t_sp.penalty_last_n = num_i_hard(data, t_sp.penalty_last_n, 0, I32_MAX, "repeat_last_n");
-    t_sp.penalty_repeat = num_f(data, t_sp.penalty_repeat, -F_MAX, F_MAX, "repeat_penalty");
+    t_sp.penalty_repeat = num_f(data, t_sp.penalty_repeat, -F_MAX, F_MAX, "repeat_penalty", "repetition_penalty");
     t_sp.penalty_freq = num_f(data, t_sp.penalty_freq, -F_MAX, F_MAX, "frequency_penalty");
     t_sp.penalty_present = num_f(data, t_sp.penalty_present, -F_MAX, F_MAX, "presence_penalty");
     t_sp.dry_multiplier = num_f(data, t_sp.dry_multiplier, -F_MAX, F_MAX, "dry_multiplier");
@@ -2057,17 +2057,24 @@ fn is_user_start(s: i64, pos: i64) -> bool {
 // create_checkpoint: before the batch, whose last n_cur tokens are slot s's, is decoded.
 fn create_checkpoint(s: i64, n_cur: i64, pos_min: i64, pos_max: i64) {
     let task = slots[s].task;
-    // once the list is full, those within the step of an earlier one go, but this request's
-    var last = -1;
-    var i = 0;
-    while i < ckpts.len && n_checkpoints(s) + 1 >= n_ctx_checkpoints {
-        if ckpts[i].slot != s { i++; continue; }
-        if ckpts[i].task != task && last >= 0 && ckpts[i].n_tokens <= last + CHECKPOINT_MIN_STEP {
-            drop_checkpoint(i);
-            continue;
+    // kept: this request's, those of the last min-step tokens and the oldest; before the last
+    // min-step tokens, only the newest of every min-step span
+    {
+        let n_tokens_new = slots[s].n_kv - n_cur;
+        var mine: i64[>..] = [];
+        for i in ckpts.len { if ckpts[i].slot == s { mine.push(i); } }
+        var next = n_tokens_new;
+        var gone: i64[>..] = [];     // from the newest back, so dropping them in this order keeps the rest's places
+        var q = mine.len;
+        while q > 0 {
+            q--;
+            let ck = ckpts[mine[q]];
+            let keep = ck.task == task || q == 0 || ck.n_tokens + CHECKPOINT_MIN_STEP >= n_tokens_new ||
+                       ck.n_tokens + CHECKPOINT_MIN_STEP <= next;
+            if !keep { gone.push(mine[q]); continue; }
+            next = ck.n_tokens;
         }
-        last = ckpts[i].n_tokens;
-        i++;
+        for i in gone { drop_checkpoint(i); }
     }
     while n_checkpoints(s) >= n_ctx_checkpoints {
         var j = 0;
