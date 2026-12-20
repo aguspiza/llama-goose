@@ -463,6 +463,10 @@ none of them in the slot files themselves:
   result that begins as a user message (`<|im_start|>user\n<tool_response>`)
   is a tool's.
 
+At llama.cpp 8f3abefc7 (`-t 4 -c 4096 --cache-ram 2048`) the slot files and
+the responses are the same on 67 of the 68 models; PLM, which llama.cpp does
+not load, is the other.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens
@@ -489,7 +493,10 @@ Linux, both built on the same runner, `-t 4 -c 512`), all 68 models of
 `scripts/regression-models.txt` give the same at every step: the
 recurrent ones (mamba, mamba2, RWKV 6 and 7) and the hybrids (Jamba,
 Falcon-H1, granite-4.0-h, plamo-2, Nemotron-H) among them. PLM, which
-llama.cpp does not load, fails the same way on both sides.
+llama.cpp does not load, fails the same way on both sides. At llama.cpp
+8f3abefc7 the same again on all 68, once flan-t5's dense position bias
+(`kq_b`) was added to the mask in attention without flash attention, as
+`build_attn_mha` does: without it, its session file differed.
 
 ## What bit-identical results need from the build
 
