@@ -602,6 +602,7 @@ struct Inputs {
     // sequences', and the tail past the first
     s_copy_main: ggml::Tensor = ggml::NONE,
     s_copy_tail: ggml::Tensor = ggml::NONE,
+    s_copy_rows: ggml::Tensor = ggml::NONE,  // the rows gathered: none when the state is in place
     attn_scale: ggml::Tensor,    // mistral3: [1, 1, n_tokens], the queries' scales
     pos_bucket: ggml::Tensor,    // t5: [n_kv, n_tokens], the relative position buckets
     cross_embd: ggml::Tensor,    // t5: the encoder's output
@@ -729,13 +730,21 @@ fn rs_copy_extra(b: Build&, s: ggml::Tensor, states_all: ggml::Tensor, state_siz
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, extra, ggml::view_2d(ctx, s, state_size, 0, ggml::nb(s, 1), ggml::nb(s, 1))));
 }
 
-// build_rs without a getter of its own: the state's rows.
+// build_rs without a getter of its own: the state gathered and moved into
+// its cell, then read from the cache (a view the readers must take before
+// the new state is stored over it). In place, the gather and the move have
+// no rows.
 fn build_rs(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
+    let ctx = b.ctx;
     let states = rs_states(b, s, state_size);
-    let states_all = ggml::get_rows(b.ctx, states, b.inp.s_copy);
-    let out = ggml::view_2d(b.ctx, states_all, state_size, 1, ggml::nb(states_all, 1), 0);
+    let n_rows = ggml::ne(b.inp.s_copy_rows, 0);
+    let states_all = ggml::get_rows(ctx, states, b.inp.s_copy_rows);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
+        ggml::view_2d(ctx, states_all, state_size, n_rows, ggml::nb(states_all, 1), 0),
+        ggml::view_2d(ctx, states, state_size, n_rows, ggml::nb(states, 1), 0)));
+    let out = ggml::view_2d(ctx, states, state_size, 1, ggml::nb(states, 1), 0);
     ggml::build_forward_expand(b.gf, out);
-    rs_copy_extra(b, s, states_all, state_size, 0);
+    rs_copy_extra(b, s, states_all, state_size, 1 - n_rows);
     return out;
 }
 
@@ -2804,6 +2813,8 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             ggml::view_3d(ctx, att_norm, n_embd, 1, 1, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), (n_tokens - 1) * n_embd * ggml::element_size(att_norm)),
             ggml::view_3d(ctx, ffn_norm, n_embd, 1, 1, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), (n_tokens - 1) * n_embd * ggml::element_size(ffn_norm)),
             1);
+        // the shift state can be a view of the cache, read it before the store overwrites it
+        ggml::build_forward_expand(b.gf, x_prev);
         // build_rwkv_token_shift_store
         ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, token_shift, n_embd * hp.token_shift_count, 0),
                                                    ggml::view_1d(ctx, c.r[il], model::n_embd_r(hp), 0)));
@@ -5003,7 +5014,7 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
         let iq4 = ggml::reshape_4d(ctx, iq, n_idx, hd, 1, ns);
         var sc = ggml::mul_mat(ctx, ggml::reshape_4d(ctx, ikp, n_idx, n_ps, 1, ns), iq4);
         ggml::prec_set_acc(sc, ggml::PREC_F32);
-        sc = ggml::add_inplace(ctx, sc, ggml::reshape_4d(ctx, b.inp.msa_pos_mask, n_ps, 1, 1, ns));
+        sc = ggml::add(ctx, sc, ggml::reshape_4d(ctx, b.inp.msa_pos_mask, n_ps, 1, 1, ns));
         let bs = ggml::pool_2d(ctx, sc, ggml::OP_POOL_MAX, blk as i32, 1, blk as i32, 1, 0.0, 0.0);
         let bsf = ggml::add(ctx, bs, ggml::reshape_4d(ctx, b.inp.msa_bias, nblk, 1, 1, ns));
         let idx = ggml::top_k(ctx, bsf, n_top as i32);
@@ -5055,7 +5066,7 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
         var sc = ggml::mul_mat(ctx, ikp, ggml::reshape_2d(ctx, iq_s, n_idx, hd * n_tps));
         ggml::prec_set_acc(sc, ggml::PREC_F32);
         sc = ggml::reshape_3d(ctx, sc, n_ps, hd, n_tps);
-        sc = ggml::add_inplace(ctx, sc, pm_s);
+        sc = ggml::add(ctx, sc, pm_s);
         let bs = ggml::pool_2d(ctx, sc, ggml::OP_POOL_MAX, blk as i32, 1, blk as i32, 1, 0.0, 0.0);
         let bsf = ggml::add(ctx, bs, bias_s);
         let idx = ggml::top_k(ctx, bsf, n_top as i32);
@@ -5073,7 +5084,7 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
         let bmc = ggml::get_rows(ctx, bm2, cb_s);
         var bmx = ggml::cont(ctx, ggml::transpose(ctx, bmc));
         bmx = ggml::reshape_3d(ctx, bmx, n_kv, n_tps, hd);
-        var mask4 = ggml::add_inplace(ctx, bmx, mf_s);
+        var mask4 = ggml::add(ctx, bmx, mf_s);
         mask4 = ggml::cast(ctx, ggml::reshape_4d(ctx, mask4, n_kv, n_tps, 1, hd), ggml::TYPE_F16);
         // the cache's views with the groups on dimension 3
         let kfa = ggml::permute(ctx, k_s, 0, 3, 1, 2);
@@ -5767,8 +5778,8 @@ fn build_qsa_sel(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
         // the lists in whole flash attention tiles: n_group times one token's selection (n_sel_rows)
         let n_group = b.kp_n_group;
         let n_res = n_group * pad_to(n_sel, 256);
-        let sel_rows = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_I32 as i64);
-        let sel = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_F16 as i64);
+        let sel_rows = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_I32);
+        let sel = qsa_top_k_rows(ctx, top_k, score, b.inp.kp_pool_idxs, b.inp.kp_tail_idxs, b.n_kv, n_res, n_group, ggml::TYPE_F16);
         return sel, sel_rows;
     }
     let keep = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F16, b.n_kv), 0.0);
@@ -9775,8 +9786,9 @@ fn fits(seqs: const u64[:]) -> bool {
 
 // The cells of cache k for n tokens (find_slot, not contiguous), counted from
 // its first: free cells from the head on, or from the start when enough
-// cells before the head are free. With a window, a cell of one sequence its
-// next token cannot see is free too.
+// cells before the head are free. With a window, a cell the next token of
+// each of its sequences cannot see is free too (one shared by several after
+// a seq_cp in a unified cache, once out of the window for all of them).
 fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
     let lo = caches[k].lo;
     let size = caches[k].size;
@@ -9798,8 +9810,13 @@ fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
         head_cur++;
         n_tested++;
         var can_use = cell_pos[lo + idx] < 0;
-        if !can_use && swa > 0 && popcount(cell_seqs[lo + idx]) == 1 {
-            can_use = swa_masked(k, cell_pos[lo + idx], next[ctz(cell_seqs[lo + idx])]);
+        if !can_use && swa > 0 {
+            can_use = true;
+            var bits = cell_seqs[lo + idx];
+            while bits != 0 {
+                if !swa_masked(k, cell_pos[lo + idx], next[ctz(bits)]) { can_use = false; break; }
+                bits &= bits - 1;
+            }
         }
         if can_use { idxs.push(idx); }
         if idxs.len == n { break; }
@@ -9808,8 +9825,8 @@ fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
 }
 
 // Places the tokens of a ubatch in the cells idxs of cache k (apply_ubatch).
-// A cell overwritten held a position out of its sequence's window: the
-// positions up to it of that sequence go too, so that each sequence keeps
+// A cell overwritten held a position out of its sequences' window: the
+// positions up to it of each of them go too, so that each sequence keeps
 // the positions from its smallest to its last.
 fn apply_slot(k: i64, idxs: const i64[:], pos: const i64[:], seqs: const u64[:]) {
     let lo = caches[k].lo;
@@ -9817,8 +9834,12 @@ fn apply_slot(k: i64, idxs: const i64[:], pos: const i64[:], seqs: const u64[:])
     for s in 64 { max_rm.push(-1); }
     for idx, i in idxs {
         if cell_pos[lo + idx] >= 0 {
-            let s = ctz(cell_seqs[lo + idx]);
-            max_rm[s] = max(max_rm[s], cell_pos[lo + idx]);
+            var bits = cell_seqs[lo + idx];
+            while bits != 0 {
+                let s = ctz(bits);
+                max_rm[s] = max(max_rm[s], cell_pos[lo + idx]);
+                bits &= bits - 1;
+            }
             caches[k].n_used--;
         }
         cell_pos[lo + idx] = pos[i];
@@ -9853,9 +9874,10 @@ fn n_slices_of(seqs: const u64[:]) -> i64 {
 }
 
 // The cells of cache k each slice attends to (get_kv_rows_slices,
-// get_n_kv_rows, get_seq_cells): in cell order, those of the slice's
-// sequences, and (swa) at a position from the slice's first one's window on;
-// padded with -1 to the longest list, padded to 256.
+// get_n_kv_rows, get_seq_cells): those of the slice's sequences, in position
+// order for a single sequence and in cell order for several, and (swa) at a
+// position from the slice's first one's window on; padded with -1 to the
+// longest list, padded to 256.
 fn kv_rows(k: i64, pos: const i64[:], seqs: const u64[:], n_slices: i64, rows: i32[>..]&) -> i64 {
     let lo = caches[k].lo;
     let size = caches[k].size;
@@ -9890,14 +9912,52 @@ fn kv_rows(k: i64, pos: const i64[:], seqs: const u64[:], n_slices: i64, rows: i
     rows.clear();
     for s in n_slices {
         let start = rows.len;
-        for i in used {
-            let q = cell_pos[lo + i];
-            if q >= 0 && cell_seqs[lo + i] & masks[s] != 0 && q >= p_mins[s] { rows.push(i as i32); }
+        if popcount(masks[s]) == 1 {
+            seq_cells_by_pos(lo, used, masks[s], p_mins[s], rows);
+        } else {
+            for i in used {
+                let q = cell_pos[lo + i];
+                if q >= 0 && cell_seqs[lo + i] & masks[s] != 0 && q >= p_mins[s] { rows.push(i as i32); }
+            }
         }
         guard rows.len - start <= n_rows else { abort("decode: kv rows overflow"); }
         while rows.len - start < n_rows { rows.push(-1); }
     }
     return n_rows;
+}
+
+// The cells of one sequence (mask) at a position from p_min on, in position
+// order, appended to rows: reusing a freed cell must not change the order of
+// the attention sum. Positions without gaps or repeats from the first, all of
+// them kept, go each to its place; else sorted by position, then cell.
+fn seq_cells_by_pos(lo: i64, used: i64, mask: u64, p_min: i64, rows: i32[>..]&) {
+    var cells: i64[>..] = [];
+    var p_lo = 0;
+    var p_hi = 0;
+    for i in used {
+        let q = cell_pos[lo + i];
+        guard q >= 0 && cell_seqs[lo + i] & mask != 0 else { continue; }
+        if cells.len == 0 || q < p_lo { p_lo = q; }
+        if cells.len == 0 || q > p_hi { p_hi = q; }
+        cells.push(i);
+    }
+    guard cells.len > 0 else { return; }
+    let start = rows.len;
+    var dense = p_lo >= p_min && p_hi - p_lo + 1 == cells.len;
+    if dense {
+        rows.resize(start + cells.len, -1);
+        for i in cells {
+            let j = start + cell_pos[lo + i] - p_lo;
+            if rows[j] >= 0 { dense = false; }
+            rows[j] = i as i32;
+        }
+    }
+    // gaps and repeated positions can cancel out in the range check above
+    if !dense {
+        rows.resize(start, 0);
+        sort(cells) { a, b => cell_pos[lo + a] < cell_pos[lo + b] || (cell_pos[lo + a] == cell_pos[lo + b] && a < b) };
+        for i in cells { if cell_pos[lo + i] >= p_min { rows.push(i as i32); } }
+    }
 }
 
 // Runs tokens, at positions n_past.., through the model as sequence 0, in
@@ -10255,6 +10315,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     ggml::set_input(b.inp.s_copy);
     b.inp.s_copy_main = ggml::view_1d(gctx, b.inp.s_copy, 1, 0);
     b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
+    // get_rs_in_place: the one state is in its cell unless it is set to zero first (or reserved)
+    b.inp.s_copy_rows = ggml::view_1d(gctx, b.inp.s_copy, if b.rs_z < 0 { 0 } else { 1 }, 0);
     if m.hp.arch == model::Arch.T5 {
         // before an encode (a graph measured, reserved or probed) the
         // encoder's output as long as the training context, as llama.cpp's
