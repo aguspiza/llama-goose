@@ -1177,8 +1177,10 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
     var rfmt = reasoning_format;
     if jdoc::contains(body, "reasoning_format") { rfmt = reasoning_format_from_name(jdoc::get_str(body, "reasoning_format", "")); }
     var thinking = enable_thinking;
-    if tool_views.len > 0 && tool_choice != chat_render::ToolChoice.None && jdoc::contains(body, "grammar") {
-        fail(ErrorKind.InvalidRequest, "Cannot use custom grammar constraints with tools.");
+    if tool_views.len > 0 && tool_choice != chat_render::ToolChoice.None {
+        if jdoc::contains(body, "grammar") { fail(ErrorKind.InvalidRequest, "Cannot use custom grammar constraints with tools."); }
+        // only a few models natively support response_format and tools, but none have support yet
+        if json_schema_text.len > 0 { fail(ErrorKind.InvalidRequest, "Cannot use response_format or json_schema with tools."); }
     }
     // the template's kwargs: the request's, as JSON
     var kw_text: u8[>..] = [];
