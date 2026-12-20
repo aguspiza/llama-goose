@@ -1244,7 +1244,7 @@ compares; `scripts/test.sh` runs it on the models of
 `tests/data/arch_logits_passing.txt` when `LLAMA_TINY_MODELS` holds them.
 At llama.cpp 8f3abefc7 the tiny models and `tests/data/arch_logits.txt`
 were made again (test-llama-archs makes new ones: gemma4 with experts
-among them), and 158 give llama.cpp's logits, every architecture ported;
+among them), and 158 give llama.cpp's logits, every architecture ported (164 with the six new ones below);
 what the new ones found is in the sync's commits: command-r's and
 cohere2's untied lm_head, exaone4's sliding window from the GGUF,
 qwen2vl's RMS epsilon, grovemoe's adjugate experts, llama4's rope
