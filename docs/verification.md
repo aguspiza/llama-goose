@@ -421,6 +421,8 @@ the ten chats are the same on 67; PLM, which neither loads, is the other.
 Nine of them ran again with `--cache-ram 2048`: with the default 8192 MiB,
 each server reaches about 7.7 GB with minicpm3 4B, llama-server as much as
 the port, and the two of them together outgrew the runner's 16 GB.
+At llama.cpp 8f3abefc7 (`-t 4 -c 4096 -np 1 --cache-ram 2048`, all 68 on
+GitHub) the requests and chats are the same again on 67; PLM is the other.
 
 `tool_choice` takes, as llama.cpp at 8f3abefc7 does, a function by name
 (`{"type": "function", "function": {"name": ...}}`) or a subset of the
