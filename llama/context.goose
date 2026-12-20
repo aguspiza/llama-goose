@@ -1139,20 +1139,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     // a bias by index (inkling2's relative positions) goes into flash attention, a dense one does not
     if kq_b.p != 0 || hp.arch == model::Arch.Grok || !c.flash_attn || (bias.p != 0 && bias_idxs.p == 0) {
         guard rows.p == 0 else { abort("attention over K/V rows needs flash attention"); }
-        var mask_b = mask;
-        if bias.p != 0 {
-            // the bias added to the mask, the indexed one made dense: bias[idx[key, query], head, query]
-            var dense = bias;
-            if bias_idxs.p != 0 {
-                let table = ggml::cont(ctx, ggml::permute(ctx, bias, 1, 0, 2, 3));
-                dense = ggml::get_rows(ctx, table, bias_idxs);
-                dense = ggml::reshape_4d(ctx, dense, ggml::ne(qp, 2), ggml::ne(bias_idxs, 0), ggml::ne(qp, 1), n_slices);
-                dense = ggml::permute(ctx, dense, 2, 0, 1, 3);
-            }
-            dense = ggml::cast(ctx, dense, ggml::tensor_type(mask));
-            mask_b = ggml::add(ctx, dense, mask);
-        }
-        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, kq_b, mask_b, kq_scale, sinks, v_mla, v_trans);
+        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, if bias.p != 0 { bias } else { kq_b }, mask, kq_scale, sinks, v_mla, v_trans,
+                                       bias_idxs, n_slices);
         if il == 0 { trace(b, "kqv_out-0", out); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
         ggml::build_forward_expand(b.gf, out);
         return out;
@@ -1184,10 +1172,24 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
 // or n_kv, n_head], v the same or, v_trans, [n_kv, head, n_head]; the
 // result: [head * n_head, n_tokens].
 fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, v: ggml::Tensor,
-                        kq_b: ggml::Tensor, mask: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE,
-                        v_mla: ggml::Tensor = ggml::NONE, v_trans: bool = false) -> ggml::Tensor {
+                        bias: ggml::Tensor, mask_in: ggml::Tensor, kq_scale: f32, sinks: ggml::Tensor = ggml::NONE,
+                        v_mla: ggml::Tensor = ggml::NONE, v_trans: bool = false,
+                        bias_idxs: ggml::Tensor = ggml::NONE, n_stream: i64 = 1) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
+    // the bias added to the mask, in the mask's type; one by index made dense first: bias[idx[key, query], head, query]
+    var mask = mask_in;
+    if bias.p != 0 {
+        var dense = bias;
+        if bias_idxs.p != 0 {
+            let table = ggml::cont(ctx, ggml::permute(ctx, bias, 1, 0, 2, 3));
+            dense = ggml::get_rows(ctx, table, bias_idxs);
+            dense = ggml::reshape_4d(ctx, dense, ggml::ne(q, 2), ggml::ne(bias_idxs, 0), ggml::ne(q, 1), n_stream);
+            dense = ggml::permute(ctx, dense, 2, 0, 1, 3);
+        }
+        dense = ggml::cast(ctx, dense, ggml::tensor_type(mask));
+        mask = ggml::add(ctx, dense, mask);
+    }
     var kq = ggml::mul_mat(ctx, k, q);
     ggml::prec_set_acc(kq, ggml::PREC_BF16);     // as build_attn_mha
     if hp.arch == model::Arch.Grok {
@@ -1200,7 +1202,6 @@ fn build_attn_mha_no_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::T
         kq = ggml::tanh(ctx, kq);
         kq = ggml::scale(ctx, kq, hp.f_attn_logit_softcapping);
     }
-    if kq_b.p != 0 { kq = ggml::add(ctx, kq, kq_b); }
     kq = ggml::soft_max_ext(ctx, kq, mask, kq_scale, hp.f_max_alibi_bias);
     if sinks.p != 0 { ggml::soft_max_add_sinks(kq, sinks); }
     let vt = if v_trans { v } else { ggml::cont(ctx, ggml::transpose(ctx, v)) };
