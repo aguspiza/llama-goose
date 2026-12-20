@@ -32,17 +32,17 @@ enum Opt {
     Sequences, ContBatching, Mmproj, MmprojUrl, MmprojAuto, MmprojOffload, MmprojDevice, Image,
     ImageMinTokens, ImageMaxTokens, MtmdBatchMaxTokens, VideoFps, VideoTimestampInterval,
     VideoFfmpegDir, Rpc, LoadMode, LazyMode, Numa, Device, ListDevices, OverrideTensor, CpuMoe,
-    NCpuMoe, MoeCacheMib, MoeCacheCpuShare, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
+    NCpuMoe, MoeCacheMib, MoeCacheCpuShare, MoeCacheFit, NCpuFfn, GpuLayers, SplitMode, TensorSplit, MainGpu,
     Fit, FitPrint, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
     HfRepo, HfFile, HfToken, Junk, Output, OutputFrequency, ImatOutputFormat, SaveFrequency, ProcessOutput,
     Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
-    McpServersConfig, McpServersJson, Agent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
+    McpServersConfig, McpServersJson, Agent, UiAgent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
     ApiKeyFile, SslKeyFile, SslCertFile, ChatTemplateKwargs, Timeout, SsePingInterval, ThreadsHttp,
     CachePrompt, CacheReuse, Metrics, Props, Slots, SlotSavePath, MediaPath, MediaAllowPrivateUrls,
-    ModelsDir, ModelsPreset, ModelsMax, ModelsMemoryMargin, ModelsAutoload, Jinja, ReasoningFormat,
+    ModelsDir, ModelsPreset, ModelsMax, ModelsMemoryMargin, ServiceSock, ModelsAutoload, Jinja, ReasoningFormat,
     Reasoning, ReasoningEffort, ReasoningBudget, ReasoningBudgetMessage, ReasoningPreserve,
     ChatTemplate, ChatTemplateFile, SkipChatParsing, PrefillAssistant, ChatInputSpecial, SlotPromptSimilarity,
     LoraInitWithoutApply, SleepIdleSeconds, SimpleIo, PositiveFile, NegativeFile, PcaBatch, PcaIter, Method, LogDisable, LogFile, LogJsonl, LogPromptsDir,
@@ -725,6 +725,9 @@ fn add_options(ex: Example) {
         hf(0.0, 2);
         h(")");
     }
+    if add(Opt.MoeCacheFit, Kind.Void, "--moe-cache-fit", "", "", "", "LLAMA_ARG_MOE_CACHE_FIT", EX_COMMON, 0, 0) {
+        h("pick the MoE cache arguments that are not given from the free memory and the CPUs: the experts kept in the CPU, --moe-cache-mib, --load-mode, --threads, --threads-batch, --ubatch-size and --batch-size");
+    }
     if add(Opt.NCpuFfn, Kind.Int, "-ncffn --n-cpu-ffn", "", "N", "", "LLAMA_ARG_N_CPU_FFN", EX_COMMON, 0, 0) {
         h("keep the dense FFN weights of the first N layers in the CPU\n(dense models; for MoE expert weights use --n-cpu-moe)");
     }
@@ -996,6 +999,9 @@ fn add_options(ex: Example) {
     if add(Opt.Agent, Kind.Bool, "-ag --agent", "-no-ag --no-agent", "", "", "LLAMA_ARG_AGENT", EX_SERVER, 0, 0) {
         h("whether to enable CORS proxy and all built-in tools - do not enable in untrusted environments (default: disabled)\nnote: for security reasons, this will limit --cors-origins to localhost by default");
     }
+    if add(Opt.UiAgent, Kind.Void, "--ui-agent", "", "", "", "LLAMA_ARG_UI_AGENT", EX_SERVER, 0, 0) {
+        h("deprecated and ignored: Llama Chat offers the browser's tools and MCP servers on any llama-server");
+    }
     if add(Opt.Ui, Kind.Bool, "--ui --webui", "--no-ui --no-webui", "", "", "LLAMA_ARG_UI", EX_SERVER, 0, 0) {
         h("whether to enable Llama Chat, the built-in chat app (default: ");
         h(if params.webui { "enabled" } else { "disabled" });
@@ -1098,6 +1104,9 @@ fn add_options(ex: Example) {
         h("for router server, MiB of device memory to keep free per device, unload LRU models until a new one fits (default: ");
         hi(0);
         h(", 0 = disabled)");
+    }
+    if add(Opt.ServiceSock, Kind.Str, "--service-sock", "", "PATH", "", "LLAMA_ARG_SERVICE_SOCK", EX_SERVER, 0, 0) {
+        h("for router server, UNIX socket (ending in .sock) of the service API used by 'llama service' (default: disabled)");
     }
     if add(Opt.ModelsAutoload, Kind.Bool, "--models-autoload", "--no-models-autoload", "", "", "LLAMA_ARG_MODELS_AUTOLOAD", EX_SERVER, 0, 0) {
         h("for router server, whether to automatically load models (default: ");

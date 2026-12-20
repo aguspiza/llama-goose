@@ -54,7 +54,9 @@ llama.cpp's do (`perplexity`'s `-c 512`, `batched`'s prompt, ...).
 `-h` gives the same bytes as llama.cpp's program for `completion`,
 `perplexity`, `batched`, `parallel`, `mtmd_cli` and the server (all their
 options, the cli's 583 lines too, for which there is no llama-cli build to
-compare with). With `completion`, these give the same message and exit
+compare with). At llama.cpp 8f3abefc7 too, with `--moe-cache-fit`,
+`--ui-agent` and `--service-sock` (the server's), but for imatrix: its
+delta-KL probe (`--dkl-probe`, `--probe-chunks`) is not ported yet. With `completion`, these give the same message and exit
 code as `llama-completion`: an unknown argument, a missing value, `-n abc`
 and `-c 99999999999` (`stoi`), `--temp x` (`stof`), `--color maybe`,
 `--repeat-penalty 0`, `--dry-penalty-last-n -2`, `-ot foo`, `-ot a=GPU`,

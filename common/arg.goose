@@ -616,6 +616,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CtxCheckpoints => { params.n_ctx_checkpoints = n; },
         KvUnified => { params.kv_unified = b; },
         CacheRam => { params.cache_ram_mib = n; },
+        UiAgent => { write_stderr("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n"); },
+        ServiceSock => {
+            guard v.len >= 5 && v[v.len - 5..] == ".sock" else { invalid("--service-sock path must end with .sock"); }
+            invalid("not ported");
+        },
         CacheDisk => {
             if !is_dir(v) { invalid(str("not a directory: ", v)); }
             params.cache_disk_path.clear();
