@@ -342,6 +342,14 @@ encoder, and tools/completion aborts there too, through `ggml_abort`
 (the same message, its path given as `common/common.cpp`). With it, 67 of the 68 models write the same text with
 `-ngl 99`; PLM is the other.
 
+At llama.cpp 8f3abefc7, on GitHub (`regression.yml` with
+`scripts/compare-completion.sh`, `-t 4 -c 4096 -n 64 --temp 0 -no-cnv`),
+67 of the 68 models write llama-completion's text and end with its exit
+status with `-p Hello` and with this repository's AGENTS.md as the prompt
+(1500 tokens): gpt2 past its 1024 positions and flan-t5 past a batch abort
+on both sides, after the same text. PLM is the other: llama.cpp aborts
+loading it, the port fails with an error.
+
 Past the context, with `--context-shift` (`-c 256`, 600 tokens, greedy, 8
 threads), `tools/completion` writes the same text as `llama-completion` on
 66 of the 68 models of the regression list: a shift drops half the tokens
