@@ -50,6 +50,7 @@ extern fn nelements(t: Tensor) -> i64 = "ggml_nelements";
 extern fn row_size(typ: i32, ne: i64) -> i64 = "ggml_row_size";
 extern fn nrows(t: Tensor) -> i64 = "ggml_nrows";
 extern fn n_dims(t: Tensor) -> i32 = "ggml_n_dims";
+extern fn get_name(t: Tensor) -> u64 = "ggml_get_name";        // a C string
 // a type's traits: its name (a C string), elements and bytes per block
 let TYPE_COUNT: i32 = 144;
 extern fn type_name(typ: i32) -> u64 = "ggml_type_name";

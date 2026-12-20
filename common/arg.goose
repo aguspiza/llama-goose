@@ -108,6 +108,9 @@ root struct Params {
     ctx_shift: bool = false,
     kv_unified: bool = false,
     cache_ram_mib: i64 = 8192,          // --cache-ram: the server's prompt cache in RAM, -1 no limit, 0 none
+    cache_disk_path: u8[>..] = [],      // --cache-disk: the directory of its prompt cache on disk, empty = none
+    cache_disk_max_size_mib: i64 = -1,  // -1 = no limit
+    cache_disk_min_tokens: i64 = 1024,  // shorter prompts are not saved to disk
     cache_idle_slots: bool = true,
     kv_unified_preempt: bool = true,  // pause and recompute a request when the unified KV cache is full
     warmup: bool = true,
@@ -613,6 +616,19 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CtxCheckpoints => { params.n_ctx_checkpoints = n; },
         KvUnified => { params.kv_unified = b; },
         CacheRam => { params.cache_ram_mib = n; },
+        CacheDisk => {
+            if !is_dir(v) { invalid(str("not a directory: ", v)); }
+            params.cache_disk_path.clear();
+            params.cache_disk_path.append(v);
+        },
+        CacheDiskMaxSize => {
+            if n == 0 || n < -1 { invalid("cache-disk-max-size must be positive or -1 (no limit)"); }
+            params.cache_disk_max_size_mib = n;
+        },
+        CacheDiskMinTokens => {
+            if n < 0 { invalid("cache-disk-min-tokens must be non-negative"); }
+            params.cache_disk_min_tokens = n;
+        },
         CacheIdleSlots => { params.cache_idle_slots = b; },
         KvUnifiedPreempt => { params.kv_unified_preempt = b; },
         Warmup => { params.warmup = b; },

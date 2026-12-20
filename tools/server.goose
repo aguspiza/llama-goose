@@ -263,6 +263,7 @@ struct Slot {
     state_len: i64 = 0,
     task: i64 = -1,                 // its request's number
     last_user: i64 = -1,            // where the prompt's last user message starts, -1 for none
+    n_system: i64 = -1,             // and its first one: the tokens before it are the system prompt's
     // paused because the unified KV cache was full: its first preempt_n tokens to decode again,
     // then it goes on; preempt_epoch the releases seen when it was paused
     paused: bool = false,
@@ -2236,6 +2237,7 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
         i--;
     }
     slots[s].last_user = -1;
+    slots[s].n_system = -1;
     guard t_chat && checkpointing() && chat_render::delim_roles.len > 0 else { return; }
     // common_chat_msg_delimiters::split: at each position the first delimiter
     // whose tokens start there gives the role of the message that starts there
@@ -2257,6 +2259,7 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
             if r == chat_render::Role.User {
                 user_starts.push(s * c.n_ctx_seq + p);
                 slots[s].last_user = p;
+                if slots[s].n_system < 0 { slots[s].n_system = p; }
             }
             break;
         }
@@ -2291,7 +2294,7 @@ fn pick_slot(prompt: const i32[:]) -> i64 {
         }
         pick_update_cache = true;
     }
-    if cache_on { pick_update_cache = pick_update_cache || find_better(ret, prompt) >= 0; }
+    if cache_on { pick_update_cache = pick_update_cache || has_better(ret, prompt); }
     return ret;
 }
 
@@ -3142,7 +3145,8 @@ fn slot_erase(s: i64, id: i64) {
 
 // Its state is in a CPU buffer of ggml's: the states of models of a few GB
 // together outgrow a data stack, which holds at most 2 GB.
-struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state: Blob }
+// n_system and last_user: where its first and last user messages start, -1 if not known
+struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state: Blob, n_system: i64, last_user: i64 }
 var cache: CacheEntry[>..] = [];
 var cache_tokens = slice_pool<i32> {};
 var cache_next_id = 0;
@@ -3204,7 +3208,7 @@ fn prompt_save(s: i64) -> bool {
     for e in cache { if lcp(entry_tokens(e), toks) == toks.len { return false; } }
     let size_new = st.len + ckpts_size(s);
     if cache_limit_size > 0 && size_new > cache_limit_size {
-        log(str("srv          alloc:  - prompt state size ", size_new, " exceeds cache size limit ", cache_limit_size, ", skipping"));
+        log(str("srv         alloc:  - prompt state size ", mib(size_new), " MiB exceeds cache size limit ", mib(cache_limit_size), " MiB, skipping"));
         return false;
     }
     var i = 0;
@@ -3212,11 +3216,11 @@ fn prompt_save(s: i64) -> bool {
         if lcp(entry_tokens(cache[i]), toks) == cache[i].tok_len { drop_entry(i); } else { i++; }
     }
     if cache_limit_size > 0 {
-        while cache.len > 0 && cache_size() + size_new > cache_limit_size { drop_entry(0); }
+        while cache.len > 0 && cache_size() + size_new > cache_limit_size { pop_oldest(); }
     }
     let tr = cache_tokens.alloc_copy(toks);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
-                         state: blob_new(st) };
+                         state: blob_new(st), n_system: slots[s].n_system, last_user: slots[s].last_user };
     cache_next_id++;
     // the slot's checkpoints copied, in their order
     let n_ck = ckpts.len;
@@ -3230,33 +3234,56 @@ fn prompt_save(s: i64) -> bool {
     return true;
 }
 
+// The oldest entry out, to the disk first (pop_oldest).
+fn pop_oldest() {
+    disk_save(0);
+    drop_entry(0);
+}
+
+// is_better_match: a quarter at least of a cached prompt kept, and more of
+// it and of the new prompt than the best so far.
+fn is_better_match(n: i64, f_keep: f32, n_best: i64, f_keep_best: f32) -> bool {
+    return f_keep >= 0.25 && f_keep > f_keep_best && n > n_best;
+}
+
 // server_prompt_cache::find_better: the entry that keeps more of itself and
-// of the new prompt than slot s does (at least a quarter of itself), -1 none.
-fn find_better(s: i64, toks_new: const i32[:]) -> i64 {
+// of the new prompt than slot s does, -1 none; lcp the prefix it shares
+// with the new prompt and f_keep its fraction of it (slot s's if none).
+fn find_better(s: i64, toks_new: const i32[:], lcp_best: i64&, f_keep_best: f32&) -> i64 {
     let have = slot_cached(s);
     let empty = have.len == 0;
-    let l = if empty { 0 } else { lcp(have, toks_new) };
-    var f_keep_best: f32 = if empty { -1.0 } else { l as f32 / have.len };
-    var f_sim_best: f32 = l as f32 / toks_new.len;
+    lcp_best = if empty { 0 } else { lcp(have, toks_new) };
+    f_keep_best = if empty { -1.0 } else { lcp_best as f32 / have.len };
     var best = -1;
     for e, i in cache {
         let l_cur = lcp(entry_tokens(e), toks_new);
         let f_keep_cur: f32 = l_cur as f32 / e.tok_len;
-        let f_sim_cur: f32 = l_cur as f32 / toks_new.len;
-        if f_keep_cur < 0.25 { continue; }
-        if f_keep_best < f_keep_cur && f_sim_best < f_sim_cur {
+        if is_better_match(l_cur, f_keep_cur, lcp_best, f_keep_best) {
             f_keep_best = f_keep_cur;
-            f_sim_best = f_sim_cur;
+            lcp_best = l_cur;
             best = i;
         }
     }
     return best;
 }
 
+// server_prompt_cache::has_better: whether prompt_load finds a better
+// start than slot s's prompt, in the RAM or among the files known.
+fn has_better(s: i64, toks_new: const i32[:]) -> bool {
+    var l = 0;
+    var f_keep: f32 = -1.0;
+    if find_better(s, toks_new, l, f_keep) >= 0 { return true; }
+    return disk_on && disk_find(toks_new, l, n_ctx_slot(), f_keep) >= 0;
+}
+
 // server_prompt_cache::load: the better entry's state, tokens and
-// checkpoints become slot s's; false when its state does not load.
+// checkpoints become slot s's, from the disk when a file there is better
+// still; false when its state does not load.
 fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
-    let i = find_better(s, toks_new);
+    var l = 0;
+    var f_keep: f32 = -1.0;
+    var i = find_better(s, toks_new, l, f_keep);
+    if disk_on && disk_load(toks_new, l, n_ctx_slot(), f_keep) { i = cache.len - 1; }
     guard i >= 0 else { return true; }
     let e = cache[i];
     var st: u8[>..] = [];
@@ -3280,12 +3307,12 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
 // at its bytes per token).
 fn cache_update() {
     if cache_limit_size > 0 {
-        while cache.len > 0 && cache_size() > cache_limit_size { drop_entry(0); }
+        while cache.len > 0 && cache_size() > cache_limit_size { pop_oldest(); }
     }
     let per_token: f32 = max(1.0, cache_size() as f32 / max(1, cache_n_tokens()));
     let limit_cur = if cache_limit_size > 0 { max(cache_limit_tokens, (cache_limit_size / per_token) as! i64) } else { cache_limit_tokens };
     if cache_limit_tokens > 0 {
-        while cache.len > 0 && cache_n_tokens() > limit_cur { drop_entry(0); }
+        while cache.len > 0 && cache_n_tokens() > limit_cur { pop_oldest(); }
     }
 }
 
@@ -3313,6 +3340,528 @@ fn cache_idle_slots(keep: i64) {
         if prompt_save(s) { cache_update(); }
         if unified_kv { forget(s); }
     }
+}
+
+//
+// the prompt cache on disk (server_prompt_cache_disk, --cache-disk): the
+// prompts the RAM cache drops, one file each in a flat directory, named
+// {compat}-{prompt hash}.cache, that holds a header, the tokens, the
+// state, the draft's (none here) and the checkpoints. Several servers can
+// share the directory: each operation holds a lock on it.
+//
+
+// tok_len 0: a file of another compat id, or one that cannot be read; it
+// still counts towards the size limit
+struct DiskEntry { name: u8[..64], size: i64, t_used: i64, tok_at: i64, tok_len: i64 }
+var disk_on = false;
+var disk_dir: u8[>..] = [];
+var disk_compat: u8[>..] = [];        // 16 hex digits, other when the states saved can no longer be used
+var disk_limit = 0;                   // in bytes, 0 no limit
+var disk_min_tokens = 0;              // shorter prompts are not saved, nor a file read to gain fewer
+var disk_entries: DiskEntry[>..] = [];    // the files at the last operation, oldest first
+var disk_tokens = slice_pool<i32> {};
+let FILE_TIME_MIN: i64 = -9223372036854775807 - 1;   // file_time_type::min()
+var disk_dir_mtime = FILE_TIME_MIN;
+
+let DISK_MAGIC = 0x48434143;          // "CACH"
+let DISK_VERSION = 2;
+let DISK_HEADER_SIZE = 56;
+let DISK_CKPT_HEADER_SIZE = 40;
+
+fn disk_path(name: const u8[:]) -> u8[>..] { str(disk_dir, "/", name) }
+fn disk_toks(e: DiskEntry) -> const i32[:] { disk_tokens.items[e.tok_at..e.tok_at + e.tok_len] }
+fn disk_size() -> i64 {
+    var n = 0;
+    for e in disk_entries { n += e.size; }
+    return n;
+}
+fn mib(n: i64) -> u8[>..] {
+    var o: u8[>..] = [];
+    format_flt(o, n / (1024.0 * 1024.0), 3);
+    return o;
+}
+
+fn is_hex(ch: u8) -> bool { (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') }
+// [0-9a-f]{16}-[0-9a-f]{32}\.cache, of any compat id
+fn is_disk_name(n: const u8[:]) -> bool {
+    guard n.len == 55 && n[16] == '-' && n[49..] == ".cache" else { return false; }
+    for ch0, i in n[..49] { if i != 16 && !is_hex(ch0) { return false; } }
+    return true;
+}
+
+// server_tokens::get_hash, of text: the SHA-256 of the count, then the tokens
+fn disk_name_of(toks: const i32[:]) -> u8[>..] {
+    var b: u8[>..] = [];
+    put_u(b, toks.len, 8);
+    for t in toks { put_u(b, t, 4); }
+    var h: u8[..32] = [];
+    h.resize(32, 0);
+    mtmd::c_sha256(b, h);
+    let hex = "0123456789abcdef";
+    var o: u8[>..] = [];
+    o.append(disk_compat);
+    o.push('-');
+    // half of the hash is enough for a file name
+    for x in h[..16] {
+        o.push(hex[x >> 4]);
+        o.push(hex[x & 0xf]);
+    }
+    o.append(".cache");
+    return o;
+}
+
+// server_tokens::serialize, of text
+fn disk_tokens_data(toks: const i32[:], out: u8[>..]&) {
+    put_u(out, vocab::TOKEN_NULL, 4);
+    put_u(out, 1, 4);
+    put_u(out, toks.len, 4);
+    for t in toks { put_u(out, t, 4); }
+    put_u(out, 0, 4);
+}
+
+fn get_u(data: const u8[:], at: i64, n: i64) -> i64 {
+    var x: i64 = 0;
+    for i in n { x |= (data[at + i] as i64) << (8 * i); }
+    return x;
+}
+
+// server_tokens::deserialize, of text: the tokens of packed into out, and
+// why not ("" when they are), or "media" for a prompt with images, which
+// the RAM cache does not hold either
+fn disk_unpack(packed: const i32[:], out: i32[>..]&) -> const u8[:] {
+    if packed.len == 0 || packed[0] != vocab::TOKEN_NULL {
+        out.append(packed);
+        return "";
+    }
+    let end = "Unexpected end of server tokens state";
+    guard packed.len >= 2 else { return end; }
+    if packed[1] != 1 { return "Unsupported server tokens state version"; }
+    guard packed.len >= 3 else { return end; }
+    let n = (packed[2] as i64) & 0xffffffff;
+    guard n <= packed.len - 3 else { return end; }
+    out.append(packed[3..3 + n]);
+    guard packed.len >= 3 + n + 1 else { return end; }
+    let n_media = (packed[3 + n] as i64) & 0xffffffff;
+    if n_media > 0 {
+        if !mm { return "Cannot restore media tokens without an mmproj"; }
+        return "media";
+    }
+    if packed.len > 3 + n + 1 { return "Trailing data in server tokens state"; }
+    return "";
+}
+
+struct DiskHeader { n_tokens: i64, n_checkpoints: i64, size_tokens: i64, size_main: i64, size_drft: i64, size_checkpoints: i64 }
+
+fn consume(rem: i64&, n: i64) -> bool {
+    guard n >= 0 && n <= rem else { return false; }
+    rem -= n;
+    return true;
+}
+
+// read_header: the header and the tokens of file f, which is size bytes
+// and named name, into h and toks: 0 if read, 1 if it cannot be read
+// (kept), 2 if it is not a cache file (removed), 3 if it holds images; the
+// reason in disk_why
+var disk_why: u8[>..] = [];
+fn disk_read_header(f: u64, size: i64, name: const u8[:], h: DiskHeader&, toks: i32[>..]&) -> i64 {
+    disk_why.clear();
+    fn bad(why: const u8[:]) -> i64 {
+        disk_why.append(why);
+        return 2;
+    }
+    if f == 0 {
+        disk_why.append("cannot read cache file: iostream error");
+        return 1;
+    }
+    var hb: u8[>..] = [];
+    hb.resize(DISK_HEADER_SIZE, 0);
+    guard platform::file_read(f, 0, hb) else { return bad("unexpected end of file"); }
+    if get_u(hb, 0, 4) != DISK_MAGIC || get_u(hb, 4, 4) != DISK_VERSION { return bad("unsupported file version"); }
+    h = DiskHeader { n_tokens: get_u(hb, 8, 8), n_checkpoints: get_u(hb, 16, 8), size_tokens: get_u(hb, 24, 8),
+                     size_main: get_u(hb, 32, 8), size_drft: get_u(hb, 40, 8), size_checkpoints: get_u(hb, 48, 8) };
+    var rem = size;
+    guard consume(rem, DISK_HEADER_SIZE) && consume(rem, h.size_tokens) && consume(rem, h.size_main) &&
+          consume(rem, h.size_drft) else { return bad("invalid cache file size"); }
+    if h.size_tokens % 4 != 0 || h.size_checkpoints != rem || h.n_checkpoints < 0 || h.n_checkpoints > rem / DISK_CKPT_HEADER_SIZE {
+        return bad("invalid header");
+    }
+    var tb: u8[>..] = [];
+    tb.resize(h.size_tokens, 0);
+    guard platform::file_read(f, DISK_HEADER_SIZE, tb) else { return bad("unexpected end of file"); }
+    var packed: i32[>..] = [];
+    for i in h.size_tokens / 4 { packed.push(get_u(tb, 4 * i, 4) as! i32); }
+    let why = disk_unpack(packed, toks);
+    if why == "media" { return 3; }
+    if why.len > 0 { return bad(why); }
+    if toks.len != h.n_tokens || disk_name_of(toks) != name { return bad("the tokens do not match the file name"); }
+    return 0;
+}
+
+// refresh: the directory read again, the lock held; the tokens of a file
+// known by its name and size kept, not read again
+fn disk_refresh() {
+    var known = copy(disk_entries);
+    disk_entries.clear();
+    var listing: u8[>..] = [];
+    list_dir(disk_dir, listing);
+    var start = 0;
+    for ch0, k in listing {
+        guard ch0 == '\n' else { continue; }
+        let name = listing[start..k];
+        start = k + 1;
+        // a file is written under the lock, so this one was left by a server that was killed
+        if name.len == 59 && name[55..] == ".tmp" && is_disk_name(name[..55]) {
+            delete_file(disk_path(name));
+            continue;
+        }
+        guard is_disk_name(name) else { continue; }
+        let path = disk_path(name);
+        let size = platform::file_size(path);
+        guard size >= 0 else { continue; }
+        var e = DiskEntry { size: size, t_used: platform::file_mtime(path), .. };
+        e.name.append(name);
+        if name[..16] == disk_compat {
+            var j = 0;
+            while j < known.len && !(known[j].name == name && known[j].size == size) { j++; }
+            if j < known.len && known[j].tok_len > 0 {
+                e.tok_at = known[j].tok_at;
+                e.tok_len = known[j].tok_len;
+                known[j].tok_len = 0;
+            } else {
+                let f = platform::file_open(path, "rb");
+                var h = DiskHeader { .. };
+                var toks: i32[>..] = [];
+                let r = disk_read_header(f, size, name, h, toks);
+                if f != 0 { platform::file_close(f); }
+                if r == 1 {
+                    log(str("srv       refresh: skipping '", name, "': ", disk_why));
+                } else if r == 2 {
+                    log(str("srv       refresh: removing '", name, "': ", disk_why));
+                    delete_file(path);
+                    continue;
+                } else if r == 0 {
+                    let tr = disk_tokens.alloc_copy(toks);
+                    e.tok_at = disk_tokens.items.range_index(tr);
+                    e.tok_len = toks.len;
+                }
+            }
+        }
+        disk_entries.push(e);
+    }
+    for e in known { if e.tok_len > 0 { disk_tokens.free_slice(disk_tokens.items[e.tok_at..e.tok_at + e.tok_len]); } }
+    // oldest first, a stable sort
+    for i in 1..disk_entries.len {
+        let e = disk_entries[i];
+        var j = i;
+        while j > 0 && disk_entries[j - 1].t_used > e.t_used {
+            disk_entries[j] = disk_entries[j - 1];
+            j--;
+        }
+        disk_entries[j] = e;
+    }
+    disk_dir_mtime = platform::file_mtime(disk_dir);
+}
+
+fn disk_remove(i: i64) {
+    let e = disk_entries[i];
+    delete_file(disk_path(e.name));
+    if e.tok_len > 0 { disk_tokens.free_slice(disk_tokens.items[e.tok_at..e.tok_at + e.tok_len]); }
+    for j in i..disk_entries.len - 1 { disk_entries[j] = disk_entries[j + 1]; }
+    disk_entries.pop();
+}
+
+// touch: the entry marked as the most recently used one
+fn disk_touch(i: i64) {
+    var e = disk_entries[i];
+    e.t_used = platform::file_clock_now();
+    platform::file_set_mtime(disk_path(e.name), e.t_used);
+    for j in i..disk_entries.len - 1 { disk_entries[j] = disk_entries[j + 1]; }
+    disk_entries[disk_entries.len - 1] = e;
+}
+
+fn disk_lock() -> i64 {
+    let path = disk_path(".lock");
+    let fd = platform::lock_acquire(path);
+    if fd == -1 { log(str("try_lock: cannot open lock file: ", path)); }
+    if fd == -2 { log("try_lock: file locking failed"); }
+    return fd;
+}
+
+// The server's start: the files the directory holds.
+fn disk_open() {
+    let fd = disk_lock();
+    guard fd >= 0 else { return; }
+    disk_refresh();
+    platform::lock_release(fd);
+    var n_usable = 0;
+    for e in disk_entries { if e.tok_len > 0 { n_usable++; } }
+    log(str("srv  server_promp: disk prompt cache '", disk_dir, "': ", n_usable, " prompts, ", disk_entries.len - n_usable,
+            " other files, ", mib(disk_size()), " MiB (limit: ", mib(disk_limit), " MiB)"));
+}
+
+// select_checkpoints: those of the entry's last request, and the newest
+// at or before the start of its first and of its last user message; all of
+// them if they were not made by a request (loaded from a file).
+fn disk_checkpoints(owner: i64, n_system: i64, last_user: i64, out: i64[>..]&) {
+    var last = -1;
+    for ck, k in ckpts { if ck.slot == owner { last = k; } }
+    guard last >= 0 else { return; }
+    let task = ckpts[last].task;
+    var ck_system = -1;
+    var ck_user = -1;
+    for ck, k in ckpts {
+        guard ck.slot == owner else { continue; }
+        if ck.n_tokens <= n_system { ck_system = k; }
+        if ck.n_tokens <= last_user { ck_user = k; }
+    }
+    for ck, k in ckpts {
+        guard ck.slot == owner else { continue; }
+        if task == -1 || ck.task == task || k == ck_system || k == ck_user { out.push(k); }
+    }
+}
+
+// server_prompt_cache_disk::save: RAM entry i's prompt to a file, unless
+// it is short or the file would exceed the limit; the files of prompts it
+// starts with go, and the oldest while there is no room.
+fn disk_save(i: i64) {
+    guard disk_on else { return; }
+    let e = cache[i];
+    let toks = entry_tokens(e);
+    guard toks.len > 0 && e.state.len > 0 else { return; }
+    guard toks.len >= disk_min_tokens else { return; }
+    var cks: i64[>..] = [];
+    disk_checkpoints(entry_owner(e), e.n_system, e.last_user, cks);
+    let name = disk_name_of(toks);
+    var td: u8[>..] = [];
+    disk_tokens_data(toks, td);
+    var size_cks = 0;
+    for k in cks { size_cks += DISK_CKPT_HEADER_SIZE + ckpts[k].data.len; }
+    let size_file = DISK_HEADER_SIZE + td.len + e.state.len + size_cks;
+    if disk_limit > 0 && size_file > disk_limit {
+        log(str("srv          save:  - prompt size ", mib(size_file), " MiB exceeds disk cache size limit ", mib(disk_limit), " MiB, skipping"));
+        return;
+    }
+    let fd = disk_lock();
+    guard fd >= 0 else { return; }
+    disk_refresh();
+    for d, j in disk_entries {
+        if d.name == name {
+            disk_touch(j);
+            platform::lock_release(fd);
+            return;
+        }
+    }
+    let path = disk_path(name);
+    let path_tmp = str(path, ".tmp");
+    let f = platform::file_open(path_tmp, "wb");
+    var ok = f != 0;
+    if ok {
+        var hb: u8[>..] = [];
+        put_u(hb, DISK_MAGIC, 4);
+        put_u(hb, DISK_VERSION, 4);
+        put_u(hb, toks.len, 8);
+        put_u(hb, cks.len, 8);
+        put_u(hb, td.len, 8);
+        put_u(hb, e.state.len, 8);
+        put_u(hb, 0, 8);
+        put_u(hb, size_cks, 8);
+        ok = platform::file_write(f, hb) && platform::file_write(f, td);
+        if ok {
+            var st: u8[>..] = [];
+            blob_get(e.state, st);
+            ok = platform::file_write(f, st);
+        }
+        for k in cks {
+            guard ok else { break; }
+            let ck = ckpts[k];
+            var cb: u8[>..] = [];
+            put_u(cb, ck.n_tokens, 8);
+            put_u(cb, ck.pos_min, 4);
+            put_u(cb, ck.pos_max, 4);
+            put_u(cb, ck.data.len, 8);
+            put_u(cb, 0, 8);
+            put_u(cb, 0, 8);
+            blob_get(ck.data, cb);
+            ok = platform::file_write(f, cb);
+        }
+        platform::file_close(f);
+    }
+    if !ok {
+        log(str("srv          save: failed to write '", path_tmp, "'"));
+        delete_file(path_tmp);
+        platform::lock_release(fd);
+        return;
+    }
+    // a reader never sees a half written file
+    if !rename_file(path_tmp, path) {
+        log(str("srv          save: failed to rename '", path_tmp, "'"));
+        delete_file(path_tmp);
+        platform::lock_release(fd);
+        return;
+    }
+    var d = DiskEntry { size: size_file, t_used: platform::file_mtime(path), .. };
+    d.name.append(name);
+    let tr = disk_tokens.alloc_copy(toks);
+    d.tok_at = disk_tokens.items.range_index(tr);
+    d.tok_len = toks.len;
+    var j = 0;
+    while j < disk_entries.len {
+        let n_cur = disk_entries[j].tok_len;
+        if 0 < n_cur && n_cur < toks.len && lcp(toks, disk_toks(disk_entries[j])) == n_cur { disk_remove(j); } else { j++; }
+    }
+    if disk_limit > 0 {
+        while disk_entries.len > 0 && disk_size() > disk_limit - size_file { disk_remove(0); }
+    }
+    disk_entries.push(d);
+    disk_dir_mtime = platform::file_mtime(disk_dir);
+    log(str("srv          save: saved prompt with ", toks.len, " tokens to disk, ", mib(size_file), " MiB, '", name, "'"));
+    platform::lock_release(fd);
+}
+
+// find: among the files known, the one that shares the longest prefix with
+// toks, over n_prefix_min + min_tokens tokens and a larger fraction of
+// itself than f_keep_min (a quarter at least); -1 none. No file is read.
+fn disk_find(toks: const i32[:], n_prefix_min: i64, n_tokens_max: i64, f_keep_min: f32) -> i64 {
+    var best = -1;
+    var n_prefix_best = n_prefix_min + disk_min_tokens;
+    for e, i in disk_entries {
+        guard e.tok_len > 0 && e.tok_len <= n_tokens_max else { continue; }
+        let n_prefix = lcp(toks, disk_toks(e));
+        if is_better_match(n_prefix, n_prefix as f32 / e.tok_len, n_prefix_best, f_keep_min) {
+            n_prefix_best = n_prefix;
+            best = i;
+        }
+    }
+    return best;
+}
+
+// load: the file disk_find picks, after the directory is read again (when
+// it changed, if none did), into a new RAM entry; false if none or it
+// cannot be read.
+fn disk_load(toks: const i32[:], n_prefix_min: i64, n_tokens_max: i64, f_keep_min: f32) -> bool {
+    if disk_find(toks, n_prefix_min, n_tokens_max, f_keep_min) < 0 {
+        let t = platform::file_mtime(disk_dir);
+        if t == disk_dir_mtime && t != FILE_TIME_MIN { return false; }
+    }
+    let fd = disk_lock();
+    guard fd >= 0 else { return false; }
+    disk_refresh();
+    let i = disk_find(toks, n_prefix_min, n_tokens_max, f_keep_min);
+    let ok = i >= 0 && disk_read(i);
+    platform::lock_release(fd);
+    return ok;
+}
+
+// a checkpoint read from a file: its data at at..at + len of the bytes read
+struct DiskCk { n_tokens: i64, pos_min: i64, pos_max: i64, at: i64, len: i64 }
+
+// read: entry i's file into a new RAM entry, its checkpoints too
+fn disk_read(i: i64) -> bool {
+    let d = disk_entries[i];
+    let name: u8[..64] = d.name;
+    let path = disk_path(name);
+    let f = platform::file_open(path, "rb");
+    var h = DiskHeader { .. };
+    var toks: i32[>..] = [];
+    var r = disk_read_header(f, d.size, name, h, toks);
+    var st: u8[>..] = [];
+    var cks: DiskCk[>..] = [];
+    var data: u8[>..] = [];
+    if r == 0 {
+        var at = DISK_HEADER_SIZE + h.size_tokens;
+        st.resize(h.size_main, 0);
+        if !platform::file_read(f, at, st) { r = 2; disk_why.append("unexpected end of file"); }
+        at += h.size_main + h.size_drft;
+        var rem = h.size_checkpoints;
+        for _ in h.n_checkpoints {
+            guard r == 0 else { break; }
+            var cb: u8[>..] = [];
+            cb.resize(DISK_CKPT_HEADER_SIZE, 0);
+            guard consume(rem, DISK_CKPT_HEADER_SIZE) else { r = 2; disk_why.append("invalid cache file size"); break; }
+            guard platform::file_read(f, at, cb) else { r = 2; disk_why.append("unexpected end of file"); break; }
+            at += DISK_CKPT_HEADER_SIZE;
+            let n_tgt = get_u(cb, 16, 8);
+            let n_dft = get_u(cb, 24, 8);
+            let n_spec = get_u(cb, 32, 8);
+            guard consume(rem, n_tgt) && consume(rem, n_dft) && consume(rem, n_spec) else { r = 2; disk_why.append("invalid cache file size"); break; }
+            let from = data.len;
+            data.resize(from + n_tgt, 0);
+            guard platform::file_read(f, at, data[from..]) else { r = 2; disk_why.append("unexpected end of file"); break; }
+            at += n_tgt + n_dft + n_spec;
+            var pmin = get_u(cb, 8, 4);
+            var pmax = get_u(cb, 12, 4);
+            if pmin >= 0x80000000 { pmin -= 0x100000000; }
+            if pmax >= 0x80000000 { pmax -= 0x100000000; }
+            cks.push(DiskCk { n_tokens: get_u(cb, 0, 8), pos_min: pmin, pos_max: pmax, at: from, len: n_tgt });
+        }
+        if r == 0 && rem != 0 { r = 2; disk_why.append("invalid checkpoint size"); }
+    }
+    if f != 0 { platform::file_close(f); }
+    if r == 1 || r == 3 {
+        log(str("srv          read: skipping '", name, "': ", disk_why));
+        return false;
+    }
+    if r == 2 {
+        log(str("srv          read: removing '", name, "': ", disk_why));
+        disk_remove(i);
+        return false;
+    }
+    log(str("srv          read: loaded prompt with ", toks.len, " tokens from disk, ", mib(d.size), " MiB, '", name, "'"));
+    disk_touch(i);
+    let tr = cache_tokens.alloc_copy(toks);
+    let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
+                         state: blob_new(st), n_system: -1, last_user: -1 };
+    cache_next_id++;
+    for ck in cks {
+        ckpts.push(Checkpoint { slot: entry_owner(e), task: -1, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
+                                data: blob_new(data[ck.at..ck.at + ck.len]) });
+    }
+    cache.push(e);
+    return true;
+}
+
+// server_prompt_cache_disk_compat: the hash of what makes a saved state
+// unusable when it changes: the context's (llama_state_seq_compat_id), the
+// model's file and the mmproj's, known by their path, size and time; no
+// draft, adapters or control vectors here.
+fn disk_compat_of() -> u8[>..] {
+    var b: u8[>..] = [];
+    fn add_str(v: const u8[:]) {
+        put_u(b, v.len, 8);
+        b.append(v);
+    }
+    fn add_file(path: const u8[:]) {
+        add_str(path);
+        put_u(b, if path.len == 0 { 0 } else { platform::file_size(path) }, 8);
+        put_u(b, if path.len == 0 { 0 } else { platform::file_mtime(path) }, 8);
+    }
+    let id = context::state_seq_compat_id(c, m);
+    for k in 8 { b.push(((id >> (8 * k)) & 0xff) as! u8); }
+    add_file(model_path);
+    add_file(mmproj_path);
+    add_file("");               // the draft model's
+    b.push(0);                  // no draft context
+    put_u(b, -1, 4);            // control_vector_layer_start, _end
+    put_u(b, -1, 4);
+    b.push(0);                  // swa_full
+    var h: u8[..32] = [];
+    h.resize(32, 0);
+    mtmd::c_sha256(b, h);
+    let hex = "0123456789abcdef";
+    var o: u8[>..] = [];
+    for x in h[..8] {
+        o.push(hex[x >> 4]);
+        o.push(hex[x & 0xf]);
+    }
+    return o;
+}
+
+// flush_prompt_cache: the prompts kept for the next start, the idle
+// slots' included (server_prompt_cache::flush_to_disk).
+fn flush_prompt_cache() {
+    guard disk_on else { return; }
+    for s in slots.len { if !slots[s].busy { prompt_save(s); } }
+    for i in cache.len { disk_save(i); }
 }
 
 fn route_props() {
@@ -3982,6 +4531,19 @@ fn setup() {
         write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
         ctx_shift = false;
     }
+    if p.cache_disk_path.len > 0 {
+        if cache_on {
+            log("srv    load_model: --cache-disk is experimental, its behavior and file format can change in the future");
+            disk_on = true;
+            disk_dir.append(p.cache_disk_path);
+            disk_limit = if p.cache_disk_max_size_mib < 0 { 0 } else { p.cache_disk_max_size_mib * 1024 * 1024 };
+            disk_min_tokens = p.cache_disk_min_tokens;
+            disk_compat = disk_compat_of();
+            disk_open();
+        } else {
+            log("srv    load_model: --cache-disk needs the prompt cache, it is ignored");
+        }
+    }
     for s in n_slots { slots.push(Slot { .. }); }
     slot_tokens.resize(n_slots * c.n_ctx_seq, 0);
     sampler::apply_model_defaults(sp, m.meta);
@@ -4057,5 +4619,6 @@ fn main() {
     net::set_ready();
     log("main: model loaded");
     engine(box);
+    flush_prompt_cache();
     thread_wait(http_thread);
 }

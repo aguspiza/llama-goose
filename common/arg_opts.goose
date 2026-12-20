@@ -16,7 +16,7 @@ enum Opt {
     Threads, ThreadsBatch, CpuMask, CpuRange, CpuStrict, Prio, Poll, CpuMaskBatch, CpuRangeBatch,
     CpuStrictBatch, PrioBatch, PollBatch, LookupCacheStatic, LookupCacheDynamic, CtxSize,
     KvUnifiedPerSlot, Predict, BatchSize, UbatchSize, Keep, SwaFull, CtxCheckpoints,
-    CheckpointMinStep, CacheRam, KvUnified, CacheIdleSlots, KvUnifiedPreempt, ContextShift, Chunks, FlashAttn, Prompt,
+    CheckpointMinStep, CacheRam, CacheDisk, CacheDiskMaxSize, CacheDiskMinTokens, KvUnified, CacheIdleSlots, KvUnifiedPreempt, ContextShift, Chunks, FlashAttn, Prompt,
     SystemPrompt, Perf, ShowTimings, File, SystemPromptFile, BinaryFile, Escape, PrintTokenCount,
     PromptCache, PromptCacheAll, PromptCacheRo, ReversePrompt, Special, Conversation, SingleTurn,
     Interactive, InteractiveFirst, MultilineInput, InPrefixBos, InPrefix, InSuffix, Warmup,
@@ -216,6 +216,19 @@ fn add_options(ex: Example) {
         h("set the maximum cache size in MiB (default: ");
         hi(8192);
         h(", 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)");
+    }
+    if add(Opt.CacheDisk, Kind.Str, "-cdisk --cache-disk", "", "PATH", "", "LLAMA_ARG_CACHE_DISK", EX_SERVER, 0, 0) {
+        h("experimental: directory of the disk prompt cache: the prompts that are dropped from the RAM cache are saved there and loaded back when needed, also after a restart (default: disabled, requires cache-ram)");
+    }
+    if add(Opt.CacheDiskMaxSize, Kind.Int, "--cache-disk-max-size", "", "N", "", "LLAMA_ARG_CACHE_DISK_MAX_SIZE", EX_SERVER, 0, 0) {
+        h("set the maximum size of the disk prompt cache directory in MiB, the oldest files are removed first (default: ");
+        hi(params.cache_disk_max_size_mib);
+        h(", -1 - no limit)");
+    }
+    if add(Opt.CacheDiskMinTokens, Kind.Int, "--cache-disk-min-tokens", "", "N", "", "LLAMA_ARG_CACHE_DISK_MIN_TOKENS", EX_SERVER, 0, 0) {
+        h("minimum number of tokens for a prompt to be saved to the disk prompt cache, and to gain when one is loaded, fewer tokens are faster to process again than to load (default: ");
+        hi(params.cache_disk_min_tokens);
+        h(")");
     }
     if add(Opt.KvUnified, Kind.Bool, "-kvu --kv-unified", "-no-kvu --no-kv-unified", "", "", "LLAMA_ARG_KV_UNIFIED", EX_SERVER | EX_PERPLEXITY | EX_BATCHED | EX_BENCH | EX_PARALLEL | EX_SPECULATIVE, 0, 0) {
         h("use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)");

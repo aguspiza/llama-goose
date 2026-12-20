@@ -20,7 +20,6 @@ common/http.h              replaced: common/download goes through libcurl
 common/log.cpp             replaced: the programs write their log lines themselves
 common/debug.cpp           tensor dumps for debugging: replaced by LLAMA_GOOSE_TRACE
 common/chat-tts-norm.cpp   text normalization for TTS: not ported yet
-common/file-lock.cpp       the download cache's lock files: not ported yet
 common/llguidance.cpp      llguidance grammars: not ported yet
 common/ngram-cache.cpp     n-gram speculative decoding: not ported yet
 common/ngram-map.cpp       n-gram speculative decoding: not ported yet

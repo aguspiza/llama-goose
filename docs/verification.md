@@ -424,6 +424,56 @@ the port, and the two of them together outgrew the runner's 16 GB.
 At llama.cpp 8f3abefc7 (`-t 4 -c 4096 -np 1 --cache-ram 2048`, all 68 on
 GitHub) the requests and chats are the same again on 67; PLM is the other.
 
+### The prompt cache on disk (--cache-disk)
+
+`--cache-disk PATH` (llama.cpp 571cefad8) keeps the prompts the RAM cache
+drops in a directory, one file each, and loads one back when it is a
+better start than the slot or the RAM cache by more than
+`--cache-disk-min-tokens` (1024 by default) tokens. That also works after a
+restart. The server saves its RAM cache and its idle slots on the way
+out (Ctrl+C, Ctrl+Break). `--cache-disk-max-size` removes the files used
+longest ago.
+
+The files and their names are llama-server's
+([ADR 0018](../decisions/0018-disk-prompt-cache-uses-llama-server-files.md)):
+
+- the context's `llama_state_seq_compat_id`;
+- the model's path, size and time;
+- the checkpoints of the last request and those at the first and last user
+  messages.
+
+Compared with `llama-server` (CPU), each run starting with the directory
+the last one left. `-c 4096 --cache-disk-min-tokens 64`, 1.5 s between
+requests:
+
+- Qwen3 0.6B, one slot, `--cache-ram 30`:
+  - three prompts;
+  - three more, two of which load a file;
+  - three with `--cache-disk-max-size 60`.
+- granite-4.0-h 350M, a hybrid with checkpoints, `--cache-ram 150`: chats
+  with a system prompt, one and two turns.
+- Qwen3 with two slots:
+  - two runs of four prompts;
+  - a run after a file with a bad header, a file cut short and a `.tmp`
+    left in the directory.
+
+Every reply and its cached tokens, every log line of the cache (the files
+counted at the start, saved, loaded, removed) and the files left are the
+same. The files are the same byte for byte.
+
+The one second between requests keeps every file's time distinct. On
+Windows a file's time has whole seconds, so two files used within one
+second can be removed in either order, by llama-server too: in one run
+without the pause llama-server removed a file the port kept.
+
+The same runs found the RAM cache's warning about a state over its limit
+printing bytes; it now prints MiB as llama-server's does.
+
+Not ported: `/metrics` and its disk cache counters, a draft model's
+state, and prompts with images. As in the RAM cache, a prompt with images
+is not kept. A file of llama-server's with images is skipped and still
+counts towards the size limit.
+
 `tool_choice` takes, as llama.cpp at 8f3abefc7 does, a function by name
 (`{"type": "function", "function": {"name": ...}}`) or a subset of the
 tools (`{"type": "allowed_tools", ...}`, auto or required), which restrict

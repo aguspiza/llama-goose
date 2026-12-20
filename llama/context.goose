@@ -6,6 +6,7 @@
 // several sequences, without -kvu). The graph of each architecture follows llama.cpp's
 // src/models/<arch>.cpp operation by operation.
 // port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
+// port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
 // port-of: src/models/phi2.cpp src/models/phi3.cpp src/models/stablelm.cpp src/models/smollm3.cpp src/models/granite.cpp
 // port-of: src/models/mistral3.cpp src/models/granite-moe.cpp src/models/smallthinker.cpp
@@ -12096,6 +12097,140 @@ fn state_seq_get_data(c: Context&, m: model::Model&, s: i64, out: u8[>..]&, part
     put_le(out, STATE_IO_MAGIC, 4);
     put_le(out, s, 4);
     memory_state_write(c, m, s, partial, out);
+}
+
+// llm_arch's values, the order of its names (llama-arch.h and
+// llama-arch.cpp): llama_state_seq_compat_id hashes an arch's value.
+let LLM_ARCH_ORDER = str(
+    "clip llama llama4 deci falcon baichuan grok gpt2 gptj gptneox mpt starcoder refact bert ",
+    "modern-bert nomic-bert nomic-bert-moe neo-bert jina-bert-v2 jina-bert-v3 eurobert bloom stablelm ",
+    "qwen qwen2 qwen2moe qwen2vl sensenova_u1 qwen3 aion qwen3moe flint qwen3next qwen3vl qwen3vlmoe ",
+    "qwen35 qwen35moe clef clef-omni clef2 vllm-decision2 clover_moe qwen4exp phi2 phi3 phimoe plamo ",
+    "plamo2 plamo3 codeshell orion internlm2 minicpm minicpm3 gemma gemma2 gemma3 gemma3n gemma4 ",
+    "gemma4-assistant gemma-embedding gemma-embedding2 starcoder2 mamba mamba2 maple jamba falcon-h1 ",
+    "xverse command-r cohere2 cohere2moe dbrx olmo olmo2 olmoe muse-glimmer muse-spark openelm arctic ",
+    "deepseek deepseek2 deepseek2-ocr deepseek32 deepseek4 deepseek41 xing4_0 chatglm glm4 glm4moe ",
+    "glm-dsa bitnet t5 t5encoder cohere_asr_v2 jais jais2 nemotron nemotron_h nemotron_h_moe metis16 ",
+    "exaone exaone4 exaone-moe rwkv6 rwkv6qwen2 rwkv7 arwkv7 granite granitemoe granitehybrid ",
+    "graniteswitch granite_swa chameleon wavtokenizer-dec plm bailingmoe bailingmoe2 bailingmoe3 ",
+    "dots1 dots3note arcee afmoe minicpm5_moe laguna ernie4_5 ernie4_5-moe hunyuan-moe hunyuan-dense ",
+    "hunyuan_vl hy_v3 hy_v4 hy_v4_flash smollm3 gpt-oss lfm2 lfm2moe lfm3 zaya1 dream smallthinker ",
+    "llada llada-moe seed_oss grovemoe apertus minimax-m2 cogvlm rnd1 pangu-embedded mistral3 ",
+    "mistral4 mistral-large4 nemochonk paddleocr mimo2 step35 spark2_5 llama-embed maincoder ",
+    "maion-coder kimi-linear kimi-k3 kimi-k31 raon1 glm5-next talkie mellum eagle3 minimax-m3 dflash ",
+    "nanbeige qwen3tts pockettts moshi zonos3 kokoro tiny-voca minimax-01 hrm_text k2-horizon beam ",
+    "ergo bienenelfe1 kolibri1 bienenelfe1 limite ricursive inkling2 inkling2_loop domynedge ",
+    "(unknown) ");
+
+fn llm_arch_value(m: model::Model&) -> i64 {
+    let name = model::arch_name_of(m.hp.arch);
+    var k = 0;
+    var start = 0;
+    for ch0, i in LLM_ARCH_ORDER {
+        guard ch0 == ' ' else { continue; }
+        if LLM_ARCH_ORDER[start..i] == name { return k; }
+        k++;
+        start = i + 1;
+    }
+    abort(str("llm_arch_value: no llm_arch named ", name));
+}
+
+// The memory's state_write to an io that writes the layout alone
+// (llama_io_write_i::layout_only): each cache's sizes and types, no cells.
+fn memory_layout_write(c: Context&, m: model::Model&, out: u8[>..]&) {
+    if has_attn_cache(c, m) {
+        for kind in if c.n_swa_cells > 0 { 2 } else { 1 } {
+            var layers: i64[>..] = [];
+            kv_layers(c, m, kind, layers);
+            put_le(out, n_stream, 4);
+            let iswa_base = c.n_swa_cells > 0 && kind == 0;
+            put_le(out, if iswa_base { 0 } else { m.hp.n_swa as i64 }, 4);
+            let swa_type = match m.hp.swa_type { None => 0, Standard => 1, Chunked => 2 };   // enum llama_swa_type
+            put_le(out, if iswa_base { 0 } else { swa_type }, 4);
+            put_le(out, if c.v_trans { 1 } else { 0 }, 4);
+            put_le(out, layers.len, 4);
+            put_le(out, 0, 4);   // n_rot_k, n_rot_v
+            put_le(out, 0, 4);
+            for kv in 2 {
+                for il in layers {
+                    let t = if kv == 0 { c.k[il] } else { c.v[il] };
+                    guard t.p != 0 else { continue; }
+                    let typ = ggml::tensor_type(t);
+                    put_le(out, typ, 4);
+                    if kv == 1 && c.v_trans {
+                        put_le(out, ggml::type_size(typ), 4);
+                        put_le(out, model::n_embd_v_gqa(m.hp, il), 4);
+                        continue;
+                    }
+                    let n_embd = if kv == 0 { model::n_embd_k_gqa(m.hp, il) } else { model::n_embd_v_gqa(m.hp, il) };
+                    put_le(out, ggml::row_size(typ, n_embd), 8);
+                }
+            }
+        }
+    }
+    if any_recurrent(m) {
+        out.push(0);         // rs_replay: no rollback without a draft
+        put_le(out, 0, 4);   // s_trans
+        put_le(out, m.hp.n_layer, 4);
+        for il in m.hp.n_layer as i64 {
+            let r = c.r[il];
+            guard r.p != 0 else { continue; }
+            put_le(out, ggml::tensor_type(r), 4);
+            put_le(out, ggml::row_size(ggml::tensor_type(r), ggml::ne(r, 0)), 8);
+            let p = c.p[il];
+            if p.p != 0 { put_le(out, ggml::row_size(ggml::tensor_type(p), ggml::ne(p, 0)), 8); }
+        }
+        for il in m.hp.n_layer as i64 {
+            guard c.r[il].p != 0 else { continue; }
+            put_le(out, ggml::TYPE_F32, 4);
+            put_le(out, ggml::row_size(ggml::TYPE_F32, model::n_embd_s(m.hp)), 8);
+        }
+    }
+}
+
+fn put_f32(out: u8[>..]&, v: f32) {
+    let a: f32[..1] = [v];
+    out.append(bytes_of(a));
+}
+
+// llama_state_seq_compat_id: the FNV-1a hash of what makes a sequence's
+// state usable by this context, not its tokens: the arch, the RoPE of each
+// layer with one, and the memory's layout.
+fn state_seq_compat_id(c: Context&, m: model::Model&) -> u64 {
+    let hp .= m.hp;
+    var b: u8[>..] = [];
+    put_le(b, STATE_SEQ_VERSION, 4);
+    put_le(b, llm_arch_value(m), 4);
+    put_le(b, 0, 4);         // ctx_type: LLAMA_CONTEXT_TYPE_DEFAULT
+    put_le(b, 0, 4);         // n_rs_seq
+    b.push(1);               // causal_attn
+    put_f32(b, hp.rope_freq_base_train);
+    put_f32(b, hp.rope_freq_scale_train);
+    for il in hp.n_layer as i64 {
+        guard has_rope(hp, il) else { continue; }
+        let rp = rope_params(m, c, il);
+        put_le(b, il, 4);
+        put_le(b, rp.n_rot, 4);
+        put_le(b, rp.n_offs, 4);
+        put_le(b, hp.rope_type, 4);
+        put_le(b, rp.n_ctx_orig, 4);
+        put_f32(b, rp.freq_base);
+        put_f32(b, rp.freq_scale);
+        put_f32(b, rp.ext_factor);
+        put_f32(b, rp.attn_factor);
+        put_f32(b, rp.beta_fast);
+        put_f32(b, rp.beta_slow);
+        let name: u8[>..] = if rp.factors.p != 0 { ffi::cstr(ggml::get_name(rp.factors)) } else { "" };
+        put_le(b, name.len, 4);
+        b.append(name);
+    }
+    memory_layout_write(c, m, b);
+    var h: u64 = 14695981039346656037;
+    for x in b {
+        h ^= x;
+        h *= 1099511628211;
+    }
+    return h;
 }
 
 // llama_state_seq_set_data: sequence s's memory from data; the bytes read, 0 on a failure.
