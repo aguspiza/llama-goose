@@ -365,6 +365,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | metis16 | streams over passes of shared layers (attention with a per-pass LoRA, or mamba2), a depth memory written and read across layers and passes, latent experts routed with its features, a continuation head |
 | mimo2 | sliding windows, a sink per head, the attention's output scaled, experts with a selection bias |
 | minimax-01 | attention and lightning attention layers, scaled normed residuals, experts |
+| minicpm5_moe | a sigmoid gate on the attention before its projection, leading dense layers, experts with a selection bias and shared experts |
 | minimax-m2 | olmoe's graph, experts with a selection bias |
 | minimax-m3 | minimax-m2's attention with per-head QK norms and a partial rope, swigluoai experts, MiniMax Sparse Attention over blocks of positions (checked with a variant keeping 4 blocks) |
 | mistral-large4 | MLA with rope on a pattern, shared caches and scalable softmaxes, DSA's indexer in some layers (checked with a variant keeping 8 cells) |

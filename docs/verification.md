@@ -1255,7 +1255,9 @@ model does not have), ergo (sliding windows by a pattern, the full layers
 NoPE, norms after the attention and the feed-forward and residuals scaled
 per channel; ReLU² experts, each output normed, then times its own
 expert's weight, `build_moe_ffn`'s ergo branch, beside a normed shared
-expert).
+expert), minicpm5_moe (a sigmoid gate on the attention's output before its
+projection, leading dense layers, then experts chosen with a selection bias
+and shared experts).
 After the 4 tokens both write the context's state (`llama_state_get_data`)
 and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
 memory, set sequence 0's state back and decode one more token. On the 157

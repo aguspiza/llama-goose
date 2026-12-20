@@ -1651,6 +1651,50 @@ fn build_ergo(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
+// models/minicpm5-moe.cpp
+fn build_minicpm5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_layer = hp.n_layer as i64;
+    let kq_scale = 1.0 / sqrt(n_embd_head as f32);
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let attn_inp = cur;
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        let gate = mm(b, ly.attn_gate, attn_inp);
+        let rp = rope_params(m, c, il);
+        q = rope_rp(b, m, q, rp);
+        k = rope_rp(b, m, k, rp);
+        cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
+        // the attention's output times sigmoid(gate), before its projection
+        cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, gate));
+        cur = mm(b, ly.wo, cur);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        if il >= hp.n_layer_dense_lead {
+            let moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, hp.expert_weights_norm, hp.expert_weights_scale,
+                                        hp.expert_gating_func, ggml::NONE, ggml::NONE, -1, -1, il);
+            cur = if hp.n_expert_shared > 0 {
+                ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
+                                                                           ffn_down: ly.ffn_down_shexp, .. }, cur))
+            } else { moe_out };
+        } else {
+            cur = build_ffn_swiglu(b, ly, cur);
+        }
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/gemma3.cpp
 fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -10452,6 +10496,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Qwen2, Qwen3, Aion => build_qwen(b, m, c),
         Apertus => build_apertus(b, m, c),
         Ergo => build_ergo(b, m, c),
+        Minicpm5Moe => build_minicpm5_moe(b, m, c),
         Qwen35, Qwen35moe, Qwen3next, CloverMoe => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),
