@@ -108,6 +108,7 @@ extern fn geglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_sp
 extern fn gelu_quick(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu_quick";
 extern fn geglu_quick_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_quick_split";
 extern fn geglu_erf_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_erf_split";
+extern fn xielu(ctx: Ctx, a: Tensor, alpha_n: f32, alpha_p: f32, beta: f32, eps: f32) -> Tensor = "ggml_xielu";
 extern fn swiglu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_swiglu";
 extern fn swiglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_swiglu_split";
 extern fn swiglu_clamp(ctx: Ctx, a: Tensor, b: Tensor, limit: f32) -> Tensor = "ggml_swiglu_clamp";

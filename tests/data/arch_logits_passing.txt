@@ -1,5 +1,7 @@
 # test-llama-archs tiny models whose logits match llama.cpp (tests/arch_logits.goose), one per line
 afmoe-moe.gguf
+aion-dense.gguf
+apertus-dense.gguf
 arcee-dense.gguf
 arctic-moe.gguf
 baichuan-dense.gguf
@@ -7,6 +9,7 @@ bailingmoe-moe.gguf
 bailingmoe2-moe.gguf
 bailingmoe3-moe.gguf
 beam-moe.gguf
+bienenelfe1-moe.gguf
 bloom-dense.gguf
 chatglm-dense.gguf
 clover_moe-moe.gguf
@@ -29,6 +32,7 @@ domynedge-dense.gguf
 dots1-moe.gguf
 dots3note-moe.gguf
 dots3note-topk8-moe.gguf
+ergo-moe.gguf
 ernie4_5-moe-moe.gguf
 ernie4_5-moe.gguf
 exaone-dense.gguf
@@ -77,7 +81,6 @@ kimi-k3-moe.gguf
 kimi-k31-moe.gguf
 kimi-k31-topk8-moe.gguf
 kimi-linear-moe.gguf
-bienenelfe1-moe.gguf
 laguna-moe.gguf
 lfm2-dense.gguf
 lfm2moe-moe.gguf

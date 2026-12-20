@@ -311,6 +311,8 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 
 | Architecture | Notes |
 |---|---|
+| aion | qwen3 with sliding-window layers flagged one by one, roped with a base of their own and no YaRN |
+| apertus | Q/K norms before the rope, an up projection through xIELU (its parameters per layer), the head shorter than the vocabulary padded with -FLT_MAX |
 | arctic | a dense feed-forward and, beside it, experts on the layer's input |
 | baichuan | llama's layers; rope only on the 7B, ALiBi on the 13B |
 | bailingmoe | llama's layers, experts and shared experts in every layer |
@@ -333,6 +335,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | dots1 | qwen3's attention, experts with a selection bias and shared experts |
 | dots3note | MLA with sliding-window layers of their own sizes, DSA's indexer in the full ones, a gate per head (checked with a variant keeping 8 cells) |
 | ernie4_5-moe | experts every n-th layer after the dense ones, a shared expert |
+| ergo | sliding windows by a pattern with NoPE full layers, norms after the attention and the FFN, residuals scaled per channel, ReLU² experts each normed with its own weight, a normed shared expert |
 | exaone-moe | flint's graph without sinks, with rope factors |
 | falcon | fused QKV; the feed-forward reads the attention's norm |
 | flint | sliding windows, rope by pattern, attention sinks, experts and a shared expert |

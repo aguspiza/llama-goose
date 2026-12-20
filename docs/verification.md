@@ -1245,7 +1245,17 @@ has one sequence), and kolibri1 renamed bienenelfe1. The op that reads
 each weight (`llama/tensor_info.goose`, how the loader picks its buffer
 type) is now written by `scripts/gen-tensor-info.py` from llama.cpp's
 `LLM_TENSOR_INFOS`. llama.cpp's im2col fallback of the PLE conv for a
-device without `conv_2d_dw` is not ported.
+device without `conv_2d_dw` is not ported. Architectures new at
+8f3abefc7: aion (qwen3 with sliding-window layers flagged one by one, roped
+with a base of their own and none of YaRN's extrapolation, as its
+`get_rope_params`), apertus (Q/K norms before the rope, an up projection
+through xIELU, `ggml_xielu`, with parameters per layer; a head shorter than
+the vocabulary, `vocab_size_out`, padded with -FLT_MAX, which the tiny
+model does not have), ergo (sliding windows by a pattern, the full layers
+NoPE, norms after the attention and the feed-forward and residuals scaled
+per channel; ReLU² experts, each output normed, then times its own
+expert's weight, `build_moe_ffn`'s ergo branch, beside a normed shared
+expert).
 After the 4 tokens both write the context's state (`llama_state_get_data`)
 and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
 memory, set sequence 0's state back and decode one more token. On the 157
