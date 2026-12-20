@@ -44,8 +44,8 @@ fn usage_text(argv0: const u8[:]) -> u8[>..] {
                "\n    ", argv0, " \\\n",
                "       -m model.gguf -f some-text.txt [-o imatrix.gguf] [--output-format {gguf,dat}] [--no-ppl] \\\n",
                "       [--process-output] [--nextn] [--model-draft draft.gguf] [--chunk 123] [--save-frequency 0] \\\n",
-               "       [--output-frequency 10] [--in-file imatrix-prev-0.gguf --in-file imatrix-prev-1.gguf ...] \\\n",
-               "       [--parse-special] [--show-statistics] [...]\n",
+               "       [--output-frequency 10] [--in-file imatrix-prev-0.gguf,imatrix-prev-1.gguf,...] \\\n",
+               "       [--parse-special] [--show-statistics] [--dkl-probe] [--probe-chunks 2] [...]\n",
                "\n");
 }
 

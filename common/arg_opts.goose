@@ -36,7 +36,7 @@ enum Opt {
     Fit, FitPrint, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
     HfRepo, HfFile, HfToken, Junk, Output, OutputFrequency, ImatOutputFormat, SaveFrequency, ProcessOutput,
-    Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
+    Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, DklProbe, ProbeChunks, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, UiAgent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -873,6 +873,14 @@ fn add_options(ex: Example) {
     if add(Opt.ParseSpecial, Kind.Void, "--parse-special", "", "", "", "", EX_IMATRIX, 0, 0) {
         h("parse special tokens (chat, tool, etc) (default: ");
         h(if params.parse_special { "true" } else { "false" });
+        h(")");
+    }
+    if add(Opt.DklProbe, Kind.Void, "--dkl-probe", "", "", "", "", EX_IMATRIX, 0, 0) {
+        h("measure the degrade-one delta-KL of each tensor (default: false)");
+    }
+    if add(Opt.ProbeChunks, Kind.Int, "--probe-chunks", "", "N", "", "", EX_IMATRIX, 0, 0) {
+        h("number of chunks the probe scores per tensor (default: ");
+        hi(2);
         h(")");
     }
     if add(Opt.Ids, Kind.Void, "--ids", "", "", "", "", EX_TOKENIZE, 0, 0) {

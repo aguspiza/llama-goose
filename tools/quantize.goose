@@ -3,8 +3,8 @@
 // importance matrix for the low-bit ones (--imatrix), or a dry run that
 // shows the sizes.
 //   quantize [options] model-f32.gguf [model-quant.gguf] type [nthreads]
-// --target-bpw, --target-size, --target-exclude and --state-file (the
-// search for a target size) are parsed but not supported yet.
+// --target-bpw, --target-size, --target-exclude, --target-scoring and
+// --state-file (the search for a target size) are parsed but not supported yet.
 // port-of: tools/quantize/quantize.cpp, tools/quantize/main.cpp
 import std;
 import os;
@@ -67,8 +67,8 @@ fn usage(exe: const u8[:]) {
     var o: u8[>..] = [];
     format(o, "usage: ", exe, " [--help] [--allow-requantize] [--leave-output-tensor] [--pure] [--imatrix] [--include-weights]\n");
     o.append("       [--exclude-weights] [--output-tensor-type] [--token-embedding-type] [--tensor-type] [--tensor-type-file] [--prune-layers]\n");
-    o.append("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude] [--state-file]\n");
-    o.append("       model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
+    o.append("       [--keep-split] [--override-kv] [--dry-run] [--max-buffer-size] [--target-bpw] [--target-size] [--target-exclude]\n");
+    o.append("       [--target-scoring] [--state-file] model-f32.gguf [model-quant.gguf] type [nthreads]\n\n");
     o.append("  --allow-requantize\n");
     o.append("                                      allow requantizing tensors that have already been quantized\n");
     o.append("                                      WARNING: this can severely reduce quality compared to quantizing\n");
@@ -122,6 +122,12 @@ fn usage(exe: const u8[:]) {
     o.append("  --target-exclude type[,type...]\n");
     o.append("                                      comma-separated ggml_type (names or ordinals) that automatic quant type selection must ignore\n");
     o.append("                                      advanced option for --target-bpw/--target-size; may be specified multiple times\n\n");
+    o.append("  --target-scoring auto|estimated|measured\n");
+    o.append("                                      how automatic quant type selection scores each tensor (default: auto)\n");
+    o.append("                                      estimated: from tensor's weights and the imatrix statistics\n");
+    o.append("                                      measured: from degrade-one dKLs (llama-imatrix --dkl-probe stores them in the imatrix)\n");
+    o.append("                                      auto: measured if the imatrix has them, estimated otherwise\n");
+    o.append("                                      advanced option for --target-bpw/--target-size\n\n");
     o.append("note: --include-weights and --exclude-weights cannot be used together\n");
     o.append("      --target-bpw and --target-size cannot be used together\n");
     o.append("      --exclude-weights excludes tensor NAMES, while --target-exclude excludes quant TYPES\n\n");
@@ -365,6 +371,7 @@ fn main() {
     var target_given = false;
     var target_bpw_given = false;
     var target_size_given = false;
+    var target_scoring_given = false;
     var i = 1;
     while i < args.len && args[i].len >= 2 && args[i][..2] == "--" {
         let a = args[i];
@@ -382,6 +389,18 @@ fn main() {
         else if a == "--target-bpw" { if last { usage(exe); } i++; target_given = true; target_bpw_given = true; }
         else if a == "--target-size" { if last { usage(exe); } i++; target_given = true; target_size_given = true; }
         else if a == "--target-exclude" { if last { usage(exe); } i++; target_given = true; }
+        else if a == "--target-scoring" {
+            if last { usage(exe); }
+            i++;
+            // parse_target_scoring: a name, any case
+            var name: u8[>..] = [];
+            for ch0 in args[i] { name.push(if ch0 >= 'A' && ch0 <= 'Z' { ch0 + 32 } else { ch0 }); }
+            if name != "auto" && name != "estimated" && name != "measured" {
+                write_stdout(str("\nparse_target_scoring: invalid scoring '", args[i], "' for --target-scoring\n\n"));
+                usage(exe);
+            }
+            target_scoring_given = true;
+        }
         else if a == "--state-file" {
             if i + 1 < args.len && args[i + 1].len > 0 && args[i + 1][0] != '-' { i++; }
             target_given = true;
@@ -416,8 +435,12 @@ fn main() {
     }
     if list_len(included) > 0 && list_len(excluded) > 0 { usage(exe); }
     if target_bpw_given && target_size_given { usage(exe); }
+    if target_scoring_given && !target_bpw_given && !target_size_given {
+        write_stderr("llama_quantize: --target-scoring needs --target-bpw or --target-size\n");
+        exit(1);
+    }
     if target_given {
-        write_stderr("llama_quantize: --target-bpw, --target-size, --target-exclude and --state-file are not supported by this port yet\n");
+        write_stderr("llama_quantize: --target-bpw, --target-size, --target-exclude, --target-scoring and --state-file are not supported by this port yet\n");
         exit(1);
     }
 
