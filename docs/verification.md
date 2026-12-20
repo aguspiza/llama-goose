@@ -1260,7 +1260,14 @@ per channel; ReLU² experts, each output normed, then times its own
 expert's weight, `build_moe_ffn`'s ergo branch, beside a normed shared
 expert), minicpm5_moe (a sigmoid gate on the attention's output before its
 projection, leading dense layers, then experts chosen with a selection bias
-and shared experts).
+and shared experts), raon1 (Raon delta attention, kimi's with write and
+erase gates apart and the ratio folded into V, and NoPE MLA over a K-only
+cache, inside mHC streams whose combination is a doubly stochastic chart
+from Helmert coordinates; SiTU feed-forwards and experts). Its
+quantization rules (`llama-quant.cpp`: the mHC selectors and RDA gates
+kept, the MLA latents at their source type at Q6_K and Q8_0, floors for
+the attention and the shared expert) give llama-quantize's file, byte for
+byte, from its tiny model at Q4_K_M, Q3_K_M, Q6_K and Q8_0.
 After the 4 tokens both write the context's state (`llama_state_get_data`)
 and sequence 0's (`llama_state_seq_get_data`), hashed, then clear the
 memory, set sequence 0's state back and decode one more token. On the 157

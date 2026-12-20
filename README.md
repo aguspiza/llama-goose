@@ -387,6 +387,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | qwen3tts | qwen3vl's text model |
 | qwen3vlmoe | qwen3vl's graph with experts |
 | qwen4exp | low-rank gated hyper-connections, PLE n-gram hash embeddings, gated delta nets, qwen35's gated attention over QSA's blocks (checked with a variant keeping 2 blocks) |
+| raon1 | Raon delta attention (write and erase gates apart) and NoPE MLA over a K-only cache inside mHC streams mixed through Helmert coordinates, SiTU feed-forwards and experts |
 | ricursive | the embeddings mixed into the values, a gated attention, post norms, a clamped SwiGLU |
 | seed_oss | llama's layers |
 | talkie | norms without weights, the embeddings added to every layer, scaled logits |

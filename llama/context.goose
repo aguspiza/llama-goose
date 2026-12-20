@@ -1695,6 +1695,189 @@ fn build_minicpm5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
     return mm(b, m.output, cur);
 }
 
+// Raon delta attention (raon1's build_rda_layer): kimi delta attention whose
+// write gate differs from its erase gate, the ratio folded into V; Q and K
+// L2-normed; the output RMS-normed and gated.
+fn build_rda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_head = hp.n_head[0] as i64;
+    let head_dim = hp.n_embd_head_kda as i64;
+    let d_inner = n_head * head_dim;
+    let d_conv = hp.ssm_d_conv as i64;
+    let conv_states_all = c.r[il];
+    let conv_state_all = build_rs(b, conv_states_all, ggml::ne(conv_states_all, 0));
+    var q = kda_causal_conv1d(b, conv_states_all, conv_state_all, 0, mm(b, ly.wq, cur), ggml::NONE, ly.ssm_q_conv, d_conv, head_dim, n_head);
+    var k = kda_causal_conv1d(b, conv_states_all, conv_state_all, 1, mm(b, ly.wk, cur), ggml::NONE, ly.ssm_k_conv, d_conv, head_dim, n_head);
+    var v = kda_causal_conv1d(b, conv_states_all, conv_state_all, 2, mm(b, ly.wv, cur), ggml::NONE, ly.ssm_v_conv, d_conv, head_dim, n_head);
+    // the decay gate (build_rda_gate) from x = f_b(f_a(cur)) + dt_b; ssm_a holds -exp(A_log)
+    var g1 = ggml::add(ctx, mm(b, ly.ssm_f_b, mm(b, ly.ssm_f_a, cur)), ly.ssm_dt);
+    g1 = ggml::mul(ctx, ggml::reshape_3d(ctx, g1, head_dim, n_head, n_tokens), ggml::reshape_3d(ctx, ly.ssm_a, 1, n_head, 1));
+    if hp.kda_gate_lower_bound > -1.0 / 0.0 {
+        // not a clamp: the bound swaps the activation
+        g1 = ggml::scale(ctx, ggml::sigmoid(ctx, ggml::scale(ctx, g1, -1.0)), hp.kda_gate_lower_bound);
+    } else {
+        g1 = ggml::neg(ctx, ggml::softplus(ctx, ggml::neg(ctx, g1)));
+    }
+    g1 = ggml::reshape_4d(ctx, g1, head_dim, n_head, n_tokens, 1);
+    // erase gate sigmoid(beta), write gate sigmoid(beta + delta)
+    var beta = ggml::reshape_4d(ctx, mm(b, ly.ssm_beta, cur), 1, n_head, n_tokens, 1);
+    let delta = ggml::reshape_4d(ctx, mm(b, ly.ssm_rda, cur), 1, n_head, n_tokens, 1);
+    let erase = ggml::softplus(ctx, ggml::neg(ctx, beta));
+    let write = ggml::softplus(ctx, ggml::neg(ctx, ggml::add(ctx, beta, delta)));
+    v = ggml::mul(ctx, v, ggml::exp(ctx, ggml::sub(ctx, erase, write)));
+    beta = ggml::sigmoid(ctx, beta);
+    // HF's F.normalize(eps=1e-6)
+    q = ggml::l2_norm(ctx, q, 1e-6);
+    k = ggml::l2_norm(ctx, k, 1e-6);
+    var g2 = mm(b, ly.ssm_g, cur);
+    var out = kda_recurrent(b, m, c, il, q, k, v, g1, beta);
+    g2 = ggml::reshape_3d(ctx, g2, head_dim, n_head, n_tokens);
+    out = build_norm_rms(b, m, ggml::reshape_3d(ctx, out, head_dim, n_head, n_tokens), ly.ssm_norm, il);
+    out = ggml::mul(ctx, out, ggml::sigmoid(ctx, g2));
+    return mm(b, ly.wo, ggml::cont_2d(ctx, out, d_inner, n_tokens));
+}
+
+// raon1's mHC before a sublayer (build_hc_pre): the mixes over the streams'
+// RMS; pre weighs the streams into the input, post the output into each
+// stream, comb (the identity plus a doubly stochastic chart from (hc-1)^2
+// Helmert coordinates) the streams into each other.
+fn raon1_hc_pre(b: Build&, m: model::Model&, x: ggml::Tensor, hc_fn: ggml::Tensor, scale: ggml::Tensor, base: ggml::Tensor,
+                helmert: ggml::Tensor, identity: ggml::Tensor, chart_base: ggml::Tensor,
+                post: ggml::Tensor&, comb: ggml::Tensor&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let hc = hp.hc_mult as i64;
+    let nm = hc - 1;
+    let n_embd = hp.n_embd as i64;
+    let nt = ggml::ne(x, 2);
+    let flat = ggml::reshape_2d(ctx, x, n_embd * hc, nt);
+    let rms = ggml::sqrt(ctx, ggml::scale_bias(ctx, ggml::mean(ctx, ggml::sqr(ctx, flat)), 1.0, hp.hc_eps));
+    let mixes = ggml::div(ctx, mm(b, hc_fn, flat), rms);
+    let pre = ggml::sigmoid(ctx, raon1_affine(ctx, mixes, scale, base, 0, hc, 0));
+    post = ggml::scale(ctx, ggml::sigmoid(ctx, raon1_affine(ctx, mixes, scale, base, hc, hc, 1)), hp.hc_magnitude);
+    let z = ggml::cont_3d(ctx, raon1_affine(ctx, mixes, scale, base, 2 * hc, nm * nm, 2), nm, nm, nt);
+    var e = ggml::mul_mat(ctx, helmert, z);
+    e = ggml::mul_mat(ctx, helmert, ggml::cont(ctx, ggml::transpose(ctx, e)));
+    var ratio = ggml::neg(ctx, ggml::div(ctx, e, chart_base));
+    ratio = ggml::reshape_2d(ctx, ratio, hc * hc, nt);
+    var rho = ggml::pool_1d(ctx, ratio, ggml::OP_POOL_MAX, (hc * hc) as i32, (hc * hc) as i32, 0);
+    rho = ggml::scale_bias(ctx, ggml::clamp(ctx, rho, 0.0, 1.0 / 0.0), 1.0, 1.0);
+    rho = ggml::reshape_3d(ctx, rho, 1, 1, nt);
+    let phi = ggml::add(ctx, ggml::div(ctx, e, rho), chart_base);
+    let gamma = ggml::sigmoid(ctx, ggml::view_1d(ctx, scale, 1, 3 * ggml::nb(scale, 0)));
+    comb = ggml::add(ctx, ggml::mul(ctx, ggml::sub(ctx, phi, identity), gamma), identity);
+    return ggml::dsv4_hc_pre(ctx, x, pre);
+}
+
+// width mixes from offset on, times scale[si], plus their base
+fn raon1_affine(ctx: ggml::Ctx, mixes: ggml::Tensor, scale: ggml::Tensor, base: ggml::Tensor, offset: i64, width: i64, si: i64) -> ggml::Tensor {
+    let z = ggml::view_2d(ctx, mixes, width, ggml::ne(mixes, 1), ggml::nb(mixes, 1), offset * ggml::nb(mixes, 0));
+    let a = ggml::view_1d(ctx, scale, 1, si * ggml::nb(scale, 0));
+    let bs = ggml::view_1d(ctx, base, width, offset * ggml::nb(base, 0));
+    return ggml::add(ctx, ggml::mul(ctx, z, a), bs);
+}
+
+// raon1's NoPE MLA layer (build_mla_layer): latents RMS-normed with their
+// own epsilon, attention over the K-only cache with V from the latent, a
+// sigmoid gate on the output.
+fn build_raon1_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_head = hp.n_head[il] as i64;
+    let nr = hp.n_rot as i64;
+    let nk = hp.n_embd_head_k_mla as i64;
+    let nn = nk - nr;
+    let rank = hp.n_lora_kv as i64;
+    let eps = hp.f_norm_rms_eps_latent;
+    var q = ggml::mul(ctx, ggml::rms_norm(ctx, mm(b, ly.wq_a, cur), eps), ly.attn_q_a_norm);
+    q = mm(b, ly.wq_b, q);
+    let kv = mm(b, ly.wkv_a_mqa, cur);
+    var latent = ggml::view_2d(ctx, kv, rank, n_tokens, ggml::nb(kv, 1), 0);
+    latent = ggml::mul(ctx, ggml::rms_norm(ctx, latent, eps), ly.attn_kv_a_norm);
+    // NoPE: the "rope" dims of q and k concatenated as they are
+    let extra = ggml::view_3d(ctx, kv, nr, 1, n_tokens, ggml::nb(kv, 1), ggml::nb(kv, 1), rank * ggml::nb(kv, 0));
+    var q_nope = ggml::view_3d(ctx, q, nn, n_head, n_tokens, nk * ggml::nb(q, 0), ggml::nb(q, 1), 0);
+    let q_extra = ggml::view_3d(ctx, q, nr, n_head, n_tokens, nk * ggml::nb(q, 0), ggml::nb(q, 1), nn * ggml::nb(q, 0));
+    q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+    q_nope = mm(b, ly.wk_b, q_nope);
+    q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
+    q = ggml::concat(ctx, q_nope, q_extra, 0);
+    latent = ggml::reshape_3d(ctx, latent, rank, 1, n_tokens);
+    let k = ggml::concat(ctx, latent, extra, 0);
+    var out = build_kqv(b, m, c, il, q, k, latent, 1.0 / sqrt(nk as f32), ggml::NONE, ggml::NONE, ly.wv_b);
+    out = ggml::mul(ctx, out, ggml::sigmoid(ctx, mm(b, ly.attn_gate, cur)));
+    return mm(b, ly.wo, out);
+}
+
+// raon1's SiTU feed-forward (build_situ_ffn)
+fn raon1_situ_ffn(b: Build&, m: model::Model&, cur: ggml::Tensor, up: ggml::Tensor, gate: ggml::Tensor, down: ggml::Tensor) -> ggml::Tensor {
+    let u = mm(b, up, cur);
+    let g = mm(b, gate, cur);
+    return mm(b, down, kimi_k3_situ(b.ctx, g, u, m.hp.situ_beta, m.hp.situ_linear_beta));
+}
+
+// models/raon1-mini.cpp
+fn build_raon1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd = hp.n_embd as i64;
+    let hc = hp.hc_mult as i64;
+    let nm = hc - 1;
+    // the Helmert basis [nm, hc], the identity and the chart's base
+    var helmert = ggml::NONE;
+    for i in hc {
+        var row = ggml::NONE;
+        for j in nm {
+            let v: f32 = (if i <= j { 1.0 } else if i == j + 1 { -((j + 1) as f32) } else { 0.0 }) / sqrt(((j + 1) * (j + 2)) as f32);
+            let cell = ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F32, 1), v);
+            row = if row.p != 0 { ggml::concat(ctx, row, cell, 0) } else { cell };
+        }
+        row = ggml::reshape_2d(ctx, row, nm, 1);
+        helmert = if helmert.p != 0 { ggml::concat(ctx, helmert, row, 1) } else { row };
+    }
+    let identity = ggml::diag(ctx, ggml::fill(ctx, ggml::new_tensor_1d(ctx, ggml::TYPE_F32, hc), 1.0));
+    let chart_base = ggml::scale_bias(ctx, identity, 0.5, 0.5 / hc);
+
+    var inp = inp_embd(b, m);
+    inp = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
+    inp = ggml::repeat_4d(ctx, inp, n_embd, hc, n_tokens, 1);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var post = ggml::NONE;
+        var comb = ggml::NONE;
+        var cur = raon1_hc_pre(b, m, inp, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, helmert, identity, chart_base, post, comb);
+        cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
+        cur = if hp.is_recr[il] { build_rda(b, m, c, ly, cur, il) } else { build_raon1_mla(b, m, c, ly, cur, il) };
+        inp = ggml::dsv4_hc_post(ctx, cur, inp, post, comb);
+        cur = raon1_hc_pre(b, m, inp, ly.hc_ffn_fn, ly.hc_ffn_scale, ly.hc_ffn_base, helmert, identity, chart_base, post, comb);
+        cur = build_norm_rms(b, m, cur, ly.ffn_norm, il);
+        if il < hp.n_layer_dense_lead {
+            cur = raon1_situ_ffn(b, m, cur, ly.ffn_up, ly.ffn_gate, ly.ffn_down);
+        } else {
+            var moe = build_moe_ffn(b, m, ly, cur, Ffn.Situ, hp.expert_weights_norm, hp.expert_weights_scale, hp.expert_gating_func,
+                                    ggml::NONE, ggml::NONE, -1, -1, il);
+            if ly.ffn_gate_shexp.p != 0 { moe = ggml::add(ctx, moe, raon1_situ_ffn(b, m, cur, ly.ffn_up_shexp, ly.ffn_gate_shexp, ly.ffn_down_shexp)); }
+            cur = moe;
+        }
+        inp = l_out(b, ggml::dsv4_hc_post(ctx, cur, inp, post, comb), il);
+    }
+    // the streams' mean
+    var cur = ggml::NONE;
+    for i in hc {
+        let x = ggml::view_2d(ctx, inp, n_embd, n_tokens, ggml::nb(inp, 2), i * ggml::nb(inp, 1));
+        cur = if cur.p != 0 { ggml::add(ctx, cur, x) } else { x };
+    }
+    cur = ggml::scale(ctx, cur, 1.0 / hc);
+    cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+    cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    return mm(b, m.output, cur);
+}
+
 // models/gemma3.cpp
 fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -4658,6 +4841,32 @@ fn kda_causal_conv1d(b: Build&, conv_states_all: ggml::Tensor, conv_state_all: g
     return ggml::reshape_4d(ctx, out, head_dim, n_head, n_tokens, 1);
 }
 
+// The layer's state read, the gated delta net over q, k, v, its new state
+// into the cache (build_recurrent_attn); the output, contiguous.
+fn kda_recurrent(b: Build&, m: model::Model&, c: Context&, il: i64, q: ggml::Tensor, k: ggml::Tensor, v: ggml::Tensor,
+                 gate: ggml::Tensor, beta: ggml::Tensor) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_tokens = b.n_tokens;
+    let n_head = hp.n_head[0] as i64;
+    let head_dim = hp.n_embd_head_kda as i64;
+    let states_all = c.s[il];
+    var state = build_rs(b, states_all, model::n_embd_s(hp));
+    state = ggml::reshape_4d(ctx, state, head_dim, head_dim, n_head, 1);
+    let result = ggml::gated_delta_net(ctx, q, k, v, gate, beta, state, 1);
+    let rt = ggml::tensor_type(result);
+    let output = ggml::view_4d(ctx, result, head_dim, n_head, n_tokens, 1,
+                               ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * n_head),
+                               ggml::row_size(rt, head_dim * n_head * n_tokens), 0);
+    let new_state = ggml::view_4d(ctx, result, head_dim, head_dim, n_head, 1,
+                                  ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * head_dim),
+                                  ggml::row_size(rt, head_dim * head_dim * n_head),
+                                  ggml::row_size(rt, head_dim * n_head * n_tokens));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state,
+                                               ggml::view_2d(ctx, states_all, model::n_embd_s(hp), 1, ggml::nb(states_all, 1), 0)));
+    return ggml::cont(ctx, output);
+}
+
 // A kimi delta attention layer: Q, K, V convolved, a gate per element
 // (bailingmoe3's bounded below, kimi-linear's a softplus of two
 // projections), the gated delta net, its output normed and gated.
@@ -4723,22 +4932,7 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     let eps: f32 = if hp.arch == model::Arch.Glm5Next { 1e-6 } else { hp.f_norm_rms_eps };
     let q = ggml::scale(ctx, ggml::rms_norm(ctx, q0, eps / n_k), 1.0 / sqrt(n_k));
     let k = ggml::scale(ctx, ggml::rms_norm(ctx, k0, eps / n_k), 1.0 / sqrt(n_k));
-    let states_all = c.s[il];
-    var state = build_rs(b, states_all, model::n_embd_s(hp));
-    state = ggml::reshape_4d(ctx, state, head_dim, head_dim, n_head, 1);
-    // build_recurrent_attn: the delta net, its new state into the cache
-    let result = ggml::gated_delta_net(ctx, q, k, v, gate, beta, state, 1);
-    let rt = ggml::tensor_type(result);
-    let output = ggml::view_4d(ctx, result, head_dim, n_head, n_tokens, 1,
-                               ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * n_head),
-                               ggml::row_size(rt, head_dim * n_head * n_tokens), 0);
-    let new_state = ggml::view_4d(ctx, result, head_dim, head_dim, n_head, 1,
-                                  ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * head_dim),
-                                  ggml::row_size(rt, head_dim * head_dim * n_head),
-                                  ggml::row_size(rt, head_dim * n_head * n_tokens));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state,
-                                               ggml::view_2d(ctx, states_all, model::n_embd_s(hp), 1, ggml::nb(states_all, 1), 0)));
-    var out = ggml::cont(ctx, output);
+    var out = kda_recurrent(b, m, c, il, q, k, v, gate, beta);
     var out_gate = ggml::mul_mat(ctx, ly.ssm_g_a, cur);
     if ly.ssm_g_b.p != 0 { out_gate = ggml::mul_mat(ctx, ly.ssm_g_b, out_gate); }    // kimi-linear
     out_gate = ggml::reshape_3d(ctx, out_gate, head_dim, n_head, n_tokens);
@@ -10497,6 +10691,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Apertus => build_apertus(b, m, c),
         Ergo => build_ergo(b, m, c),
         Minicpm5Moe => build_minicpm5_moe(b, m, c),
+        Raon1 => build_raon1(b, m, c),
         Qwen35, Qwen35moe, Qwen3next, CloverMoe => build_qwen35(b, m, c),
         Gemma2 => build_gemma2(b, m, c),
         Phi2 => build_phi2(b, m, c),

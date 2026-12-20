@@ -147,8 +147,8 @@ fn usage(exe: const u8[:]) {
 // parse_ggml_type: a type's name, any case; TYPE_COUNT with a message if none
 fn parse_ggml_type(arg: const u8[:]) -> i32 {
     for t in ggml::TYPE_COUNT {
-        let name = ffi::cstr(ggml::type_name(t as! i32));
-        if name.len > 0 && striequals(name, arg) { return t as! i32; }
+        let name = ffi::cstr(ggml::type_name(t));
+        if name.len > 0 && striequals(name, arg) { return t; }
     }
     write_stderr(str("\nparse_ggml_type: invalid ggml_type '", arg, "'\n\n"));
     return ggml::TYPE_COUNT;

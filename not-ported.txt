@@ -61,7 +61,6 @@ src/models/clef2.cpp                not ported yet
 src/models/cohere-asr-v2.cpp        not ported yet
 src/models/hy-v4-flash.cpp          not ported yet
 src/models/nemochonk.cpp            not ported yet
-src/models/raon1-mini.cpp           not ported yet
 src/models/arwkv7.cpp                not ported yet
 src/models/bert.cpp                  not ported yet
 src/models/chameleon.cpp             not ported yet

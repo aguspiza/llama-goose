@@ -460,6 +460,10 @@ fn allows_quantization(m: Model&, t: ggml::Tensor, name: const u8[:]) -> bool {
         }
     }
     if arch == "xing4_0" { q = q && !contains(name, "hc_"); }
+    if arch == "raon1" {
+        // the mHC selectors and the small RDA gate projections
+        for s in ["hc_", "ssm_f_a.weight", "ssm_f_b.weight", "ssm_beta.weight", "ssm_rda.weight"] { q = q && !contains(name, s); }
+    }
     if arch == "vllm-decision2" { q = q && !starts_with(name, "decision."); }
     for s in ["time_mix_first.weight", "time_mix_w0.weight", "time_mix_w1.weight", "time_mix_w2.weight", "time_mix_v0.weight",
               "time_mix_v1.weight", "time_mix_v2.weight", "time_mix_a0.weight", "time_mix_a1.weight", "time_mix_a2.weight",
@@ -540,6 +544,8 @@ fn layer_info(m: Model&, i_layer: i64, n_layer: i64, name: const u8[:]) -> i64 {
     return il;
 }
 
+fn bits_per_weight(t: i32) -> f64 { 8.0 * ggml::type_size(t) / ggml::blck_size(t) }
+
 fn ft_in(ft: i64, a: const i64[:]) -> bool { for x in a { if x == ft { return true; } } return false; }
 
 // llama_tensor_get_type_impl: the type for the tensor's category, the file type and the model
@@ -549,6 +555,11 @@ fn get_type_impl(qs: State&, m: Model&, new_type0: i32, t: ggml::Tensor, name: c
     let falcon = arch == "falcon";
     if arch == "glm5-next" && (contains(name, "attn_q_a") || contains(name, "attn_q_b") || contains(name, "nextn.eh_proj")) {
         if new_type != T_F32 && new_type != T_BF16 && new_type != T_F16 { return T_Q8_0; }
+    }
+    // raon1: at Q6_K and Q8_0 the MLA latent projections keep the source's type
+    if arch == "raon1" && (ftype == FT_Q6_K || ftype == FT_Q8_0) &&
+       (contains(name, "attn_kv_a_mqa.weight") || contains(name, "attn_k_b.weight") || contains(name, "attn_v_b.weight")) {
+        return ggml::tensor_type(t);
     }
     if arch == "muse-spark" && (cat == Category.FfnLatent || cat == Category.AttentionGate) {
         let bpw: f64 = 8.0 * ggml::type_size(new_type) / ggml::blck_size(new_type);
@@ -668,6 +679,24 @@ fn get_type_impl(qs: State&, m: Model&, new_type0: i32, t: ggml::Tensor, name: c
         let i_layer = layer_info(m, qs.i_ffn_up, n_layer, name);
         if ftype == FT_IQ3_XS && i_layer >= n_layer / 8 && i_layer < 7 * n_layer / 8 { new_type = T_IQ3_XXS; }
         qs.i_ffn_up++;
+    }
+    // raon1: floors for the dense attention projections and the shared expert, raised to only,
+    // after the counters, so that the rest of the mixture does not change
+    if arch == "raon1" && ggml::is_quantized(new_type) {
+        let k_4_5 = ft_in(ftype, [FT_Q4_K_S, FT_Q4_K_M, FT_Q5_K_S, FT_Q5_K_M]);
+        // IQ4_XS/NL and the 1-3 bit K and IQ mixtures (not Q2_0, TQ1_0, TQ2_0 or Q1_0)
+        let low = ft_in(ftype, [FT_IQ4_XS, FT_IQ4_NL, FT_Q3_K_S, FT_Q3_K_M, FT_Q3_K_L, FT_IQ3_XXS, FT_IQ3_XS, FT_IQ3_S, FT_IQ3_M,
+                                FT_Q2_K, FT_Q2_K_S, FT_IQ2_XXS, FT_IQ2_XS, FT_IQ2_S, FT_IQ2_M, FT_IQ1_S, FT_IQ1_M]);
+        var floor = T_COUNT;
+        if cat == Category.AttentionOutput || cat == Category.AttentionGate {
+            floor = if k_4_5 { T_Q8_0 } else if low { T_Q6_K } else { T_COUNT };
+        } else if contains(name, "attn_q_a.weight") || contains(name, "attn_q_b.weight") || contains(name, "attn_k_b.weight") ||
+                  contains(name, "attn_kv_a_mqa.weight") || contains(name, "attn_v_b.weight") || contains(name, "_shexp.weight") {
+            floor = if k_4_5 || low { T_Q6_K } else { T_COUNT };
+        } else if cat == Category.AttentionQ || cat == Category.AttentionK || cat == Category.AttentionV || contains(name, "ssm_g.weight") {
+            floor = if k_4_5 { T_Q6_K } else { T_COUNT };
+        }
+        if floor != T_COUNT && bits_per_weight(new_type) < bits_per_weight(floor) { new_type = floor; }
     }
     return new_type;
 }
