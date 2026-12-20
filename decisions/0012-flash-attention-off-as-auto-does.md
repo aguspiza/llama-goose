@@ -1,7 +1,9 @@
 # ADR 0012 — Flash attention turned off as -fa auto does, -fa off refused
 
 - **Date:** 2026-12-05
-- **Status:** accepted; its refusal of `-fa off` superseded by ADR 0014
+- **Status:** accepted; its refusal of `-fa off` superseded by ADR 0014;
+  its untransposed cache after `auto` turns flash attention off superseded
+  by llama.cpp 8f3abefc7, which makes the cache again with V transposed
 
 ## Context
 
@@ -44,6 +46,13 @@ not ported: its transposed cache is not.
   architecture and in measure, for an option that is not the default.
 - Keeping flash attention on: the numbers of partial offload, the default
   with a model larger than the GPU, differ from llama.cpp's.
+
+## Since llama.cpp 8f3abefc7
+
+`sched_reserve` makes the memory again, still empty, with V transposed when
+`auto` turns flash attention off, as `-fa off` lays it out. `context::init`
+and `measure` do the same (`remake_cache_v_trans`), so that the attention
+over partial offload is `-fa off`'s and `--fit` measures that cache.
 
 ## Consequences
 

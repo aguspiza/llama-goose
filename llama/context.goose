@@ -269,6 +269,43 @@ fn gen_hadamard(n: i64, data: f32[>..]&) {
     }
 }
 
+// The cache's tensors made again with V transposed, after auto flash
+// attention resolved to disabled (sched_reserve's recreate of the memory,
+// still empty, llama.cpp 8f3abefc7): without flash attention V laid out for
+// it costs a transpose per layer and token. Their buffers are the caller's;
+// quiet: no warning (measure's, which common_fit_params' logs keep quiet).
+fn remake_cache_v_trans(c: Context&, m: model::Model&, quiet: bool) {
+    ggml::free(c.kv_ctx);
+    ggml::free(c.kv_ctx_cpu);
+    c.k.clear();
+    c.v.clear();
+    c.r.clear();
+    c.s.clear();
+    c.p.clear();
+    c.ds_ck.clear();
+    c.ds_lk.clear();
+    c.ds_skv.clear();
+    c.ds_ssc.clear();
+    c.ds_lkv.clear();
+    c.ds_lsc.clear();
+    c.k_lid.clear();
+    c.v_trans = true;
+    make_cache(c, m, c.n_ctx);
+    if !quiet { warn_v_padding(c, m); }
+}
+
+// llama_kv_cache's warning, the sliding-window layers' cache's too
+fn warn_v_padding(c: Context&, m: model::Model&) {
+    var has_v = false;
+    for t in c.v { if t.p != 0 { has_v = true; } }
+    if c.v_trans && has_v && n_embd_v_gqa_variable(m.hp) {
+        for _ in (if c.n_swa_cells > 0 { 2 } else { 1 }) {
+            write_stderr(str("llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to ",
+                             n_embd_v_gqa_max(m.hp), "\n"));
+        }
+    }
+}
+
 // n_ctx 0: the model's trained context (llama_context's default).
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     // llama_init_from_model
@@ -279,15 +316,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         c.v_trans = true;
     }
     make_cache(c, m, if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 });
-    // llama_kv_cache's warning, the sliding-window layers' cache's too
-    var has_v = false;
-    for t in c.v { if t.p != 0 { has_v = true; } }
-    if c.v_trans && has_v && n_embd_v_gqa_variable(m.hp) {
-        for _ in (if c.n_swa_cells > 0 { 2 } else { 1 }) {
-            write_stderr(str("llama_kv_cache: the V embeddings have different sizes across layers and FA is not enabled - padding V cache to ",
-                             n_embd_v_gqa_max(m.hp), "\n"));
-        }
-    }
+    warn_v_padding(c, m);
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
     llama::use_threadpool(m.backend, c.n_threads);
     drop_graph();
@@ -305,7 +334,18 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
         // (any layer on the GPU then decides it)
+        let fa_auto = c.flash_attn_auto;
         resolve_fused_attn(c, m, false);
+        if fa_auto && !c.flash_attn && !c.v_trans {
+            if c.kv_buf.p != 0 { ggml::backend_buffer_free(c.kv_buf); c.kv_buf = ggml::Buffer { p: 0 }; }
+            if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_free(c.kv_buf_cpu); c.kv_buf_cpu = ggml::Buffer { p: 0 }; }
+            remake_cache_v_trans(c, m, false);
+            if m.i_gpu_start < n_layer { c.kv_buf = ggml::backend_alloc_ctx_tensors_from_buft(c.kv_ctx, m.gpu_buft); }
+            if m.i_gpu_start > 0 {
+                c.kv_buf_cpu = ggml::backend_alloc_ctx_tensors(c.kv_ctx_cpu, m.backend);
+                ggml::backend_buffer_clear(c.kv_buf_cpu, 0);
+            }
+        }
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
         if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, MAX_NODES); } else { c.galloc = ggml::gallocr_new(m.backend); }
@@ -472,7 +512,15 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
         if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
         if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
         t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, MAX_NODES);
+        let fa_auto = t.flash_attn_auto;
         resolve_fused_attn(t, m, true);
+        if fa_auto && !t.flash_attn && !t.v_trans {
+            if dummy.p != 0 { ggml::backend_buffer_free(dummy); dummy = ggml::Buffer { p: 0 }; }
+            if dummy_cpu.p != 0 { ggml::backend_buffer_free(dummy_cpu); dummy_cpu = ggml::Buffer { p: 0 }; }
+            remake_cache_v_trans(t, m, true);
+            if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
+            if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
+        }
     } else {
         dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
         t.galloc = ggml::gallocr_new(m.backend);

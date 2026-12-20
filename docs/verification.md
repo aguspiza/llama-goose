@@ -1095,8 +1095,21 @@ backend than its layer's device turns it off for the context, with
 llama.cpp's two warnings. On Vulkan that is the case when some layers stay
 on the CPU (`-ngl N`): their attention is scheduled on the GPU. Without flash
 attention the attention is `build_attn_mha`'s unfused one (KQ, its softmax,
-KQV, MLA's absorbed values), its masks F32, and the cache's V untransposed
-([ADR 0012](../decisions/0012-flash-attention-off-as-auto-does.md)).
+KQV, MLA's absorbed values), its masks F32
+([ADR 0012](../decisions/0012-flash-attention-off-as-auto-does.md)). Since
+llama.cpp 8f3abefc7 the cache, still empty, is made again with V
+transposed, as `-fa off` lays it out (`sched_reserve`'s recreate; before,
+V stayed untransposed and the graph transposed it), in `--fit`'s measure
+too. At 8f3abefc7, on this machine's Vulkan, `auto` keeps flash attention
+on with `-ngl 10`, in llama.cpp and here: the layers on the CPU attend on
+the CPU. Of the 68 models, Nemotron 3 Nano 4B with
+`-ngl 10` is the one where it turns off (its layer 32's attention goes to
+the GPU): with `-c 4096`, its text with `Hello` and with AGENTS.md is
+llama-completion's, and so are the two warnings and the V padding one. Its
+memory breakdown from `fit_params -fitp on` is llama-fit-params' with 22 and
+23 layers. With `-fitt` 13000, 13450, 13550 and 14000, `--fit` chooses the
+same layers as llama.cpp (30, 23, 21, 15). At 13500, llama.cpp reads 15517
+MiB free and the port 15518, so 23 layers (2017 MiB) fit only here.
 
 Node by node (`compare-node-sums.py`, LFM3-Audio, `-ngl 10`): the same
 nodes in the same order and on the same backends as llama.cpp's
