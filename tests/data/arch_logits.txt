@@ -6,6 +6,9 @@ afmoe-moe.gguf step3 146e5e0b525c0485 -0x1.9d82p-4
 afmoe-moe.gguf state d182a37b223901d7 88137
 afmoe-moe.gguf seqstate 94c5ee5815bd0aa5 60888
 afmoe-moe.gguf restored 7159ffb3a8040b1e -0x1.55bfb8p-4
+afmoe-moe.gguf last 202f733064f5e481 0x1.0a6d92p-4
+afmoe-moe.gguf laststep b74235d234b2d0b9 -0x1.4840c6p-4
+afmoe-moe.gguf first 6171761a0d902629 0x1.00cb28p-4
 aion-dense.gguf prompt d70194926d1705a4 0x1.ba9b58p-4
 aion-dense.gguf step0 9af9b739de158f4f 0x1.7e89dcp-3
 aion-dense.gguf step1 db9b818224e736c7 0x1.84ebc6p-3
@@ -14,6 +17,9 @@ aion-dense.gguf step3 6fdf04394cff4865 0x1.7b6376p-3
 aion-dense.gguf state 7e0d2ffd670788d3 174200
 aion-dense.gguf seqstate f1de7de7b1786216 93704
 aion-dense.gguf restored a5a16cb7ae984bc7 0x1.6b5be8p-3
+aion-dense.gguf last 8d0b2a84f45492e0 0x1.aa9ae8p-3
+aion-dense.gguf laststep 9af9b739de158f4f 0x1.7e89dcp-3
+aion-dense.gguf first b14fb6dac1c1d795 0x1.ba9b4cp-4
 apertus-dense.gguf prompt 91ba9cbd5e48fd63 0x1.0d1994p-5
 apertus-dense.gguf step0 9e2e6a13237056ca 0x1.30054p-6
 apertus-dense.gguf step1 8ac54ecad0e30ac5 -0x1.dea68p-7
@@ -22,6 +28,9 @@ apertus-dense.gguf step3 a14a5e93a2076713 0x1.35f47ap-4
 apertus-dense.gguf state 3fb07d72b4b216ba 173123
 apertus-dense.gguf seqstate a75d863ce91259ee 173120
 apertus-dense.gguf restored e43472fc717bd237 -0x1.2e57d8p-4
+apertus-dense.gguf last 428b8bd926bb2836 -0x1.483ff8p-5
+apertus-dense.gguf laststep 9e2e6a13237056ca 0x1.30054p-6
+apertus-dense.gguf first 346175649878516e 0x1.0d197cp-5
 arcee-dense.gguf prompt 730b5528a2910fa1 0x1.59185cp-4
 arcee-dense.gguf step0 e2e271ff14beaf4e 0x1.7f844cp-4
 arcee-dense.gguf step1 b989871829184907 0x1.3e3aeap-4
@@ -30,6 +39,9 @@ arcee-dense.gguf step3 47897ebbc81744d2 0x1.d4b654p-4
 arcee-dense.gguf state f2762a3df3c05e64 173121
 arcee-dense.gguf seqstate 2744c0ca75127aaa 173120
 arcee-dense.gguf restored c114fabce76f850a 0x1.06fedp-4
+arcee-dense.gguf last be2d5aa031359cc7 0x1.950adp-4
+arcee-dense.gguf laststep e2e271ff14beaf4e 0x1.7f844cp-4
+arcee-dense.gguf first 962ef68840e883b2 0x1.59185p-4
 arctic-moe.gguf prompt ef90d1d3d503c8d7 0x1.a3db1p-5
 arctic-moe.gguf step0 8e314350aeb20279 0x1.2b9ad8p-5
 arctic-moe.gguf step1 b15bf3959cae40d7 0x1.ed11fp-6
@@ -38,6 +50,9 @@ arctic-moe.gguf step3 95b1226f5437b0f5 0x1.0e01p-5
 arctic-moe.gguf state 87134ba1d68dd227 173122
 arctic-moe.gguf seqstate d28a252f4a0fded8 173120
 arctic-moe.gguf restored cad5936e061ea29f 0x1.2ad65p-5
+arctic-moe.gguf last 6e09f235a42ac936 0x1.07bc58p-4
+arctic-moe.gguf laststep 8e314350aeb20279 0x1.2b9ad8p-5
+arctic-moe.gguf first 2eab0671a3ddb9ea 0x1.a3db0cp-5
 baichuan-dense.gguf prompt 7fe4f52e0541d76d 0x1.efed98p-5
 baichuan-dense.gguf step0 bcfa1af16c98ede5 0x1.6a0874p-5
 baichuan-dense.gguf step1 c00a7de9a856309f 0x1.40345p-5
@@ -46,6 +61,9 @@ baichuan-dense.gguf step3 40c9f31f2b3db92e 0x1.e96e8p-6
 baichuan-dense.gguf state 0353db68785d61bb 173124
 baichuan-dense.gguf seqstate d2a9323f60b493e3 173120
 baichuan-dense.gguf restored 73d0223f4c88df7f 0x1.6f1ffcp-5
+baichuan-dense.gguf last f712bb10fec67e7b 0x1.530c78p-4
+baichuan-dense.gguf laststep bcfa1af16c98ede5 0x1.6a0874p-5
+baichuan-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 bailingmoe-moe.gguf prompt 969f1dbcf145f981 0x1.832bc8p-5
 bailingmoe-moe.gguf step0 86c7f3d87e3ef5b9 0x1.9d0108p-5
 bailingmoe-moe.gguf step1 9f02a7861bbadc1c 0x1.1041f8p-5
@@ -54,6 +72,9 @@ bailingmoe-moe.gguf step3 d5346ffe3ae6590c 0x1.e965d6p-5
 bailingmoe-moe.gguf state 685122a25c9827a5 173126
 bailingmoe-moe.gguf seqstate 95b17e9469ff09c1 173120
 bailingmoe-moe.gguf restored efd4af5ebb933d5e 0x1.984814p-5
+bailingmoe-moe.gguf last b421841292f87ed9 0x1.93e7e6p-4
+bailingmoe-moe.gguf laststep 86c7f3d87e3ef5b9 0x1.9d0108p-5
+bailingmoe-moe.gguf first 0fa0f04e31435381 0x1.832bcp-5
 bailingmoe2-moe.gguf prompt ac9573c38273c6ca 0x1.4861acp-4
 bailingmoe2-moe.gguf step0 303ea6cfd1b565a3 0x1.5e2cbcp-4
 bailingmoe2-moe.gguf step1 1a1dfcced50aa04e 0x1.bdcc5cp-4
@@ -62,6 +83,9 @@ bailingmoe2-moe.gguf step3 63e4ec4af4531466 0x1.00d066p-4
 bailingmoe2-moe.gguf state 74a4b2a0ba3e3f01 173127
 bailingmoe2-moe.gguf seqstate 3e1c88e8a287a47c 173120
 bailingmoe2-moe.gguf restored 8a4f502ff341de1f 0x1.9a2a3ap-4
+bailingmoe2-moe.gguf last 88499e7e62d67ff0 0x1.c54e0cp-3
+bailingmoe2-moe.gguf laststep 303ea6cfd1b565a3 0x1.5e2cbcp-4
+bailingmoe2-moe.gguf first aef15d81a47fb4d1 0x1.4861a2p-4
 bailingmoe3-moe.gguf prompt fb00380b0536f0fe -0x1.33401cp-2
 bailingmoe3-moe.gguf step0 ad09f8c12a134c72 -0x1.14c218p-6
 bailingmoe3-moe.gguf step1 ad02a9689d16c36b 0x1.58cf9ap-5
@@ -70,6 +94,9 @@ bailingmoe3-moe.gguf step3 6514096c9e29d3dc -0x1.c48f3p-5
 bailingmoe3-moe.gguf state 84cb03a140d67d5b 169027
 bailingmoe3-moe.gguf seqstate d05c2c4fff9ffddc 169016
 bailingmoe3-moe.gguf restored a434f214ba27267b 0x1.07efcp-7
+bailingmoe3-moe.gguf last 6f173270d9ca6cae -0x1.9fa65ep-3
+bailingmoe3-moe.gguf laststep ad09f8c12a134c72 -0x1.14c218p-6
+bailingmoe3-moe.gguf first e93a09611fb757bd -0x1.33401cp-2
 beam-moe.gguf prompt 18b4d79490d41c86 -0x1.7a43a8p-4
 beam-moe.gguf step0 fc86741f426abb1c -0x1.1aa4dp-4
 beam-moe.gguf step1 2bca8887fd861d91 -0x1.f5b6ep-4
@@ -78,6 +105,9 @@ beam-moe.gguf step3 9d7e55d16bec9a07 -0x1.23b566p-4
 beam-moe.gguf state 534f66657ea3423e 174200
 beam-moe.gguf seqstate 8079b50f7ad2ed4e 120328
 beam-moe.gguf restored 6c1ce7a6bc55cb8e -0x1.37b6eap-5
+beam-moe.gguf last c7e9d77153c0dedb -0x1.062d64p-7
+beam-moe.gguf laststep fc86741f426abb1c -0x1.1aa4dp-4
+beam-moe.gguf first afe42be549772091 -0x1.7a43a8p-4
 bienenelfe1-moe.gguf prompt 969d27964008d332 -0x1.125668p-2
 bienenelfe1-moe.gguf step0 7027f4c0018c8918 -0x1.3ee0eep-4
 bienenelfe1-moe.gguf step1 5619d93dfde38a2b -0x1.3b6d98p-2
@@ -86,6 +116,9 @@ bienenelfe1-moe.gguf step3 65c02b77eba99a50 -0x1.515686p-4
 bienenelfe1-moe.gguf state 2e65a2d26d5aef37 174159
 bienenelfe1-moe.gguf seqstate fcac55574392719f 120280
 bienenelfe1-moe.gguf restored efed25e82e00da2c -0x1.b72fa4p-4
+bienenelfe1-moe.gguf last 1fd7ae27c24c31f0 0x1.6d66ap-7
+bienenelfe1-moe.gguf laststep 7027f4c0018c8918 -0x1.3ee0eep-4
+bienenelfe1-moe.gguf first 15a47e93eb9fa90a -0x1.125668p-2
 bloom-dense.gguf prompt 9d25f712ff827e55 -0x1.573436p-2
 bloom-dense.gguf step0 547a1be2ea001c20 -0x1.5941e4p-2
 bloom-dense.gguf step1 33e24cc24e240288 -0x1.2bab78p-2
@@ -94,6 +127,9 @@ bloom-dense.gguf step3 2df789f0514c6e9f -0x1.31a8fap-2
 bloom-dense.gguf state 6bd0b7b181b2ddbf 173121
 bloom-dense.gguf seqstate 511588f567d01e30 173120
 bloom-dense.gguf restored 9718dc0c05cbd4d3 -0x1.33801p-2
+bloom-dense.gguf last 7987ffb6f521e051 -0x1.3c8bdep-2
+bloom-dense.gguf laststep 547a1be2ea001c20 -0x1.5941e4p-2
+bloom-dense.gguf first c5b12140e6929d7a -0x1.573436p-2
 chatglm-dense.gguf prompt f3807e1ab141d5fd 0x1.d314e4p-5
 chatglm-dense.gguf step0 c36faf7678fe18d1 0x1.324e5p-7
 chatglm-dense.gguf step1 41d1344ad136d776 0x1.896cb8p-6
@@ -102,6 +138,9 @@ chatglm-dense.gguf step3 e0863f419d4fa267 0x1.887bbp-7
 chatglm-dense.gguf state 8c2d6b71f5b3ad09 173123
 chatglm-dense.gguf seqstate ad1adfdbeb616f07 173120
 chatglm-dense.gguf restored b787f96ee073511f 0x1.90679p-7
+chatglm-dense.gguf last f26a6940648159ec 0x1.f43fdcp-5
+chatglm-dense.gguf laststep c36faf7678fe18d1 0x1.324e5p-7
+chatglm-dense.gguf first 850f1928744b9169 0x1.d314dcp-5
 clover_moe-moe.gguf prompt 6e87ffa5fa1f741c 0x1.15c66cp-3
 clover_moe-moe.gguf step0 b4aae3df413ad86e 0x1.367a0cp-5
 clover_moe-moe.gguf step1 7ef0ba060d169fa1 0x1.0fb3dcp-4
@@ -110,6 +149,9 @@ clover_moe-moe.gguf step3 40875d3861aa48a0 -0x1.8bbe9p-8
 clover_moe-moe.gguf state d0a526dd02df4ded 227422
 clover_moe-moe.gguf seqstate 61a068d3748ab00e 227412
 clover_moe-moe.gguf restored 8b43fda603aa1309 0x1.b8272ep-5
+clover_moe-moe.gguf last 18e9a4862dbae0c2 0x1.9547fcp-3
+clover_moe-moe.gguf laststep b4aae3df413ad86e 0x1.367a0cp-5
+clover_moe-moe.gguf first af849a3926eb86a7 0x1.15c67cp-3
 codeshell-dense.gguf prompt 5deff61a69e5c129 0x1.4686bep-4
 codeshell-dense.gguf step0 75eb4fd22db50741 0x1.d8a57cp-4
 codeshell-dense.gguf step1 d796fce620ed3c7b 0x1.bff12p-4
@@ -118,6 +160,9 @@ codeshell-dense.gguf step3 8d25c5bcc3f7ccd1 0x1.141428p-3
 codeshell-dense.gguf state f2f6046cd79ba017 173125
 codeshell-dense.gguf seqstate 79dbaf5cbb0a865a 173120
 codeshell-dense.gguf restored c1394a7d405d2b8e 0x1.70fb78p-4
+codeshell-dense.gguf last a2b90e35d3e073c8 0x1.b10338p-4
+codeshell-dense.gguf laststep 75eb4fd22db50741 0x1.d8a57cp-4
+codeshell-dense.gguf first d359ec248a189057 0x1.46854cp-4
 cogvlm-dense.gguf prompt 75dab6961f096364 0x1.08707cp-4
 cogvlm-dense.gguf step0 9013bd3778294d9d 0x1.107c64p-3
 cogvlm-dense.gguf step1 1050bcd4ab60880f 0x1.25bd82p-3
@@ -126,6 +171,9 @@ cogvlm-dense.gguf step3 7184af435738d3db 0x1.75321ap-4
 cogvlm-dense.gguf state 44cfcc62678a28ea 173122
 cogvlm-dense.gguf seqstate e3327291b030c3d5 173120
 cogvlm-dense.gguf restored 1ff916b1649fb7b7 0x1.3a1c02p-4
+cogvlm-dense.gguf last 152b3ed6a60d45bb 0x1.1ad992p-3
+cogvlm-dense.gguf laststep 9013bd3778294d9d 0x1.107c64p-3
+cogvlm-dense.gguf first 3e95dd50bb202f17 0x1.08706cp-4
 cohere2-dense.gguf prompt cff43c04f3752a8b 0x1.0f6d1p-4
 cohere2-dense.gguf step0 de2ce4abef5aa793 0x1.0f0ffcp-4
 cohere2-dense.gguf step1 9c06288205fb29d3 0x1.24a2f4p-4
@@ -134,6 +182,9 @@ cohere2-dense.gguf step3 4917c8e1dbe9c1bd 0x1.541e8ep-4
 cohere2-dense.gguf state 7472711cb644996e 174155
 cohere2-dense.gguf seqstate 8209caccdf35b1e7 120280
 cohere2-dense.gguf restored 1cf58eecb2c61a21 0x1.2a964p-4
+cohere2-dense.gguf last 430e94d95a4f9495 0x1.2996b4p-4
+cohere2-dense.gguf laststep de2ce4abef5aa793 0x1.0f0ffcp-4
+cohere2-dense.gguf first 595e72786fea8e89 0x1.0f6d14p-4
 cohere2moe-moe.gguf prompt bb76a34eff3b560f 0x1.606daep-5
 cohere2moe-moe.gguf step0 95f2b0fa20bc041c 0x1.85d434p-5
 cohere2moe-moe.gguf step1 654ff8e711e8ef1b 0x1.0421cp-4
@@ -142,6 +193,9 @@ cohere2moe-moe.gguf step3 44b743f628f6d629 0x1.2e2e4cp-4
 cohere2moe-moe.gguf state cc37063b992c8b7e 174158
 cohere2moe-moe.gguf seqstate bb418ce263ef0ae0 120280
 cohere2moe-moe.gguf restored d4a128095e8b4a65 0x1.e076dap-5
+cohere2moe-moe.gguf last 39522aebd44b2191 0x1.5bd62ap-4
+cohere2moe-moe.gguf laststep 95f2b0fa20bc041c 0x1.85d434p-5
+cohere2moe-moe.gguf first 2a3322a658827b43 0x1.606da4p-5
 command-r-dense.gguf prompt e50d041c196b3b30 0x1.0f6d1p-4
 command-r-dense.gguf step0 2341f16dee041e42 0x1.d9e424p-5
 command-r-dense.gguf step1 5dd3b4d0f1f2ac4a 0x1.fe2d2cp-5
@@ -150,6 +204,9 @@ command-r-dense.gguf step3 2f8dfee4bfd9b6c0 0x1.138414p-4
 command-r-dense.gguf state bbb9af26219e2450 173125
 command-r-dense.gguf seqstate 888642b986f35842 173120
 command-r-dense.gguf restored b2adb2769301bd87 0x1.a58a68p-5
+command-r-dense.gguf last a280c8cf9fe8ac3a 0x1.1bc6fp-4
+command-r-dense.gguf laststep 2341f16dee041e42 0x1.d9e424p-5
+command-r-dense.gguf first 595e72786fea8e89 0x1.0f6d14p-4
 dbrx-moe.gguf prompt 4b5f81ba3aeeb77e 0x1.1ea056p-4
 dbrx-moe.gguf step0 d6b1ad1491caf89f 0x1.9ad394p-4
 dbrx-moe.gguf step1 9ec32fdf65d2db49 0x1.d59b4ap-4
@@ -158,6 +215,9 @@ dbrx-moe.gguf step3 d4e11e2ea244ffa4 0x1.e0a5ccp-4
 dbrx-moe.gguf state f65e59765e3061b0 173120
 dbrx-moe.gguf seqstate f766a9bc480ae879 173120
 dbrx-moe.gguf restored bab986e487c32b24 0x1.9cee58p-4
+dbrx-moe.gguf last dc6a20103abda980 0x1.23902cp-3
+dbrx-moe.gguf laststep d6b1ad1491caf89f 0x1.9ad394p-4
+dbrx-moe.gguf first 6c17a4bd16a8dbb3 0x1.1eac54p-4
 deci-dense.gguf prompt e653b6bd2b7b83a1 -0x1.78e802p-5
 deci-dense.gguf step0 17db209f6880b971 -0x1.890d78p-4
 deci-dense.gguf step1 a6bc8fba62a0d414 -0x1.c21e18p-4
@@ -166,6 +226,9 @@ deci-dense.gguf step3 9503f9b971f967ff -0x1.bde93ap-4
 deci-dense.gguf state 92f8516f77a3dad6 173120
 deci-dense.gguf seqstate 4cf6a00e3f1772dc 173120
 deci-dense.gguf restored f7721f4bdc899f8b -0x1.bcd048p-4
+deci-dense.gguf last b69d97cd06408581 -0x1.2335fcp-4
+deci-dense.gguf laststep 17db209f6880b971 -0x1.890d78p-4
+deci-dense.gguf first 957a9b85c1b1e8b9 -0x1.78e818p-5
 deepseek-moe.gguf prompt 8f1d40d4c834db55 0x1.936d08p-5
 deepseek-moe.gguf step0 bccdf8abbbf0a38d 0x1.6a6684p-5
 deepseek-moe.gguf step1 cbea642d21b773ef 0x1.438588p-5
@@ -174,6 +237,9 @@ deepseek-moe.gguf step3 5f9ac5e02a814d2d 0x1.85b07p-5
 deepseek-moe.gguf state 6028e25e36727e4c 173124
 deepseek-moe.gguf seqstate 7731890a721af513 173120
 deepseek-moe.gguf restored 0af9abce384248b4 0x1.58d804p-5
+deepseek-moe.gguf last a7bb77a1a8f0b7b5 0x1.49ca84p-4
+deepseek-moe.gguf laststep bccdf8abbbf0a38d 0x1.6a6684p-5
+deepseek-moe.gguf first 4f431c3221d44668 0x1.936d04p-5
 deepseek2-moe.gguf prompt e12524d907ac0855 -0x1.266764p-2
 deepseek2-moe.gguf step0 bc50054d7bcde575 0x1.c83d28p-5
 deepseek2-moe.gguf step1 8208ecb162670c70 0x1.a99d0ep-4
@@ -182,6 +248,9 @@ deepseek2-moe.gguf step3 969353fd92d27798 0x1.7c3d8ap-6
 deepseek2-moe.gguf state 85a4e824355e46df 194605
 deepseek2-moe.gguf seqstate df59f2d28cb049db 194600
 deepseek2-moe.gguf restored 1a98b10a0070fe5e 0x1.2d2b24p-4
+deepseek2-moe.gguf last 00a2f05c1329cdd8 -0x1.80ab5ep-4
+deepseek2-moe.gguf laststep bc50054d7bcde575 0x1.c83d28p-5
+deepseek2-moe.gguf first 31b9d5c1f5591db5 -0x1.266754p-2
 deepseek32-moe.gguf prompt 4a18f3878052f83b -0x1.285964p-2
 deepseek32-moe.gguf step0 f5f893aeaadd942a 0x1.ea99cp-5
 deepseek32-moe.gguf step1 28965f16964d24bf 0x1.b95a7ep-4
@@ -190,6 +259,9 @@ deepseek32-moe.gguf step3 e578dd21e8d75b37 0x1.a7f38cp-6
 deepseek32-moe.gguf state 5b6aa064dc03fe3f 238670
 deepseek32-moe.gguf seqstate 79512e44b2eeca37 238664
 deepseek32-moe.gguf restored f2ad9a105f4ca4b5 0x1.314992p-4
+deepseek32-moe.gguf last 45082ff1c6a97c3b -0x1.5c41bp-4
+deepseek32-moe.gguf laststep f5f893aeaadd942a 0x1.ea99cp-5
+deepseek32-moe.gguf first 56cac75eaa6098ad -0x1.285952p-2
 deepseek32-topk8-moe.gguf prompt 88c7788e3dd22d8c -0x1.285964p-2
 deepseek32-topk8-moe.gguf step0 54c655ca44905b38 0x1.c03ap-13
 deepseek32-topk8-moe.gguf step1 def6806aac2e5369 0x1.73698cp-4
@@ -198,6 +270,9 @@ deepseek32-topk8-moe.gguf step3 908efeead3c50a61 0x1.1b07cep-3
 deepseek32-topk8-moe.gguf state ad3efd7112003ad0 238670
 deepseek32-topk8-moe.gguf seqstate 48958c7a5e318078 238664
 deepseek32-topk8-moe.gguf restored ee4d8b275763c081 0x1.53df1ep-5
+deepseek32-topk8-moe.gguf last 600de61054d27efc -0x1.6e5c52p-3
+deepseek32-topk8-moe.gguf laststep 54c655ca44905b38 0x1.c03ap-13
+deepseek32-topk8-moe.gguf first 56cac75eaa6098ad -0x1.285952p-2
 deepseek4-moe.gguf prompt 59953d7214da9cdc -0x1.929d38p-5
 deepseek4-moe.gguf step0 75de67694f69533e 0x1.7b1a12p-3
 deepseek4-moe.gguf step1 3daee215845e1c9b 0x1.e4ca4ep-4
@@ -206,6 +281,9 @@ deepseek4-moe.gguf step3 2d8ec2fc22fedb88 0x1.1918cp-2
 deepseek4-moe.gguf state 0f8cdb247b06aa12 266725
 deepseek4-moe.gguf seqstate c60bde257b381f89 116464
 deepseek4-moe.gguf restored a95737e22ad7b5f6 0x1.e68dbep-3
+deepseek4-moe.gguf last 4a4f0a1f88c10ee7 0x1.3d8334p-4
+deepseek4-moe.gguf laststep 75de67694f69533e 0x1.7b1a12p-3
+deepseek4-moe.gguf first 0bb9cf84c77e9cf0 -0x1.927684p-5
 deepseek4-topk8-moe.gguf prompt c6b4e53195287141 -0x1.929d38p-5
 deepseek4-topk8-moe.gguf step0 b46fd3a227d415d5 0x1.b1805p-3
 deepseek4-topk8-moe.gguf step1 b0de9380bf9bcbd6 0x1.cc9ebep-4
@@ -214,6 +292,9 @@ deepseek4-topk8-moe.gguf step3 034085466c776a35 0x1.43cb7p-2
 deepseek4-topk8-moe.gguf state 9397e2932de59243 266725
 deepseek4-topk8-moe.gguf seqstate 5e7ee7f575200ded 116464
 deepseek4-topk8-moe.gguf restored 238f6d7b5ad96fc5 0x1.f7a452p-3
+deepseek4-topk8-moe.gguf last 42e586395d30d13b 0x1.7b4accp-4
+deepseek4-topk8-moe.gguf laststep b46fd3a227d415d5 0x1.b1805p-3
+deepseek4-topk8-moe.gguf first 0bb9cf84c77e9cf0 -0x1.927684p-5
 deepseek41-moe.gguf prompt 9fbd5bb0cac8fa89 -0x1.8d705p-5
 deepseek41-moe.gguf step0 f6ee38549c57bbc3 0x1.685d48p-5
 deepseek41-moe.gguf step1 ba8c56d144671cd8 0x1.d68cb2p-4
@@ -222,6 +303,9 @@ deepseek41-moe.gguf step3 473bc27c616e88b3 0x1.dd40bp-8
 deepseek41-moe.gguf state 7251edad7693b38b 267138
 deepseek41-moe.gguf seqstate 8e2d9cb7bb7ff7db 77724
 deepseek41-moe.gguf restored 653728bd477ce96f 0x1.1aa6cp-6
+deepseek41-moe.gguf last 8b8b772292073b7e -0x1.469c6p-6
+deepseek41-moe.gguf laststep f6ee38549c57bbc3 0x1.685d48p-5
+deepseek41-moe.gguf first 77d2ce3b72a5b6b1 -0x1.8d7092p-5
 deepseek41-topk8-moe.gguf prompt 0d85dc1fbeac38cf -0x1.8d705p-5
 deepseek41-topk8-moe.gguf step0 8675b47dc611d83e 0x1.c936a8p-4
 deepseek41-topk8-moe.gguf step1 86b32daa70785a7a 0x1.7ab86ap-3
@@ -230,6 +314,9 @@ deepseek41-topk8-moe.gguf step3 2eb434b6e5676f46 -0x1.fd665p-8
 deepseek41-topk8-moe.gguf state cbe09d5f825b1a78 267138
 deepseek41-topk8-moe.gguf seqstate f3c624c9aa0cc4e8 77724
 deepseek41-topk8-moe.gguf restored a30330f5143e3023 0x1.dc5ca8p-5
+deepseek41-topk8-moe.gguf last 0ca3eaeb5cf7bf72 0x1.51fcep-4
+deepseek41-topk8-moe.gguf laststep 8675b47dc611d83e 0x1.c936a8p-4
+deepseek41-topk8-moe.gguf first 6d2669bd50bf199f -0x1.8d7088p-5
 domynedge-dense.gguf prompt b1d0c3a27b9ba664 0x1.3e26ap-5
 domynedge-dense.gguf step0 854509d7b3b9dae8 0x1.f2e8eap-5
 domynedge-dense.gguf step1 05fc5b307f850ebc 0x1.f1e988p-5
@@ -238,6 +325,9 @@ domynedge-dense.gguf step3 6a511190a14deff4 -0x1.592d8cp-5
 domynedge-dense.gguf state 2a796a32c4c33f82 131149
 domynedge-dense.gguf seqstate 4599400f391df7a7 103896
 domynedge-dense.gguf restored f0800f1ec412a65b 0x1.4b9378p-6
+domynedge-dense.gguf last 912dfc6e21a8cbbf -0x1.eba6c6p-7
+domynedge-dense.gguf laststep 854509d7b3b9dae8 0x1.f2e8eap-5
+domynedge-dense.gguf first 1ef141f409e7a314 0x1.3e26ap-5
 dots1-moe.gguf prompt 52c5ac73553d8323 0x1.925508p-5
 dots1-moe.gguf step0 56bd9f85d7bc5b26 0x1.73329cp-5
 dots1-moe.gguf step1 6bf668140aa7b7be 0x1.451288p-5
@@ -246,6 +336,9 @@ dots1-moe.gguf step3 61151deeba680ba0 0x1.8d9d4p-5
 dots1-moe.gguf state 40255bb439aec34e 173121
 dots1-moe.gguf seqstate fc37470874494ef5 173120
 dots1-moe.gguf restored c5ee00aeddf742fc 0x1.5bcc9p-5
+dots1-moe.gguf last 45a5dffa24683a64 0x1.4a14e8p-4
+dots1-moe.gguf laststep 56bd9f85d7bc5b26 0x1.73329cp-5
+dots1-moe.gguf first 1c159f09862b7a14 0x1.925504p-5
 dots3note-moe.gguf prompt 8a12b279aea22326 -0x1.39ddb8p-2
 dots3note-moe.gguf step0 ab3f48922661c702 0x1.1042c8p-7
 dots3note-moe.gguf step1 f35baad93f4ae502 0x1.310d28p-4
@@ -254,6 +347,9 @@ dots3note-moe.gguf step3 10cb66babb52db8b -0x1.91b0d2p-6
 dots3note-moe.gguf state 1e5eb6c3d2ce633c 218185
 dots3note-moe.gguf seqstate e90c7ad14250f11c 157652
 dots3note-moe.gguf restored 73c36e455b99b009 0x1.1deb7cp-5
+dots3note-moe.gguf last 6820e7cd80a23852 -0x1.4b1258p-3
+dots3note-moe.gguf laststep ab3f48922661c702 0x1.1042c8p-7
+dots3note-moe.gguf first d878623b43c7dd22 -0x1.39ddb4p-2
 dots3note-topk8-moe.gguf prompt 1e24bba44e65648d -0x1.39ddb8p-2
 dots3note-topk8-moe.gguf step0 bcd0c7553d2f61b2 -0x1.d9742p-7
 dots3note-topk8-moe.gguf step1 c25a36d0442031c0 0x1.0f598ep-3
@@ -262,7 +358,12 @@ dots3note-topk8-moe.gguf step3 9a97ab5b4594b871 -0x1.de8434p-7
 dots3note-topk8-moe.gguf state b925ffc2766ca8e6 218185
 dots3note-topk8-moe.gguf seqstate 47f891eb95aeba7e 157652
 dots3note-topk8-moe.gguf restored 7bc3cf21e3b4b731 -0x1.2217a4p-6
+dots3note-topk8-moe.gguf last ae1c8cc90079f57b -0x1.5fdb08p-3
+dots3note-topk8-moe.gguf laststep bcd0c7553d2f61b2 -0x1.d9742p-7
+dots3note-topk8-moe.gguf first d878623b43c7dd22 -0x1.39ddb4p-2
 dream-dense.gguf error decode
+dream-dense.gguf error last
+dream-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 ergo-moe.gguf prompt 1220f4a2de0fe42a 0x1.ad054p-7
 ergo-moe.gguf step0 cb6f1bc03416845e 0x1.d76aap-7
 ergo-moe.gguf step1 645e003fec08c5e4 0x1.d03a22p-5
@@ -271,6 +372,9 @@ ergo-moe.gguf step3 ad682cd3b29eff8c -0x1.9eacep-8
 ergo-moe.gguf state a6082fc160790592 174152
 ergo-moe.gguf seqstate a682eb6d01fb7177 120280
 ergo-moe.gguf restored 835ac6b1a10ee73d 0x1.795a5ap-6
+ergo-moe.gguf last 860a621555535b84 0x1.8cc03p-4
+ergo-moe.gguf laststep cb6f1bc03416845e 0x1.d76aap-7
+ergo-moe.gguf first 7f4b246618f046bf 0x1.ad254p-7
 ernie4_5-moe-moe.gguf prompt 37892130783edea6 0x1.a70bfp-5
 ernie4_5-moe-moe.gguf step0 b1483e989549a397 0x1.8ba5f4p-5
 ernie4_5-moe-moe.gguf step1 b980e209dfab65cf 0x1.2e6a6p-5
@@ -279,6 +383,9 @@ ernie4_5-moe-moe.gguf step3 ac6a3a3102a8384d 0x1.1b2f8p-5
 ernie4_5-moe-moe.gguf state b9d77864803e39bf 173128
 ernie4_5-moe-moe.gguf seqstate 7731890a721af513 173120
 ernie4_5-moe-moe.gguf restored 67332ce5196a5869 0x1.5f30dp-5
+ernie4_5-moe-moe.gguf last 3dce979c8b24ef1a 0x1.5083f4p-4
+ernie4_5-moe-moe.gguf laststep b1483e989549a397 0x1.8ba5f4p-5
+ernie4_5-moe-moe.gguf first 17097875c785d7bc 0x1.a70bf2p-5
 ernie4_5-moe.gguf prompt 728c462085dc1c9e 0x1.efed98p-5
 ernie4_5-moe.gguf step0 8fc97200b4c40030 0x1.6e80a4p-5
 ernie4_5-moe.gguf step1 ec61fa70e2fd24cf 0x1.44d8ecp-5
@@ -287,6 +394,9 @@ ernie4_5-moe.gguf step3 7720eb38268e3cb2 0x1.f2ba28p-6
 ernie4_5-moe.gguf state 7d28338100c95c45 173124
 ernie4_5-moe.gguf seqstate 7731890a721af513 173120
 ernie4_5-moe.gguf restored f7c2bf5502c1d618 0x1.6fb2c6p-5
+ernie4_5-moe.gguf last 175cd8276e15126a 0x1.55dc08p-4
+ernie4_5-moe.gguf laststep 8fc97200b4c40030 0x1.6e80a4p-5
+ernie4_5-moe.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 exaone-dense.gguf prompt 02757449232a276b 0x1.efed98p-5
 exaone-dense.gguf step0 b8d35828246e6363 0x1.6277dp-5
 exaone-dense.gguf step1 435c2e87dfb4bfa7 0x1.4119bcp-5
@@ -295,6 +405,9 @@ exaone-dense.gguf step3 48371761fd9ce426 0x1.e130fp-6
 exaone-dense.gguf state f77f1d1e39b4b4be 173122
 exaone-dense.gguf seqstate 243565fffecc9b2d 173120
 exaone-dense.gguf restored f711795128bee074 0x1.6d6aep-5
+exaone-dense.gguf last d32d904627f6ba0e 0x1.5120dep-4
+exaone-dense.gguf laststep b8d35828246e6363 0x1.6277dp-5
+exaone-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 exaone-moe-moe.gguf prompt c948ed47bec1d1bb 0x1.a5f5f2p-5
 exaone-moe-moe.gguf step0 eccd86f5cf502194 0x1.dc83fcp-5
 exaone-moe-moe.gguf step1 c593373b2de2d2c3 0x1.8c4d6p-5
@@ -303,6 +416,9 @@ exaone-moe-moe.gguf step3 f7866a95389bef17 0x1.86d694p-5
 exaone-moe-moe.gguf state 6ef9e369ff62e233 174158
 exaone-moe-moe.gguf seqstate 69efba4af0099588 120280
 exaone-moe-moe.gguf restored d21fecf0ae7aa75a 0x1.006ccp-4
+exaone-moe-moe.gguf last 4cb6eec997a84072 0x1.65eae4p-4
+exaone-moe-moe.gguf laststep eccd86f5cf502194 0x1.dc83fcp-5
+exaone-moe-moe.gguf first 12ff36a4dabe0b18 0x1.a5f5e8p-5
 exaone4-dense.gguf prompt 24caafd79c55757c -0x1.212318p-3
 exaone4-dense.gguf step0 0555de19a9f74c49 -0x1.8c6668p-5
 exaone4-dense.gguf step1 db95fc2a58e62b2a 0x1.a4a7c8p-5
@@ -311,6 +427,9 @@ exaone4-dense.gguf step3 79f486aefdf4740f 0x1.b8e2dep-5
 exaone4-dense.gguf state adce7858e7b74485 174155
 exaone4-dense.gguf seqstate 9cfa5ffccd9a4d0b 120280
 exaone4-dense.gguf restored 223f358d0a5beb94 0x1.2091f8p-7
+exaone4-dense.gguf last 4eaf08355f531ddf -0x1.98335p-5
+exaone4-dense.gguf laststep 0555de19a9f74c49 -0x1.8c6668p-5
+exaone4-dense.gguf first a8f38711c07a5770 -0x1.212314p-3
 falcon-dense.gguf prompt 79dcae5b67abc545 -0x1.2c65dep-2
 falcon-dense.gguf step0 b9afcb3e49039514 -0x1.69e86ap-2
 falcon-dense.gguf step1 1182e038824086d2 -0x1.a5e30ep-2
@@ -319,6 +438,9 @@ falcon-dense.gguf step3 d81391d2a2fd1bcb -0x1.dad248p-2
 falcon-dense.gguf state c8b291f2e2c25d0b 173122
 falcon-dense.gguf seqstate eb38816e3dfc8805 173120
 falcon-dense.gguf restored 7abee1e58ae017a2 -0x1.c80d9ep-2
+falcon-dense.gguf last c90d5fcd7980dfe5 -0x1.3c8b52p-2
+falcon-dense.gguf laststep b9afcb3e49039514 -0x1.69e86ap-2
+falcon-dense.gguf first 9121d85e7fb3baa0 -0x1.2c65dcp-2
 falcon-h1-dense.gguf prompt 6fb0f886bb607280 0x1.6829a8p-6
 falcon-h1-dense.gguf step0 40c5dbdc77f339a6 0x1.bd33p-9
 falcon-h1-dense.gguf step1 3472cddfe7cd3a37 -0x1.1d7278p-7
@@ -327,6 +449,9 @@ falcon-h1-dense.gguf step3 f393386973bf0ecb 0x1.31ep-3
 falcon-h1-dense.gguf state 33db323757592c64 722061
 falcon-h1-dense.gguf seqstate a208c8aaabf5e61a 722052
 falcon-h1-dense.gguf restored 4cddbf3c17626ed0 0x1.a14484p-5
+falcon-h1-dense.gguf last 634efface74b611f 0x1.fb289p-7
+falcon-h1-dense.gguf laststep 40c5dbdc77f339a6 0x1.bd33p-9
+falcon-h1-dense.gguf first f86cec7f055573f0 0x1.682988p-6
 flint-moe.gguf prompt 69c7dda24cdb331b 0x1.865e7cp-4
 flint-moe.gguf step0 1b1498753005da1f 0x1.2542d8p-4
 flint-moe.gguf step1 c336855adf49a753 0x1.d520ap-5
@@ -335,6 +460,9 @@ flint-moe.gguf step3 2f63fb776a0ea3ee 0x1.924bcp-5
 flint-moe.gguf state 55958ca5bf3d9610 174153
 flint-moe.gguf seqstate acefeeb6c5c69948 120280
 flint-moe.gguf restored fe6de238da31e4e1 0x1.cc113ep-5
+flint-moe.gguf last f1d420d97980ece7 0x1.aa63dcp-4
+flint-moe.gguf laststep 1b1498753005da1f 0x1.2542d8p-4
+flint-moe.gguf first 891fc708e5aee06f 0x1.865e78p-4
 gemma-dense.gguf prompt f09a50e5d7eac0f3 0x1.ded292p-4
 gemma-dense.gguf step0 0f795c1d91be0260 0x1.0ae58p-4
 gemma-dense.gguf step1 f46c4f80de4ab400 -0x1.2db5p-7
@@ -343,6 +471,9 @@ gemma-dense.gguf step3 fcd8455a8b0fefd6 -0x1.fa6088p-5
 gemma-dense.gguf state cab5543547d1460d 173121
 gemma-dense.gguf seqstate 9a7cc1963644c624 173120
 gemma-dense.gguf restored 5c19044e91cb6c39 0x1.99fbecp-4
+gemma-dense.gguf last 578028f914a5b6d2 -0x1.530c78p-2
+gemma-dense.gguf laststep 0f795c1d91be0260 0x1.0ae58p-4
+gemma-dense.gguf first 3071d7f27406c632 0x1.ded2ap-4
 gemma2-dense.gguf prompt b080024a916ec13c 0x1.39af5p-4
 gemma2-dense.gguf step0 cdb18b7a9ee88c62 0x1.aba36ep-5
 gemma2-dense.gguf step1 0abb6ba1316b2164 -0x1.66c234p-5
@@ -351,6 +482,9 @@ gemma2-dense.gguf step3 b3916a8c523d992b -0x1.8315f8p-4
 gemma2-dense.gguf state 4b4bed1c9334b126 174154
 gemma2-dense.gguf seqstate 676c69035d2d4c81 120280
 gemma2-dense.gguf restored f652aeaebb25d5a4 0x1.635b78p-4
+gemma2-dense.gguf last 28363ceba8366a12 -0x1.75bf68p-2
+gemma2-dense.gguf laststep cdb18b7a9ee88c62 0x1.aba36ep-5
+gemma2-dense.gguf first 8c63a13960a23167 0x1.39af52p-4
 gemma3-dense.gguf prompt ced604380ae102bf 0x1.3f0c94p-4
 gemma3-dense.gguf step0 2eac98d2bcf8e612 -0x1.193754p-4
 gemma3-dense.gguf step1 cd334a2e8f29a52b -0x1.061a14p-5
@@ -359,6 +493,9 @@ gemma3-dense.gguf step3 f33042aa0519991b -0x1.7c5e0cp-4
 gemma3-dense.gguf state fc41d97d0083db01 174154
 gemma3-dense.gguf seqstate 6edad5df1e41bab2 120280
 gemma3-dense.gguf restored 3a8c5b5e323e9a0e -0x1.683d0cp-4
+gemma3-dense.gguf last b3f1c6c01908355c 0x1.ea75f2p-5
+gemma3-dense.gguf laststep 2eac98d2bcf8e612 -0x1.193754p-4
+gemma3-dense.gguf first 9468905cd6a6efc0 0x1.3f0cap-4
 gemma4-dense.gguf prompt 909a9aca40ac94c7 -0x1.0a729ep-5
 gemma4-dense.gguf step0 f0172809322d3c8a -0x1.d9d0b2p-3
 gemma4-dense.gguf step1 377de4a0c683327b -0x1.3dc628p-3
@@ -367,6 +504,9 @@ gemma4-dense.gguf step3 5de1510d90472b56 -0x1.c303d6p-3
 gemma4-dense.gguf state b9de26126c061f87 217234
 gemma4-dense.gguf seqstate dafe2e82ea2f996d 110112
 gemma4-dense.gguf restored 1fc54d29486e3f19 -0x1.aca71ep-4
+gemma4-dense.gguf last 6325562643c653b0 -0x1.4e9fap-5
+gemma4-dense.gguf laststep f0172809322d3c8a -0x1.d9d0b2p-3
+gemma4-dense.gguf first c26f8854438820e6 -0x1.0a7278p-5
 gemma4-moe.gguf prompt b00dfe921640b3d2 -0x1.9a984ap-4
 gemma4-moe.gguf step0 f772df03c65c35c4 -0x1.06eb8cp-3
 gemma4-moe.gguf step1 1a6994ce2ec12172 -0x1.8fc5cp-5
@@ -375,6 +515,9 @@ gemma4-moe.gguf step3 4276784692b98959 -0x1.0d8204p-4
 gemma4-moe.gguf state 35c7407dd0a390dd 217234
 gemma4-moe.gguf seqstate ca72f806fde77229 110112
 gemma4-moe.gguf restored f4e685d01a32c185 -0x1.258e3ap-3
+gemma4-moe.gguf last a7e478c030a90c14 0x1.3c7d74p-5
+gemma4-moe.gguf laststep f772df03c65c35c4 -0x1.06eb8cp-3
+gemma4-moe.gguf first cc0326fa214f86b0 -0x1.9a9da2p-4
 glm-dsa-moe.gguf prompt 4a18f3878052f83b -0x1.285964p-2
 glm-dsa-moe.gguf step0 f5f893aeaadd942a 0x1.ea99cp-5
 glm-dsa-moe.gguf step1 28965f16964d24bf 0x1.b95a7ep-4
@@ -383,6 +526,9 @@ glm-dsa-moe.gguf step3 e578dd21e8d75b37 0x1.a7f38cp-6
 glm-dsa-moe.gguf state d35de0a5d4634ce2 238667
 glm-dsa-moe.gguf seqstate 6238c5a72b1a509b 238664
 glm-dsa-moe.gguf restored f2ad9a105f4ca4b5 0x1.314992p-4
+glm-dsa-moe.gguf last 45082ff1c6a97c3b -0x1.5c41bp-4
+glm-dsa-moe.gguf laststep f5f893aeaadd942a 0x1.ea99cp-5
+glm-dsa-moe.gguf first 56cac75eaa6098ad -0x1.285952p-2
 glm-dsa-topk8-moe.gguf prompt 5d2e8462f4946f8e -0x1.285964p-2
 glm-dsa-topk8-moe.gguf step0 729f0b9884e0706a 0x1.0a2bf8p-4
 glm-dsa-topk8-moe.gguf step1 ab2ced74135c8ad7 0x1.cc57acp-5
@@ -391,6 +537,9 @@ glm-dsa-topk8-moe.gguf step3 87d065409f2722b6 0x1.e9d99ep-5
 glm-dsa-topk8-moe.gguf state 541c4c16c03bc660 238667
 glm-dsa-topk8-moe.gguf seqstate fc16af20177bd125 238664
 glm-dsa-topk8-moe.gguf restored 5f76020d44c88b5c -0x1.25320cp-6
+glm-dsa-topk8-moe.gguf last 8711e286f39c4aa1 -0x1.37ea0cp-4
+glm-dsa-topk8-moe.gguf laststep 729f0b9884e0706a 0x1.0a2bf8p-4
+glm-dsa-topk8-moe.gguf first 56cac75eaa6098ad -0x1.285952p-2
 glm4-dense.gguf prompt 50cf319e0c28c303 -0x1.72a248p-4
 glm4-dense.gguf step0 f8e4957869e26778 -0x1.38aad8p-4
 glm4-dense.gguf step1 86c4b647130a90e5 -0x1.a4a9c8p-4
@@ -399,6 +548,9 @@ glm4-dense.gguf step3 7682d1b1946a81b3 -0x1.c54864p-4
 glm4-dense.gguf state d385ae2642140653 174128
 glm4-dense.gguf seqstate 2711188312a547e4 174128
 glm4-dense.gguf restored 8fab41e1b9094f98 -0x1.91f98cp-4
+glm4-dense.gguf last 46f0652519561e2c -0x1.b76f3cp-4
+glm4-dense.gguf laststep f8e4957869e26778 -0x1.38aad8p-4
+glm4-dense.gguf first 591918f2ed80aba3 -0x1.72a248p-4
 glm4moe-moe.gguf prompt 03e7593145821430 0x1.cd98dep-5
 glm4moe-moe.gguf step0 9cd04b86fc21e677 0x1.43daep-5
 glm4moe-moe.gguf step1 1b2e2ff2d0392f6a 0x1.c035dp-5
@@ -407,6 +559,9 @@ glm4moe-moe.gguf step3 1e76a89a278fba87 0x1.bb0718p-5
 glm4moe-moe.gguf state 7da556dd341ccb9a 174131
 glm4moe-moe.gguf seqstate b637514be9d4c355 174128
 glm4moe-moe.gguf restored c55912df3e49f95e 0x1.dddb8p-6
+glm4moe-moe.gguf last 395f36d03da14e68 0x1.336ae2p-4
+glm4moe-moe.gguf laststep 9cd04b86fc21e677 0x1.43daep-5
+glm4moe-moe.gguf first f67d2be7d1ce5d9d 0x1.cd98cep-5
 glm5-next-moe.gguf prompt 89dfc090f2d09754 -0x1.bf6c5p-5
 glm5-next-moe.gguf step0 60250ea4f32d443b -0x1.4c883ap-5
 glm5-next-moe.gguf step1 c192694f10bdd25d -0x1.9cf4p-13
@@ -415,6 +570,9 @@ glm5-next-moe.gguf step3 cee8e04d74e8bdbb -0x1.e72e7p-5
 glm5-next-moe.gguf state 89d1648d6df5166e 1274981
 glm5-next-moe.gguf seqstate b2faf367143f358a 1274972
 glm5-next-moe.gguf restored 597c63bf2468dc21 0x1.3b563p-7
+glm5-next-moe.gguf last a5c575d3f144282f -0x1.48f384p-3
+glm5-next-moe.gguf laststep 60250ea4f32d443b -0x1.4c883ap-5
+glm5-next-moe.gguf first f33d4b8188ca1af3 -0x1.bf6c4cp-5
 glm5-next-topk8-moe.gguf prompt 03283ac6db749958 -0x1.bf6c5p-5
 glm5-next-topk8-moe.gguf step0 c215e9c3abd8e1f6 0x1.35879ap-4
 glm5-next-topk8-moe.gguf step1 aa321a853568823a 0x1.3482e8p-6
@@ -423,6 +581,9 @@ glm5-next-topk8-moe.gguf step3 87480f5639cef141 0x1.84d9dp-6
 glm5-next-topk8-moe.gguf state bb0cf8fa5e8468a0 1274981
 glm5-next-topk8-moe.gguf seqstate bcceac31da37584c 1274972
 glm5-next-topk8-moe.gguf restored dd5103e552054600 0x1.f9fb2p-7
+glm5-next-topk8-moe.gguf last d89b4bf05d645e87 -0x1.4ca778p-4
+glm5-next-topk8-moe.gguf laststep c215e9c3abd8e1f6 0x1.35879ap-4
+glm5-next-topk8-moe.gguf first f33d4b8188ca1af3 -0x1.bf6c4cp-5
 gpt-oss-moe.gguf prompt b2672e75e3a906ad -0x1.74dp-11
 gpt-oss-moe.gguf step0 134f176d02e48f16 -0x1.1f6fcp-7
 gpt-oss-moe.gguf step1 2f8498ee387c6306 0x1.6b358p-6
@@ -431,6 +592,9 @@ gpt-oss-moe.gguf step3 c7d40912bed517be 0x1.2e3ed8p-5
 gpt-oss-moe.gguf state a8655a6c489314ce 174155
 gpt-oss-moe.gguf seqstate c610214c05e0ea70 120280
 gpt-oss-moe.gguf restored 3a676d6317252f3c 0x1.58bf1p-6
+gpt-oss-moe.gguf last 35247f5e61032e0b -0x1.5596p-11
+gpt-oss-moe.gguf laststep 134f176d02e48f16 -0x1.1f6fcp-7
+gpt-oss-moe.gguf first 39ddd7fc80c406f5 -0x1.7344p-11
 gpt2-dense.gguf prompt 11ea82d3715cbd5d -0x1.83b5ecp-2
 gpt2-dense.gguf step0 41a8b0f6ea36c6b6 -0x1.4e097p-2
 gpt2-dense.gguf step1 fab48a849d5eef20 -0x1.59cd6cp-2
@@ -439,6 +603,9 @@ gpt2-dense.gguf step3 28fbfef8c2a0ae8d -0x1.64f728p-2
 gpt2-dense.gguf state b4cb961f6b2919ca 173120
 gpt2-dense.gguf seqstate bca75b3ee38f5b32 173120
 gpt2-dense.gguf restored 06616d95f6654a80 -0x1.b1503p-2
+gpt2-dense.gguf last 8e881258cbaa9b5f -0x1.589b9cp-2
+gpt2-dense.gguf laststep 41a8b0f6ea36c6b6 -0x1.4e097p-2
+gpt2-dense.gguf first 6505245e879de45c -0x1.83b5fp-2
 gptneox-dense.gguf prompt c3c9026841bc42bb -0x1.58652cp-2
 gptneox-dense.gguf step0 12cd0b7b8720f3bc -0x1.164152p-2
 gptneox-dense.gguf step1 68b7db84737dbd82 -0x1.22b746p-2
@@ -447,6 +614,9 @@ gptneox-dense.gguf step3 7e1a5aa0c9c217e9 -0x1.0e9f94p-2
 gptneox-dense.gguf state 4017e5769b10c784 173123
 gptneox-dense.gguf seqstate eb9889995bf8dfad 173120
 gptneox-dense.gguf restored 1af8ec9a54db6e7c -0x1.302f8p-2
+gptneox-dense.gguf last ed0c5ebb3a887218 -0x1.1ec954p-2
+gptneox-dense.gguf laststep 12cd0b7b8720f3bc -0x1.164152p-2
+gptneox-dense.gguf first f335d2c286570716 -0x1.58653p-2
 granite-dense.gguf prompt ac609bd0be74eff1 -0x1.238748p-4
 granite-dense.gguf step0 194692868d92bf6b -0x1.aa06bep-4
 granite-dense.gguf step1 7b10773efe8e2ccb -0x1.b92dfap-4
@@ -455,6 +625,9 @@ granite-dense.gguf step3 963b15b653a392af -0x1.acd3d6p-4
 granite-dense.gguf state 41632c9467a16562 173123
 granite-dense.gguf seqstate 300062d86e98348e 173120
 granite-dense.gguf restored db8ec72628861746 -0x1.ad1c9p-4
+granite-dense.gguf last ef6ae38e5cbd2af3 -0x1.8ea3a4p-4
+granite-dense.gguf laststep 194692868d92bf6b -0x1.aa06bep-4
+granite-dense.gguf first 903cd7968d4604fa -0x1.238762p-4
 granite-moe.gguf prompt b387edb17e316acc -0x1.cfb72ap-5
 granite-moe.gguf step0 8aad325081ab7e43 -0x1.cd617p-6
 granite-moe.gguf step1 b0972ef6c94eb279 -0x1.0bc47p-5
@@ -463,6 +636,9 @@ granite-moe.gguf step3 96155711c275bf79 -0x1.a1621p-6
 granite-moe.gguf state 19f5fa175d1b49de 173123
 granite-moe.gguf seqstate f8cb6e9864206bc2 173120
 granite-moe.gguf restored 1625672fe45d8dea -0x1.db4468p-6
+granite-moe.gguf last 01fcfbfb2cb28d91 -0x1.8ec868p-6
+granite-moe.gguf laststep 8aad325081ab7e43 -0x1.cd617p-6
+granite-moe.gguf first d589ad2d604f9211 -0x1.cfb732p-5
 granite_swa-dense.gguf prompt a774ff6e0040f771 -0x1.e7de2ep-4
 granite_swa-dense.gguf step0 a2f80b4bfb10cfb8 -0x1.90cfdep-4
 granite_swa-dense.gguf step1 5121084bfd351388 -0x1.a28ef8p-4
@@ -471,6 +647,9 @@ granite_swa-dense.gguf step3 47976adcf1a88942 -0x1.9c042ap-4
 granite_swa-dense.gguf state 581a25dbc35943c9 174159
 granite_swa-dense.gguf seqstate ead04f2209995d29 120280
 granite_swa-dense.gguf restored 99b1a0d71fe26ecd -0x1.9fc036p-4
+granite_swa-dense.gguf last 461f9f1aee30d0a1 -0x1.75f584p-4
+granite_swa-dense.gguf laststep a2f80b4bfb10cfb8 -0x1.90cfdep-4
+granite_swa-dense.gguf first 719522700beeef03 -0x1.e7de3p-4
 granitehybrid-dense.gguf prompt 0c6b12b289402804 -0x1.c1e1bcp-7
 granitehybrid-dense.gguf step0 0da5bdc7fe280409 -0x1.c7374ap-5
 granitehybrid-dense.gguf step1 39507f07c91b9351 -0x1.c9d208p-5
@@ -479,6 +658,9 @@ granitehybrid-dense.gguf step3 7c892427f6987273 -0x1.88b332p-5
 granitehybrid-dense.gguf state e477d7b3666a05c9 361569
 granitehybrid-dense.gguf seqstate ee12f3b6b83edc10 361556
 granitehybrid-dense.gguf restored 83d610082f357322 -0x1.673e0ap-5
+granitehybrid-dense.gguf last e2c5b4daf3d87807 -0x1.593304p-5
+granitehybrid-dense.gguf laststep 0da5bdc7fe280409 -0x1.c7374ap-5
+granitehybrid-dense.gguf first 1376f7184a7d6169 -0x1.c1e2p-7
 granitemoe-dense.gguf prompt ac609bd0be74eff1 -0x1.238748p-4
 granitemoe-dense.gguf step0 194692868d92bf6b -0x1.aa06bep-4
 granitemoe-dense.gguf step1 7b10773efe8e2ccb -0x1.b92dfap-4
@@ -487,6 +669,9 @@ granitemoe-dense.gguf step3 963b15b653a392af -0x1.acd3d6p-4
 granitemoe-dense.gguf state 92de7585c0ac6768 173126
 granitemoe-dense.gguf seqstate 300062d86e98348e 173120
 granitemoe-dense.gguf restored db8ec72628861746 -0x1.ad1c9p-4
+granitemoe-dense.gguf last ef6ae38e5cbd2af3 -0x1.8ea3a4p-4
+granitemoe-dense.gguf laststep 194692868d92bf6b -0x1.aa06bep-4
+granitemoe-dense.gguf first 903cd7968d4604fa -0x1.238762p-4
 granitemoe-moe.gguf prompt b387edb17e316acc -0x1.cfb72ap-5
 granitemoe-moe.gguf step0 8aad325081ab7e43 -0x1.cd617p-6
 granitemoe-moe.gguf step1 b0972ef6c94eb279 -0x1.0bc47p-5
@@ -495,6 +680,9 @@ granitemoe-moe.gguf step3 96155711c275bf79 -0x1.a1621p-6
 granitemoe-moe.gguf state ed54eb5a4fe24044 173126
 granitemoe-moe.gguf seqstate f8cb6e9864206bc2 173120
 granitemoe-moe.gguf restored 1625672fe45d8dea -0x1.db4468p-6
+granitemoe-moe.gguf last 01fcfbfb2cb28d91 -0x1.8ec868p-6
+granitemoe-moe.gguf laststep 8aad325081ab7e43 -0x1.cd617p-6
+granitemoe-moe.gguf first d589ad2d604f9211 -0x1.cfb732p-5
 grok-moe.gguf prompt 90c31ba51ed0dc16 0x1.b7db46p-4
 grok-moe.gguf step0 79e199df61a8df2d -0x1.007dfcp-4
 grok-moe.gguf step1 495609823d7c2847 -0x1.4a9fc4p-5
@@ -503,6 +691,9 @@ grok-moe.gguf step3 b079240c1e29f458 -0x1.b98cd4p-5
 grok-moe.gguf state d876221dd64c5b26 173120
 grok-moe.gguf seqstate 4a963d494e8cb9dc 173120
 grok-moe.gguf restored 4187ce39b84308ff -0x1.0f67bp-4
+grok-moe.gguf last 42bd4b30e94c2f2d 0x1.72d47p-4
+grok-moe.gguf laststep 79e199df61a8df2d -0x1.007dfcp-4
+grok-moe.gguf first 85e66ad3d2344f8e 0x1.b7db4cp-4
 grovemoe-moe.gguf prompt d465b6cc2c63aaee 0x1.aceadap-5
 grovemoe-moe.gguf step0 68f3c0a4d1cae783 0x1.30789p-5
 grovemoe-moe.gguf step1 9668d1cf8e7e632f 0x1.3659d8p-5
@@ -511,6 +702,9 @@ grovemoe-moe.gguf step3 c4b57b1d3b49180d 0x1.6ebe38p-5
 grovemoe-moe.gguf state 7e04e4c437fff1ac 173124
 grovemoe-moe.gguf seqstate 4abedfaa4bc25d5f 173120
 grovemoe-moe.gguf restored 0b5519dd9f0914ce 0x1.296816p-5
+grovemoe-moe.gguf last 098f9f9379bbe009 0x1.443c9p-4
+grovemoe-moe.gguf laststep 68f3c0a4d1cae783 0x1.30789p-5
+grovemoe-moe.gguf first 069667916b7076ea 0x1.aceadcp-5
 hrm_text-dense.gguf prompt f6e356a4cdedc0e6 0x1.56599ap-2
 hrm_text-dense.gguf step0 0e9efd6c9fcbad19 -0x1.8d2d58p-1
 hrm_text-dense.gguf step1 3379f735237be15e 0x1.450772p-4
@@ -519,6 +713,9 @@ hrm_text-dense.gguf step3 ce11b8edccf79d7f -0x1.f5c82cp+0
 hrm_text-dense.gguf state e0c17718c28bbc03 517284
 hrm_text-dense.gguf seqstate 33bfc5b52324d243 517280
 hrm_text-dense.gguf restored 4c7c86f774a69094 -0x1.b640aep-2
+hrm_text-dense.gguf last 1384700e6dcd7ea9 -0x1.b203ccp-1
+hrm_text-dense.gguf laststep 0e9efd6c9fcbad19 -0x1.8d2d58p-1
+hrm_text-dense.gguf first 102b6909cb3fb083 0x1.55e646p-2
 hunyuan-dense-dense.gguf prompt 5fdb9d8aa66811b7 0x1.efed98p-5
 hunyuan-dense-dense.gguf step0 b1ba6e717f98ef1d 0x1.6bf62p-5
 hunyuan-dense-dense.gguf step1 0bab5f1b05b882d3 0x1.40c1fp-5
@@ -527,6 +724,9 @@ hunyuan-dense-dense.gguf step3 8e6c168486510cd6 0x1.efcc08p-6
 hunyuan-dense-dense.gguf state 00240ac57f17ef23 173129
 hunyuan-dense-dense.gguf seqstate 3cb48b006c99dfd3 173120
 hunyuan-dense-dense.gguf restored e5a04d1d9864d30a 0x1.71084ep-5
+hunyuan-dense-dense.gguf last 1402de1d7964ec33 0x1.53afdep-4
+hunyuan-dense-dense.gguf laststep b1ba6e717f98ef1d 0x1.6bf62p-5
+hunyuan-dense-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 hunyuan-moe-moe.gguf prompt d30cc995122a00cd 0x1.9400d8p-5
 hunyuan-moe-moe.gguf step0 10feb02619618246 0x1.5d8238p-5
 hunyuan-moe-moe.gguf step1 c22e79959141e5be 0x1.15e35p-5
@@ -535,6 +735,9 @@ hunyuan-moe-moe.gguf step3 e21652d000ca0fc1 0x1.6093ccp-5
 hunyuan-moe-moe.gguf state f582c5f9357634a5 173127
 hunyuan-moe-moe.gguf seqstate a9c0e1a31a435187 173120
 hunyuan-moe-moe.gguf restored 2bc631648b61db07 0x1.f8a138p-6
+hunyuan-moe-moe.gguf last 1bf26c6564081c91 0x1.22d784p-4
+hunyuan-moe-moe.gguf laststep 10feb02619618246 0x1.5d8238p-5
+hunyuan-moe-moe.gguf first a184b6431da12265 0x1.9400ep-5
 hunyuan_vl-dense.gguf prompt 5fdb9d8aa66811b7 0x1.efed98p-5
 hunyuan_vl-dense.gguf step0 b1ba6e717f98ef1d 0x1.6bf62p-5
 hunyuan_vl-dense.gguf step1 0bab5f1b05b882d3 0x1.40c1fp-5
@@ -543,6 +746,9 @@ hunyuan_vl-dense.gguf step3 8e6c168486510cd6 0x1.efcc08p-6
 hunyuan_vl-dense.gguf state 60b82b56562a9a45 174134
 hunyuan_vl-dense.gguf seqstate f31d61808da18193 174128
 hunyuan_vl-dense.gguf restored e5a04d1d9864d30a 0x1.71084ep-5
+hunyuan_vl-dense.gguf last 1402de1d7964ec33 0x1.53afdep-4
+hunyuan_vl-dense.gguf laststep b1ba6e717f98ef1d 0x1.6bf62p-5
+hunyuan_vl-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 hy_v3-moe.gguf prompt aa460ff5690e6182 0x1.e115e8p-5
 hy_v3-moe.gguf step0 f750e013e293fea3 0x1.673ebp-6
 hy_v3-moe.gguf step1 da09c295ff78d791 0x1.29b28p-8
@@ -551,6 +757,9 @@ hy_v3-moe.gguf step3 c4760b5d52ce82ed 0x1.a5ff5p-7
 hy_v3-moe.gguf state 7a9a80d6cf673697 173121
 hy_v3-moe.gguf seqstate b65515687f2ebe3c 173120
 hy_v3-moe.gguf restored bdf48c64b0d413a2 0x1.4d9c08p-7
+hy_v3-moe.gguf last 03218f1d15d7a90a 0x1.b93e7cp-5
+hy_v3-moe.gguf laststep f750e013e293fea3 0x1.673ebp-6
+hy_v3-moe.gguf first 9a0f38b7f9804443 0x1.e115eep-5
 hy_v4-moe.gguf prompt cd0895b40d1f0b31 -0x1.370ba4p-2
 hy_v4-moe.gguf step0 72ec45bc9e6ffffa 0x1.6d28dp-7
 hy_v4-moe.gguf step1 df886ab34a230fa6 0x1.349058p-4
@@ -559,6 +768,9 @@ hy_v4-moe.gguf step3 b33f508ddd328665 -0x1.4a0e7ep-5
 hy_v4-moe.gguf state 22ad663b29bbae22 217149
 hy_v4-moe.gguf seqstate 4435e5687157afb8 217148
 hy_v4-moe.gguf restored 539928b59c89917c 0x1.d8a5f6p-6
+hy_v4-moe.gguf last 929fddb6a3d7ccca -0x1.6848eep-3
+hy_v4-moe.gguf laststep 72ec45bc9e6ffffa 0x1.6d28dp-7
+hy_v4-moe.gguf first a122638048abd018 -0x1.370ba4p-2
 hy_v4-topk8-moe.gguf prompt f60419bc76e56b6b -0x1.370ba4p-2
 hy_v4-topk8-moe.gguf step0 2786d4a7e3046209 -0x1.0c7adcp-4
 hy_v4-topk8-moe.gguf step1 444b7cc92588821a 0x1.1583p-13
@@ -567,6 +779,9 @@ hy_v4-topk8-moe.gguf step3 c695d61f6e460845 -0x1.321644p-6
 hy_v4-topk8-moe.gguf state eafb1efaf035be15 217149
 hy_v4-topk8-moe.gguf seqstate dbb874f1b29857c3 217148
 hy_v4-topk8-moe.gguf restored 571c872cfa48af83 -0x1.b3fc8p-9
+hy_v4-topk8-moe.gguf last e9fab2a0a30a2a27 -0x1.6da066p-4
+hy_v4-topk8-moe.gguf laststep 2786d4a7e3046209 -0x1.0c7adcp-4
+hy_v4-topk8-moe.gguf first a122638048abd018 -0x1.370ba4p-2
 hy_v4_flash-moe.gguf prompt 2b6e7565357e2dd6 -0x1.14e58p-10
 hy_v4_flash-moe.gguf step0 7c6f1a203bf1e528 -0x1.db056cp-4
 hy_v4_flash-moe.gguf step1 7732981775db1be8 -0x1.46b42ap-4
@@ -575,6 +790,9 @@ hy_v4_flash-moe.gguf step3 93227ba76ed7efb9 -0x1.83d17cp-4
 hy_v4_flash-moe.gguf state 95c016099377defb 457791
 hy_v4_flash-moe.gguf seqstate 4a7fcb26520ce11d 336728
 hy_v4_flash-moe.gguf restored ae050669436571cf -0x1.e1da8cp-4
+hy_v4_flash-moe.gguf last b8d8bb4d73edc915 -0x1.6bd582p-3
+hy_v4_flash-moe.gguf laststep 7c6f1a203bf1e528 -0x1.db056cp-4
+hy_v4_flash-moe.gguf first e1e5b86e642481e6 -0x1.14e38p-10
 inkling2-moe.gguf prompt bb71a502d356bc25 0x1.a8057p-4
 inkling2-moe.gguf step0 9e5819757be846b7 -0x1.2767a4p-3
 inkling2-moe.gguf step1 e2a3f1732465151c -0x1.c4d284p-5
@@ -583,6 +801,9 @@ inkling2-moe.gguf step3 ad324eac74a135ac -0x1.20416p-5
 inkling2-moe.gguf state 6db387a64fb7c15c 143556
 inkling2-moe.gguf seqstate d6c2431f39f5ec2c 89676
 inkling2-moe.gguf restored 46b5542effeb7f85 -0x1.a3bf52p-4
+inkling2-moe.gguf last 06604780246f77f1 0x1.859812p-8
+inkling2-moe.gguf laststep 9e5819757be846b7 -0x1.2767a4p-3
+inkling2-moe.gguf first be475da1ab4a952a 0x1.a804aap-4
 internlm2-dense.gguf prompt 728c462085dc1c9e 0x1.efed98p-5
 internlm2-dense.gguf step0 8fc97200b4c40030 0x1.6e80a4p-5
 internlm2-dense.gguf step1 ec61fa70e2fd24cf 0x1.44d8ecp-5
@@ -591,6 +812,9 @@ internlm2-dense.gguf step3 7720eb38268e3cb2 0x1.f2ba28p-6
 internlm2-dense.gguf state 6be64cf3e3021e60 173125
 internlm2-dense.gguf seqstate 7731890a721af513 173120
 internlm2-dense.gguf restored f7c2bf5502c1d618 0x1.6fb2c6p-5
+internlm2-dense.gguf last 175cd8276e15126a 0x1.55dc08p-4
+internlm2-dense.gguf laststep 8fc97200b4c40030 0x1.6e80a4p-5
+internlm2-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 jais-dense.gguf prompt 83ef7ce67f5d452a -0x1.8f5a24p-2
 jais-dense.gguf step0 7d9803f210c13d6f -0x1.abbf64p-2
 jais-dense.gguf step1 56a065fbf3917ed8 -0x1.a5d678p-2
@@ -599,6 +823,9 @@ jais-dense.gguf step3 5443f80dca376b18 -0x1.9e6806p-2
 jais-dense.gguf state cec2d4b69e648886 173120
 jais-dense.gguf seqstate 93d58437a17e2dd2 173120
 jais-dense.gguf restored 7971fecf461ac216 -0x1.a6bcc6p-2
+jais-dense.gguf last 08f879403610c196 -0x1.89a482p-2
+jais-dense.gguf laststep 7d9803f210c13d6f -0x1.abbf64p-2
+jais-dense.gguf first 6e3a1d5c2ef8019e -0x1.8f5a28p-2
 jais2-dense.gguf prompt fa74a2612c558a70 -0x1.8a199cp-5
 jais2-dense.gguf step0 15c72a22c7e185ac -0x1.4e0504p-5
 jais2-dense.gguf step1 1d84b92153220cc2 -0x1.3d6a8p-5
@@ -607,6 +834,9 @@ jais2-dense.gguf step3 d7f70619e47bd93d -0x1.7fd878p-6
 jais2-dense.gguf state 58901f40c9aed43f 173121
 jais2-dense.gguf seqstate c97b5e0e4df71782 173120
 jais2-dense.gguf restored 7bec8013d0250d61 -0x1.cf88ep-5
+jais2-dense.gguf last a5f39bb95a0a7329 -0x1.579e16p-5
+jais2-dense.gguf laststep 15c72a22c7e185ac -0x1.4e0504p-5
+jais2-dense.gguf first bfcf2815f1b27120 -0x1.8a1a18p-5
 jamba-dense.gguf prompt 71c264bcb1c27d33 0x1.0d994ep-3
 jamba-dense.gguf step0 29f880d3e76bdf9d 0x1.49d6f2p-4
 jamba-dense.gguf step1 987d3dfd6aca7c02 0x1.106bd4p-4
@@ -615,6 +845,9 @@ jamba-dense.gguf step3 3f93df88a2543073 0x1.54bf9p-4
 jamba-dense.gguf state d66cd581537de831 355417
 jamba-dense.gguf seqstate 4f1569923e54e279 355412
 jamba-dense.gguf restored 8ebfc2d0f68fcb9f 0x1.5aea08p-4
+jamba-dense.gguf last a6a09fa1678f32cd 0x1.274c88p-3
+jamba-dense.gguf laststep 29f880d3e76bdf9d 0x1.49d6f2p-4
+jamba-dense.gguf first b549ec8c2daeff42 0x1.0d994cp-3
 k2-horizon-dense.gguf prompt 6288ca8d05eaf88c 0x1.1061cp-10
 k2-horizon-dense.gguf step0 ca69038c331e576b -0x1.40e5d2p-4
 k2-horizon-dense.gguf step1 c752f05097dea372 -0x1.15894p-4
@@ -623,6 +856,9 @@ k2-horizon-dense.gguf step3 42ee0f065c7ee733 -0x1.3c456ap-4
 k2-horizon-dense.gguf state 1387873d08efd416 173126
 k2-horizon-dense.gguf seqstate 1c7a88722bb13392 173120
 k2-horizon-dense.gguf restored c627ccf0adbf0aa6 -0x1.8ed36ap-4
+k2-horizon-dense.gguf last 681e3707485fbbe6 0x1.04449p-5
+k2-horizon-dense.gguf laststep ca69038c331e576b -0x1.40e5d2p-4
+k2-horizon-dense.gguf first 1cfdda8fb9daf6e9 0x1.10624p-10
 k2-horizon-moe.gguf prompt ac8f5c3fb6c59715 0x1.095ed2p-4
 k2-horizon-moe.gguf step0 3cf82ae01a977803 -0x1.0a9ff8p-3
 k2-horizon-moe.gguf step1 ec795077a037bdc3 -0x1.a1d72ap-4
@@ -631,6 +867,9 @@ k2-horizon-moe.gguf step3 164bec23accbce57 -0x1.c2f144p-4
 k2-horizon-moe.gguf state 227045456c82e622 173126
 k2-horizon-moe.gguf seqstate abf873fb495a47c6 173120
 k2-horizon-moe.gguf restored 637b0473f2459687 -0x1.d7042cp-5
+k2-horizon-moe.gguf last 58e797c5ac08f47a -0x1.36ba08p-7
+k2-horizon-moe.gguf laststep 3cf82ae01a977803 -0x1.0a9ff8p-3
+k2-horizon-moe.gguf first 773cb15b111003f8 0x1.095ed8p-4
 kimi-k3-moe.gguf prompt 6bd45b38effea6de -0x1.2e6d9cp-3
 kimi-k3-moe.gguf step0 8a13daa326a34e39 -0x1.234b4p-4
 kimi-k3-moe.gguf step1 7715fc13b1a652c3 0x1.670b2p-7
@@ -639,6 +878,9 @@ kimi-k3-moe.gguf step3 efeb86aad1abb80d -0x1.b36b38p-7
 kimi-k3-moe.gguf state 7c27f7627c04cc2c 168015
 kimi-k3-moe.gguf seqstate 44a66640bb260838 168008
 kimi-k3-moe.gguf restored f225062d180fd0f5 -0x1.e19e94p-5
+kimi-k3-moe.gguf last bbb70b13f0087bd3 0x1.e91fb2p-5
+kimi-k3-moe.gguf laststep 8a13daa326a34e39 -0x1.234b4p-4
+kimi-k3-moe.gguf first 222b811b85ec4c83 -0x1.2e6d9ap-3
 kimi-k31-moe.gguf prompt 6bd45b38effea6de -0x1.2e6d9cp-3
 kimi-k31-moe.gguf step0 8a13daa326a34e39 -0x1.234b4p-4
 kimi-k31-moe.gguf step1 7715fc13b1a652c3 0x1.670b2p-7
@@ -647,6 +889,9 @@ kimi-k31-moe.gguf step3 efeb86aad1abb80d -0x1.b36b38p-7
 kimi-k31-moe.gguf state 6dbda2ab1baa062e 190564
 kimi-k31-moe.gguf seqstate 5a79d91c142f47f8 190556
 kimi-k31-moe.gguf restored f225062d180fd0f5 -0x1.e19e94p-5
+kimi-k31-moe.gguf last bbb70b13f0087bd3 0x1.e91fb2p-5
+kimi-k31-moe.gguf laststep 8a13daa326a34e39 -0x1.234b4p-4
+kimi-k31-moe.gguf first 222b811b85ec4c83 -0x1.2e6d9ap-3
 kimi-k31-topk8-moe.gguf prompt b22c4d9d82b026c7 -0x1.2e6d9cp-3
 kimi-k31-topk8-moe.gguf step0 1229e2b9911f0222 -0x1.3abbf4p-5
 kimi-k31-topk8-moe.gguf step1 a02e5ae90a8d4b30 0x1.9801fep-5
@@ -655,6 +900,9 @@ kimi-k31-topk8-moe.gguf step3 78ab19cb5c10754a 0x1.07846ap-4
 kimi-k31-topk8-moe.gguf state 81a538421f0a5aab 190564
 kimi-k31-topk8-moe.gguf seqstate a825f59e88e4c001 190556
 kimi-k31-topk8-moe.gguf restored b60a2b6301be422d -0x1.1a2f1cp-4
+kimi-k31-topk8-moe.gguf last d1971987c1de0898 -0x1.78617ap-5
+kimi-k31-topk8-moe.gguf laststep 1229e2b9911f0222 -0x1.3abbf4p-5
+kimi-k31-topk8-moe.gguf first 222b811b85ec4c83 -0x1.2e6d9ap-3
 kimi-linear-moe.gguf prompt a9046f0e25b94582 -0x1.1e3f2p-2
 kimi-linear-moe.gguf step0 f8a7134ed8b3435f -0x1.503e22p-5
 kimi-linear-moe.gguf step1 8fea2da95e3c1065 0x1.f3d014p-6
@@ -663,6 +911,9 @@ kimi-linear-moe.gguf step3 288f58ebfaced7c1 -0x1.832be6p-4
 kimi-linear-moe.gguf state 52e3ccf98e17f9e1 168019
 kimi-linear-moe.gguf seqstate dd48406839b07a0a 168008
 kimi-linear-moe.gguf restored 4ce46d870ed8b36a -0x1.69cb98p-6
+kimi-linear-moe.gguf last 47366e98dc273f72 -0x1.c4bf38p-3
+kimi-linear-moe.gguf laststep f8a7134ed8b3435f -0x1.503e22p-5
+kimi-linear-moe.gguf first af4896fcc24895aa -0x1.1e3f2p-2
 laguna-moe.gguf prompt 032e605531b61506 -0x1.11a13cp-3
 laguna-moe.gguf step0 f2657dcb2f471a60 -0x1.c50d0ap-3
 laguna-moe.gguf step1 6c6537d5996a38ac -0x1.a7af24p-3
@@ -671,6 +922,9 @@ laguna-moe.gguf step3 cf4f4199bbf54d8a -0x1.097274p-3
 laguna-moe.gguf state b1d06017eb52b7e1 109642
 laguna-moe.gguf seqstate 70186bee45a192c2 75736
 laguna-moe.gguf restored 5ab19e6ae8e0b013 -0x1.465de6p-4
+laguna-moe.gguf last 4d499d8e3cbbded5 -0x1.e7d55p-6
+laguna-moe.gguf laststep f2657dcb2f471a60 -0x1.c50d0ap-3
+laguna-moe.gguf first 045f5b695d0799ef -0x1.11a13cp-3
 lfm2-dense.gguf prompt a11c43ce1387da67 0x1.96532p-7
 lfm2-dense.gguf step0 87654935ca4a2c16 0x1.0f587cp-5
 lfm2-dense.gguf step1 b42d3c270274f3db -0x1.5790e6p-3
@@ -679,6 +933,9 @@ lfm2-dense.gguf step3 1ede4cd221de535b -0x1.90cddcp-4
 lfm2-dense.gguf state 13f988977145275f 90208
 lfm2-dense.gguf seqstate 8284a66b92394dc2 36332
 lfm2-dense.gguf restored f4dde008e530a5f3 -0x1.6efcap-9
+lfm2-dense.gguf last 5cd627793dfcd156 -0x1.104ad6p-3
+lfm2-dense.gguf laststep 87654935ca4a2c16 0x1.0f587cp-5
+lfm2-dense.gguf first 42bc88b9672b6729 0x1.96534p-7
 lfm2moe-moe.gguf prompt 3a224c01c83b0e3d 0x1.827c6p-8
 lfm2moe-moe.gguf step0 a1e44ea0032c92bb 0x1.2415ep-4
 lfm2moe-moe.gguf step1 4f54362c660c1d47 -0x1.342484p-3
@@ -687,6 +944,9 @@ lfm2moe-moe.gguf step3 162cb15b174fd430 -0x1.830e8cp-4
 lfm2moe-moe.gguf state c67c751693b9bb20 89179
 lfm2moe-moe.gguf seqstate 6df5b0609ad86bdb 89172
 lfm2moe-moe.gguf restored 9067a78d2755d264 -0x1.787ap-13
+lfm2moe-moe.gguf last f9023723406d6f71 -0x1.53428cp-4
+lfm2moe-moe.gguf laststep a1e44ea0032c92bb 0x1.2415ep-4
+lfm2moe-moe.gguf first 292f9ff146caff7d 0x1.827c8p-8
 lfm3-dense.gguf prompt f365617ff881fa87 -0x1.c5439p-4
 lfm3-dense.gguf step0 7dce702929e1d785 0x1.31fc0ap-4
 lfm3-dense.gguf step1 e74a762420393ed0 0x1.917128p-6
@@ -695,6 +955,9 @@ lfm3-dense.gguf step3 e26da9affec2beb8 -0x1.c6a9dep-5
 lfm3-dense.gguf state ce32797c51f23be4 176248
 lfm3-dense.gguf seqstate 9b7a75a0c2303914 122372
 lfm3-dense.gguf restored 5ad3ebe29bffef05 -0x1.00e22p-4
+lfm3-dense.gguf last d2d951958d1892a3 -0x1.c00684p-5
+lfm3-dense.gguf laststep 7dce702929e1d785 0x1.31fc0ap-4
+lfm3-dense.gguf first 89231203d9cd056a -0x1.c5429cp-4
 limite-dense.gguf prompt f3c2756157d9bdab 0x1.c9e5b4p+3
 limite-dense.gguf step0 5ba60fc8c8d35cad 0x1.016c8p+4
 limite-dense.gguf step1 206e934f07000938 0x1.ef8054p+3
@@ -703,8 +966,15 @@ limite-dense.gguf step3 2181a1ec32f570a3 0x1.97a73p+3
 limite-dense.gguf state bd35d9891505355f 174202
 limite-dense.gguf seqstate a4d4c943d80a4102 120328
 limite-dense.gguf restored bd6269b077994355 0x1.002cd8p+4
+limite-dense.gguf last ac607809dc41e66f 0x1.d5374p+3
+limite-dense.gguf laststep 5ba60fc8c8d35cad 0x1.016c8p+4
+limite-dense.gguf first fcac74cbdfc08ec0 0x1.c9e5dp+3
 llada-dense.gguf error decode
+llada-dense.gguf error last
+llada-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 llada-moe-moe.gguf error decode
+llada-moe-moe.gguf error last
+llada-moe-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 llama-dense.gguf prompt e653b6bd2b7b83a1 -0x1.78e802p-5
 llama-dense.gguf step0 17db209f6880b971 -0x1.890d78p-4
 llama-dense.gguf step1 a6bc8fba62a0d414 -0x1.c21e18p-4
@@ -713,6 +983,9 @@ llama-dense.gguf step3 9503f9b971f967ff -0x1.bde93ap-4
 llama-dense.gguf state 658a52f4575b6901 173121
 llama-dense.gguf seqstate 4cf6a00e3f1772dc 173120
 llama-dense.gguf restored f7721f4bdc899f8b -0x1.bcd048p-4
+llama-dense.gguf last b69d97cd06408581 -0x1.2335fcp-4
+llama-dense.gguf laststep 17db209f6880b971 -0x1.890d78p-4
+llama-dense.gguf first 957a9b85c1b1e8b9 -0x1.78e818p-5
 llama-moe.gguf prompt a4a43f6473e9b5ca -0x1.36aa08p-5
 llama-moe.gguf step0 ec04b2992480c6c4 -0x1.aacbccp-5
 llama-moe.gguf step1 03fb446acd361391 -0x1.9470d4p-5
@@ -721,6 +994,9 @@ llama-moe.gguf step3 388a2b2f34cafe0d -0x1.9f3b34p-5
 llama-moe.gguf state 540089b8ed6f606f 173121
 llama-moe.gguf seqstate 9fcb83f9660850b2 173120
 llama-moe.gguf restored 8286e784a43fca31 -0x1.b7557p-5
+llama-moe.gguf last 4eff45fdbf07ca4f -0x1.38063p-6
+llama-moe.gguf laststep ec04b2992480c6c4 -0x1.aacbccp-5
+llama-moe.gguf first 467f105e69311648 -0x1.36aa18p-5
 llama4-moe.gguf prompt c728bbddb3095d79 0x1.579668p-5
 llama4-moe.gguf step0 fe7aa9fefc041b0d 0x1.b16e6cp-4
 llama4-moe.gguf step1 ab8687d8d7c5b032 0x1.a6d97p-4
@@ -729,6 +1005,9 @@ llama4-moe.gguf step3 e7c1d21c054cbe1a 0x1.ad144p-4
 llama4-moe.gguf state 0ed35796f2117f6d 346234
 llama4-moe.gguf seqstate a020496576f81fd1 346232
 llama4-moe.gguf restored b14de8c9b6edbfcd 0x1.687794p-4
+llama4-moe.gguf last d4d9fb720198f93b 0x1.0f1dbep-3
+llama4-moe.gguf laststep fe7aa9fefc041b0d 0x1.b16e6cp-4
+llama4-moe.gguf first 9e910d074fd25731 0x1.57975p-5
 maincoder-dense.gguf prompt b7e96c6329bf29cf 0x1.efed98p-5
 maincoder-dense.gguf step0 8a2e383d1b715f1c 0x1.6c0c78p-5
 maincoder-dense.gguf step1 d56f4e1a1100fa8e 0x1.409a94p-5
@@ -737,6 +1016,9 @@ maincoder-dense.gguf step3 c89a5b306b0e36e6 0x1.f16358p-6
 maincoder-dense.gguf state 861a10539b064d29 173125
 maincoder-dense.gguf seqstate 28575f78564d8f97 173120
 maincoder-dense.gguf restored d02d6240a9a65403 0x1.714f2p-5
+maincoder-dense.gguf last 22ca25511653f172 0x1.531e7p-4
+maincoder-dense.gguf laststep 8a2e383d1b715f1c 0x1.6c0c78p-5
+maincoder-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 maion-coder-moe.gguf prompt 4186258176f2657e -0x1.48b89cp-3
 maion-coder-moe.gguf step0 e2ea4e01f485e785 -0x1.855354p-4
 maion-coder-moe.gguf step1 a7b21e636c4bdc27 -0x1.4fb62p-7
@@ -745,6 +1027,9 @@ maion-coder-moe.gguf step3 c46ba17ed54480d7 -0x1.477098p-4
 maion-coder-moe.gguf state ae184f6cc965c4be 174207
 maion-coder-moe.gguf seqstate dc30281655e0cb61 120328
 maion-coder-moe.gguf restored cca57029a2869e52 -0x1.a0dcep-4
+maion-coder-moe.gguf last c25f96db2f7f0056 0x1.10a8bcp-3
+maion-coder-moe.gguf laststep e2ea4e01f485e785 -0x1.855354p-4
+maion-coder-moe.gguf first 4d0b17609a6e5cf4 -0x1.48b8ap-3
 mamba-dense.gguf prompt 8e90b11666c1cb69 0x1.ad6d38p-4
 mamba-dense.gguf step0 0f0b7338e5bd0713 0x1.7d046p-4
 mamba-dense.gguf step1 829ad9c228f91ec5 0x1.f1a2fcp-5
@@ -753,6 +1038,9 @@ mamba-dense.gguf step3 4e05d821c737b58c -0x1.0aefap-9
 mamba-dense.gguf state fceb6374622837b3 536657
 mamba-dense.gguf seqstate 3bc0c677c06d0a12 536652
 mamba-dense.gguf restored c8895b1c37cfab72 -0x1.fc5266p-5
+mamba-dense.gguf last 6fb0708d4ef42609 0x1.a08dbep-4
+mamba-dense.gguf laststep 0f0b7338e5bd0713 0x1.7d046p-4
+mamba-dense.gguf first 265ec4d5df1bfcbc 0x1.ad6d38p-4
 mamba2-dense.gguf prompt 6e58969854a9aca3 0x1.4d32b4p-4
 mamba2-dense.gguf step0 57b0c7f50c5385b5 -0x1.2d11c6p-3
 mamba2-dense.gguf step1 da6c49b51d826917 -0x1.ea7414p-5
@@ -761,6 +1049,9 @@ mamba2-dense.gguf step3 e0583871969be23a 0x1.1e42c8p-2
 mamba2-dense.gguf state f43e882a89d9c2ad 548946
 mamba2-dense.gguf seqstate aed081b8efa80e1d 548940
 mamba2-dense.gguf restored 100de8c6dc273e11 -0x1.86f45cp-8
+mamba2-dense.gguf last 1e996800654d58df -0x1.738af4p-5
+mamba2-dense.gguf laststep 57b0c7f50c5385b5 -0x1.2d11c6p-3
+mamba2-dense.gguf first b96cf01551c9fe16 0x1.4d32aap-4
 maple-moe.gguf prompt 487f25a891be63aa 0x1.7b233cp-5
 maple-moe.gguf step0 c9834f44440b369f 0x1.e85e38p-5
 maple-moe.gguf step1 44c05006c853ffcf 0x1.0ebb38p-4
@@ -769,6 +1060,9 @@ maple-moe.gguf step3 aec37362a2bbc0dc 0x1.d5de98p-5
 maple-moe.gguf state 38028053bb64fc2f 174153
 maple-moe.gguf seqstate 6f0b89939629e0ca 120280
 maple-moe.gguf restored 03fa71dd04d2869f 0x1.713bp-5
+maple-moe.gguf last 329ebe1132b261a6 0x1.817d8p-4
+maple-moe.gguf laststep c9834f44440b369f 0x1.e85e38p-5
+maple-moe.gguf first 6bf7f0812ba7419f 0x1.7b232ep-5
 mellum-moe.gguf prompt 3f49b60f1340bcac 0x1.7b2338p-5
 mellum-moe.gguf step0 175f8efe0e7af2de 0x1.89b5b8p-5
 mellum-moe.gguf step1 2987502171530a37 0x1.f25d58p-5
@@ -777,6 +1071,9 @@ mellum-moe.gguf step3 310b61534cb4e31b 0x1.0526e2p-4
 mellum-moe.gguf state 251500b6d037f1bb 174154
 mellum-moe.gguf seqstate 0f4745b6cfe93cc4 120280
 mellum-moe.gguf restored 5b689a8cba1dbdd4 0x1.df82b4p-5
+mellum-moe.gguf last d6bf310062596568 0x1.447a2ep-4
+mellum-moe.gguf laststep 175f8efe0e7af2de 0x1.89b5b8p-5
+mellum-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 metis16-moe.gguf prompt 4ebe64baa82ddcf6 -0x1.b88b94p-4
 metis16-moe.gguf step0 e3d2ae33716e9a83 -0x1.b171b4p-4
 metis16-moe.gguf step1 684034daaa25b70f -0x1.b4813cp-4
@@ -785,6 +1082,9 @@ metis16-moe.gguf step3 465bca8f55120db5 -0x1.bb375cp-4
 metis16-moe.gguf state 814b1a2adfb5ace5 722059
 metis16-moe.gguf seqstate e57bbb21fa502d77 722052
 metis16-moe.gguf restored c44341b9e7d99ef0 -0x1.b36ed4p-4
+metis16-moe.gguf last 345c6c27a5470acf -0x1.c83dep-4
+metis16-moe.gguf laststep e3d2ae33716e9a83 -0x1.b171b4p-4
+metis16-moe.gguf first 07d4817322005254 -0x1.b88b8cp-4
 mimo2-moe.gguf prompt fa056c6c79b94c8c -0x1.81e59p-7
 mimo2-moe.gguf step0 bec6ebb80d0ead6b -0x1.d20d4ap-5
 mimo2-moe.gguf step1 41209e1a4b2a42b3 -0x1.d6706p-7
@@ -793,6 +1093,9 @@ mimo2-moe.gguf step3 4f601448334453f3 -0x1.02cb02p-5
 mimo2-moe.gguf state f6db5e44abc6a8c9 174153
 mimo2-moe.gguf seqstate f2797dd3f5beb624 120280
 mimo2-moe.gguf restored a59d3317293aca34 -0x1.8e2138p-4
+mimo2-moe.gguf last fd44abbf4fc70ef4 0x1.baa3dp-5
+mimo2-moe.gguf laststep bec6ebb80d0ead6b -0x1.d20d4ap-5
+mimo2-moe.gguf first 660cdf2a0dc60c5a -0x1.81e58ap-7
 minicpm-dense.gguf prompt 2a0e0c28803ef4c1 0x1.bc124p-6
 minicpm-dense.gguf step0 5a0d2d022423ee3a -0x1.6684e6p-4
 minicpm-dense.gguf step1 4fe290ff63385c12 -0x1.8e5468p-4
@@ -801,6 +1104,9 @@ minicpm-dense.gguf step3 b771fea0e818267a -0x1.bf636p-4
 minicpm-dense.gguf state cc14482ea0faae56 173123
 minicpm-dense.gguf seqstate 530f5a19854ffb5b 173120
 minicpm-dense.gguf restored 26498b7211da4806 -0x1.c2a7a2p-4
+minicpm-dense.gguf last 9b93605e34047f51 0x1.f6942p-9
+minicpm-dense.gguf laststep 5a0d2d022423ee3a -0x1.6684e6p-4
+minicpm-dense.gguf first 82a83a0c78263164 0x1.bc126cp-6
 minicpm-moe.gguf prompt 031b438f420a68d2 0x1.3e035p-5
 minicpm-moe.gguf step0 5c116f9a27c7e8e6 -0x1.293cfp-4
 minicpm-moe.gguf step1 333eec9c16091613 -0x1.e8e614p-5
@@ -809,6 +1115,9 @@ minicpm-moe.gguf step3 18a088456ed70159 -0x1.260a6ap-4
 minicpm-moe.gguf state 3a4c6f71efa81bcd 173123
 minicpm-moe.gguf seqstate 80e29877fb80b240 173120
 minicpm-moe.gguf restored 7ad6f7515bd653bb -0x1.3ce95p-4
+minicpm-moe.gguf last bb11004391b6854e 0x1.18deecp-5
+minicpm-moe.gguf laststep 5c116f9a27c7e8e6 -0x1.293cfp-4
+minicpm-moe.gguf first 9e8362508664b7d4 0x1.3e036cp-5
 minicpm3-dense.gguf prompt 0af8b47e680e170f 0x1.af27fap-4
 minicpm3-dense.gguf step0 82b8775aed2093cd -0x1.c05a8cp-5
 minicpm3-dense.gguf step1 a8b062f0b735cf15 -0x1.340878p-5
@@ -817,6 +1126,9 @@ minicpm3-dense.gguf step3 63fa4d05760bfd0b -0x1.c2a368p-5
 minicpm3-dense.gguf state bcee0fdbde216ea7 173124
 minicpm3-dense.gguf seqstate 2a0c95d2480ceef6 173120
 minicpm3-dense.gguf restored df97d295497f587b -0x1.e12adp-5
+minicpm3-dense.gguf last 7896c735b82842ed 0x1.8ea248p-4
+minicpm3-dense.gguf laststep 82b8775aed2093cd -0x1.c05a8cp-5
+minicpm3-dense.gguf first 980d6bcd77972a1d 0x1.af27fep-4
 minicpm5_moe-moe.gguf prompt 39f20a4c96776ab6 -0x1.5307ap-8
 minicpm5_moe-moe.gguf step0 ee5cf2a868f8c731 -0x1.4c1d8p-4
 minicpm5_moe-moe.gguf step1 526cce91604ebada -0x1.b61214p-4
@@ -825,6 +1137,9 @@ minicpm5_moe-moe.gguf step3 95f4d7a2634d1ac4 -0x1.50ff2ep-3
 minicpm5_moe-moe.gguf state e16d71fd1859ed2c 87112
 minicpm5_moe-moe.gguf seqstate 037092f6c73f6f47 87104
 minicpm5_moe-moe.gguf restored 412d0f34511ce470 0x1.22586cp-5
+minicpm5_moe-moe.gguf last 1c6c4048613177d3 0x1.7ab3p-7
+minicpm5_moe-moe.gguf laststep ee5cf2a868f8c731 -0x1.4c1d8p-4
+minicpm5_moe-moe.gguf first fec2046ce40c83eb -0x1.5307cp-8
 minimax-01-moe.gguf prompt 9c3b67b184bacb5c -0x1.40c1fcp-5
 minimax-01-moe.gguf step0 54d1a637a130f8c0 0x1.1c8a52p-2
 minimax-01-moe.gguf step1 29ecc9fa68b503af -0x1.4e737cp-2
@@ -833,6 +1148,9 @@ minimax-01-moe.gguf step3 825e0b3e7ee69f78 -0x1.9c212p-4
 minimax-01-moe.gguf state d01470ffabfe80c8 218206
 minimax-01-moe.gguf seqstate 0e94a287519fbbbb 218196
 minimax-01-moe.gguf restored 050db6fc81e58993 -0x1.0509f8p-3
+minimax-01-moe.gguf last b768cf4870a92804 -0x1.cc4edep-4
+minimax-01-moe.gguf laststep 54d1a637a130f8c0 0x1.1c8a52p-2
+minimax-01-moe.gguf first b17a5e581f67d76a -0x1.40c1fep-5
 minimax-m2-moe.gguf prompt 2c5422849623b2ec 0x1.73b42p-5
 minimax-m2-moe.gguf step0 4661cca17ff4e5a7 0x1.2b4c04p-5
 minimax-m2-moe.gguf step1 a317121fca7e6cff 0x1.5dd944p-5
@@ -841,6 +1159,9 @@ minimax-m2-moe.gguf step3 bada9598f6663e50 0x1.4f65c8p-5
 minimax-m2-moe.gguf state 3292d73e46a4b35f 173126
 minimax-m2-moe.gguf seqstate 3063c2c5a9dfc6c9 173120
 minimax-m2-moe.gguf restored 50d045664b3606cb 0x1.088bf6p-5
+minimax-m2-moe.gguf last bdd7adc604679177 0x1.2655dep-4
+minimax-m2-moe.gguf laststep 4661cca17ff4e5a7 0x1.2b4c04p-5
+minimax-m2-moe.gguf first d9a4c8ccb1baf7f4 0x1.73b424p-5
 minimax-m3-moe.gguf prompt 6125116a6e2af2c5 0x1.65c212p-4
 minimax-m3-moe.gguf step0 9c54ee0163c03897 -0x1.bccefep-4
 minimax-m3-moe.gguf step1 f5e2c08652e8da73 -0x1.96996p-6
@@ -849,6 +1170,9 @@ minimax-m3-moe.gguf step3 c61e5b887e6cb982 -0x1.eb0e7cp-4
 minimax-m3-moe.gguf state 77c386b9b2612960 217190
 minimax-m3-moe.gguf seqstate 50ac9001a451a13d 217184
 minimax-m3-moe.gguf restored 31e40ea8fcc24922 -0x1.3dc958p-5
+minimax-m3-moe.gguf last 9b90a0641a7e9e81 -0x1.91087p-4
+minimax-m3-moe.gguf laststep 9c54ee0163c03897 -0x1.bccefep-4
+minimax-m3-moe.gguf first 0e6901f90e7b4a8d 0x1.65c20cp-4
 minimax-m3-topk4-moe.gguf prompt 6aadfa49ce6b4cc7 0x1.65c212p-4
 minimax-m3-topk4-moe.gguf step0 54d3c3dcb19286f8 -0x1.d51e4p-4
 minimax-m3-topk4-moe.gguf step1 76e149be006adc6f -0x1.9a12f8p-6
@@ -857,6 +1181,9 @@ minimax-m3-topk4-moe.gguf step3 cfe48741b1ef6454 -0x1.18a344p-3
 minimax-m3-topk4-moe.gguf state 77c386b9b2612960 217190
 minimax-m3-topk4-moe.gguf seqstate 50ac9001a451a13d 217184
 minimax-m3-topk4-moe.gguf restored 876f22c10d3d5aa6 -0x1.5ffa32p-6
+minimax-m3-topk4-moe.gguf last d4af55d8e91f8eef -0x1.8c5128p-4
+minimax-m3-topk4-moe.gguf laststep 54d3c3dcb19286f8 -0x1.d51e4p-4
+minimax-m3-topk4-moe.gguf first 0e6901f90e7b4a8d 0x1.65c20cp-4
 mistral-large4-moe.gguf prompt 89fa733e901d28b5 -0x1.0cba64p-2
 mistral-large4-moe.gguf step0 955964df8a023b99 -0x1.905304p-6
 mistral-large4-moe.gguf step1 f050397c37c43880 0x1.2b46c2p-8
@@ -865,6 +1192,9 @@ mistral-large4-moe.gguf step3 f36b55d820a3bb0f -0x1.a53374p-5
 mistral-large4-moe.gguf state 54294db53d24b961 356970
 mistral-large4-moe.gguf seqstate 1026f60c5baf6420 356960
 mistral-large4-moe.gguf restored de2cd02206d0444f -0x1.f70cc6p-7
+mistral-large4-moe.gguf last 9c23e6575f7b09a4 -0x1.900fcep-4
+mistral-large4-moe.gguf laststep 955964df8a023b99 -0x1.905304p-6
+mistral-large4-moe.gguf first 2b8ad5e50ec1ffaf -0x1.0cba1ap-2
 mistral-large4-topk8-moe.gguf prompt 9e0653c4087d4bf6 -0x1.0cba64p-2
 mistral-large4-topk8-moe.gguf step0 ead4eee0ffd84da6 0x1.316c54p-5
 mistral-large4-topk8-moe.gguf step1 63311aff4854b7cc 0x1.349c4p-6
@@ -873,6 +1203,9 @@ mistral-large4-topk8-moe.gguf step3 7526c97e589441b3 -0x1.771f1ap-4
 mistral-large4-topk8-moe.gguf state 73b21b738e1ca6d8 356970
 mistral-large4-topk8-moe.gguf seqstate 259867ad12c7c8d9 356960
 mistral-large4-topk8-moe.gguf restored a4f157242b7dcd65 -0x1.6386bp-8
+mistral-large4-topk8-moe.gguf last ab8c65e2c1f9a6b8 -0x1.e0528cp-3
+mistral-large4-topk8-moe.gguf laststep ead4eee0ffd84da6 0x1.316c54p-5
+mistral-large4-topk8-moe.gguf first 2b8ad5e50ec1ffaf -0x1.0cba1ap-2
 mistral3-dense.gguf prompt e653b6bd2b7b83a1 -0x1.78e802p-5
 mistral3-dense.gguf step0 17db209f6880b971 -0x1.890d78p-4
 mistral3-dense.gguf step1 a6bc8fba62a0d414 -0x1.c21e18p-4
@@ -881,6 +1214,9 @@ mistral3-dense.gguf step3 9503f9b971f967ff -0x1.bde93ap-4
 mistral3-dense.gguf state a702207dfecff558 173124
 mistral3-dense.gguf seqstate 4cf6a00e3f1772dc 173120
 mistral3-dense.gguf restored f7721f4bdc899f8b -0x1.bcd048p-4
+mistral3-dense.gguf last b69d97cd06408581 -0x1.2335fcp-4
+mistral3-dense.gguf laststep 17db209f6880b971 -0x1.890d78p-4
+mistral3-dense.gguf first 957a9b85c1b1e8b9 -0x1.78e818p-5
 mistral3-moe.gguf prompt a4a43f6473e9b5ca -0x1.36aa08p-5
 mistral3-moe.gguf step0 ec04b2992480c6c4 -0x1.aacbccp-5
 mistral3-moe.gguf step1 03fb446acd361391 -0x1.9470d4p-5
@@ -889,6 +1225,9 @@ mistral3-moe.gguf step3 388a2b2f34cafe0d -0x1.9f3b34p-5
 mistral3-moe.gguf state 32b50b0cf1940ac6 173124
 mistral3-moe.gguf seqstate 9fcb83f9660850b2 173120
 mistral3-moe.gguf restored 8286e784a43fca31 -0x1.b7557p-5
+mistral3-moe.gguf last 4eff45fdbf07ca4f -0x1.38063p-6
+mistral3-moe.gguf laststep ec04b2992480c6c4 -0x1.aacbccp-5
+mistral3-moe.gguf first 467f105e69311648 -0x1.36aa18p-5
 mistral4-moe.gguf prompt 8e0c9f11fdfd95c8 -0x1.27db56p-2
 mistral4-moe.gguf step0 1315fc69c963f35d 0x1.a43ea4p-5
 mistral4-moe.gguf step1 3a85effed847a091 0x1.c354d8p-4
@@ -897,6 +1236,9 @@ mistral4-moe.gguf step3 badc8a361c4872cf 0x1.c84f78p-7
 mistral4-moe.gguf state afd067972e2f8d8a 194604
 mistral4-moe.gguf seqstate df59f2d28cb049db 194600
 mistral4-moe.gguf restored 42bc0f40ffdb864a 0x1.39b332p-4
+mistral4-moe.gguf last 1a9b914eaae26bab -0x1.693348p-4
+mistral4-moe.gguf laststep 1315fc69c963f35d 0x1.a43ea4p-5
+mistral4-moe.gguf first d191c5ca51a83cfc -0x1.27db44p-2
 moshi-dense.gguf prompt 1d645f0c09ecd63b 0x1.efed98p-5
 moshi-dense.gguf step0 c3d78cf3587d9f62 0x1.ff8474p-5
 moshi-dense.gguf step1 28f701672754cd69 0x1.d3e1f4p-5
@@ -905,6 +1247,9 @@ moshi-dense.gguf step3 e766f8eb22ec1f01 0x1.4967ap-5
 moshi-dense.gguf state db9a719b5870929f 173121
 moshi-dense.gguf seqstate e9b576fafa1e8a66 66000
 moshi-dense.gguf restored 8d000e9ccab839f9 0x1.f59b52p-5
+moshi-dense.gguf last 93bd4f5a3f875a62 0x1.906e1p-4
+moshi-dense.gguf laststep c3d78cf3587d9f62 0x1.ff8474p-5
+moshi-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 mpt-dense.gguf prompt ec35918eac3826f4 -0x1.c8a6f4p-2
 mpt-dense.gguf step0 bc1d279a6fc76306 -0x1.dad524p-2
 mpt-dense.gguf step1 99a8c3b25acdbbb7 -0x1.d67cfcp-2
@@ -913,6 +1258,9 @@ mpt-dense.gguf step3 9ee49d5d441702b5 -0x1.f49d2ap-2
 mpt-dense.gguf state a1593b5e76de3202 173119
 mpt-dense.gguf seqstate 473d02082c68a3cf 173120
 mpt-dense.gguf restored 7f7d4a2a31cc112e -0x1.09e7dep-1
+mpt-dense.gguf last 52991d5180a1cdb6 -0x1.e874f4p-2
+mpt-dense.gguf laststep bc1d279a6fc76306 -0x1.dad524p-2
+mpt-dense.gguf first ac349e18eddf2507 -0x1.c8a6f8p-2
 muse-glimmer-dense.gguf prompt cd2e95a158b53109 0x1.b8151p-5
 muse-glimmer-dense.gguf step0 6c60d111835bd815 -0x1.f5de4p-5
 muse-glimmer-dense.gguf step1 f48ed83faa3e9a69 -0x1.108778p-6
@@ -921,6 +1269,9 @@ muse-glimmer-dense.gguf step3 9e3ad8ce5f1d8d50 -0x1.9e453ap-4
 muse-glimmer-dense.gguf state 3cf3024665653706 88144
 muse-glimmer-dense.gguf seqstate e09304f5a0dc1eb1 60888
 muse-glimmer-dense.gguf restored 34d4b21f26ff9b83 -0x1.634702p-4
+muse-glimmer-dense.gguf last 7d6c61a7cdc08ad3 0x1.b46554p-5
+muse-glimmer-dense.gguf laststep 6c60d111835bd815 -0x1.f5de4p-5
+muse-glimmer-dense.gguf first bbf891106ce60c95 0x1.b81508p-5
 muse-spark-moe.gguf prompt 4f7e00e7d50f4eb2 0x1.2c617p-3
 muse-spark-moe.gguf step0 7a6b1012bdd7638f 0x1.5206cep-4
 muse-spark-moe.gguf step1 ddfc81b94f29fcae 0x1.3951ap-3
@@ -929,6 +1280,9 @@ muse-spark-moe.gguf step3 99e0a3505c3002ca 0x1.1ec5c8p-6
 muse-spark-moe.gguf state 32c7b994f96ddc19 174158
 muse-spark-moe.gguf seqstate 8ef39545da884149 120280
 muse-spark-moe.gguf restored ac05f0aa06bdd9a3 0x1.bcb68cp-4
+muse-spark-moe.gguf last 53523a72aaead9c6 0x1.2792eep-3
+muse-spark-moe.gguf laststep 7a6b1012bdd7638f 0x1.5206cep-4
+muse-spark-moe.gguf first 7077dc68cad71f88 0x1.2c617ap-3
 nanbeige-dense.gguf prompt 63c12019d096e233 0x1.efed98p-5
 nanbeige-dense.gguf step0 cef7331f234d19d9 0x1.6c5b1cp-5
 nanbeige-dense.gguf step1 cdc9c4a5617f85ed 0x1.432e5p-5
@@ -937,6 +1291,9 @@ nanbeige-dense.gguf step3 0e6d0b20462204eb 0x1.f3b708p-6
 nanbeige-dense.gguf state ab0cd90bdc33faf9 173124
 nanbeige-dense.gguf seqstate ae99f42954093133 173120
 nanbeige-dense.gguf restored 67b6633dfcd793da 0x1.70c9fcp-5
+nanbeige-dense.gguf last 936f442d3740dc9c 0x1.543d74p-4
+nanbeige-dense.gguf laststep cef7331f234d19d9 0x1.6c5b1cp-5
+nanbeige-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 nemotron-dense.gguf prompt fa74a2612c558a70 -0x1.8a199cp-5
 nemotron-dense.gguf step0 15c72a22c7e185ac -0x1.4e0504p-5
 nemotron-dense.gguf step1 1d84b92153220cc2 -0x1.3d6a8p-5
@@ -945,6 +1302,9 @@ nemotron-dense.gguf step3 d7f70619e47bd93d -0x1.7fd878p-6
 nemotron-dense.gguf state 9b12ef6070c7e519 173124
 nemotron-dense.gguf seqstate c97b5e0e4df71782 173120
 nemotron-dense.gguf restored 7bec8013d0250d61 -0x1.cf88ep-5
+nemotron-dense.gguf last a5f39bb95a0a7329 -0x1.579e16p-5
+nemotron-dense.gguf laststep 15c72a22c7e185ac -0x1.4e0504p-5
+nemotron-dense.gguf first bfcf2815f1b27120 -0x1.8a1a18p-5
 nemotron_h-dense.gguf prompt 493435f0138fc087 0x1.80bedp-5
 nemotron_h-dense.gguf step0 45aa0605cfb09b4a -0x1.84bdfp-7
 nemotron_h-dense.gguf step1 3f28c61cb4887a86 -0x1.9de2dcp-6
@@ -953,6 +1313,9 @@ nemotron_h-dense.gguf step3 495585d14104d1fd -0x1.414188p-5
 nemotron_h-dense.gguf state bbd8f5bb111ef292 361566
 nemotron_h-dense.gguf seqstate e97f4095a8c56fc9 361556
 nemotron_h-dense.gguf restored 9b7fbc8f90ac8559 0x1.81a8fp-7
+nemotron_h-dense.gguf last 5ba2759d854648c5 0x1.4bc8cp-4
+nemotron_h-dense.gguf laststep 45aa0605cfb09b4a -0x1.84bdfp-7
+nemotron_h-dense.gguf first d18620c9ac4bb49b 0x1.80bebcp-5
 nemotron_h_moe-dense.gguf prompt 493435f0138fc087 0x1.80bedp-5
 nemotron_h_moe-dense.gguf step0 45aa0605cfb09b4a -0x1.84bdfp-7
 nemotron_h_moe-dense.gguf step1 3f28c61cb4887a86 -0x1.9de2dcp-6
@@ -961,6 +1324,9 @@ nemotron_h_moe-dense.gguf step3 495585d14104d1fd -0x1.414188p-5
 nemotron_h_moe-dense.gguf state 835b893899b842ee 361570
 nemotron_h_moe-dense.gguf seqstate e97f4095a8c56fc9 361556
 nemotron_h_moe-dense.gguf restored 9b7fbc8f90ac8559 0x1.81a8fp-7
+nemotron_h_moe-dense.gguf last 5ba2759d854648c5 0x1.4bc8cp-4
+nemotron_h_moe-dense.gguf laststep 45aa0605cfb09b4a -0x1.84bdfp-7
+nemotron_h_moe-dense.gguf first d18620c9ac4bb49b 0x1.80bebcp-5
 olmo-dense.gguf prompt 353a05a7860e6d9c 0x1.f64006p-2
 olmo-dense.gguf step0 225fc1756626adb4 -0x1.4e04c4p+1
 olmo-dense.gguf step1 47b97425f37c7a29 0x1.81fcp-4
@@ -969,6 +1335,9 @@ olmo-dense.gguf step3 166943f129e91976 0x1.5c85fp-2
 olmo-dense.gguf state c5e066300f4e3603 173120
 olmo-dense.gguf seqstate 802d1799a9eda351 173120
 olmo-dense.gguf restored 4d95ac1bb4cb3bdc 0x1.e7b5dep-1
+olmo-dense.gguf last c5d381789749e3bd -0x1.7805c4p-4
+olmo-dense.gguf laststep 225fc1756626adb4 -0x1.4e04c4p+1
+olmo-dense.gguf first 81ad43c28a16c934 0x1.f64044p-2
 olmo2-dense.gguf prompt 0e8baae8a24efbd0 -0x1.212318p-3
 olmo2-dense.gguf step0 1d632520e6de7a55 -0x1.8e80acp-5
 olmo2-dense.gguf step1 399e28ffa30c62a1 0x1.9f2d64p-5
@@ -977,6 +1346,9 @@ olmo2-dense.gguf step3 7c27655c755c687b 0x1.b6f86p-5
 olmo2-dense.gguf state a8f4e1ed3eca77b7 174153
 olmo2-dense.gguf seqstate 2a704f21b3476d4f 120280
 olmo2-dense.gguf restored 5a0365432cc1e762 0x1.23c6p-7
+olmo2-dense.gguf last 65ed08738d98b0e7 -0x1.97d5f8p-5
+olmo2-dense.gguf laststep 1d632520e6de7a55 -0x1.8e80acp-5
+olmo2-dense.gguf first a8f38711c07a5770 -0x1.212314p-3
 olmoe-moe.gguf prompt 26fca14f01bda72b 0x1.7b2338p-5
 olmoe-moe.gguf step0 2fb492a7ad7ee612 0x1.20b08p-5
 olmoe-moe.gguf step1 c9bb5aee8e56b8ee 0x1.5a21b4p-5
@@ -985,6 +1357,9 @@ olmoe-moe.gguf step3 1472919c90378981 0x1.4c409p-5
 olmoe-moe.gguf state 20e6ccc94ee1152e 173121
 olmoe-moe.gguf seqstate 7a48be41d48e3450 173120
 olmoe-moe.gguf restored b347a4879c9b718f 0x1.0865dp-5
+olmoe-moe.gguf last 746b1386503d734a 0x1.243b78p-4
+olmoe-moe.gguf laststep 2fb492a7ad7ee612 0x1.20b08p-5
+olmoe-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 openelm-dense.gguf prompt ac208e963cb3823d 0x1.351fp-4
 openelm-dense.gguf step0 0bb473963a0bd4c8 -0x1.1b627ep-4
 openelm-dense.gguf step1 a64f6c5222ae3708 -0x1.40c9f8p-4
@@ -993,6 +1368,9 @@ openelm-dense.gguf step3 fc56f66e4a1d3846 -0x1.bf4602p-6
 openelm-dense.gguf state 57b23bd85e6acd12 173123
 openelm-dense.gguf seqstate 3e1c88e8a287a47c 173120
 openelm-dense.gguf restored 5f3f8343a44ca45f -0x1.c0df8p-5
+openelm-dense.gguf last 5932c27fd7efa834 -0x1.f54dccp-3
+openelm-dense.gguf laststep 0bb473963a0bd4c8 -0x1.1b627ep-4
+openelm-dense.gguf first a962507401c2b196 0x1.351efap-4
 orion-dense.gguf prompt 32f66ca8bf72356d 0x1.f2484p-7
 orion-dense.gguf step0 a6292c9a2eb7a06d 0x1.c46f2p-8
 orion-dense.gguf step1 58db1b0e7fbb1b12 0x1.1f9dcp-7
@@ -1001,6 +1379,9 @@ orion-dense.gguf step3 4254dd709b4920d9 0x1.4374cp-6
 orion-dense.gguf state 6e189477267c8c65 173121
 orion-dense.gguf seqstate 530f9108191e0d04 173120
 orion-dense.gguf restored 8834d50acece2cfb 0x1.26038p-8
+orion-dense.gguf last 85d6cb24fc8acac0 0x1.00d4fcp-5
+orion-dense.gguf laststep a6292c9a2eb7a06d 0x1.c46f2p-8
+orion-dense.gguf first 42ecbc91aab9e3a3 0x1.f24b1p-7
 paddleocr-moe.gguf prompt c8fd6160eb228d7c -0x1.70d0cp-6
 paddleocr-moe.gguf step0 b44dd971235bbb0a -0x1.d0072cp-5
 paddleocr-moe.gguf step1 060e0649b935d645 -0x1.056282p-4
@@ -1009,6 +1390,9 @@ paddleocr-moe.gguf step3 d6095d94de767f4c -0x1.051f9p-4
 paddleocr-moe.gguf state 5a144c02b3dd8e6e 174133
 paddleocr-moe.gguf seqstate f43af61fe8256f56 174128
 paddleocr-moe.gguf restored 00b2afa4d2851b38 -0x1.0dd82ep-4
+paddleocr-moe.gguf last d9e56740a48147e0 -0x1.87c718p-6
+paddleocr-moe.gguf laststep b44dd971235bbb0a -0x1.d0072cp-5
+paddleocr-moe.gguf first d0b30de7fdba05dc -0x1.70d0c8p-6
 pangu-embedded-dense.gguf prompt c8fd6160eb228d7c -0x1.70d0cp-6
 pangu-embedded-dense.gguf step0 b44dd971235bbb0a -0x1.d0072cp-5
 pangu-embedded-dense.gguf step1 060e0649b935d645 -0x1.056282p-4
@@ -1017,6 +1401,9 @@ pangu-embedded-dense.gguf step3 d6095d94de767f4c -0x1.051f9p-4
 pangu-embedded-dense.gguf state 1aef50d0ee699fdd 173130
 pangu-embedded-dense.gguf seqstate acccd801705e2716 173120
 pangu-embedded-dense.gguf restored 00b2afa4d2851b38 -0x1.0dd82ep-4
+pangu-embedded-dense.gguf last d9e56740a48147e0 -0x1.87c718p-6
+pangu-embedded-dense.gguf laststep b44dd971235bbb0a -0x1.d0072cp-5
+pangu-embedded-dense.gguf first d0b30de7fdba05dc -0x1.70d0c8p-6
 phi2-dense.gguf prompt 5eaea3fe7e90519f -0x1.11d3b2p-2
 phi2-dense.gguf step0 29650922c530949e -0x1.a6744ap-3
 phi2-dense.gguf step1 de1ac3012ebc0d98 -0x1.fbfc28p-3
@@ -1025,6 +1412,9 @@ phi2-dense.gguf step3 1194df0e74b2c8f5 -0x1.1ff404p-2
 phi2-dense.gguf state 763c0f3b1646198a 173120
 phi2-dense.gguf seqstate 2a0376f0f60c3dbc 173120
 phi2-dense.gguf restored 8f578a27fbf9b788 -0x1.08eb3p-2
+phi2-dense.gguf last ef57c1c06d9909ff -0x1.369b48p-3
+phi2-dense.gguf laststep 29650922c530949e -0x1.a6744ap-3
+phi2-dense.gguf first cc6e048c06fadd6d -0x1.11d36cp-2
 phi3-dense.gguf prompt bc788efbd2774835 0x1.d314e4p-5
 phi3-dense.gguf step0 3cd9fdf701d092f5 0x1.08b6ap-7
 phi3-dense.gguf step1 b6cc6f3c97cf7e55 0x1.812a38p-6
@@ -1033,6 +1423,9 @@ phi3-dense.gguf step3 0a57774708fa3938 0x1.62ce1p-7
 phi3-dense.gguf state adcfda77ac398e99 173120
 phi3-dense.gguf seqstate 829e7f135c9a7fc8 173120
 phi3-dense.gguf restored c8258ec65c3d9917 0x1.87792p-7
+phi3-dense.gguf last a8d4c1858b4a88b3 0x1.e92bacp-5
+phi3-dense.gguf laststep 3cd9fdf701d092f5 0x1.08b6ap-7
+phi3-dense.gguf first 850f1928744b9169 0x1.d314dcp-5
 phimoe-moe.gguf prompt 38d0ade55db24138 -0x1.bacc3p-3
 phimoe-moe.gguf step0 4e3b2d5e4d2b2980 -0x1.b127c4p-3
 phimoe-moe.gguf step1 8d961c1dc2e00f72 -0x1.ac4e3cp-3
@@ -1041,6 +1434,9 @@ phimoe-moe.gguf step3 f5bbbb0edda0e03f -0x1.a8fdbap-3
 phimoe-moe.gguf state 50c161509da54d5c 173122
 phimoe-moe.gguf seqstate 888ebec67729e405 173120
 phimoe-moe.gguf restored 3d3f088bfe0fbf80 -0x1.ac92d8p-3
+phimoe-moe.gguf last e9f189767ee2d207 -0x1.7ee29p-3
+phimoe-moe.gguf laststep 4e3b2d5e4d2b2980 -0x1.b127c4p-3
+phimoe-moe.gguf first 513a76e181250b4f -0x1.bacc3p-3
 plamo-dense.gguf prompt 52a9c2e3b5885ee1 0x1.89acc4p-5
 plamo-dense.gguf step0 6a2c4ca5fecf29e1 0x1.800e58p-5
 plamo-dense.gguf step1 d6920e88deb097fa 0x1.dae74cp-5
@@ -1049,6 +1445,9 @@ plamo-dense.gguf step3 45aebf509a0c950c 0x1.05dba6p-4
 plamo-dense.gguf state 781da60c57cd7c83 173121
 plamo-dense.gguf seqstate 582622e20aa97154 173120
 plamo-dense.gguf restored f3904c3cf75136f6 0x1.9a5ebap-5
+plamo-dense.gguf last df3504fed6cf0068 0x1.fc8f34p-5
+plamo-dense.gguf laststep 6a2c4ca5fecf29e1 0x1.800e58p-5
+plamo-dense.gguf first f8eeee02780d387f 0x1.89acdep-5
 plamo2-dense.gguf prompt 7117063a39b4cf66 -0x1.c008ccp-4
 plamo2-dense.gguf step0 6223b3d02aba0e12 0x1.9f911cp-6
 plamo2-dense.gguf step1 c269ca38d3e36129 -0x1.7f6ddp-4
@@ -1057,6 +1456,9 @@ plamo2-dense.gguf step3 a42fdfa0e41b520b 0x1.36e9d8p-5
 plamo2-dense.gguf state 99108687af5ace4e 355418
 plamo2-dense.gguf seqstate d8b6f3c1260c453f 355412
 plamo2-dense.gguf restored eee0806dafe96fb7 -0x1.2ebcb8p-5
+plamo2-dense.gguf last be2bab944ef06690 -0x1.819cp-15
+plamo2-dense.gguf laststep 6223b3d02aba0e12 0x1.9f911cp-6
+plamo2-dense.gguf first c83f2a42c7472365 -0x1.c008c8p-4
 plamo3-dense.gguf prompt cc0b296f5f088496 -0x1.54ea08p-3
 plamo3-dense.gguf step0 0620bfc3db3bda98 0x1.1c4ef8p-3
 plamo3-dense.gguf step1 8ab082fe9758a112 0x1.257f28p-4
@@ -1065,6 +1467,9 @@ plamo3-dense.gguf step3 8ef86630680b0ef3 0x1.0dd80cp-3
 plamo3-dense.gguf state 5c9d18eeabb0911a 174154
 plamo3-dense.gguf seqstate 7f877a9eb8f58b53 120280
 plamo3-dense.gguf restored b0b046994bc33255 -0x1.2e8ep-8
+plamo3-dense.gguf last 0d9193d462ce8618 0x1.1053ep-3
+plamo3-dense.gguf laststep 0620bfc3db3bda98 0x1.1c4ef8p-3
+plamo3-dense.gguf first 9a4d1aa2f43f6324 -0x1.54ea08p-3
 pockettts-dense.gguf prompt f7324254d25fdb0e 0x1.b31044p-5
 pockettts-dense.gguf step0 b0236bdd94213f68 0x1.42e52p-4
 pockettts-dense.gguf step1 4edc97efa5330c3f 0x1.526bb8p-6
@@ -1073,6 +1478,9 @@ pockettts-dense.gguf step3 4800c330f7b43c63 0x1.5ade98p-5
 pockettts-dense.gguf state cde6e7a99d1e325b 173125
 pockettts-dense.gguf seqstate 561c4e773219ddcc 173120
 pockettts-dense.gguf restored bf74fe041752dc1e 0x1.1af4a2p-4
+pockettts-dense.gguf last b801dfcae85d5bc1 -0x1.2a55ep-8
+pockettts-dense.gguf laststep b0236bdd94213f68 0x1.42e52p-4
+pockettts-dense.gguf first 793f6946a89ba903 0x1.b3174cp-5
 qwen-dense.gguf prompt b89b6482ce0ea3c1 0x1.612dd2p-4
 qwen-dense.gguf step0 a4d8cfb252ea757f 0x1.39c756p-4
 qwen-dense.gguf step1 9cf5762c741c5b33 0x1.a4c43cp-4
@@ -1081,6 +1489,9 @@ qwen-dense.gguf step3 4fd91b07c67a1c01 0x1.74cc4cp-4
 qwen-dense.gguf state a85109c9c39d5ca6 173120
 qwen-dense.gguf seqstate 48f7a4cc117556bc 173120
 qwen-dense.gguf restored e2d2d738726c58e8 0x1.573b8cp-4
+qwen-dense.gguf last 4188b4be84d348ad 0x1.270742p-3
+qwen-dense.gguf laststep a4d8cfb252ea757f 0x1.39c756p-4
+qwen-dense.gguf first 35168288d1636261 0x1.612abp-4
 qwen2-dense.gguf prompt a0a1f7b94a1cd035 -0x1.160afp-5
 qwen2-dense.gguf step0 e8872cc721c476a1 -0x1.a0f4ap-5
 qwen2-dense.gguf step1 46b39ba2f2bf764d -0x1.c54afp-5
@@ -1089,6 +1500,9 @@ qwen2-dense.gguf step3 1a4ba94f8fe5700c -0x1.09bac8p-4
 qwen2-dense.gguf state af02d8eb1c27c7a4 173121
 qwen2-dense.gguf seqstate 55eb0bc5d3d73f27 173120
 qwen2-dense.gguf restored 4b4dad1328ee8949 -0x1.94f212p-5
+qwen2-dense.gguf last 8262982c35d65cfd -0x1.8cfa3p-7
+qwen2-dense.gguf laststep e8872cc721c476a1 -0x1.a0f4ap-5
+qwen2-dense.gguf first 80408d2c10a1e57a -0x1.160b0ap-5
 qwen2moe-moe.gguf prompt dc496c3fc9b68647 0x1.872296p-5
 qwen2moe-moe.gguf step0 7137fa61fc7232e4 0x1.37a184p-5
 qwen2moe-moe.gguf step1 1cea2a2c85337ee5 0x1.38bcacp-5
@@ -1097,6 +1511,9 @@ qwen2moe-moe.gguf step3 e9ed8d82082890a4 0x1.4fc5b4p-5
 qwen2moe-moe.gguf state c4aaad9d80ff8c15 173124
 qwen2moe-moe.gguf seqstate f4a2c7a9f8f8dd82 173120
 qwen2moe-moe.gguf restored e24fd099fa67a62d 0x1.01482p-5
+qwen2moe-moe.gguf last 15df27cd958bec5d 0x1.2251bap-4
+qwen2moe-moe.gguf laststep 7137fa61fc7232e4 0x1.37a184p-5
+qwen2moe-moe.gguf first ad8181af99585894 0x1.87266cp-5
 qwen2vl-dense.gguf prompt f494a9a2987fe6b3 0x1.efed98p-5
 qwen2vl-dense.gguf step0 33aef9475d4b2550 0x1.6503e8p-5
 qwen2vl-dense.gguf step1 cfbce93deb3050b8 0x1.40ad98p-5
@@ -1105,6 +1522,9 @@ qwen2vl-dense.gguf step3 cdf480700d69cfec 0x1.e505fp-6
 qwen2vl-dense.gguf state 16a30780480a6520 174131
 qwen2vl-dense.gguf seqstate 466f3c40bc9cf9e7 174128
 qwen2vl-dense.gguf restored 565f1f1480e92703 0x1.710676p-5
+qwen2vl-dense.gguf last 360fde16cb8df8f0 0x1.515cfep-4
+qwen2vl-dense.gguf laststep 33aef9475d4b2550 0x1.6503e8p-5
+qwen2vl-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 qwen3-dense.gguf prompt a327af52407620c6 -0x1.03e1eep-5
 qwen3-dense.gguf step0 e2775da43181523f -0x1.47296p-8
 qwen3-dense.gguf step1 ed5d5a5c789472f8 0x1.f4ep-14
@@ -1113,6 +1533,9 @@ qwen3-dense.gguf step3 e7cb905575de436b -0x1.e6123p-7
 qwen3-dense.gguf state 19e663a600b09a44 44097
 qwen3-dense.gguf seqstate 4357dda154bf9d64 44096
 qwen3-dense.gguf restored c2d9df09667d9515 -0x1.189c2p-9
+qwen3-dense.gguf last 3960053cb5fce2e6 0x1.e73a8ep-5
+qwen3-dense.gguf laststep e2775da43181523f -0x1.47296p-8
+qwen3-dense.gguf first 011c22599e969e0a -0x1.03e1fp-5
 qwen35-dense.gguf prompt cb52e3b15a01ad51 0x1.b40e9p-3
 qwen35-dense.gguf step0 e5f60dd369236be5 0x1.4f524ep-4
 qwen35-dense.gguf step1 2a32301f4e3e442a 0x1.36ea74p-4
@@ -1121,6 +1544,9 @@ qwen35-dense.gguf step3 e122316e62454e5b -0x1.6fbp-16
 qwen35-dense.gguf state fc16c85dd2abe710 228426
 qwen35-dense.gguf seqstate de618d9612192c41 228420
 qwen35-dense.gguf restored 9ebf7b28ac238464 0x1.c0fd4cp-6
+qwen35-dense.gguf last 422fd8666298fe25 0x1.0c10aep-3
+qwen35-dense.gguf laststep e5f60dd369236be5 0x1.4f524ep-4
+qwen35-dense.gguf first da0d90b7b8b27a12 0x1.b40e94p-3
 qwen35moe-moe.gguf prompt d7f52e858fb91748 0x1.0905a4p-3
 qwen35moe-moe.gguf step0 a06bda7d8fbdbcf4 0x1.ceae98p-6
 qwen35moe-moe.gguf step1 579598fb5eec6331 0x1.776de8p-4
@@ -1129,6 +1555,9 @@ qwen35moe-moe.gguf step3 2d9d214aee9b3a6e 0x1.ff43dp-7
 qwen35moe-moe.gguf state 419a776298ce4cb2 228429
 qwen35moe-moe.gguf seqstate b55cfbe0e013431d 228420
 qwen35moe-moe.gguf restored 93ab9c34e416b5e3 0x1.506ac8p-5
+qwen35moe-moe.gguf last 2439b7ac8ae36f54 0x1.793a6ep-3
+qwen35moe-moe.gguf laststep a06bda7d8fbdbcf4 0x1.ceae98p-6
+qwen35moe-moe.gguf first d9ca26a67bce3e0e 0x1.0905a4p-3
 qwen3moe-moe.gguf prompt ebdae0065d88433f 0x1.7b2338p-5
 qwen3moe-moe.gguf step0 461530d474eed0b9 0x1.2271f4p-5
 qwen3moe-moe.gguf step1 12ae551eaa1eed19 0x1.5b1e6p-5
@@ -1137,6 +1566,9 @@ qwen3moe-moe.gguf step3 22979af7188bbcc3 0x1.4c09d8p-5
 qwen3moe-moe.gguf state e9bc667724bb215b 173124
 qwen3moe-moe.gguf seqstate 9924adc0202f2b1d 173120
 qwen3moe-moe.gguf restored f3cd35df280ef383 0x1.054e98p-5
+qwen3moe-moe.gguf last 279c6f8831daedbf 0x1.24aa2cp-4
+qwen3moe-moe.gguf laststep 461530d474eed0b9 0x1.2271f4p-5
+qwen3moe-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 qwen3next-moe.gguf prompt ceebdfac919e0d43 0x1.090946p-3
 qwen3next-moe.gguf step0 3a242819a5a97937 0x1.cfb558p-6
 qwen3next-moe.gguf step1 254223b36069b50f 0x1.771f4ap-4
@@ -1145,6 +1577,9 @@ qwen3next-moe.gguf step3 013e8ed382f3bca8 0x1.068fb8p-6
 qwen3next-moe.gguf state c8d0d71387320fea 227421
 qwen3next-moe.gguf seqstate 9170d1464bbc09ce 227412
 qwen3next-moe.gguf restored 899a4748f6758031 0x1.51bbfep-5
+qwen3next-moe.gguf last c57cb2d880e5404e 0x1.78f594p-3
+qwen3next-moe.gguf laststep 3a242819a5a97937 0x1.cfb558p-6
+qwen3next-moe.gguf first a7af79e10e93f083 0x1.09094cp-3
 qwen3tts-dense.gguf prompt 52511035cadc9e25 0x1.efed98p-5
 qwen3tts-dense.gguf step0 db23a18294d630a5 0x1.eedce6p-4
 qwen3tts-dense.gguf step1 8c8bb66b45ea8112 0x1.ab915cp-4
@@ -1153,6 +1588,9 @@ qwen3tts-dense.gguf step3 4025646e7ec61f82 0x1.9e4708p-5
 qwen3tts-dense.gguf state b89ef93bb5a782d0 174132
 qwen3tts-dense.gguf seqstate 879e334622280878 174128
 qwen3tts-dense.gguf restored ddb11935effaabdc 0x1.89c7f8p-4
+qwen3tts-dense.gguf last 32c2cc8a123319f8 0x1.7887a8p-6
+qwen3tts-dense.gguf laststep db23a18294d630a5 0x1.eedce6p-4
+qwen3tts-dense.gguf first caa2388d1f3d72b0 0x1.efed7ep-5
 qwen3vl-dense.gguf prompt 5d9eb89c3baa4802 0x1.efed98p-5
 qwen3vl-dense.gguf step0 44b88a666a674d4a 0x1.6be4ep-5
 qwen3vl-dense.gguf step1 83ba70b42a7557bf 0x1.419bf8p-5
@@ -1161,6 +1599,9 @@ qwen3vl-dense.gguf step3 a8e2de24f916fbb6 0x1.f01c3p-6
 qwen3vl-dense.gguf state 4ca2822c131f3695 174131
 qwen3vl-dense.gguf seqstate c882d3daaa6028b5 174128
 qwen3vl-dense.gguf restored dfd3f2df71aac345 0x1.711006p-5
+qwen3vl-dense.gguf last 0198cfcffc3563f5 0x1.531e86p-4
+qwen3vl-dense.gguf laststep 44b88a666a674d4a 0x1.6be4ep-5
+qwen3vl-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 qwen3vlmoe-moe.gguf prompt ebdae0065d88433f 0x1.7b2338p-5
 qwen3vlmoe-moe.gguf step0 461530d474eed0b9 0x1.2271f4p-5
 qwen3vlmoe-moe.gguf step1 12ae551eaa1eed19 0x1.5b1e6p-5
@@ -1169,6 +1610,9 @@ qwen3vlmoe-moe.gguf step3 22979af7188bbcc3 0x1.4c09d8p-5
 qwen3vlmoe-moe.gguf state 047fc4c2857e3517 174134
 qwen3vlmoe-moe.gguf seqstate 62b460b4c6ef0a5d 174128
 qwen3vlmoe-moe.gguf restored f3cd35df280ef383 0x1.054e98p-5
+qwen3vlmoe-moe.gguf last 279c6f8831daedbf 0x1.24aa2cp-4
+qwen3vlmoe-moe.gguf laststep 461530d474eed0b9 0x1.2271f4p-5
+qwen3vlmoe-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 qwen4exp-moe.gguf prompt fde6b70ebdb0a232 0x1.144288p-8
 qwen4exp-moe.gguf step0 63a7c6cc00910f32 0x1.04f49cp-5
 qwen4exp-moe.gguf step1 9d6ab4022c934e66 0x1.48583ap-5
@@ -1177,6 +1621,9 @@ qwen4exp-moe.gguf step3 030a49eebea92353 -0x1.2607fcp-8
 qwen4exp-moe.gguf state ba68388f5df4ce29 310360
 qwen4exp-moe.gguf seqstate 16b3f8860962587d 310352
 qwen4exp-moe.gguf restored 5793c28039897f71 0x1.d0578cp-7
+qwen4exp-moe.gguf last a5b0a849bbd5bda1 -0x1.5e71e4p-5
+qwen4exp-moe.gguf laststep 63a7c6cc00910f32 0x1.04f49cp-5
+qwen4exp-moe.gguf first 8f4c301551c44828 0x1.144278p-8
 qwen4exp-topk8-moe.gguf prompt b392eb33c1a5900f 0x1.144288p-8
 qwen4exp-topk8-moe.gguf step0 b693ceeffce4e6f7 0x1.eaec5ep-6
 qwen4exp-topk8-moe.gguf step1 3997fa58738c8b08 0x1.486372p-5
@@ -1185,6 +1632,9 @@ qwen4exp-topk8-moe.gguf step3 5f4547a724a11169 -0x1.2a0f34p-8
 qwen4exp-topk8-moe.gguf state ba68388f5df4ce29 310360
 qwen4exp-topk8-moe.gguf seqstate 16b3f8860962587d 310352
 qwen4exp-topk8-moe.gguf restored b31a0e1a09d35d8f 0x1.0a6d1cp-6
+qwen4exp-topk8-moe.gguf last 105df1bd875703d0 -0x1.732d98p-5
+qwen4exp-topk8-moe.gguf laststep b693ceeffce4e6f7 0x1.eaec5ep-6
+qwen4exp-topk8-moe.gguf first 8f4c301551c44828 0x1.144278p-8
 raon1-moe.gguf prompt 35f9fd76a3052a23 -0x1.37c33p-2
 raon1-moe.gguf step0 69c27cdbf73370a1 -0x1.beb218p-7
 raon1-moe.gguf step1 9ade45a51b99ea09 0x1.c7e5f6p-5
@@ -1193,6 +1643,9 @@ raon1-moe.gguf step3 801bb516c4fd7b29 -0x1.f1887cp-5
 raon1-moe.gguf state 02a917e867913e78 168013
 raon1-moe.gguf seqstate 6fef98690969d2f2 168008
 raon1-moe.gguf restored 9412fd7b5b76f091 0x1.23144p-8
+raon1-moe.gguf last 71b307bc2a4ca925 -0x1.9a9dccp-3
+raon1-moe.gguf laststep 69c27cdbf73370a1 -0x1.beb218p-7
+raon1-moe.gguf first 4ec50d9cef7f3f81 -0x1.37c562p-2
 refact-dense.gguf prompt 32f38dfe8c95f2ac 0x1.efed98p-5
 refact-dense.gguf step0 e6fcb127cee27378 0x1.535118p-5
 refact-dense.gguf step1 743baa0f83ac48f5 0x1.52b93p-5
@@ -1201,6 +1654,9 @@ refact-dense.gguf step3 eec73054b97a4e6e 0x1.196378p-5
 refact-dense.gguf state e197e00b482efae1 173122
 refact-dense.gguf seqstate e5427839443beb9d 173120
 refact-dense.gguf restored 872636a8f9630e30 0x1.5bf97p-5
+refact-dense.gguf last 92411389056524be 0x1.4ef03cp-4
+refact-dense.gguf laststep e6fcb127cee27378 0x1.535118p-5
+refact-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 refact-moe.gguf prompt 17fe78794e2a5a8d 0x1.515b1p-5
 refact-moe.gguf step0 fa213d7a51668afa -0x1.5875p-6
 refact-moe.gguf step1 410d92be10b6280c -0x1.97eb8p-6
@@ -1209,6 +1665,9 @@ refact-moe.gguf step3 6bcec4167e7e2432 -0x1.0eebfp-7
 refact-moe.gguf state 695798a36b663367 173122
 refact-moe.gguf seqstate 9254fdff5457f04b 173120
 refact-moe.gguf restored edb8a5f56977e78d -0x1.12bfdcp-5
+refact-moe.gguf last bda8d4aa511d29bd 0x1.0bd158p-6
+refact-moe.gguf laststep fa213d7a51668afa -0x1.5875p-6
+refact-moe.gguf first 08b8cca045cce284 0x1.515b1p-5
 ricursive-dense.gguf prompt b4fe524916f97b27 0x1.79f61ap-4
 ricursive-dense.gguf step0 7ecb2170f150ae0e -0x1.3cc78cp-5
 ricursive-dense.gguf step1 06007d6ed0eb19b0 -0x1.3b8eap-7
@@ -1217,7 +1676,12 @@ ricursive-dense.gguf step3 a17ebbc2e355ea10 -0x1.85de06p-5
 ricursive-dense.gguf state 7c5e21c41deb189b 88141
 ricursive-dense.gguf seqstate 3adad2c3bb9ce11f 60888
 ricursive-dense.gguf restored 56957f644b438e2b -0x1.aef076p-5
+ricursive-dense.gguf last 1b678fa4a2ff575d 0x1.76c42ep-4
+ricursive-dense.gguf laststep 7ecb2170f150ae0e -0x1.3cc78cp-5
+ricursive-dense.gguf first 4b3274070ca5e03c 0x1.79f61cp-4
 rnd1-moe.gguf error decode
+rnd1-moe.gguf error last
+rnd1-moe.gguf first aebb94be064f9f02 0x1.7b2328p-5
 seed_oss-dense.gguf prompt 732cdd3afad324a6 0x1.c049dp-5
 seed_oss-dense.gguf step0 d1101e0f3964fd2d 0x1.202ecp-5
 seed_oss-dense.gguf step1 f2694a52c44df310 0x1.0af778p-5
@@ -1226,6 +1690,9 @@ seed_oss-dense.gguf step3 ace86d50db196e20 0x1.654038p-5
 seed_oss-dense.gguf state 8655932373aef29b 173124
 seed_oss-dense.gguf seqstate 1c25995f439e6c43 173120
 seed_oss-dense.gguf restored 62791edb18074e38 0x1.fb8eacp-6
+seed_oss-dense.gguf last a01d443c01754e51 0x1.07ff32p-4
+seed_oss-dense.gguf laststep d1101e0f3964fd2d 0x1.202ecp-5
+seed_oss-dense.gguf first 2bf8c4b1e273b201 0x1.c049b4p-5
 smallthinker-moe.gguf prompt 01b1dc589840f577 0x1.4b2468p-5
 smallthinker-moe.gguf step0 a9f9599c5e72ec2a 0x1.073658p-5
 smallthinker-moe.gguf step1 97a5673d028b273b 0x1.320d7cp-5
@@ -1234,6 +1701,9 @@ smallthinker-moe.gguf step3 67690f1150620cd0 0x1.0871fp-5
 smallthinker-moe.gguf state c6d7abead2856cdd 174160
 smallthinker-moe.gguf seqstate 90ddb76aaa7376b6 174152
 smallthinker-moe.gguf restored 01041dabad366619 0x1.cf02dp-6
+smallthinker-moe.gguf last 4a949572a46f1ade 0x1.32e2f8p-4
+smallthinker-moe.gguf laststep a9f9599c5e72ec2a 0x1.073658p-5
+smallthinker-moe.gguf first 70ca9d39f85cd67c 0x1.4b2468p-5
 smollm3-dense.gguf prompt 728c462085dc1c9e 0x1.efed98p-5
 smollm3-dense.gguf step0 8fc97200b4c40030 0x1.6e80a4p-5
 smollm3-dense.gguf step1 ec61fa70e2fd24cf 0x1.44d8ecp-5
@@ -1242,6 +1712,9 @@ smollm3-dense.gguf step3 7720eb38268e3cb2 0x1.f2ba28p-6
 smollm3-dense.gguf state 97b8334f254de05c 173123
 smollm3-dense.gguf seqstate 7731890a721af513 173120
 smollm3-dense.gguf restored f7c2bf5502c1d618 0x1.6fb2c6p-5
+smollm3-dense.gguf last 175cd8276e15126a 0x1.55dc08p-4
+smollm3-dense.gguf laststep 8fc97200b4c40030 0x1.6e80a4p-5
+smollm3-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 spark2_5-dense.gguf prompt 638ff3ad28695200 0x1.b9fd98p-4
 spark2_5-dense.gguf step0 81fd78abb12a0396 0x1.5dcc3cp-4
 spark2_5-dense.gguf step1 3a3afd8f854af17c 0x1.167504p-4
@@ -1250,6 +1723,9 @@ spark2_5-dense.gguf step3 256b2e5c0f0151c1 0x1.24b45cp-5
 spark2_5-dense.gguf state b4d29c58508eb03b 174156
 spark2_5-dense.gguf seqstate c0cb695ae4d62ced 120280
 spark2_5-dense.gguf restored 877c37d4a1f06d1a 0x1.295c8ap-4
+spark2_5-dense.gguf last 8b53fbe2e6d24aae 0x1.3ba44p-3
+spark2_5-dense.gguf laststep 81fd78abb12a0396 0x1.5dcc3cp-4
+spark2_5-dense.gguf first 30083043a1616d7f 0x1.b9fd98p-4
 stablelm-dense.gguf prompt 71d91633518b80b1 0x1.f2484p-7
 stablelm-dense.gguf step0 942b3568f52ef6a8 0x1.d1be2p-8
 stablelm-dense.gguf step1 d7b2e9fcd7095f92 0x1.260d7p-7
@@ -1258,6 +1734,9 @@ stablelm-dense.gguf step3 ea4028a1d8a5f82a 0x1.3d4fb8p-6
 stablelm-dense.gguf state 6e7cda4d9c406308 173124
 stablelm-dense.gguf seqstate 90f04c8273ff814d 173120
 stablelm-dense.gguf restored 720433e3a5428dd0 0x1.1a5bcp-8
+stablelm-dense.gguf last 1d497c0ecdc56704 0x1.0224c8p-5
+stablelm-dense.gguf laststep 942b3568f52ef6a8 0x1.d1be2p-8
+stablelm-dense.gguf first 42ecbc91aab9e3a3 0x1.f24b1p-7
 starcoder-dense.gguf prompt 123397dc689565ca -0x1.22f6dcp-2
 starcoder-dense.gguf step0 a052f5fadf13ec28 -0x1.da94cp-3
 starcoder-dense.gguf step1 64942c57bc17119f -0x1.f21cb4p-3
@@ -1266,6 +1745,9 @@ starcoder-dense.gguf step3 d8edafb53f7dbd46 -0x1.043816p-2
 starcoder-dense.gguf state 77554041292cb4f7 173125
 starcoder-dense.gguf seqstate bca75b3ee38f5b32 173120
 starcoder-dense.gguf restored 1f2f2c674601cfeb -0x1.50911ep-2
+starcoder-dense.gguf last 9b4543c4b4837d5f -0x1.efb914p-3
+starcoder-dense.gguf laststep a052f5fadf13ec28 -0x1.da94cp-3
+starcoder-dense.gguf first db30b54559f4a7d5 -0x1.22f6dep-2
 starcoder2-dense.gguf prompt 5deff61a69e5c129 0x1.4686bep-4
 starcoder2-dense.gguf step0 75eb4fd22db50741 0x1.d8a57cp-4
 starcoder2-dense.gguf step1 d796fce620ed3c7b 0x1.bff12p-4
@@ -1274,6 +1756,9 @@ starcoder2-dense.gguf step3 8d25c5bcc3f7ccd1 0x1.141428p-3
 starcoder2-dense.gguf state 25a069692c905f04 173126
 starcoder2-dense.gguf seqstate 79dbaf5cbb0a865a 173120
 starcoder2-dense.gguf restored c1394a7d405d2b8e 0x1.70fb78p-4
+starcoder2-dense.gguf last a2b90e35d3e073c8 0x1.b10338p-4
+starcoder2-dense.gguf laststep 75eb4fd22db50741 0x1.d8a57cp-4
+starcoder2-dense.gguf first d359ec248a189057 0x1.46854cp-4
 talkie-dense.gguf prompt ed8b0a4751170f6f 0x1.83849cp+0
 talkie-dense.gguf step0 c380b5c3c78eb7e7 -0x1.53658p-3
 talkie-dense.gguf step1 3f582720e9af36d2 0x1.630bdap+0
@@ -1282,6 +1767,9 @@ talkie-dense.gguf step3 5fe4fd22946da632 -0x1.39e74cp-1
 talkie-dense.gguf state bd3ebd9a6ecb4164 173122
 talkie-dense.gguf seqstate 2eb4db341b35cf2b 173120
 talkie-dense.gguf restored 9caa09c9700530e7 -0x1.b1a412p+1
+talkie-dense.gguf last 4b7fb763825378ff -0x1.dd86b6p+1
+talkie-dense.gguf laststep c380b5c3c78eb7e7 -0x1.53658p-3
+talkie-dense.gguf first 83a3e038a697afff 0x1.8384e8p+0
 xing4_0-moe.gguf prompt 28de6c438717b95e -0x1.25cdfp-2
 xing4_0-moe.gguf step0 a4ede9f86dd7c14f 0x1.95938p-5
 xing4_0-moe.gguf step1 770a236483cd833e 0x1.b9d94p-4
@@ -1290,6 +1778,9 @@ xing4_0-moe.gguf step3 dba90fea90d0b2d7 0x1.692838p-9
 xing4_0-moe.gguf state 91a191ae2a622a8b 194603
 xing4_0-moe.gguf seqstate deb4d865b8a00f82 194600
 xing4_0-moe.gguf restored 68a3787b7cfe9d63 0x1.47fc72p-4
+xing4_0-moe.gguf last 93c603356cda9490 -0x1.a4c63ep-4
+xing4_0-moe.gguf laststep a4ede9f86dd7c14f 0x1.95938p-5
+xing4_0-moe.gguf first 26ece4227785018e -0x1.25cdecp-2
 xverse-dense.gguf prompt 728c462085dc1c9e 0x1.efed98p-5
 xverse-dense.gguf step0 8fc97200b4c40030 0x1.6e80a4p-5
 xverse-dense.gguf step1 ec61fa70e2fd24cf 0x1.44d8ecp-5
@@ -1298,6 +1789,9 @@ xverse-dense.gguf step3 7720eb38268e3cb2 0x1.f2ba28p-6
 xverse-dense.gguf state 40d3ad4e41ff2881 173122
 xverse-dense.gguf seqstate 7731890a721af513 173120
 xverse-dense.gguf restored f7c2bf5502c1d618 0x1.6fb2c6p-5
+xverse-dense.gguf last 175cd8276e15126a 0x1.55dc08p-4
+xverse-dense.gguf laststep 8fc97200b4c40030 0x1.6e80a4p-5
+xverse-dense.gguf first 2c43fb6161a3d3a2 0x1.efed7ep-5
 zaya1-moe.gguf prompt 1fb0807b93afed2e -0x1.6971d8p-3
 zaya1-moe.gguf step0 ea78f0efb102f34e -0x1.67b418p-3
 zaya1-moe.gguf step1 4bb9ab94c35027b4 -0x1.67e674p-3
@@ -1306,6 +1800,9 @@ zaya1-moe.gguf step3 16a6b63eaba71878 -0x1.67eab6p-3
 zaya1-moe.gguf state 52ff2da4aea50e86 182409
 zaya1-moe.gguf seqstate d733d370072bdd81 182404
 zaya1-moe.gguf restored 846ae0afe3fc103e -0x1.685a1ep-3
+zaya1-moe.gguf last fb5dc914e409a0d7 -0x1.6801bp-3
+zaya1-moe.gguf laststep ea78f0efb102f34e -0x1.67b418p-3
+zaya1-moe.gguf first 3c400e4871fa1d82 -0x1.6971d8p-3
 zonos3-moe.gguf prompt dbd44d8a238ce7ac 0x1.ef8acap-4
 zonos3-moe.gguf step0 14a44065e2a0276f 0x1.81bee4p-5
 zonos3-moe.gguf step1 4e43bf789fb49a1a -0x1.6365a6p-6
@@ -1314,3 +1811,6 @@ zonos3-moe.gguf step3 9b79945392e79d12 -0x1.53f038p-4
 zonos3-moe.gguf state 4fbffb462d00a81f 227418
 zonos3-moe.gguf seqstate 2d8fd77cdfa6d5ef 227412
 zonos3-moe.gguf restored 6e2a377176fb252f 0x1.ae9dep-5
+zonos3-moe.gguf last ceb4f3bf73bd1a37 -0x1.66f0c8p-2
+zonos3-moe.gguf laststep 14a44065e2a0276f 0x1.81bee4p-5
+zonos3-moe.gguf first 02ae49a5df8dcf49 0x1.ef8ad4p-4

@@ -21,7 +21,7 @@ tr -d '\r' < "$tmp/ref.raw" > "$tmp/ref.out"
 "$root/tools/completion" "$@" < "$in" > "$tmp/goose.out" 2> "$tmp/goose.err" || goose_rc=$?
 if [[ $ref_rc != "$goose_rc" ]]; then
     echo "exit status differs: $ref_rc and $goose_rc"
-    tail -3 "$tmp/ref.err" "$tmp/goose.err"
+    tail -n 3 "$tmp/ref.err" "$tmp/goose.err"
     exit 1
 elif cmp -s "$tmp/ref.out" "$tmp/goose.out"; then
     echo "same output ($(wc -c < "$tmp/ref.out") bytes, exit status $ref_rc)"

@@ -1422,6 +1422,25 @@ its second state even when it is empty (LFM2's convolutions: 0 values, its
 type and row size still written), and a text token under M-RoPE keeps its
 position as its 2D one (x and y), not 0.
 
+Then, the memory cleared, the prompt again with only its last token output
+(`last`, the rows a graph computes for the outputs alone, past the first
+ubatch with none), one token after it (`laststep`), and the first token
+alone on an empty memory (`first`, no compressed row visible yet). Added
+in the sync, the case found 11 models apart, all on `last`: llama.cpp
+crops the last layer to the output rows earlier than it did, before the
+gate and the output projection (4c0ad42e6 afmoe and laguna, 4b6414fa9
+qwen35 and qwen35moe, 3bf411934 spark2_5, k2-horizon, muse-glimmer,
+ricursive and muse-spark), which changes the rows a matrix product sees;
+and cogvlm's graph crops nothing, so llama_context's copy of the first
+n_outputs rows gives the ubatch's first token's logits, not the last's
+(the port now reads those rows, `n_logits_read`). All 164 pass the three
+cases. deepseek41's prompt pruning (efa8709c5: past the last layer that
+writes its own compressed rows, only the tokens within the window plus the
+compressor's lag of each sequence's first output) is not ported: on the
+tiny model only the last layer is past it, where pruning leaves the
+output's logits as they are, so `last` cannot tell the two apart
+([ADR 0019](../decisions/0019-deepseek41-prompt-pruning-not-ported.md)).
+
 The first run: of the 146 models llama.cpp runs (the 4 diffusion ones it
 does not decode), 83 are of architectures the port has not ported, and the
 52 of ported ones all differ, since the port's graphs take the optional

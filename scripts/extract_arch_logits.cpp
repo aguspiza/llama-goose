@@ -5,7 +5,10 @@
 // and the first value. Then the context's state (llama_state_get_data) and
 // sequence 0's (llama_state_seq_get_data), as a hash and a size, and the
 // logits of one more token after the memory is cleared and sequence 0's
-// state set back. Built against a llama.cpp build by
+// state set back. Last, with the memory cleared, the prompt again with only
+// its last token output (the rows a model computes for the outputs alone)
+// and one token after it; and the first token alone, the memory cleared
+// (no compressed rows visible yet). Built against a llama.cpp build by
 // scripts/gen-arch-logits.sh.
 //   extract_arch_logits <out.txt> <model.gguf>...
 #include "llama.h"
@@ -151,6 +154,34 @@ int main(int argc, char ** argv) {
                     fprintf(out, "%s restored %016llx %a\n", name.c_str(), (unsigned long long) fnv1a(l, n_vocab), l[0]);
                 }
             }
+        }
+        llama_memory_clear(llama_get_memory(ctx), true);
+        batch.clear();
+        for (int i = 0; i < n_prompt; i++) {
+            batch.add(tokens[i], i, 0, i == n_prompt - 1);
+        }
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            fprintf(out, "%s error last\n", name.c_str());
+        } else {
+            const float * l = llama_get_logits_ith(ctx, -1);
+            fprintf(out, "%s last %016llx %a\n", name.c_str(), (unsigned long long) fnv1a(l, n_vocab), l[0]);
+            batch.clear();
+            batch.add(tokens[n_prompt], n_prompt, 0, true);
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                fprintf(out, "%s error laststep\n", name.c_str());
+            } else {
+                l = llama_get_logits_ith(ctx, 0);
+                fprintf(out, "%s laststep %016llx %a\n", name.c_str(), (unsigned long long) fnv1a(l, n_vocab), l[0]);
+            }
+        }
+        llama_memory_clear(llama_get_memory(ctx), true);
+        batch.clear();
+        batch.add(tokens[0], 0, 0, true);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            fprintf(out, "%s error first\n", name.c_str());
+        } else {
+            const float * l = llama_get_logits_ith(ctx, 0);
+            fprintf(out, "%s first %016llx %a\n", name.c_str(), (unsigned long long) fnv1a(l, n_vocab), l[0]);
         }
         fflush(out);
         llama_free(ctx);

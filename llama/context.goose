@@ -4138,11 +4138,17 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let swa = hp.is_swa[il];
         let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
         let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
-        let attn_inp = cur;
+        var attn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, freq_base, freq_scale, ggml::NONE, model::rot(hp, il));
         k = rope(b, m, k, freq_base, freq_scale, ggml::NONE, model::rot(hp, il));
         cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
+        // the last layer's output rows before the gate and wo (3bf411934)
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            attn_inp = ggml::get_rows(ctx, attn_inp, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
         var gate = ggml::sigmoid(ctx, mm(b, ly.attn_gate, attn_inp));
         let n_tokens = ggml::ne(cur, 1);
         cur = ggml::reshape_3d(ctx, cur, n_embd_head, n_head, n_tokens);
@@ -4150,10 +4156,6 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::mul(ctx, cur, gate);
         cur = ggml::reshape_2d(ctx, cur, n_embd_head * n_head, n_tokens);
         cur = mm(b, ly.wo, cur);
-        if il == n_layer - 1 {
-            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
-        }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         let up = mm(b, ly.ffn_up, cur);
@@ -4196,7 +4198,7 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let is_mova_layer = is_moe_layer && hp.n_value_expert > 0;
         var inpSA = inpL;
         var cur = group_rms_norm(inpL, ly.attn_norm);
-        let attn_inp = cur;      // for the output gate
+        var attn_inp = cur;      // for the output gate
         var q = mm(b, ly.wq, cur);
         var k = mm(b, ly.wk, cur);
         var v = if is_mova_layer { k2_horizon_routed_value(b, m, ly, cur) } else { mm(b, ly.wv, cur) };
@@ -4212,6 +4214,12 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             // the output gate, before the output projection: softplus with
             // beta = ln(2), log2(1 + 2^x)
             cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
+            // the last layer's output rows before the gate and wo (3bf411934)
+            if il == n_layer - 1 {
+                cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+                inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+                attn_inp = ggml::get_rows(ctx, attn_inp, b.inp.out_ids);
+            }
             var gate = mm(b, ly.attn_gate, attn_inp);
             gate = ggml::scale(ctx, gate, 0.6931471805599453);
             gate = ggml::softplus(ctx, gate);
@@ -4220,10 +4228,10 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = mm(b, ly.wo, cur);
         } else {
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
-        }
-        if il == n_layer - 1 {
-            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+            if il == n_layer - 1 {
+                cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+                inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+            }
         }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = group_rms_norm(ffn_inp, ly.ffn_norm);
@@ -5175,8 +5183,8 @@ fn build_muse_spark(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var attn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        var gate = mm(b, ly.attn_gate, cur);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if has_rope(hp, il) {
@@ -5184,17 +5192,21 @@ fn build_muse_spark(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
         }
         cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
-        cur = ggml::reshape_3d(ctx, cur, n_embd_head, hp.n_head[il], n_tokens);
+        // the last layer's output rows before the gate and wo (3bf411934)
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            attn_inp = ggml::get_rows(ctx, attn_inp, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let n_tok_out = ggml::ne(cur, 1);
+        cur = ggml::reshape_3d(ctx, cur, n_embd_head, hp.n_head[il], n_tok_out);
         cur = ggml::rms_norm(ctx, cur, hp.f_norm_rms_eps);
-        cur = ggml::reshape_2d(ctx, cur, n_embd_head * hp.n_head[il], n_tokens);
+        cur = ggml::reshape_2d(ctx, cur, n_embd_head * hp.n_head[il], n_tok_out);
+        var gate = mm(b, ly.attn_gate, attn_inp);
         gate = ggml::sigmoid(ctx, gate);
         cur = ggml::mul(ctx, cur, gate);
         cur = mm(b, ly.wo, cur);
         cur = ggml::rms_norm(ctx, cur, hp.f_post_norm_eps);
-        if il == n_layer - 1 {
-            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
-        }
         let ffn_inp = ggml::add(ctx, ggml::mul(ctx, inpSA, ly.attn_resid_alpha), ggml::mul(ctx, cur, ly.attn_resid_beta));
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         var moe_inp = mm(b, ly.ffn_latent_down, cur);
@@ -5234,9 +5246,8 @@ fn build_muse_glimmer(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         let ly = m.layers[il];
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
-        let attn_inp = cur;
+        var attn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        var gate = mm(b, ly.attn_gate, attn_inp);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if has_rope(hp, il) {
@@ -5244,15 +5255,18 @@ fn build_muse_glimmer(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
             k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
         }
         cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        // the last layer's output rows before the gate and wo (3bf411934)
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            attn_inp = ggml::get_rows(ctx, attn_inp, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        var gate = mm(b, ly.attn_gate, attn_inp);
         gate = ggml::sigmoid(ctx, gate);
         cur = ggml::mul(ctx, cur, gate);
         cur = mm(b, ly.wo, cur);
         cur = ggml::rms_norm(ctx, cur, post_norm_eps);
         cur = ggml::mul(ctx, cur, ly.attn_post_norm);
-        if il == n_layer - 1 {
-            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
-        }
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         cur = build_ffn_swiglu(b, ly, cur, false);
@@ -6954,12 +6968,12 @@ fn ds_set_inputs(b: Build&, p: DsPlan&, kind: i64) {
         for i in p.n_visible.len {
             for j in ggml::ne(tm, 0) { mask.push(if j < p.n_visible[i] { 0.0 } else { -1.0 / 0.0 }); }
         }
-        ggml::backend_set_f16(tm, mask);
+        if ggml::tensor_type(tm) == ggml::TYPE_F16 { ggml::backend_set_f16(tm, mask); } else { ggml::backend_set_f32(tm, mask); }
     }
 }
 
 // dsv4_build_comp_inputs: a plan's input tensors, none for an empty list
-fn ds_build_inputs(b: Build&, p: DsPlan&, kind: i64) {
+fn ds_build_inputs(b: Build&, p: DsPlan&, kind: i64, fa: bool) {
     let ctx = b.ctx;
     let base = kind * 8;
     fn input(slot: i64, typ: i32, n: i64) {
@@ -6974,8 +6988,10 @@ fn ds_build_inputs(b: Build&, p: DsPlan&, kind: i64) {
     input(3, ggml::TYPE_I32, p.read_idxs.len);
     input(4, ggml::TYPE_I64, p.write_idxs.len);
     input(5, ggml::TYPE_I32, p.write_pos.len);
+    // no mask while no compressed row is visible: the layer attends to its window alone
+    guard p.n_kv > 0 else { return; }
     let ns = b.n_stream;
-    let t = ggml::new_tensor_4d(ctx, ggml::TYPE_F16, p.n_kv, b.n_tokens / ns, 1, ns);
+    let t = ggml::new_tensor_4d(ctx, if kind == 2 || fa { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, p.n_kv, b.n_tokens / ns, 1, ns);
     ggml::set_input(t);
     b.inp.ds[base + 6] = t;
 }
@@ -7129,8 +7145,11 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
         ds_compressor(b, m, c, cur, ly.attn_comp_wkv, ly.attn_comp_wgate, ly.attn_comp_ape, ly.attn_comp_norm,
                       c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 1, 128, d, false, ggml::NONE, il);
     }
+    // the compressed rows once some are visible (their masks), else the window alone
+    let use_csa = ratio == 4 && b.inp.ds[0 * 8 + 6].p != 0 && b.inp.ds[2 * 8 + 6].p != 0;
+    let use_hca = ratio == 128 && b.inp.ds[1 * 8 + 6].p != 0;
     var top_k = ggml::NONE;
-    if ratio == 4 {
+    if use_csa {
         // build_lid_top_k: the indexer's queries (rotated) against its compressed keys
         let n_idx = hp.indexer_head_size as i64;
         let n_ih = hp.indexer_n_head as i64;
@@ -7160,7 +7179,7 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
                               ggml::row_size(tk, d * c.n_swa_cells), ggml::row_size(tk, d * c.n_swa_cells) * b.s0);
     let raw_mask = b.inp.mask_swa;
     var out = ggml::NONE;
-    if ratio == 4 {
+    if use_csa {
         let csa_mask_in = b.inp.ds[0 * 8 + 6];
         let csa_k = ds_cache_view(b, c.ds_ck[il], ggml::ne(csa_mask_in, 0), c.ds_csa_cells);
         let k_all = ggml::concat(ctx, raw_k, csa_k, 2);
@@ -7168,7 +7187,7 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
         let kq_mask = ggml::concat(ctx, raw_mask, csa_mask, 0);
         let n_kv_max = min(ggml::ne(raw_mask, 0), hp.n_swa) + ggml::ne(top_k, 0);
         out = ds_fa(b, m, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
-    } else if ratio == 128 {
+    } else if use_hca {
         let hca_mask = b.inp.ds[1 * 8 + 6];
         let hca_k = ds_cache_view(b, c.ds_ck[il], ggml::ne(hca_mask, 0), c.ds_hca_cells);
         let k_all = ggml::concat(ctx, raw_k, hca_k, 2);
@@ -7197,9 +7216,9 @@ fn build_deepseek4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd = hp.n_embd as i64;
     let hc = hp.hc_mult as i64;
     let inp = inp_embd(b, m);
-    ds_build_inputs(b, ds_csa, 0);
-    ds_build_inputs(b, ds_hca, 1);
-    ds_build_inputs(b, ds_lid, 2);
+    ds_build_inputs(b, ds_csa, 0, c.flash_attn);
+    ds_build_inputs(b, ds_hca, 1, c.flash_attn);
+    ds_build_inputs(b, ds_lid, 2, c.flash_attn);
     ggml::build_forward_expand(b.gf, b.inp.mask_swa);
     var inpL = ggml::reshape_3d(ctx, inp, n_embd, 1, n_tokens);
     inpL = ggml::repeat_4d(ctx, inpL, n_embd, hc, n_tokens, 1);
@@ -7536,8 +7555,8 @@ fn build_deepseek41(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     ds41_kval.clear();
     ds41_cand_sel = ggml::NONE;
     let inp = inp_embd(b, m);
-    ds_build_inputs(b, ds_csa, 0);
-    ds_build_inputs(b, ds_hca, 1);
+    ds_build_inputs(b, ds_csa, 0, c.flash_attn);
+    ds_build_inputs(b, ds_hca, 1, c.flash_attn);
     ggml::build_forward_expand(b.gf, b.inp.mask_swa);
     var rows: ggml::Tensor[..64] = [];
     b.inp.engram_ids.clear();
@@ -7553,8 +7572,9 @@ fn build_deepseek41(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             rows.push(r);
         }
     }
-    if hp.dsv41_cand_src >= 0 {
-        let mask_c = b.inp.ds[(if hp.compress_ratios[hp.dsv41_cand_src] == 2 { 0 } else { 1 }) * 8 + 6];
+    let mask_cand = if hp.dsv41_cand_src >= 0 { b.inp.ds[(if hp.compress_ratios[hp.dsv41_cand_src] == 2 { 0 } else { 1 }) * 8 + 6] } else { ggml::NONE };
+    if mask_cand.p != 0 {
+        let mask_c = mask_cand;
         let bs = hp.dsv41_cand_block_size as i64;
         b.inp.cand_pin = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, (ggml::ne(mask_c, 0) + bs - 1) / bs, ggml::ne(mask_c, 1), 1, ggml::ne(mask_c, 3));
         ggml::set_input(b.inp.cand_pin);
@@ -8617,11 +8637,12 @@ fn build_laguna(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         } else {
             cur = ggml::mul(ctx, cur, gate);
         }
-        cur = mm(b, ly.wo, cur);
+        // the last layer's output rows before wo (4c0ad42e6)
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
+        cur = mm(b, ly.wo, cur);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if il >= hp.n_layer_dense_lead {
@@ -8889,7 +8910,7 @@ fn build_ricursive(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
-        let attn_in = cur;
+        var attn_in = cur;
         var q = mm(b, ly.wq, attn_in);
         var k = mm(b, ly.wk, attn_in);
         var v_in = attn_in;
@@ -8908,12 +8929,14 @@ fn build_ricursive(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             k = rope(b, m, k, hp.rope_freq_base_train_swa, hp.rope_freq_scale_train_swa);
         }
         cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
-        if ly.attn_gate.p != 0 { cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, mm(b, ly.attn_gate, attn_in))); }
-        cur = mm(b, ly.wo, cur);
+        // the last layer's output rows before the gate and wo (3bf411934)
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+            if ly.attn_gate.p != 0 { attn_in = ggml::get_rows(ctx, attn_in, b.inp.out_ids); }
         }
+        if ly.attn_gate.p != 0 { cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, mm(b, ly.attn_gate, attn_in))); }
+        cur = mm(b, ly.wo, cur);
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
@@ -9386,12 +9409,13 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
         cur = build_kqv(b, m, c, il, q, k, v, kq_scale);
         cur = ggml::mul(ctx, cur, ggml::sigmoid(ctx, gate));
-        cur = mm(b, ly.wo, cur);
-        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        // the last layer's output rows before wo (4c0ad42e6)
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
+        cur = mm(b, ly.wo, cur);
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
         let ffn_inp = ggml::add(ctx, cur, inpSA);
         cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
         if il >= hp.n_layer_dense_lead {
@@ -9940,7 +9964,8 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
 // per value, with IMROPE (build_layer_attn).
 // sel: qwen4exp's QSA mask in place of the cells' (n_sel: its cells per token)
 fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64,
-                     sel: ggml::Tensor = ggml::NONE, n_sel: i64 = -1, sel_rows: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+                     sel: ggml::Tensor = ggml::NONE, n_sel: i64 = -1, sel_rows: ggml::Tensor = ggml::NONE,
+                     out_ids: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_head = hp.n_embd_head_v as i64;
@@ -9978,6 +10003,8 @@ fn build_qwen35_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     attn = ggml::reshape_3d(ctx, attn, n_embd_head, n_head, n_tokens);
     attn = ggml::mul(ctx, attn, ggml::sigmoid(ctx, gate));
     attn = ggml::reshape_2d(ctx, attn, n_embd_head * n_head, n_tokens);
+    // the last layer's output rows before wo (4b6414fa9)
+    if out_ids.p != 0 { attn = ggml::get_rows(ctx, attn, out_ids); }
     return mm(b, ly.wo, attn);
 }
 
@@ -10030,11 +10057,14 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         ggml::build_forward_expand(b.gf, cur);
+        // qwen35 and qwen35moe's full attention crops to the outputs inside, before wo
+        let crop_in = if il == n_layer - 1 && !hp.is_recr[il] && (hp.arch == model::Arch.Qwen35 || hp.arch == model::Arch.Qwen35moe) {
+            b.inp.out_ids } else { ggml::NONE };
         cur = if hp.is_recr[il] { build_gated_delta_net(b, m, c, ly, cur, il) }
               else if hp.arch == model::Arch.Qwen3next || hp.arch == model::Arch.CloverMoe { build_qwen3next_attn(b, m, c, ly, cur, il) }
-              else { build_qwen35_attn(b, m, c, ly, cur, il) };
+              else { build_qwen35_attn(b, m, c, ly, cur, il, ggml::NONE, -1, ggml::NONE, crop_in) };
         if il == n_layer - 1 {
-            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            if crop_in.p == 0 { cur = ggml::get_rows(ctx, cur, b.inp.out_ids); }
             inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
         }
         cur = ggml::add(ctx, cur, inpSA);
@@ -11601,7 +11631,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if c.sched.p != 0 && m.host_buft.p != 0 && !b.tracing {
         ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
         guard ggml::sched_graph_compute_async(c.sched, b.gf) == 0 else { abort("decode: graph compute failed"); }
-        let n_logits = ggml::nelements(out);
+        let n_logits = n_logits_read(c, out, n_outputs);
         let n_embd = if c.embeddings { ggml::nelements(b.t_embd) } else { 0 };
         let host = out_reserve(m, n_logits + n_embd);
         ggml::backend_tensor_get_async(ggml::sched_get_tensor_backend(c.sched, out), out, host, 0, n_logits * 4);
@@ -11622,13 +11652,21 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
 
     print_traced(b);
     logits.clear();
-    logits.resize(ggml::nelements(out), 0.0);
+    logits.resize(n_logits_read(c, out, n_outputs), 0.0);
     ggml::backend_get_f32(out, logits, 0);
     if c.embeddings {
         embd_out.clear();
         embd_out.resize(ggml::nelements(b.t_embd), 0.0);
         ggml::backend_get_f32(b.t_embd, embd_out, 0);
     }
+}
+
+// The logits llama_context::decode reads: the first n_outputs rows, also of
+// a graph that computes every token's (cogvlm's has no output rows).
+fn n_logits_read(c: Context&, out: ggml::Tensor, n_outputs: i64) -> i64 {
+    let all = ggml::nelements(out);
+    guard !c.embeddings && n_outputs > 0 && ggml::ne(out, 2) == 1 && ggml::ne(out, 3) == 1 else { return all; }
+    return min(all, n_outputs * ggml::ne(out, 0));
 }
 
 // llama.cpp's buf_output (output_reserve): a buffer of the GPU's host

@@ -4,7 +4,9 @@
 // output, then 4 tokens one at a time, each call's logits hashed (FNV-1a of
 // their bytes); then the context's state and sequence 0's, hashed with their
 // sizes, and the logits of one more token after the memory is cleared and
-// sequence 0's state set back. Exits 0 when all match, 1 when one does not,
+// sequence 0's state set back; last, with the memory cleared, the prompt
+// again with only its last token output and one token after it; and the
+// first token alone, the memory cleared. Exits 0 when all match, 1 when one does not,
 // 2 when the port has no such architecture or llama.cpp could not run the model.
 //   arch_logits <model.gguf>
 import std;
@@ -125,6 +127,14 @@ fn main() {
             format(got, "restored ", hex16(fnv1a(logits)), "\n");
         }
     }
+    context::clear(c);
+    context::decode(c, m, tokens[..n_prompt], logits);
+    format(got, "last ", hex16(fnv1a(logits)), "\n");
+    context::decode(c, m, tokens[n_prompt..n_prompt + 1], logits);
+    format(got, "laststep ", hex16(fnv1a(logits)), "\n");
+    context::clear(c);
+    context::decode(c, m, tokens[..1], logits);
+    format(got, "first ", hex16(fnv1a(logits)), "\n");
     // the expected lines without their first values
     var want: u8[>..] = [];
     each_split(expected, 10) {
