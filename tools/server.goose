@@ -49,6 +49,7 @@ import common.json_schema;
 import common.download;
 import common.fit;
 import common.arg;
+import common.speculative;
 import common.chat_render;
 import common.chat_peg;
 import common.chat_apply;
@@ -279,6 +280,14 @@ struct Slot {
     n_donor: i64 = 0,
     wait_at: i64 = 0,
     wait_len: i64 = 0,
+    // speculative decoding: its draft is the n_draft tokens after its n in slot_tokens, whose logits
+    // follow out's; replay when it is what was right of the last one, decoded again from the state
+    // before it (a recurrent state cannot forget its last tokens)
+    n_draft: i64 = 0,
+    replay: bool = false,
+    n_remaining: i64 = -1,          // the tokens its request can still generate, -1 no limit
+    n_drafted: i64 = 0,             // the tokens drafted in it, and those the model gave too
+    n_accepted: i64 = 0,
 }
 var slots: Slot[>..] = [];
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
@@ -911,7 +920,11 @@ fn params_json(o: u8[>..]&, only_metrics: bool) {
     o.push('[');
     for kind in t_sp.order { es(o, sampler::type_to_str(kind)); }
     o.push(']');
-    ks(o, "speculative.types", "none");
+    {
+        var types: u8[>..] = [];
+        speculative::types_str(arg::spec.types, types);
+        ks(o, "speculative.types", types);
+    }
     kb(o, "timings_per_token", t_timings_per_token);
     kb(o, "post_sampling_probs", false);
     kb(o, "backend_sampling", false);
@@ -1364,7 +1377,8 @@ fn apply_chat_session() {
 // the generation (the slot)
 //
 
-struct Stats { cache_n: i64, prompt_n: i64, prompt_ms: f64, predicted_n: i64, predicted_ms: f64 }
+struct Stats { cache_n: i64, prompt_n: i64, prompt_ms: f64, predicted_n: i64, predicted_ms: f64,
+               draft_n: i64 = 0, draft_n_accepted: i64 = 0 }
 
 var generated: u8[>..] = [];        // the text so far
 var gen_tokens: i32[>..] = [];
@@ -1377,7 +1391,7 @@ var has_new_line = false;
 var truncated = false;
 var n_gen = 0;
 var n_prompt = 0;
-var stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+var stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
 var prompt_text: u8[>..] = [];      // the prompt's tokens as text, for the response
 var streaming = false;              // the response is events, and has begun
 
@@ -1637,6 +1651,10 @@ fn stats_json(o: u8[>..]&) {
     kd(o, "predicted_ms", stats.predicted_ms);
     kd(o, "predicted_per_token_ms", stats.predicted_ms / stats.predicted_n);
     kd(o, "predicted_per_second", 1000.0 / stats.predicted_ms * stats.predicted_n);
+    if stats.draft_n > 0 {
+        ki(o, "draft_n", stats.draft_n);
+        ki(o, "draft_n_accepted", stats.draft_n_accepted);
+    }
     o.push('}');
 }
 
@@ -1756,6 +1774,10 @@ var t_last = 0.0;
 fn finish_stats() {
     stats.predicted_n = n_gen;
     stats.predicted_ms = t_last - t_gen_start;
+    if loaded >= 0 {
+        stats.draft_n = slots[loaded].n_drafted;
+        stats.draft_n_accepted = slots[loaded].n_accepted;
+    }
 }
 
 // process_token: the token's text checked for stops; false when the generation ends.
@@ -1834,6 +1856,25 @@ var last_nl_pos = 0;
 // the slots: each request's state, kept while the globals hold another's
 //
 
+// The sampler, and its grammar.
+fn sampler_state(st: stash::Stash&) {
+    stash::keep_value(st, ch);
+    stash::keep(st, sampler::dry_heads);
+    stash::keep(st, sampler::dry_tails);
+    stash::keep(st, grammar::elems);
+    stash::keep(st, grammar::rule_at);
+    stash::keep_value(st, grammar::partial);
+    stash::keep(st, grammar::sdata);
+    stash::keep(st, grammar::sets);
+    stash::keep_value(st, grammar::cur_n);
+    stash::keep_value(st, grammar::awaiting);
+    stash::keep(st, grammar::tbuf);
+    stash::keep(st, grammar::tpos);
+    stash::keep(st, grammar::ttokens);
+    stash::keep(st, grammar::twords);
+    stash::keep(st, grammar::tword_at);
+}
+
 // What a slot's request keeps from one token to the next, here and in the
 // modules its generation uses: all of it, in one list.
 fn slot_state(st: stash::Stash&) {
@@ -1899,22 +1940,7 @@ fn slot_state(st: stash::Stash&) {
     stash::keep_value(st, reply_job);
     stash::keep(st, head_msg);
     stash::keep_value(st, begun);
-    // the sampler, and its grammar
-    stash::keep_value(st, ch);
-    stash::keep(st, sampler::dry_heads);
-    stash::keep(st, sampler::dry_tails);
-    stash::keep(st, grammar::elems);
-    stash::keep(st, grammar::rule_at);
-    stash::keep_value(st, grammar::partial);
-    stash::keep(st, grammar::sdata);
-    stash::keep(st, grammar::sets);
-    stash::keep_value(st, grammar::cur_n);
-    stash::keep_value(st, grammar::awaiting);
-    stash::keep(st, grammar::tbuf);
-    stash::keep(st, grammar::tpos);
-    stash::keep(st, grammar::ttokens);
-    stash::keep(st, grammar::twords);
-    stash::keep(st, grammar::tword_at);
+    sampler_state(st);
     // the chat format's parser
     stash::keep(st, peg::pt);
     stash::keep(st, peg::ps);
@@ -1986,6 +2012,8 @@ fn release(s: i64) {
     slots[s].busy = false;
     slots[s].generating = false;
     slots[s].paused = false;
+    slots[s].n_draft = 0;
+    slots[s].replay = false;
     slots[s].out = -1;
     slots[s].used_at = clock_ns();
     if slots[s].donor >= 0 { wait_prompts.free_slice(waiting_prompt(s)); }
@@ -2094,6 +2122,8 @@ fn preempt_slot(i: i64, tokens: i32[>..]&, pos: i64[>..]&, seqs: u64[>..]&, want
     pos.resize(keep, 0);
     seqs.resize(keep, 0);
     slots[victim].out = -1;
+    slots[victim].n_draft = 0;      // drafted again once it goes on
+    slots[victim].replay = false;
     var w = 0;
     for s in want { if s != victim { want[w] = s; w++; } }
     want.resize(w, 0);
@@ -2460,7 +2490,7 @@ fn start(prompt: const i32[:]) {
         slots[s].task = n_tasks;
         n_tasks++;
         loaded = s;
-        stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+        stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
         prompt_text.clear();
         t_prompt_start = now_ms();
         t_gen_start = t_prompt_start;
@@ -2562,7 +2592,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     slots[s].busy = true;
     find_user_starts(s, prompt);
     loaded = s;
-    stats = Stats { cache_n: n_past, prompt_n: prompt.len - n_past, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0 };
+    stats = Stats { cache_n: n_past, prompt_n: prompt.len - n_past, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
     prompt_text.clear();
     var text_tokens: i32[>..] = [];
     for t in prompt { if t != vocab::TOKEN_NULL { text_tokens.push(t); } }
@@ -2600,6 +2630,7 @@ fn step() {
         guard slots[s].paused && slots[s].n_kv == slots[s].preempt_n else { continue; }
         log(str("slot   operator(): id  ", s, " | task ", slots[s].task, " | recomputed ", slots[s].n_kv, " tokens, resuming the request"));
         slots[s].paused = false;
+        if slots[s].generating { begin_drafts(s); }
     }
     // context shift (pre_decode): a slot whose next token does not fit keeps
     // its n_keep first tokens and drops n_discard, half the rest by default, after them
@@ -2621,6 +2652,7 @@ fn step() {
         slots[s].n_kv -= n_discard;
         truncated = true;
     }
+    make_drafts();
     var tokens: i32[>..] = [];
     var pos: i64[>..] = [];
     var seqs: u64[>..] = [];
@@ -2630,10 +2662,12 @@ fn step() {
         let bit: u64 = 1 << s;
         slots[s].out = tokens.len;
         want.push(s);
-        tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
-        pos.push(slots[s].n_kv);
-        seqs.push(bit);
-        slots[s].n_kv++;
+        for _ in 1 + slots[s].n_draft {
+            tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
+            pos.push(slots[s].n_kv);
+            seqs.push(bit);
+            slots[s].n_kv++;
+        }
     }
     for s in slots.len {
         if slots[s].busy && slots[s].paused {
@@ -2732,31 +2766,85 @@ fn step() {
         outs.clear();
         whose.clear();
         for s in want {
-            if slots[s].out >= i && slots[s].out < i + n {
-                outs.push((slots[s].out - i) as! i32);
-                whose.push(s);
+            for j in slots[s].out..slots[s].out + 1 + slots[s].n_draft {
+                if j >= i && j < i + n { outs.push((j - i) as! i32); }
             }
+            if slots[s].out >= i && slots[s].out < i + n { whose.push(s); }
         }
         context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs);
-        for s, k in whose {
+        // a draft is checked with all its logits at hand (post_decode)
+        for s in want {
+            let end = slots[s].out + slots[s].n_draft;
+            if slots[s].out >= 0 && slots[s].n_draft > 0 && (slots[s].out < i || end >= i + n) {
+                let j = if slots[s].out < i { slots[s].out } else { i + n };
+                fail_all(str("post_decode() failed: speculative batch index ", j, " is not inside the current sub-batch [", i, ", ", i + n, ")"));
+                return;
+            }
+        }
+        var row = 0;
+        for s in whose {
             slots[s].out = -1;
-            sample_slot(s, logits[k * n_vocab..(k + 1) * n_vocab]);
+            let n_rows = 1 + slots[s].n_draft;
+            sample_slot(s, logits[row * n_vocab..(row + n_rows) * n_vocab]);
+            row += n_rows;
         }
         i += n;
         nb = n_batch;
     }
 }
 
-// The next token of slot s, sampled from its logits, and what it brings:
-// a part of the response, or its end.
-fn sample_slot(s: i64, row: const f32[:]) {
-    load(s);
-    if !slots[s].generating {
-        // init_sampler: the prompt's tokens into the penalties' windows
-        sampler::reset(ch);
-        for t in tokens_of(s) { sampler::accept(ch, t); }
-        slots[s].generating = true;
+// Slot s starts to generate after the tokens in the cache (common_speculative_begin).
+fn begin_drafts(s: i64) {
+    guard speculative::impls.len > 0 else { return; }
+    var text: i32[>..] = [];
+    text_tokens(s, text);
+    speculative::begin(s, text);
+}
+
+// get_text_tokens: slot s' tokens in the cache but the places of images.
+fn text_tokens(s: i64, out: i32[>..]&) {
+    for t in slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] { if t != vocab::TOKEN_NULL { out.push(t); } }
+}
+
+// The drafts of the slots that generate, each after its tokens in slot_tokens
+// (common_speculative_draft: a drafter for all of them, the next one for those left without).
+fn make_drafts() {
+    var drafting: i64[>..] = [];
+    var n_max: i64[>..] = [];
+    guard speculative::impls.len > 0 else { return; }
+    for s in slots.len {
+        guard slots[s].busy && slots[s].generating && !slots[s].paused else { continue; }
+        // get_n_draft_max: what fits in the context, with a token left for its shift
+        var n = n_ctx_slot() - slots[s].n_kv - 2;
+        if slots[s].n_remaining > 0 { n = min(n, slots[s].n_remaining - 1); }
+        if n > 0 && !slots[s].replay { drafting.push(s); n_max.push(n); }
     }
+    for i in speculative::impls.len {
+        for s, k in drafting {
+            guard slots[s].n_draft == 0 else { continue; }
+            var text: i32[>..] = [];
+            text_tokens(s, text);
+            let at = s * c.n_ctx_seq + slots[s].n;
+            var draft: i32[>..] = [];
+            speculative::draft(i, s, text, slot_tokens[at - 1], n_max[k], draft);
+            for t, j in draft { slot_tokens[at + j] = t; }
+            slots[s].n_draft = draft.len;
+            slots[s].n_drafted += draft.len;
+            // the state to go back to if the draft is not all right (common_prompt_checkpoint)
+            if context::any_recurrent(m) && draft.len > 0 {
+                spec_state.clear();
+                context::state_seq_get_data(c, m, s, spec_state, true);
+            }
+        }
+    }
+}
+
+// The recurrent state before the draft: such a model has one slot.
+var spec_state: u8[>..] = [];
+
+// A token sampled from its logits, or forced, one sampled before; false when
+// the grammar refuses it, which fails the request (iterate's catch).
+fn sample_row(s: i64, row: const f32[:], forced: i32) -> i32, bool {
     var logits: f32[>..] = [];
     logits.append(row);
     for lb in t_logit_bias { logits[lb.token] += lb.bias; }
@@ -2764,36 +2852,95 @@ fn sample_slot(s: i64, row: const f32[:]) {
         for id in vocab::eog_ids { logits[id] = -F_INF; }
     }
     var cands: sampler::Cand[>..] = [];
-    // a token the grammar refuses fails the request (iterate's catch)
     grammar::soft_fail = true;
     grammar::refused = false;
-    let tok = sampler::sample(ch, cands, logits);
+    let tok = sampler::sample(ch, cands, logits, forced);
     grammar::soft_fail = false;
     if grammar::refused {
         log(str("slot      iterate: id  ", s, " | task ", slots[s].task, " | got exception: ", grammar::refused_msg));
         send_error(ErrorKind.Server, str("got exception: ", grammar::refused_msg));
-        finish(s);
+    }
+    return tok, !grammar::refused;
+}
+
+// The next token of slot s, sampled from the logits of its last one, and
+// what it brings: a part of the response, or its end. With a draft, whose
+// logits follow, the next ones too, up to the first that is not the draft's
+// (common_sampler_sample_and_accept_n), or all of them in a replay
+// (server_accept_replay).
+fn sample_slot(s: i64, rows: const f32[:]) {
+    load(s);
+    if !slots[s].generating {
+        // init_sampler: the prompt's tokens into the penalties' windows
+        sampler::reset(ch);
+        for t in tokens_of(s) { sampler::accept(ch, t); }
+        slots[s].generating = true;
+        slots[s].n_drafted = 0;
+        slots[s].n_accepted = 0;
+        begin_drafts(s);
+    }
+    let n_draft = slots[s].n_draft;
+    let replay = slots[s].replay;
+    slots[s].replay = false;
+    let has_ckpt = n_draft > 0 && !replay && context::any_recurrent(m);
+    var before = stash::Stash { .. };
+    if has_ckpt { sampler_state(before); }
+    slots[s].n_draft = 0;
+    let n_vocab = vocab::n_tokens();
+    let at = s * c.n_ctx_seq + slots[s].n;
+    var ids: i32[>..] = [];
+    for i in n_draft + 1 {
+        let forced = if replay && i < n_draft { slot_tokens[at + i] } else { vocab::TOKEN_NULL };
+        let tok, ok = sample_row(s, rows[i * n_vocab..(i + 1) * n_vocab], forced);
+        if !ok {
+            slots[s].n = slots[s].n_kv;
+            finish(s);
+            return;
+        }
+        ids.push(tok);
+        // nothing accepted after the end of the text
+        if i < n_draft && (tok != slot_tokens[at + i] || (contains(vocab::eog_ids, tok) && i + 1 < n_draft)) { break; }
+    }
+    if has_ckpt && ids.len < n_draft + 1 {
+        // back to the state before the draft: what was right of it, and the token after, are the next one
+        var after = stash::Stash { loading: true, .. };
+        after.bytes.append(before.bytes);
+        sampler_state(after);
+        slots[s].n_kv = slots[s].n - 1;
+        if context::state_seq_set_data(c, m, s, spec_state, true) == 0 { abort("failed to restore the state before a draft"); }
+        context::keep_first(c, m, s, slots[s].n_kv);
+        for tok, i in ids { slot_tokens[at + i] = tok; }
+        slots[s].n_draft = ids.len;
+        slots[s].replay = true;
         return;
     }
-    n_gen++;
     t_last = now_ms();
-    if n_gen == 1 {
-        t_gen_start = t_last;
-        stats.prompt_ms = t_last - t_prompt_start;
+    if n_draft > 0 {
+        let n_accepted = ids.len - 1;
+        speculative::accept(s, n_accepted);
+        slots[s].n_accepted += if replay { n_accepted - 1 } else { n_accepted };    // its last one is not the draft's
+        slots[s].n += n_accepted;
+        slots[s].n_kv = slots[s].n;
+        context::keep_first(c, m, s, slots[s].n);
     }
-    let text = piece(tok, is_preserved(tok));
     var more = false;
-    fn body() {
-        more = process_token(tok, text);
-        if !more { finish_stats(); send_final(); }
+    for tok in ids {
+        n_gen++;
+        if n_gen == 1 {
+            t_gen_start = t_last;
+            stats.prompt_ms = t_last - t_prompt_start;
+        }
+        let text = piece(tok, is_preserved(tok));
+        fn body() {
+            more = process_token(tok, text);
+            if !more { finish_stats(); send_final(); }
+        }
+        exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); more = false; };
+        if !more || client_gone { finish(s); return; }
     }
-    exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); more = false; };
-    if more && !client_gone {
-        slot_tokens[s * c.n_ctx_seq + slots[s].n] = tok;
-        slots[s].n++;
-    } else {
-        finish(s);
-    }
+    slot_tokens[s * c.n_ctx_seq + slots[s].n] = ids[ids.len - 1];
+    slots[s].n++;
+    slots[s].n_remaining = if t_n_predict == -1 { -1 } else { t_n_predict - n_gen };
 }
 
 // The batch cannot be decoded: every slot at work fails, and forgets its tokens.
@@ -4622,7 +4769,8 @@ fn setup() {
     c.unified = kv_unified && n_slots > 1;
     unified_kv = kv_unified;
     c.n_seq_max = n_slots;
-    c.n_outputs_max = min(n_slots, n_batch);    // a token of each slot (server_output_limits)
+    // a token of each slot, and its draft (server_output_limits)
+    c.n_outputs_max = min(n_slots * (1 + speculative::n_max(arg::spec)), n_batch);
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
@@ -4676,6 +4824,10 @@ fn setup() {
         }
     }
     for s in n_slots { slots.push(Slot { .. }); }
+    speculative::init(arg::spec, n_slots);
+    if speculative::impls.len > 0 && !context::state_supported(m) {
+        die("--spec-type with this model's memory: not ported yet");
+    }
     slot_tokens.resize(n_slots * c.n_ctx_seq, 0);
     sampler::apply_model_defaults(sp, m.meta);
     base_sp = sp;
@@ -4751,5 +4903,6 @@ fn main() {
     log("main: model loaded");
     engine(box);
     flush_prompt_cache();
+    speculative::finish();
     thread_wait(http_thread);
 }

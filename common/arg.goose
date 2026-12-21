@@ -27,6 +27,7 @@ import .json_schema;
 import .jinja;
 import .chat_apply;
 import .number;
+import .speculative;
 import .arg_opts;
 
 namespace arg;
@@ -171,6 +172,7 @@ root struct Params {
 }
 
 var params = Params { .. };
+var spec = speculative::Params { .. };     // params.speculative: what drafts, in the server
 
 // One option as common_arg holds it: its names, value hints, environment
 // variable and help are spans of text.
@@ -581,6 +583,16 @@ fn set_dry_breakers(v: const u8[:]) {
     }
     params.sampling.dry_breakers.append(v);
     params.sampling.dry_breakers.push(0);
+}
+
+// The limits of the --spec-ngram-* options.
+fn ngram_limit(n: i64, lo: i64, what: const u8[:]) -> i64 {
+    if n < lo || n > 1024 { invalid(str("ngram ", what, " must be between ", lo, " and 1024 inclusive")); }
+    return n;
+}
+fn ngram_hits(n: i64) -> i64 {
+    if n < 1 { invalid("ngram min hits must be at least 1"); }
+    return n as! u16;
 }
 
 // The handler of option o with its value: v for a string (and v2 for a
@@ -1002,6 +1014,42 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 if n > 1 { invalid("not ported"); }
             }
         },
+        // speculative decoding, in the server alone
+        SpecType => {
+            if ex_cur != Example.Server { invalid("not ported"); }
+            var types: speculative::Type[>..] = [];
+            var none = false;
+            each_split(v, ',') { name =>
+                // none is alone, whatever comes with it
+                if !none {
+                    let t, ok = speculative::type_from_name(name);
+                    if !ok { invalid(str("unknown speculative type: ", name)); }
+                    if t == speculative::Type.None { none = true; types.clear(); }
+                    else if !speculative::is_ngram(t) { invalid("not ported"); }
+                    types.push(t);
+                }
+            };
+            spec.types.append(types);
+        },
+        LookupCacheStatic => { spec.lookup_static.clear(); spec.lookup_static.append(v); },
+        LookupCacheDynamic => { spec.lookup_dynamic.clear(); spec.lookup_dynamic.append(v); },
+        SpecNgramModNMin => { spec.mod_min = ngram_limit(n, 0, "n-min"); },
+        SpecNgramModNMax => { spec.mod_max = ngram_limit(n, 0, "n-max"); },
+        SpecNgramModNMatch => { spec.mod_match = ngram_limit(n, 1, "size N"); },
+        SpecNgramSimpleSizeN => { spec.simple.n = ngram_limit(n, 1, "size N"); },
+        SpecNgramSimpleSizeM => { spec.simple.m = ngram_limit(n, 1, "size M"); },
+        SpecNgramSimpleMinHits => { spec.simple.min_hits = ngram_hits(n); },
+        SpecNgramMapKSizeN => { spec.map_k.n = ngram_limit(n, 1, "size N"); },
+        SpecNgramMapKSizeM => { spec.map_k.m = ngram_limit(n, 1, "size M"); },
+        SpecNgramMapKMinHits => { spec.map_k.min_hits = ngram_hits(n); },
+        SpecNgramMapK4vSizeN => { spec.map_k4v.n = ngram_limit(n, 1, "size N"); },
+        SpecNgramMapK4vSizeM => { spec.map_k4v.m = ngram_limit(n, 1, "size M"); },
+        SpecNgramMapK4vMinHits => { spec.map_k4v.min_hits = ngram_hits(n); },
+        Draft => { invalid("the argument has been removed. use --spec-draft-n-max or --spec-ngram-mod-n-max"); },
+        DraftMin => { invalid("the argument has been removed. use --spec-draft-n-min or --spec-ngram-mod-n-min"); },
+        SpecNgramSizeN => { invalid("the argument has been removed. use the respective --spec-ngram-*-size-n"); },
+        SpecNgramSizeM => { invalid("the argument has been removed. use the respective --spec-ngram-*-size-m"); },
+        SpecNgramMinHits => { invalid("the argument has been removed. use the respective --spec-ngram-*-min-hits"); },
         _ => { invalid("not ported"); },
     }
 }

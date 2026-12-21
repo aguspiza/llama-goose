@@ -81,7 +81,7 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 The differences, all known:
 
 - The options of what is not ported (LoRA, control vectors, speculative
-  decoding, devices and RPC, the CPU masks and priorities, the router
+  decoding with a draft model, or in `llama-cli`, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
 - The system config files (`config.ini`, read through `common/preset`) and
@@ -548,6 +548,58 @@ all answered; with `--no-kv-unified-preempt` all four fail with "Context
 size has been exceeded." on both. The texts depend on which requests share
 a batch, which changes with their arrival from one run to the next in
 llama-server too; the port's are among llama-server's.
+
+### Speculative decoding (--spec-type ngram-*)
+
+The n-gram types draft the tokens that followed the last ones earlier in
+the history, with no second model (`common/speculative.goose`,
+`common/ngram_cache.goose`). The server decodes a draft in the batch of the
+token before it and keeps what it would have sampled, as llama-server does:
+
+- each token is sampled from its own logits until one is not the draft's
+  (`common_sampler_sample_and_accept_n`), and the cells of the rest are
+  removed;
+- a recurrent or hybrid model cannot remove its last tokens: its state is
+  saved before each draft, and when a part of the draft is wrong the state
+  and the sampler go back, and the tokens that were right are decoded
+  again. The caches whose state the port does not save (DSA, DeepSeek 4,
+  MiniMax-M3) refuse `--spec-type` when the server starts.
+
+`ngram-cache` counts in `std::unordered_map`, whose order llama.cpp shows:
+of the tokens seen as often, it drafts the first one the map gives, and the
+file of `-lcd` has the n-grams in the map's order. `ngram_cache::order`
+gives libstdc++'s order, so both are the same as with a llama.cpp built by
+gcc.
+
+How it was compared:
+
+- `tests/speculative` runs every type on made-up histories of two
+  sequences, with turns that go on or start over: 4680 drafts, and the three
+  files that `-lcd` saves, the same as llama.cpp's
+  (`scripts/gen-ngram-cases.sh` regenerates `tests/data/ngram_cases.txt`).
+- `scripts/compare-spec.sh` sends 12 requests to `llama-server` and
+  `tools/server` for each of 9 sets of options: greedy, sampled, with
+  penalties, a grammar, stop strings, a limit, streaming and a chat. The
+  texts, the tokens, `draft_n` and `draft_n_accepted` are the same.
+  So they are on Qwen3 0.6B with the 9 sets, and with `ngram-map-k4v` and
+  `ngram-cache` on gemma-3 4B (a sliding window), Mamba 130M, RWKV7 1.5B and
+  granite-4.0-h 350M (recurrent and hybrid); on Falcon-H1 0.5B with
+  `ngram-simple` and `ngram-cache`. All on the CPU.
+
+On a chat that copies 3000 characters of code with one name changed (600
+tokens, Qwen3 0.6B, `-t 8`), in tokens per second:
+
+| `--spec-type` | port, CPU | llama-server, CPU | port, Vulkan (iGPU) |
+|---|---:|---:|---:|
+| none | 38 | 39 | 50 |
+| `ngram-mod` | 161 | 163 | 122 |
+| `ngram-map-k4v` | 61 | 62 | 59 |
+
+A text that repeats nothing gets no drafts and no gain.
+
+Not ported: the types with a draft model or head (`draft-*`), the
+`--spec-synth-*` benchmark options, and the statistics llama-server logs at
+`-lv 4`.
 
 ### Slot files (--slot-save-path)
 

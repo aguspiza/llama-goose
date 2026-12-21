@@ -118,7 +118,7 @@ rm -rf "$root/tests/data/pre-tokenizer"
 cp -r "$tmp/tests/pre-tokenizer" "$root/tests/data/pre-tokenizer"
 # the tests' cases come from a llama.cpp build: scripts/gen-chat-cases.sh,
 # gen-jinja-cases.sh, gen-grammar-cases.sh, gen-schema-cases.sh,
-# gen-autoparser-cases.sh and gen-peg-chat-cases.sh
+# gen-autoparser-cases.sh, gen-peg-chat-cases.sh and gen-ngram-cases.sh
 
 echo "$new" > "$root/UPSTREAM"
 echo "ggml copied at ggml $version; UPSTREAM is now ${new:0:9}. Next: scripts/test.sh"

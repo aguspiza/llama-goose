@@ -972,16 +972,19 @@ fn run_chain(ch: Chain&, cands: Cand[>..]&, logits: const f32[:], with_grammar: 
 // then accepted. With a grammar, the chain's token is checked against it,
 // and if the grammar cannot take it, the chain runs again on what the
 // grammar allows (rejection sampling). cands is scratch for the candidates.
-fn sample(ch: Chain&, cands: Cand[>..]&, logits: const f32[:]) -> i32 {
+// With forced, a token sampled before for this place, that one is accepted.
+fn sample(ch: Chain&, cands: Cand[>..]&, logits: const f32[:], forced: i32 = -1) -> i32 {
     var token = run_chain(ch, cands, logits, false);
     if ch.has_grammar {
         var rejected: bool[>..] = [];
         grammar::reject_tokens([token], rejected);
         if rejected[0] { token = run_chain(ch, cands, logits, true); }
+        if forced >= 0 { token = forced; }
         grammar::accept_impl(token);
         // refused (soft_fail): the exception leaves the chain as it was
         if grammar::refused { return token; }
     }
+    if forced >= 0 { token = forced; }
     accept(ch, token);
     return token;
 }
