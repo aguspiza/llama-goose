@@ -532,7 +532,7 @@ fn load(ctx: gguf::Ctx) {
             guard ids.len > 0 else { abort("GGML_ASSERT(!ids.empty() && \"model vocab missing newline token\") failed"); }
             linefeed_id = ids[0];
         },
-        Bpe, Plamo2, Plamo3, Ugm => {
+        Bpe, Plamo2, Plamo3, Ugm, Test => {
             // (llama.cpp tokenizes "\n" for the other types too, which are not ported yet)
             var ids: i32[>..] = [];
             tokenize("\n", false, false, ids);
@@ -1348,6 +1348,22 @@ fn tokenize(raw_text: const u8[:], add_special: bool, parse_special: bool, out: 
             for f in frags {
                 if f.token == -1 { rwkv_tokenize(raw_text[f.offset..f.offset + f.length], out); }
                 else { out.push(f.token); }
+            }
+        },
+        Test => {
+            // test-llama-archs' dummy: a rolling hash of each chunk of 5 bytes, modulo the vocabulary
+            let n_vocab = n_tokens() as u64;
+            for f in frags {
+                guard f.token == -1 else { out.push(f.token); continue; }
+                var p = f.offset;
+                let end = f.offset + f.length;
+                while p < end {
+                    let n = min(5, end - p);
+                    var hash: u64 = 0;
+                    for ch in raw_text[p..p + n] { hash = hash * 31 + ch; }
+                    out.push((hash % n_vocab) as i32);
+                    p += n;
+                }
             }
         },
         Plamo2, Plamo3 => {

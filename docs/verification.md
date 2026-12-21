@@ -1441,6 +1441,33 @@ tiny model only the last layer is past it, where pruning leaves the
 output's logits as they are, so `last` cannot tell the two apart
 ([ADR 0019](../decisions/0019-deepseek41-prompt-pruning-not-ported.md)).
 
+The tiny models through `tools/completion`, against `llama-completion`
+(`scripts/compare-tiny-completion.sh`, which runs
+`scripts/compare-completion.sh` on each with a prompt of 12 bytes and one of
+300, 16 tokens generated, the arguments it is given added): their
+vocabulary is test-llama-archs' TEST one (a rolling hash of each 5 bytes,
+modulo the vocabulary; ids written back in hex), ported for this. The port
+runs on the GPU, so the comparison is against the Vulkan build: against the
+CPU build 9 of the 328 runs differ by the backend alone. What it found:
+deepseek4 crashed and deepseek41 aborted in the graphs only allocated
+(probes, measure, reserve), built from empty plans of the compressed
+caches; llama.cpp gives them reserve plans (`dsv4_build_reserve_comp_plan`:
+every cell under the mask, a block per ratio tokens and one per sequence),
+which the port now builds (`ds_reserve_plans`). minimax-m3 aborted for the
+same reason, its sparse attention's positions left at 0 there (llama.cpp's
+`get_n_pos`, at least 256). And deepseek4's and deepseek41's attention had
+no path without flash attention: with `-fa off` the window and the
+compressed rows go through `build_attn_mha`'s (masks in F32), deepseek41's
+indexer through its unfused scores, in chunks of queries near 2^26 scores,
+and without the gathered keys of few queries. With `-fa off` the DSA
+family (deepseek32, dots3note, glm-dsa, hy_v4, kimi-k31, mistral-large4)
+aborted too: llama.cpp gives its lightning indexer a mask of its own,
+always F16 (`self_attn_mask_lid`), and the port now does when the
+attention's is F32; and minimax-m3's sparse attention runs only with flash
+attention (it reads V untransposed), dense attention without it, as
+llama.cpp's `msa_enabled`. All 328 runs give `llama-completion`'s output,
+and with `-fa off` too.
+
 The first run: of the 146 models llama.cpp runs (the 4 diffusion ones it
 does not decode), 83 are of architectures the port has not ported, and the
 52 of ported ones all differ, since the port's graphs take the optional

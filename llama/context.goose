@@ -445,6 +445,7 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
         n_slice_outputs: if prune_shared(m.hp) { 1 } else { 0 },
         embd: false,
         rs_z: 0,
+        msa_n_ps: msa_positions(c, m),
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
         kp_n_group: kp_sel_group(c, m, n_seqs, n_seqs),
@@ -581,6 +582,8 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
         n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
         embd: false,
         rs_z: 0,
+        // minimax-m3: the positions of the cache as it is (get_n_pos, at least 256)
+        msa_n_ps: msa_positions(t, m),
         // the k-pool's largest: every pool the cache can hold
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
@@ -665,6 +668,7 @@ struct Inputs {
                                              // with v_trans each value element's place
     v_idxs_swa: ggml::Tensor = ggml::NONE,
     mask: ggml::Tensor,
+    mask_lid: ggml::Tensor = ggml::NONE,     // DSA: the indexer's, F16 when the attention's is F32 (self_attn_mask_lid)
     mask_swa: ggml::Tensor,
     s_copy: ggml::Tensor,        // the recurrent state rows to read: [0]
     // its views, made once for the graph (build_rs_inp_impl): the ubatch's
@@ -4531,7 +4535,16 @@ fn build_dsa_top_k(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     iw = ggml::view_4d(ctx, iw, ggml::ne(iw, 0), ggml::ne(iw, 1) / ns, ggml::ne(iw, 2), ns, ggml::nb(iw, 1), ggml::nb(iw, 2) / ns, ggml::nb(iw, 3) / ns, 0);
     let scale_w: f32 = 1.0 / sqrt((n_embd_indexer * n_indexer_head) as f32);
     iw = ggml::scale(ctx, iw, scale_w);
-    let score = ggml::lightning_indexer(ctx, iq, kv, iw, b.inp.mask);
+    // the lightning indexer reads an F16 mask: without flash attention one of its own
+    var lid_mask = b.inp.mask;
+    if ggml::tensor_type(lid_mask) != ggml::TYPE_F16 {
+        if b.inp.mask_lid.p == 0 {
+            b.inp.mask_lid = ggml::new_tensor_4d(ctx, ggml::TYPE_F16, ggml::ne(lid_mask, 0), ggml::ne(lid_mask, 1), ggml::ne(lid_mask, 2), ggml::ne(lid_mask, 3));
+            ggml::set_input(b.inp.mask_lid);
+        }
+        lid_mask = b.inp.mask_lid;
+    }
+    let score = ggml::lightning_indexer(ctx, iq, kv, iw, lid_mask);
     let n_top_k = min(ggml::ne(score, 0), hp.indexer_top_k);
     return ggml::cont(ctx, ggml::top_k(ctx, score, n_top_k as i32));
 }
@@ -5967,7 +5980,8 @@ fn build_minimax_m3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_tokens = b.n_tokens;
 
     var inpL = inp_embd(b, m);
-    let msa_on = c.n_seq_max == 1 || !c.unified;
+    // MSA reads V untransposed, as flash attention keeps it, and its blocks need a stream per sequence: else dense attention
+    let msa_on = c.flash_attn && (c.n_seq_max == 1 || !c.unified);
     var mf = ggml::NONE;
     if msa_on {
         let kqm = b.inp.mask;
@@ -6031,7 +6045,8 @@ fn build_minimax_m3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 fn msa_positions(c: Context&, m: model::Model&) -> i64 {
     guard m.hp.arch == model::Arch.MinimaxM3 else { return 0; }
     var pos_max: i64 = -1;
-    for s in n_stream {
+    // none yet while the context is made (the probes' graphs): an empty cache
+    for s in if caches.len > 0 { n_stream } else { 0 } {
         let k = base_cache(s);
         for j in caches[k].size { pos_max = max(pos_max, cell_pos[caches[k].lo + j]); }
     }
@@ -6933,6 +6948,43 @@ fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: 
     for j in order { p.persist_src.push(pr_src[j] as i32); p.persist_dst.push(pr_dst[j] as i32); }
 }
 
+// dsv4_build_reserve_comp_plan: a plan of the largest sizes a ubatch of
+// n_tokens tokens of n_seqs sequences can have, for a graph only allocated:
+// every cell under the mask, a block per ratio tokens and one per sequence
+fn ds_reserve_plan(p: DsPlan&, ratio: i64, overlap: bool, state_size: i64, kv_size: i64, n_stream_c: i64, n_tokens: i64, n_seqs: i64) {
+    let n_blocks = n_tokens / ratio + max(1, n_seqs);
+    let n_persist = min(n_tokens, state_size * n_stream_c);
+    p.state_pos.clear();
+    p.n_visible.clear();
+    p.write_idxs.clear();
+    p.write_pos.clear();
+    p.read_idxs.clear();
+    p.persist_src.clear();
+    p.persist_dst.clear();
+    p.n_kv = kv_size;
+    p.n_visible.resize(n_tokens, 0);
+    p.state_pos.resize(n_tokens, 0);
+    p.persist_src.resize(n_persist, 0);
+    p.persist_dst.resize(n_persist, 0);
+    p.read_idxs.resize((if overlap { 2 } else { 1 }) * ratio * n_blocks, 0);
+    p.write_idxs.resize(n_blocks, 0);
+    p.write_pos.resize(n_blocks, 0);
+}
+
+// the reserve plans of a graph of n_tokens tokens (llama_kv_cache_dsv4_context's reserve_plans)
+fn ds_reserve_plans(c: Context&, m: model::Model&, n_tokens: i64) {
+    let ns = c.n_seq_max;
+    if m.hp.arch == model::Arch.Deepseek41 {
+        ds_reserve_plan(ds_csa, 2, false, 2, c.ds_csa_cells, ns, n_tokens, ns);
+        ds_reserve_plan(ds_hca, 1, false, 1, c.ds_hca_cells, ns, n_tokens, ns);
+        return;
+    }
+    guard m.hp.arch == model::Arch.Deepseek4 else { return; }
+    ds_reserve_plan(ds_csa, 4, true, 8, c.ds_csa_cells, ns, n_tokens, ns);
+    ds_reserve_plan(ds_hca, 128, false, 128, c.ds_hca_cells, ns, n_tokens, ns);
+    ds_reserve_plan(ds_lid, 4, true, 8, c.ds_csa_cells, ns, n_tokens, ns);
+}
+
 // the three plans of a ubatch (llama_kv_cache_dsv4_context's)
 fn ds_plans(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:], n_tps: i64) {
     let ns = c.n_seq_max;
@@ -7016,7 +7068,7 @@ fn ds_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, comp
 }
 
 // build_attn_mha's flash attention with sinks: q [D, H, T], k (and v) [D, 1, n, ns]
-fn ds_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, mask: ggml::Tensor, sinks: ggml::Tensor,
+fn ds_fa(b: Build&, m: model::Model&, c: Context&, q: ggml::Tensor, k: ggml::Tensor, mask: ggml::Tensor, sinks: ggml::Tensor,
          n_kv_max: i64, kq_scale: f32) -> ggml::Tensor {
     let ctx = b.ctx;
     let ns = ggml::ne(k, 3);
@@ -7024,6 +7076,12 @@ fn ds_fa(b: Build&, m: model::Model&, q: ggml::Tensor, k: ggml::Tensor, mask: gg
     let qs = ggml::view_4d(ctx, q, ggml::ne(q, 0), ggml::ne(q, 1), n_tps, ns, ggml::nb(q, 1), ggml::nb(q, 2), ggml::nb(q, 2) * n_tps, 0);
     let qp = ggml::permute(ctx, qs, 0, 2, 1, 3);
     let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
+    if !c.flash_attn {
+        // the keys are the values too; no flash attention, no bound on the visible keys
+        let out = build_attn_mha_no_fa(b, m, qp, kp, kp, ggml::NONE, mask, kq_scale, sinks, ggml::NONE, false, ggml::NONE, ns);
+        ggml::build_forward_expand(b.gf, out);
+        return out;
+    }
     var cur = ggml::flash_attn_ext(ctx, qp, kp, kp, mask, kq_scale, m.hp.f_max_alibi_bias, 0.0);
     ggml::flash_attn_ext_add_sinks(cur, sinks);
     ggml::prec_set_acc(cur, ggml::PREC_F32);
@@ -7186,14 +7244,14 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
         let csa_mask = build_top_k_mask(b, csa_mask_in, top_k);
         let kq_mask = ggml::concat(ctx, raw_mask, csa_mask, 0);
         let n_kv_max = min(ggml::ne(raw_mask, 0), hp.n_swa) + ggml::ne(top_k, 0);
-        out = ds_fa(b, m, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
+        out = ds_fa(b, m, c, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
     } else if use_hca {
         let hca_mask = b.inp.ds[1 * 8 + 6];
         let hca_k = ds_cache_view(b, c.ds_ck[il], ggml::ne(hca_mask, 0), c.ds_hca_cells);
         let k_all = ggml::concat(ctx, raw_k, hca_k, 2);
-        out = ds_fa(b, m, q, k_all, ggml::concat(ctx, raw_mask, hca_mask, 0), ly.attn_sinks, 0, kq_scale);
+        out = ds_fa(b, m, c, q, k_all, ggml::concat(ctx, raw_mask, hca_mask, 0), ly.attn_sinks, 0, kq_scale);
     } else {
-        out = ds_fa(b, m, q, raw_k, raw_mask, ly.attn_sinks, 0, kq_scale);
+        out = ds_fa(b, m, c, q, raw_k, raw_mask, ly.attn_sinks, 0, kq_scale);
     }
     out = ggml::reshape_3d(ctx, out, d, n_head, nt);
     out = ds_rope(b, m, out, b.inp.pos, compress, true);
@@ -7351,6 +7409,22 @@ var ds41_kkey: i64[..64] = [];             // the gathered keys, by (kv source, 
 var ds41_kval: ggml::Tensor[..64] = [];
 var ds41_cand_sel = ggml::NONE;
 
+// the chunks' results side by side (dimension 1), joined pairwise
+fn ds41_join(ctx: ggml::Ctx, parts: const ggml::Tensor[:]) -> ggml::Tensor {
+    var v: ggml::Tensor[>..] = [];
+    for t in parts { v.push(t); }
+    while v.len > 1 {
+        var w: ggml::Tensor[>..] = [];
+        var i = 0;
+        while i < v.len {
+            w.push(if i + 1 < v.len { ggml::concat(ctx, v[i], v[i + 1], 1) } else { v[i] });
+            i += 2;
+        }
+        v = copy(w);
+    }
+    return v[0];
+}
+
 // deepseek41's build_attention41: its compressor (the kv source layers), the
 // index keys from the compressed latent, the top k of the index source layers
 // (the candidate source picks blocks, the later sources score inside them),
@@ -7410,7 +7484,7 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
         ggml::build_forward_expand(b.gf, q);
         ggml::build_forward_expand(b.gf, kv);
         ds_store_raw(b, c, kv, il);
-        out = ds_fa(b, m, q, ds_raw_view(b, c, il), b.inp.mask_swa, ly.attn_sinks, 0, kq_scale);
+        out = ds_fa(b, m, c, q, ds_raw_view(b, c, il), b.inp.mask_swa, ly.attn_sinks, 0, kq_scale);
     } else {
         let n_comp = ggml::ne(mask_c, 0);
         let cells = if ratio == 2 { c.ds_csa_cells } else { c.ds_hca_cells };
@@ -7423,8 +7497,11 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
         let topk_src = hp.dsv41_topk_src[il] as i64;
         var top_k = ds41_topk[topk_src];
         if topk_src == il {
-            let ik = ggml::view_4d(ctx, comp_all, n_idx, 1, n_comp, ns, ggml::nb(comp_all, 1), ggml::nb(comp_all, 2), ggml::nb(comp_all, 3),
+            // the fused indexer reads the strided keys in place (flash attention's F16 mask), the unfused path contiguous ones
+            let fused = ggml::tensor_type(mask_c) == ggml::TYPE_F16;
+            var ik = ggml::view_4d(ctx, comp_all, n_idx, 1, n_comp, ns, ggml::nb(comp_all, 1), ggml::nb(comp_all, 2), ggml::nb(comp_all, 3),
                                    ggml::row_size(tc, d));
+            if !fused { ik = if ggml::is_quantized(ggml::tensor_type(ik)) { ggml::cast(ctx, ik, ggml::TYPE_F32) } else { ggml::cont(ctx, ik) }; }
             var iq = ggml::reshape_3d(ctx, mm(b, ly.indexer_attn_q_b, qr), n_idx, n_ih, nt);
             iq = ds_rope(b, m, iq, b.inp.pos, true, false);
             iq = ggml::view_4d(ctx, iq, ggml::ne(iq, 0), ggml::ne(iq, 1), nt / ns, ns, ggml::nb(iq, 1), ggml::nb(iq, 2), ggml::nb(iq, 2) * (nt / ns), 0);
@@ -7432,31 +7509,75 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
             var iw = ggml::scale(ctx, mm(b, ly.indexer_proj, cur), 1.0 / sqrt(n_w));
             iw = ggml::view_4d(ctx, iw, ggml::ne(iw, 0), nt / ns, 1, ns, ggml::nb(iw, 1), ggml::nb(iw, 1) * (nt / ns), ggml::nb(iw, 1) * (nt / ns), 0);
             let n_tok = nt / ns;
-            var score = ggml::lightning_indexer(ctx, iq, ik, iw, mask_c);
+            // the queries in chunks, their [n_ih, tokens, n_comp] scores near 2^26 elements (at most 64 chunks); fused, one chunk
+            let chunk = if fused { n_tok } else { max(max((n_tok + 63) / 64, (1 << 26) / (n_ih * n_comp * ns)), 1) };
             let cand_src = hp.dsv41_cand_src as i64;
             let bs = hp.dsv41_cand_block_size as i64;
             let pick_blk = cand_src == il && b.inp.cand_pin.p != 0;
             let use_blk = cand_src >= 0 && cand_src < il && ds41_cand_sel.p != 0;
             let n_blk = if pick_blk || use_blk { (n_comp + bs - 1) / bs } else { 0 };
-            if pick_blk {
-                var s2 = ggml::reshape_2d(ctx, score, n_comp, n_tok * ns);
-                if n_blk * bs != n_comp {
-                    s2 = ggml::concat(ctx, s2, ggml::fill(ctx, ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_blk * bs - n_comp, n_tok * ns), -1.0 / 0.0), 0);
+            let ik_p = if fused { ggml::NONE } else { ggml::permute(ctx, ik, 0, 2, 1, 3) };
+            var parts_top_k: ggml::Tensor[>..] = [];
+            var parts_sel: ggml::Tensor[>..] = [];
+            var t0 = 0;
+            while t0 < n_tok {
+                let nc = min(chunk, n_tok - t0);
+                let off = t0;
+                fn rows(t: ggml::Tensor) -> ggml::Tensor {
+                    return ggml::view_4d(ctx, t, ggml::ne(t, 0), nc, 1, ns, ggml::nb(t, 1), ggml::nb(t, 2), ggml::nb(t, 3), off * ggml::nb(t, 1));
                 }
-                var bmax = ggml::pool_1d(ctx, s2, ggml::OP_POOL_MAX, bs as i32, bs as i32, 0);
-                bmax = ggml::add(ctx, ggml::reshape_4d(ctx, bmax, n_blk, n_tok, 1, ns), b.inp.cand_pin);
-                ds41_cand_sel = ggml::top_k(ctx, bmax, min(hp.dsv41_cand_topk_blocks as i64, n_blk) as i32);
-            } else if use_blk {
-                let bsel = ggml::cont(ctx, ds41_cand_sel);
-                let k_b = ggml::ne(bsel, 0);
-                var bm = ggml::fill(ctx, ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_blk, n_tok * ns, 1), -1.0 / 0.0);
-                let zeros = ggml::fill(ctx, ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, k_b, n_tok * ns, 1), 0.0);
-                bm = ggml::set_rows(ctx, bm, zeros, ggml::reshape_3d(ctx, bsel, k_b, n_tok * ns, 1));
-                bm = ggml::reshape_2d(ctx, ggml::repeat_4d(ctx, bm, bs, n_blk, n_tok * ns, 1), bs * n_blk, n_tok * ns);
-                bm = ggml::reshape_4d(ctx, ggml::cont(ctx, ggml::view_2d(ctx, bm, n_comp, n_tok * ns, ggml::nb(bm, 1), 0)), n_comp, n_tok, 1, ns);
-                score = ggml::add(ctx, score, bm);
+                var score = ggml::NONE;
+                if fused {
+                    score = ggml::lightning_indexer(ctx, iq, ik, iw, mask_c);
+                } else {
+                    let iqc = ggml::view_4d(ctx, iq, ggml::ne(iq, 0), ggml::ne(iq, 1), nc, ns, ggml::nb(iq, 1), ggml::nb(iq, 2), ggml::nb(iq, 3),
+                                            off * ggml::nb(iq, 2));
+                    var kq = ggml::mul_mat(ctx, ik_p, ggml::permute(ctx, iqc, 0, 2, 1, 3));
+                    kq = ggml::cont(ctx, ggml::permute(ctx, kq, 2, 1, 0, 3));
+                    score = ggml::sum_rows(ctx, ggml::mul(ctx, ggml::relu(ctx, kq), rows(iw)));
+                    let mask = rows(mask_c);
+                    score = ggml::add(ctx, ggml::cont(ctx, ggml::permute(ctx, score, 2, 1, 0, 3)),
+                                      if ggml::tensor_type(mask) == ggml::TYPE_F32 { mask } else { ggml::cast(ctx, mask, ggml::TYPE_F32) });
+                }
+                if pick_blk {
+                    // best position per block, the newest block pinned, the top blocks kept
+                    var s2 = ggml::reshape_2d(ctx, score, n_comp, nc * ns);
+                    if n_blk * bs != n_comp {
+                        s2 = ggml::concat(ctx, s2, ggml::fill(ctx, ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_blk * bs - n_comp, nc * ns), -1.0 / 0.0), 0);
+                    }
+                    var bmax = ggml::pool_1d(ctx, s2, ggml::OP_POOL_MAX, bs as i32, bs as i32, 0);
+                    bmax = ggml::add(ctx, ggml::reshape_4d(ctx, bmax, n_blk, nc, 1, ns), rows(b.inp.cand_pin));
+                    parts_sel.push(ggml::top_k(ctx, bmax, min(hp.dsv41_cand_topk_blocks as i64, n_blk) as i32));
+                } else if use_blk {
+                    // own scores inside the source's candidate blocks: 0 there, -inf elsewhere
+                    let bsel = ggml::cont(ctx, rows(ds41_cand_sel));
+                    let k_b = ggml::ne(bsel, 0);
+                    let zeros = ggml::fill(ctx, ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, k_b, nc * ns, 1), 0.0);
+                    if n_blk * bs == n_comp && ggml::is_contiguous(score) {
+                        // the per-block mask added by broadcast, from a computed node (a leaf stays allocated for the whole graph)
+                        var bm = ggml::cont(ctx, ggml::view_3d(ctx, score, 1, n_blk, nc * ns, bs * ggml::element_size(score), ggml::nb(score, 1), 0));
+                        bm = ggml::fill(ctx, bm, -1.0 / 0.0);
+                        bm = ggml::set_rows(ctx, bm, zeros, ggml::reshape_3d(ctx, bsel, k_b, nc * ns, 1));
+                        bm = ggml::reshape_4d(ctx, bm, 1, n_blk, nc, ns);
+                        score = ggml::add(ctx, ggml::reshape_4d(ctx, score, bs, n_blk, nc, ns), bm);
+                        score = ggml::reshape_4d(ctx, score, n_comp, nc, 1, ns);
+                    } else {
+                        var bm = ggml::fill(ctx, ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_blk, nc * ns, 1), -1.0 / 0.0);
+                        bm = ggml::set_rows(ctx, bm, zeros, ggml::reshape_3d(ctx, bsel, k_b, nc * ns, 1));
+                        bm = ggml::reshape_2d(ctx, ggml::repeat_4d(ctx, bm, bs, n_blk, nc * ns, 1), bs * n_blk, nc * ns);
+                        bm = ggml::reshape_4d(ctx, ggml::cont(ctx, ggml::view_2d(ctx, bm, n_comp, nc * ns, ggml::nb(bm, 1), 0)), n_comp, nc, 1, ns);
+                        score = ggml::add(ctx, score, bm);
+                    }
+                }
+                parts_top_k.push(ggml::top_k(ctx, score, min(n_comp, hp.indexer_top_k) as i32));
+                t0 += nc;
             }
-            top_k = ggml::cont(ctx, ggml::top_k(ctx, score, min(n_comp, hp.indexer_top_k) as i32));
+            if pick_blk {
+                ds41_cand_sel = ds41_join(ctx, parts_sel);
+                // computed here: else this layer's scores stay allocated until the first consumer layer
+                ggml::build_forward_expand(b.gf, ds41_cand_sel);
+            }
+            top_k = ggml::cont(ctx, ds41_join(ctx, parts_top_k));
             ds41_topk[il] = top_k;
         }
         assert(top_k.p != 0);
@@ -7467,7 +7588,8 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
         let raw_mask = b.inp.mask_swa;
         let k_sel = ggml::ne(top_k, 0);
         let n_raw = ggml::ne(raw_k, 2);
-        let gather = (ns == 1 && nt <= 32) || nt == ns;
+        // few queries per stream, with flash attention (its F16 masks): [window | the query's top-k rows], one stream per query
+        let gather = c.flash_attn && ((ns == 1 && nt <= 32) || nt == ns);
         if gather {
             // the picked rows sorted (the attention sums them in that order), the keys gathered once per source pair
             if ds41_sel[topk_src].p == 0 {
@@ -7501,14 +7623,14 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
                 sel_mask = ggml::cast(ctx, ggml::reshape_4d(ctx, sel_mask, k_sel, 1, 1, nt), ggml::TYPE_F16);
                 ds41_mask[topk_src] = ggml::concat(ctx, ggml::reshape_4d(ctx, raw_mask, ggml::ne(raw_mask, 0), 1, 1, nt), sel_mask, 0);
             }
-            out = ds_fa(b, m, q, k_all, ds41_mask[topk_src], ly.attn_sinks, 0, kq_scale);
+            out = ds_fa(b, m, c, q, k_all, ds41_mask[topk_src], ly.attn_sinks, 0, kq_scale);
         } else {
             var comp_k = ggml::view_4d(ctx, comp_all, d, 1, n_comp, ns, ggml::nb(comp_all, 1), ggml::nb(comp_all, 2), ggml::nb(comp_all, 3), 0);
             comp_k = if ggml::tensor_type(comp_k) != tkr { ggml::cast(ctx, comp_k, tkr) } else { ggml::cont(ctx, comp_k) };
             let k_all = ggml::concat(ctx, raw_k, comp_k, 2);
             let kq_mask = ggml::concat(ctx, raw_mask, build_top_k_mask(b, mask_c, top_k), 0);
             let n_kv_max = min(ggml::ne(raw_mask, 0), hp.n_swa) + k_sel;
-            out = ds_fa(b, m, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
+            out = ds_fa(b, m, c, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
         }
     }
     out = ggml::reshape_3d(ctx, out, d, n_head, nt);
@@ -11114,6 +11236,8 @@ var measured_sizes: i64[2];
 fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure: bool = false, split_only: bool = false,
                reserve: bool = false) -> i64 {
     drop_graph();
+    // a graph only allocated (probe, measure, reserve): deepseek4's plans of their largest sizes
+    if measure || split_only || reserve { ds_reserve_plans(c, m, sh.n_tokens); }
     let n_tokens = sh.n_tokens;
     let n_outputs = sh.n_outputs;
     let gctx = ggml::init_graph(MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(MAX_NODES, false));
@@ -11593,6 +11717,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             fill_mask(mask, base_cache(s0 + sl), b.n_kv, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, alibi, causal);
         }
         if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
+        if b.inp.mask_lid.p != 0 && ggml::allocated(b.inp.mask_lid) { set_mask(b.inp.mask_lid, mask); }
         if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
             take_mask_rows(mask, b.n_kv, take, cut);
             set_mask(b.inp.out_mask, cut);
