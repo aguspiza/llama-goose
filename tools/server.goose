@@ -2030,7 +2030,7 @@ fn finish(s: i64) {
 
 // prompt_clear: the slot's tokens forgotten, their cells free.
 fn forget(s: i64) {
-    context::keep_first(c, m, s, 0);
+    keep_first(s, 0);
     drop_checkpoints(s);
     drop_media(s, 0);
     slots[s].n = 0;
@@ -2130,7 +2130,7 @@ fn preempt_slot(i: i64, tokens: i32[>..]&, pos: i64[>..]&, seqs: u64[>..]&, want
     slots[victim].n_kv -= n_removed;
     if !slots[victim].paused { slots[victim].preempt_n = slots[victim].n_kv; }
     // its cells freed, its tokens and checkpoints kept
-    context::keep_first(c, m, victim, 0);
+    keep_first(victim, 0);
     slots[victim].n_kv = 0;
     slots[victim].paused = true;
     slots[victim].preempt_epoch = n_slot_release;
@@ -2372,7 +2372,7 @@ fn start_waiting_slots() {
             forget(s);
             let n_all = slots[d].n_kv;
             for k in n_donor { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
-            if n_donor == n_all { context::seq_cp(c, d, s, -1, -1); } else { context::seq_cp(c, d, s, 0, n_donor); }
+            if n_donor == n_all { seq_cp(d, s, -1, -1); } else { seq_cp(d, s, 0, n_donor); }
             slots[s].n = n_donor;
             slots[s].n_kv = n_donor;
         } else {
@@ -2579,7 +2579,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // not inside an image: from its start
     var n_keep = media_floor(n_past);
     while true {
-        n_past = context::keep_first(c, m, s, n_keep);
+        n_past = keep_first(s, n_keep);
         n_keep = media_floor(n_past);
         if n_keep == n_past { break; }
     }
@@ -2643,8 +2643,8 @@ fn step() {
         let n_left = slots[s].n_kv - n_keep;
         let n_discard = clamp(if t_n_discard != 0 { t_n_discard } else { n_left / 2 }, 0, max(0, n_left - 1));
         write_stderr(str("slot context shift, id ", s, ", n_keep = ", n_keep, ", n_left = ", n_left, ", n_discard = ", n_discard, "\n"));
-        context::seq_rm(c, s, n_keep, n_keep + n_discard);
-        context::seq_add(c, s, n_keep + n_discard, slots[s].n_kv, -n_discard);
+        seq_rm(s, n_keep, n_keep + n_discard);
+        seq_add(s, n_keep + n_discard, slots[s].n_kv, -n_discard);
         // the tokens after those dropped moved back, the one to decode next with them
         let at = s * c.n_ctx_seq;
         for i in n_keep + n_discard..slots[s].n { slot_tokens[at + i - n_discard] = slot_tokens[at + i]; }
@@ -2772,6 +2772,16 @@ fn step() {
             if slots[s].out >= i && slots[s].out < i + n { whose.push(s); }
         }
         context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs);
+        // the draft model decodes the batch too (common_speculative_process)
+        if has_draft {
+            var cmd = DraftCmd { op: DraftOp.Decode, .. };
+            for j in i..i + n { cmd.data.append([tokens[j] as i64, pos[j], seqs[j] as! i64]); }
+            if !draft_cmd(cmd).ok {
+                write_stderr("srv  update_slots: failed to process speculative batch\n");
+                fail_all("decode() failed: failed to process speculative batch");
+                return;
+            }
+        }
         // a draft is checked with all its logits at hand (post_decode)
         for s in want {
             let end = slots[s].out + slots[s].n_draft;
@@ -2792,6 +2802,214 @@ fn step() {
         nb = n_batch;
     }
 }
+
+//
+// the draft model of draft-simple (-md), in a worker thread with its own
+// model, context and vocabulary (ADR 0020); the server asks and waits
+//
+
+enum DraftOp { Decode, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, Quit }
+// Decode: (token, position, sequences) triples; Draft: (slot, last token, its position, longest draft)
+// for each slot; the others: their arguments in a, b, c, d
+struct DraftCmd { op: DraftOp, a: i64 = 0, b: i64 = 0, c: i64 = 0, d: i64 = 0, data: i64[>..] = [] }
+// Draft: for each slot, the draft's length and its tokens; KeepFirst: what it kept
+struct DraftDone { ok: bool = true, data: i64[>..] = [] }
+struct DraftInit {
+    path: u8[..1024], n_ctx: i64, n_seq: i64, unified: bool, n_ubatch: i64, n_threads: i32, ngl: i64,
+    flash_attn: bool, flash_attn_auto: bool, v_trans: bool, n_max: i64, n_min: i64, p_min: f32, n_vocab_tgt: i64,
+}
+// what the server checks the draft model with
+struct DraftInfo {
+    vtype: vocab::Type, add_bos: bool, bos: i32, add_eos: bool, eos: i32, n_vocab: i64, texts: u64,
+    kv_rows: bool, recurrent: bool, swa: bool,
+}
+
+var has_draft = false;
+
+fn draft_cmd(cmd: DraftCmd&) -> DraftDone {
+    guard has_draft else { return DraftDone { .. }; }
+    qput(copy(cmd));
+    return qget<DraftDone>();
+}
+
+// A command of its arguments alone.
+fn draft_op(op: DraftOp, a: i64, b: i64 = 0, c2: i64 = 0, d: i64 = 0) -> DraftDone {
+    var cmd = DraftCmd { op: op, a: a, b: b, c: c2, d: d, .. };
+    return draft_cmd(cmd);
+}
+
+// The memory operations, on the model's cache and the draft model's (server_slot_mem).
+fn keep_first(s: i64, n: i64) -> i64 {
+    draft_op(DraftOp.KeepFirst, s, n);
+    return context::keep_first(c, m, s, n);
+}
+fn seq_rm(s: i64, p0: i64, p1: i64) {
+    draft_op(DraftOp.SeqRm, s, p0, p1);
+    context::seq_rm(c, s, p0, p1);
+}
+fn seq_cp(src: i64, dst: i64, p0: i64, p1: i64) {
+    draft_op(DraftOp.SeqCp, src, dst, p0, p1);
+    context::seq_cp(c, src, dst, p0, p1);
+}
+fn seq_add(s: i64, p0: i64, p1: i64, delta: i64) {
+    draft_op(DraftOp.SeqAdd, s, p0, p1, delta);
+    context::seq_add(c, s, p0, p1, delta);
+}
+
+// FNV-1a of the texts of tokens 5 on (SPEC_VOCAB_CHECK_START_TOKEN_ID), up to n.
+fn vocab_texts(n: i64) -> u64 {
+    var h: u64 = 14695981039346656037;
+    for i in 5..n {
+        for b in vocab::token_text(i) { h = (h ^ b) * 1099511628211; }
+        h = (h ^ 0xff) * 1099511628211;
+    }
+    return h;
+}
+
+thread_fn draft_worker() {
+    let init = qget<DraftInit>();
+    var dm = model::Model { .. };
+    model::n_gpu_layers = init.ngl;
+    model::load(dm, init.path);
+    var dc = context::Context { n_ubatch: init.n_ubatch, .. };
+    dc.n_threads = init.n_threads;
+    dc.unified = init.unified;
+    dc.n_seq_max = init.n_seq;
+    dc.n_outputs_max = init.n_seq;
+    dc.flash_attn = init.flash_attn;
+    dc.flash_attn_auto = init.flash_attn_auto;
+    dc.v_trans = init.v_trans;
+    context::init(dc, dm, init.n_ctx);
+    qput(DraftInfo {
+        vtype: vocab::vtype, add_bos: vocab::add_bos, bos: vocab::special_bos_id, add_eos: vocab::add_eos,
+        eos: vocab::special_eos_id, n_vocab: vocab::n_tokens(), texts: vocab_texts(min(vocab::n_tokens(), init.n_vocab_tgt)),
+        kv_rows: context::uses_kv_rows(dc, dm), recurrent: context::any_recurrent(dm), swa: dc.n_swa_cells > 0,
+    });
+    // its sampler: top-k 10, whose first candidate is drafted
+    var ch = sampler::Chain { .. };
+    var sp = sampler::Params { top_k: 10, .. };
+    sp.order.clear();
+    sp.order.push(sampler::Kind.TopK);
+    sampler::init(ch, sp);
+    let n_vocab = vocab::n_tokens();
+    loop {
+        let cmd = qget<DraftCmd>();
+        var done = DraftDone { .. };
+        match cmd.op {
+            Decode => {
+                var toks: i32[>..] = [];
+                var pos: i64[>..] = [];
+                var seqs: u64[>..] = [];
+                for j in cmd.data.len / 3 {
+                    toks.push(cmd.data[3 * j] as! i32);
+                    pos.push(cmd.data[3 * j + 1]);
+                    seqs.push(cmd.data[3 * j + 2] as! u64);
+                }
+                if context::fits(seqs) {
+                    var logits: f32[>..] = [];
+                    context::decode_seqs(dc, dm, toks, pos, seqs, logits, [(toks.len - 1) as! i32]);
+                } else {
+                    done.ok = false;
+                }
+            },
+            Draft => {
+                // the last token of each slot, then a token at a time for those still drafting
+                let n = cmd.data.len / 4;
+                var drafts: i32[>..] = [];      // n_max tokens of room for each
+                var lens: i64[>..] = [];
+                var on: bool[>..] = [];
+                var toks: i32[>..] = [];
+                var pos: i64[>..] = [];
+                var seqs: u64[>..] = [];
+                for j in n {
+                    lens.push(0);
+                    on.push(true);
+                    toks.push(cmd.data[4 * j + 1] as! i32);
+                    pos.push(cmd.data[4 * j + 2]);
+                    seqs.push(1 << cmd.data[4 * j]);
+                }
+                drafts.resize(n * init.n_max, 0);
+                var i = 0;
+                while toks.len > 0 {
+                    var logits: f32[>..] = [];
+                    var outs: i32[>..] = [];
+                    for k in toks.len { outs.push(k as! i32); }
+                    context::decode_seqs(dc, dm, toks, pos, seqs, logits, outs);
+                    var row = 0;
+                    toks.clear();
+                    pos.clear();
+                    seqs.clear();
+                    for j in n {
+                        guard on[j] else { continue; }
+                        sampler::reset(ch);
+                        var cands: sampler::Cand[>..] = [];
+                        sampler::sample(ch, cands, logits[row * n_vocab..(row + 1) * n_vocab]);
+                        row++;
+                        let id = cands[0].id;
+                        if cands[0].p < init.p_min { on[j] = false; continue; }
+                        drafts[j * init.n_max + lens[j]] = id;
+                        lens[j]++;
+                        let n_max = cmd.data[4 * j + 3];
+                        if init.n_max <= lens[j] || (n_max > 0 && n_max <= lens[j]) { on[j] = false; continue; }
+                        toks.push(id);
+                        pos.push(cmd.data[4 * j + 2] + i + 1);
+                        seqs.push(1 << cmd.data[4 * j]);
+                    }
+                    i++;
+                }
+                for j in n {
+                    let len = if lens[j] < init.n_min { 0 } else { lens[j] };
+                    done.data.push(len);
+                    for t in drafts[j * init.n_max..j * init.n_max + len] { done.data.push(t); }
+                }
+            },
+            KeepFirst => { done.data.push(context::keep_first(dc, dm, cmd.a, cmd.b)); },
+            SeqRm => { context::seq_rm(dc, cmd.a, cmd.b, cmd.c); },
+            SeqCp => { context::seq_cp(dc, cmd.a, cmd.b, cmd.c, cmd.d); },
+            SeqAdd => { context::seq_add(dc, cmd.a, cmd.b, cmd.c, cmd.d); },
+            Quit => { return; },
+        }
+        qput(done);
+    }
+}
+
+// The draft model of -md, when draft-simple drafts (common_speculative_init_from_params):
+// loaded after the model, and checked against it (common_speculative_are_compatible).
+fn start_draft(n_slots: i64) {
+    let p = arg::spec;
+    guard p.draft_model.len > 0 && contains(p.types, speculative::Type.DraftSimple) else { return; }
+    // what is not ported yet with a draft model
+    if mm { die("-md with --mmproj: not ported yet"); }
+    if cache_on || disk_on || slot_save_path.len > 0 || checkpointing() || model::has_encoder(m) {
+        die("-md with the prompt cache (--cache-ram 0 turns it off), --slot-save-path, a model with checkpoints or an encoder: not ported yet");
+    }
+    log(str("common_speculative_init_result: loading draft model '", p.draft_model, "'"));
+    var path: u8[..1024] = [];
+    path.append(p.draft_model);
+    var dl = DraftInit {
+        path: path, n_ctx: c.n_ctx, n_seq: n_slots, unified: c.unified,
+        n_ubatch: if p.draft_n_ubatch > 0 { min(n_batch, p.draft_n_ubatch) } else { c.n_ubatch },
+        n_threads: if p.draft_threads > 0 { p.draft_threads as! i32 } else { c.n_threads }, ngl: p.draft_ngl,
+        flash_attn: c.flash_attn, flash_attn_auto: c.flash_attn_auto, v_trans: c.v_trans,
+        n_max: max(0, p.draft_n_max), n_min: p.draft_n_min, p_min: p.draft_p_min, n_vocab_tgt: vocab::n_tokens(),
+    };
+    qput(dl);
+    let d = qget<DraftInfo>();
+    has_draft = true;
+    if d.recurrent || d.swa { die("a draft model with a recurrent state or a sliding window: not ported yet"); }
+    let n = vocab::n_tokens();
+    let ok = d.vtype == vocab::vtype &&
+        d.add_bos == vocab::add_bos && (!d.add_bos || d.bos == vocab::special_bos_id) &&
+        d.add_eos == vocab::add_eos && (!d.add_eos || d.eos == vocab::special_eos_id) &&
+        abs(d.n_vocab - n) <= 128 && d.texts == vocab_texts(min(n, d.n_vocab));
+    if !ok {
+        write_stderr("spec common_specu: the target and draft vocabs are not compatible\n");
+        log("srv    load_model: failed to initialize speculative decoding context: draft model vocab type must match target model to use speculation");
+        qput(DraftCmd { op: DraftOp.Quit, .. });
+        has_draft = false;
+    }
+}
+var draft_thread = -1;
 
 // Slot s starts to generate after the tokens in the cache (common_speculative_begin).
 fn begin_drafts(s: i64) {
@@ -2820,6 +3038,10 @@ fn make_drafts() {
         if n > 0 && !slots[s].replay { drafting.push(s); n_max.push(n); }
     }
     for i in speculative::impls.len {
+        if speculative::impls[i] == speculative::Type.DraftSimple {
+            draft_with_model(i, drafting, n_max);
+            continue;
+        }
         for s, k in drafting {
             guard slots[s].n_draft == 0 else { continue; }
             var text: i32[>..] = [];
@@ -2836,6 +3058,30 @@ fn make_drafts() {
                 context::state_seq_get_data(c, m, s, spec_state, true);
             }
         }
+    }
+    // the draft model forgets what it drafted: it decodes the batch of the draft with the model's
+    for s in drafting { draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1); }
+}
+
+// draft-simple's drafts for the slots of drafting still without one, made by the draft model.
+fn draft_with_model(i: i64, drafting: const i64[:], n_max: const i64[:]) {
+    var cmd = DraftCmd { op: DraftOp.Draft, .. };
+    for s, k in drafting {
+        guard slots[s].n_draft == 0 else { continue; }
+        cmd.data.append([s, slot_tokens[s * c.n_ctx_seq + slots[s].n - 1], slots[s].n_kv, n_max[k]]);
+    }
+    guard cmd.data.len > 0 else { return; }
+    let done = draft_cmd(cmd);
+    var at = 0;
+    for j in cmd.data.len / 4 {
+        let s = cmd.data[4 * j];
+        let n = done.data[at];
+        let to = s * c.n_ctx_seq + slots[s].n;
+        for t, k in done.data[at + 1..at + 1 + n] { slot_tokens[to + k] = t as! i32; }
+        at += 1 + n;
+        slots[s].n_draft = n;
+        slots[s].n_drafted += n;
+        if n > 0 { speculative::last_impl[s] = i; }
     }
 }
 
@@ -2921,7 +3167,7 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         slots[s].n_accepted += if replay { n_accepted - 1 } else { n_accepted };    // its last one is not the draft's
         slots[s].n += n_accepted;
         slots[s].n_kv = slots[s].n;
-        context::keep_first(c, m, s, slots[s].n);
+        keep_first(s, slots[s].n);
     }
     var more = false;
     for tok in ids {
@@ -4688,6 +4934,10 @@ fn ftype_of(ft: i64) -> const u8[:] {
 
 // The engine's startup: the arguments, the model, its context and templates.
 fn setup() {
+    // the draft model's worker, started before anything is loaded: it copies the globals as they are now
+    if arg::spec.draft_model.len > 0 && contains(arg::spec.types, speculative::Type.DraftSimple) {
+        draft_thread = thread_spawn(draft_worker);
+    }
     let p = arg::params;
     var n_ctx = p.n_ctx;
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
@@ -4824,7 +5074,9 @@ fn setup() {
         }
     }
     for s in n_slots { slots.push(Slot { .. }); }
-    speculative::init(arg::spec, n_slots);
+    start_draft(n_slots);
+    let spec_err = speculative::init(arg::spec, n_slots, has_draft);
+    if spec_err.len > 0 { log(str("srv    load_model: failed to initialize speculative decoding context: ", spec_err)); }
     if speculative::impls.len > 0 && !context::state_supported(m) {
         die("--spec-type with this model's memory: not ported yet");
     }
@@ -4904,5 +5156,9 @@ fn main() {
     engine(box);
     flush_prompt_cache();
     speculative::finish();
+    if has_draft {
+        qput(DraftCmd { op: DraftOp.Quit, .. });
+        thread_wait(draft_thread);
+    }
     thread_wait(http_thread);
 }

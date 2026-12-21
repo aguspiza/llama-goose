@@ -81,7 +81,7 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 The differences, all known:
 
 - The options of what is not ported (LoRA, control vectors, speculative
-  decoding with a draft model, or in `llama-cli`, devices and RPC, the CPU masks and priorities, the router
+  decoding outside the server, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
 - The system config files (`config.ini`, read through `common/preset`) and
@@ -601,9 +601,41 @@ tokens, Qwen3 0.6B, `-t 8`), in tokens per second:
 
 A text that repeats nothing gets no drafts and no gain.
 
-Not ported: the types with a draft model or head (`draft-*`), the
-`--spec-synth-*` benchmark options, and the statistics llama-server logs at
-`-lv 4`.
+With a draft model (`-md`, `--spec-type draft-simple`), a smaller model of
+the same vocabulary drafts, greedily, up to `--spec-draft-n-max` tokens (3).
+It runs in a Goose worker thread with its own model, context and vocabulary
+([ADR 0020](../decisions/0020-draft-model-in-a-worker-thread.md)). The
+server sends it every batch the model decodes, the cells removed, copied and
+moved, and the drafts to make, and waits for each answer. Two things of the
+port's C kept one copy per process, which a second model overwrote: the CPU
+backend's thread pool, now each model's, and the memory of a graph's nodes,
+now one per thread. llama-server checks the two vocabularies the same way
+(type, BOS and EOS, sizes within 128, the texts of the tokens from 5 on),
+and without `--spec-type draft-simple` it does not draft with the model.
+
+Compared with `scripts/compare-spec.sh` (the 12 requests, `-t 4 -c 4096
+--cache-ram 0`), the texts, tokens and draft counts are llama-server's:
+
+- Qwen3 0.6B as its own draft (1509 tokens drafted, 1441 accepted);
+- Qwen3-VL 2B with Qwen3 0.6B as the draft (1710, 1268);
+- `ngram-mod,draft-simple` with `--spec-draft-n-max 8` (2559, 1863).
+
+With a draft that large for its target it does not pay, in llama-server
+either: on the chat that copies code (600 tokens, `-t 8`), Qwen3-VL 2B makes
+16.7 tokens per second alone on the CPU and 9.1 with Qwen3 0.6B drafting
+(llama-server 17.4 and 9.9), 20.9 and 13.4 on Vulkan, though 439 of the 480
+drafted tokens are accepted. Decoding the draft model costs about as much as
+the batches save. It pays with a target several times larger than its draft.
+
+Not yet with a draft model: the prompt cache in RAM and on disk and the
+slot files, which keep the draft's state too in llama-server; models with
+checkpoints (a sliding window, a recurrent state), as the target or as the
+draft; an image projector. The server refuses them when it starts.
+
+Not ported: the types with a draft head (`draft-mtp`, `draft-eagle3`,
+`draft-dflash` and its kin), the probabilistic draft
+(`--spec-draft-sampling probabilistic`), the `--spec-synth-*` benchmark
+options, and the statistics llama-server logs at `-lv 4`.
 
 ### Slot files (--slot-save-path)
 

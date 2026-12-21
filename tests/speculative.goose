@@ -55,7 +55,7 @@ fn run(line: const u8[:]) {
                 }
                 if nums[12] >= 0 { p.lookup_static.append(cache_file(nums[12])); }
             }
-            speculative::init(p, 2);
+            speculative::init(p, 2, false);
         },
         'H', 'P' => {
             let s = nums[0];

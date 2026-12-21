@@ -25,10 +25,11 @@ struct ggml_context * lg_init(int64_t mem_size, bool no_alloc) {
 }
 
 // A context for a graph's nodes in memory kept from one graph to the next
-// (llama.cpp's buf_compute_meta): one such context at a time.
+// (llama.cpp's buf_compute_meta): one such context at a time in each thread,
+// as each Goose worker has its own globals (the draft model's, ADR 0020).
 struct ggml_context * lg_init_graph(int64_t mem_size) {
-    static void * mem;
-    static int64_t size;
+    static _Thread_local void * mem;
+    static _Thread_local int64_t size;
     if (mem_size > size) { free(mem); mem = malloc((size_t) mem_size); size = mem_size; }
     struct ggml_init_params p = { (size_t) mem_size, mem, true };
     return ggml_init(p);
@@ -69,10 +70,10 @@ bool lg_tensor_allocated(const struct ggml_tensor * t) { return t->buffer != NUL
 #include "gguf.h"
 #include "goose.h"
 
-// A NUL-terminated copy of a Goose string, valid until the next call.
+// A NUL-terminated copy of a Goose string, valid until the next call of its thread.
 static const char * lg_cstr(lg_bytes s) {
-    static char * buf = NULL;
-    static int64_t cap = 0;
+    static _Thread_local char * buf = NULL;
+    static _Thread_local int64_t cap = 0;
     if (s.len + 1 > cap) {
         cap = s.len + 1;
         buf = (char *) realloc(buf, (size_t) cap);

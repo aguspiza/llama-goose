@@ -1025,11 +1025,30 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                     let t, ok = speculative::type_from_name(name);
                     if !ok { invalid(str("unknown speculative type: ", name)); }
                     if t == speculative::Type.None { none = true; types.clear(); }
-                    else if !speculative::is_ngram(t) { invalid("not ported"); }
+                    else if !speculative::is_ported(t) { invalid("not ported"); }
                     types.push(t);
                 }
             };
             spec.types.append(types);
+        },
+        SpecDraftModel => { if ex_cur != Example.Server { invalid("not ported"); } spec.draft_model.clear(); spec.draft_model.append(v); },
+        SpecDraftNMax => { if n < 0 { invalid("invalid value"); } spec.draft_n_max = n; },
+        SpecDraftNMin => { spec.draft_n_min = n; },
+        SpecDraftPMin => { spec.draft_p_min = stof(v); },
+        SpecDraftNUbatch => { if n < 0 { invalid("invalid value"); } spec.draft_n_ubatch = n; },
+        SpecDraftThreads => {
+            spec.draft_threads = n;
+            if spec.draft_threads <= 0 { spec.draft_threads = cpu_count(); }
+        },
+        SpecDraftNgl => {
+            if v == "auto" { spec.draft_ngl = -1; }
+            else if v == "all" { spec.draft_ngl = -2; }
+            else { spec.draft_ngl = stoi(v); }
+            if !supports_gpu_offload() {
+                write_stderr("warning: no usable GPU found, --gpu-layers-draft option will be ignored\n");
+                write_stderr("warning: one possible reason is that llama.cpp was compiled without GPU support\n");
+                write_stderr("warning: consult docs/build.md for compilation instructions\n");
+            }
         },
         LookupCacheStatic => { spec.lookup_static.clear(); spec.lookup_static.append(v); },
         LookupCacheDynamic => { spec.lookup_dynamic.clear(); spec.lookup_dynamic.append(v); },

@@ -561,6 +561,7 @@ struct Model {
     gpu_weight_bytes: i64 = 0,    // and the GPU's
     lazy_ple: bool = false,       // per_layer_tok_embd read as it is used (--lazy-mode)
     backend: ggml::Backend,
+    threadpool: u64 = 0,          // the CPU backend's threads (llama::use_threadpool), each model's own
     gpu: i64 = -1,                // the registry's device the layers are offloaded to, or -1
     gpu_backend: ggml::Backend,
     gpu_buft: ggml::Buft,         // its buffer type, and its host one (pinned memory)

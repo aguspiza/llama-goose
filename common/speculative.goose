@@ -1,11 +1,14 @@
 // llama.cpp's speculative decoding, what drafts the tokens: the n-gram
 // types, which look for what followed the last tokens earlier in the
 // history (--spec-type ngram-simple, ngram-map-k, ngram-map-k4v, ngram-mod,
-// ngram-cache). The program decodes a draft with the token before it in one
-// batch, and keeps what the model would have sampled (tools/server.goose).
-// Not ported: the types with a draft model or head (draft-*), the
-// statistics (only logged at -lv 4), --spec-synth-*.
-// port-of: common/speculative.cpp (ngram-*), common/ngram-map.cpp, common/ngram-mod.cpp
+// ngram-cache), and draft-simple, a small model of the same vocabulary
+// (-md), which tools/server.goose runs in a worker thread (ADR 0020). The
+// program decodes a draft with the token before it in one batch, and keeps
+// what the model would have sampled.
+// Not ported: the types with a draft head (draft-mtp, draft-eagle3,
+// draft-dflash and its kin), the statistics (only logged at -lv 4),
+// --spec-synth-*.
+// port-of: common/speculative.cpp (ngram-*, draft-simple's parameters), common/ngram-map.cpp, common/ngram-mod.cpp
 import std;
 import os;
 import .ngram_cache;
@@ -40,8 +43,8 @@ fn type_from_name(name: const u8[:]) -> Type, bool {
     return Type.None, false;
 }
 
-fn is_ngram(t: Type) -> bool {
-    return match t { NgramSimple, NgramMapK, NgramMapK4v, NgramMod, NgramCache => true, _ => false };
+fn is_ported(t: Type) -> bool {
+    return match t { NgramSimple, NgramMapK, NgramMapK4v, NgramMod, NgramCache, DraftSimple => true, _ => false };
 }
 
 // An n-gram of n tokens looked up, and the m after it drafted.
@@ -55,8 +58,15 @@ root struct Params {
     simple: MapParams = MapParams { .. },
     map_k: MapParams = MapParams { .. },
     map_k4v: MapParams = MapParams { .. },
+    draft_n_max: i64 = 3,           // draft-simple: the longest and shortest draft,
+    draft_n_min: i64 = 0,
+    draft_p_min: f32 = 0.0,         // and the least probability of its tokens
+    draft_ngl: i64 = -1,            // its model's layers on the GPU, threads and ubatch (0: the main model's)
+    draft_threads: i64 = -1,
+    draft_n_ubatch: i64 = 0,
     lookup_static: u8[>..] = [],    // the files of ngram-cache
     lookup_dynamic: u8[>..] = [],
+    draft_model: u8[>..] = [],      // -md
 }
 
 // common_speculative_type_name_str
@@ -404,14 +414,17 @@ fn n_max(p: Params&) -> i64 {
     for t in p.types {
         n = max(n, match t {
             NgramSimple => p.simple.m, NgramMapK => p.map_k.m, NgramMapK4v => p.map_k4v.m,
-            NgramMod => p.mod_max, NgramCache => CACHE_DRAFT, _ => 0,
+            NgramMod => p.mod_max, NgramCache => CACHE_DRAFT, DraftSimple => max(0, p.draft_n_max), _ => 0,
         });
     }
     return n;
 }
 
-// common_speculative_init, for n_seq sequences: without a drafter in p.types there is nothing to draft with.
-fn init(p: Params&, n_seq: i64) {
+// common_speculative_init, for n_seq sequences: without a drafter in p.types
+// there is nothing to draft with. has_draft: the program has the draft
+// model that draft-simple needs; without it, nothing drafts and init gives
+// the error that llama-server logs.
+fn init(p: Params&, n_seq: i64, has_draft: bool) -> const u8[:] {
     impls.clear();
     last_impl.clear();
     last_impl.resize(n_seq, -1);
@@ -420,8 +433,12 @@ fn init(p: Params&, n_seq: i64) {
     mod_seqs.clear();
     cache_seqs.clear();
     // in the order they are tried
-    for kind in [Type.NgramSimple, Type.NgramMapK, Type.NgramMapK4v, Type.NgramMod, Type.NgramCache] {
+    for kind in [Type.NgramSimple, Type.NgramMapK, Type.NgramMapK4v, Type.NgramMod, Type.NgramCache, Type.DraftSimple] {
         guard contains(p.types, kind) else { continue; }
+        if kind == Type.DraftSimple && !has_draft {
+            impls.clear();
+            return "draft-simple requires a draft context";
+        }
         match kind {
             NgramSimple => { simple = p.simple; },
             NgramMapK, NgramMapK4v => {
@@ -445,6 +462,7 @@ fn init(p: Params&, n_seq: i64) {
     }
     hashes.clear();
     hashes.resize(maps.len * HASH_SIZE, 0);
+    return "";
 }
 
 // common_speculative_begin: sequence s generates from here, after the tokens inp.

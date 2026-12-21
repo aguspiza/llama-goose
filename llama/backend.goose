@@ -8,8 +8,9 @@ namespace llama;
 // what --fit measures, and the scheduler and what it asks the devices.
 
 extern fn default_threads() -> i32 = "lg_default_threads";
-// The backend's threads kept between graphs, not started at each one.
-extern fn use_threadpool(b: ggml::Backend, n_threads: i32) = "lg_use_threadpool";
+// The backend's threads kept between graphs, not started at each one: a new
+// pool, the backend's last one (old, 0 for none) freed.
+extern fn use_threadpool(b: ggml::Backend, n_threads: i32, old: u64) -> u64 = "lg_use_threadpool";
 extern fn set_quiet(q: i32) = "lg_set_quiet";
 
 // For --fit: the host memory's total; the bytes ctx's tensors would take,

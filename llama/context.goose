@@ -321,7 +321,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     make_cache(c, m, if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 });
     warn_v_padding(c, m);
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
-    llama::use_threadpool(m.backend, c.n_threads);
+    m.threadpool = llama::use_threadpool(m.backend, c.n_threads, m.threadpool);
     drop_graph();
     if m.gpu >= 0 {
         // the cache of the offloaded layers on the GPU (offload_kqv); the
