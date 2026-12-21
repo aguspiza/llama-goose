@@ -6812,33 +6812,68 @@ fn build_qwen4exp(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 // complete (their cache rows, first positions and the state rows they
 // read), the state rows each token's compressor values persist into, and
 // how many blocks each token sees (dsv4_build_comp_plan, no rollback)
-root struct DsPlan {
-    state_pos: i32[>..] = [],
-    n_visible: i32[>..] = [],
-    n_kv: i64 = 0,
-    write_idxs: i64[>..] = [],
-    write_pos: i32[>..] = [],
-    read_idxs: i32[>..] = [],
-    persist_src: i32[>..] = [],
-    persist_dst: i32[>..] = [],
-}
+// A plan's lists are runs of the ds_* lists below, which the plans of a
+// ubatch fill one after the other: where each run starts, and its length,
+// in the order of the lists. (Not a struct of lists: a worker thread can
+// copy only flat globals.)
+struct DsPlan { n_kv: i64 = 0, at: i64[7] = [0; 7], len: i64[7] = [0; 7] }
 var ds_csa = DsPlan { .. };
 var ds_hca = DsPlan { .. };
 var ds_lid = DsPlan { .. };
+var ds_state_pos: i32[>..] = [];
+var ds_n_visible: i32[>..] = [];
+var ds_write_idxs: i64[>..] = [];
+var ds_write_pos: i32[>..] = [];
+var ds_read_idxs: i32[>..] = [];
+var ds_persist_src: i32[>..] = [];
+var ds_persist_dst: i32[>..] = [];
+
+fn ds_state_pos_of(p: DsPlan) -> const i32[:] { ds_state_pos[p.at[0]..p.at[0] + p.len[0]] }
+fn ds_n_visible_of(p: DsPlan) -> const i32[:] { ds_n_visible[p.at[1]..p.at[1] + p.len[1]] }
+fn ds_write_idxs_of(p: DsPlan) -> const i64[:] { ds_write_idxs[p.at[2]..p.at[2] + p.len[2]] }
+fn ds_write_pos_of(p: DsPlan) -> const i32[:] { ds_write_pos[p.at[3]..p.at[3] + p.len[3]] }
+fn ds_read_idxs_of(p: DsPlan) -> const i32[:] { ds_read_idxs[p.at[4]..p.at[4] + p.len[4]] }
+fn ds_persist_src_of(p: DsPlan) -> const i32[:] { ds_persist_src[p.at[5]..p.at[5] + p.len[5]] }
+fn ds_persist_dst_of(p: DsPlan) -> const i32[:] { ds_persist_dst[p.at[6]..p.at[6] + p.len[6]] }
+
+fn ds_clear() {
+    ds_state_pos.clear();
+    ds_n_visible.clear();
+    ds_write_idxs.clear();
+    ds_write_pos.clear();
+    ds_read_idxs.clear();
+    ds_persist_src.clear();
+    ds_persist_dst.clear();
+}
+
+// A plan's lists, made by its builder, after those of the plans before it.
+fn ds_keep(p: DsPlan&, state_pos: const i32[:], n_visible: const i32[:], write_idxs: const i64[:], write_pos: const i32[:],
+           read_idxs: const i32[:], persist_src: const i32[:], persist_dst: const i32[:]) {
+    p.at = [ds_state_pos.len, ds_n_visible.len, ds_write_idxs.len, ds_write_pos.len, ds_read_idxs.len,
+            ds_persist_src.len, ds_persist_dst.len];
+    p.len = [state_pos.len, n_visible.len, write_idxs.len, write_pos.len, read_idxs.len, persist_src.len, persist_dst.len];
+    ds_state_pos.append(state_pos);
+    ds_n_visible.append(n_visible);
+    ds_write_idxs.append(write_idxs);
+    ds_write_pos.append(write_pos);
+    ds_read_idxs.append(read_idxs);
+    ds_persist_src.append(persist_src);
+    ds_persist_dst.append(persist_dst);
+}
 
 fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: i64, kv_size: i64, n_stream_c: i64,
            pos: const i64[:], seqs: const u64[:], n_tps: i64) {
-    p.state_pos.clear();
-    p.n_visible.clear();
-    p.write_idxs.clear();
-    p.write_pos.clear();
-    p.read_idxs.clear();
-    p.persist_src.clear();
-    p.persist_dst.clear();
+    var state_pos: i32[>..] = [];
+    var n_visible: i32[>..] = [];
+    var write_idxs: i64[>..] = [];
+    var write_pos: i32[>..] = [];
+    var read_idxs: i32[>..] = [];
+    var persist_src: i32[>..] = [];
+    var persist_dst: i32[>..] = [];
     p.n_kv = 0;
     let n_tokens = pos.len;
     let state_rows = state_size * n_stream_c;
-    for i in n_tokens { p.n_visible.push(0); }
+    for i in n_tokens { n_visible.push(0); }
     // a state row's source: the state's, this ubatch's row, or (before the first position) the zero row after them
     fn source_idx(seq: i64, q: i64) -> i32 {
         guard q >= 0 else { return (state_rows + n_tokens) as i32; }
@@ -6858,10 +6893,10 @@ fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: 
     for i in n_tokens {
         let q = pos[i];
         guard q >= 0 else { continue; }
-        p.state_pos.push((q % ratio) as i32);
-        let n_visible = (q + 1) / ratio;
-        p.n_visible[i] = n_visible as i32;
-        p.n_kv = max(p.n_kv, n_visible);
+        state_pos.push((q % ratio) as i32);
+        let nv = (q + 1) / ratio;
+        n_visible[i] = nv as i32;
+        p.n_kv = max(p.n_kv, nv);
         let seq = ctz(seqs[i]);
         let off = if n_stream_c > 1 { seq * state_size } else { 0 };
         let state_idx = off + q % state_size;
@@ -6872,30 +6907,30 @@ fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: 
         guard (q + 1) % ratio == 0 else { continue; }
         let source_start = q + 1 - ratio;
         let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
-        p.write_idxs.push(cache_off + q / ratio);
-        p.write_pos.push(source_start as i32);
+        write_idxs.push(cache_off + q / ratio);
+        write_pos.push(source_start as i32);
         writes[seq]++;
         if overlap {
             for j in ratio { prev_reads.push(source_idx(seq, source_start - ratio + j)); }
             for j in ratio { cur_reads.push(source_idx(seq, source_start + j)); }
         } else {
-            for j in ratio { p.read_idxs.push(source_idx(seq, source_start + j)); }
+            for j in ratio { read_idxs.push(source_idx(seq, source_start + j)); }
         }
     }
     // a dummy block at the last cache row, masked: its source the token's own row
     fn dummy(seq: i64, i: i64) {
         let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
         let src = source_idx(seq, pos[i]);
-        p.write_idxs.push(cache_off + kv_size - 1);
-        p.write_pos.push(0);
+        write_idxs.push(cache_off + kv_size - 1);
+        write_pos.push(0);
         if overlap {
             for j in ratio { prev_reads.push(src); }
             for j in ratio { cur_reads.push(src); }
         } else {
-            for j in ratio { p.read_idxs.push(src); }
+            for j in ratio { read_idxs.push(src); }
         }
     }
-    if pad_blocks && p.state_pos.len > 0 {
+    if pad_blocks && state_pos.len > 0 {
         // each sequence padded to the reserve plan's block count
         let n_blocks = (max(1, n_tps) + ratio - 1) / ratio;
         var in_ub: u64 = 0;
@@ -6909,26 +6944,27 @@ fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: 
             dummy(s, i);
         }
     }
-    if !pad_blocks && p.state_pos.len > 0 && p.write_idxs.len == 0 {
+    if !pad_blocks && state_pos.len > 0 && write_idxs.len == 0 {
         // the compressor's ops kept in the graph when no block completes
         var i = 0;
         while i < n_tokens && pos[i] < 0 { i++; }
         let seq = ctz(seqs[i]);
         let cache_off = if n_stream_c > 1 { seq * kv_size } else { 0 };
         let src = source_idx(seq, pos[i]);
-        p.write_idxs.push(cache_off + kv_size - 1);
-        p.write_pos.push(0);
-        for j in ratio { p.read_idxs.push(src); }
+        write_idxs.push(cache_off + kv_size - 1);
+        write_pos.push(0);
+        for j in ratio { read_idxs.push(src); }
     }
     if overlap {
-        for x in prev_reads { p.read_idxs.push(x); }
-        for x in cur_reads { p.read_idxs.push(x); }
+        for x in prev_reads { read_idxs.push(x); }
+        for x in cur_reads { read_idxs.push(x); }
     }
     p.n_kv = max(pad_to(p.n_kv, 256), 256);
     var order: i64[>..] = [];
     for j in pr_dst.len { order.push(j); }
     sort(order) { a, b => pr_dst[a] < pr_dst[b] };
-    for j in order { p.persist_src.push(pr_src[j] as i32); p.persist_dst.push(pr_dst[j] as i32); }
+    for j in order { persist_src.push(pr_src[j] as i32); persist_dst.push(pr_dst[j] as i32); }
+    ds_keep(p, state_pos, n_visible, write_idxs, write_pos, read_idxs, persist_src, persist_dst);
 }
 
 // dsv4_build_reserve_comp_plan: a plan of the largest sizes a ubatch of
@@ -6937,26 +6973,28 @@ fn ds_plan(p: DsPlan&, ratio: i64, overlap: bool, pad_blocks: bool, state_size: 
 fn ds_reserve_plan(p: DsPlan&, ratio: i64, overlap: bool, state_size: i64, kv_size: i64, n_stream_c: i64, n_tokens: i64, n_seqs: i64) {
     let n_blocks = n_tokens / ratio + max(1, n_seqs);
     let n_persist = min(n_tokens, state_size * n_stream_c);
-    p.state_pos.clear();
-    p.n_visible.clear();
-    p.write_idxs.clear();
-    p.write_pos.clear();
-    p.read_idxs.clear();
-    p.persist_src.clear();
-    p.persist_dst.clear();
+    var state_pos: i32[>..] = [];
+    var n_visible: i32[>..] = [];
+    var write_idxs: i64[>..] = [];
+    var write_pos: i32[>..] = [];
+    var read_idxs: i32[>..] = [];
+    var persist_src: i32[>..] = [];
+    var persist_dst: i32[>..] = [];
     p.n_kv = kv_size;
-    p.n_visible.resize(n_tokens, 0);
-    p.state_pos.resize(n_tokens, 0);
-    p.persist_src.resize(n_persist, 0);
-    p.persist_dst.resize(n_persist, 0);
-    p.read_idxs.resize((if overlap { 2 } else { 1 }) * ratio * n_blocks, 0);
-    p.write_idxs.resize(n_blocks, 0);
-    p.write_pos.resize(n_blocks, 0);
+    n_visible.resize(n_tokens, 0);
+    state_pos.resize(n_tokens, 0);
+    persist_src.resize(n_persist, 0);
+    persist_dst.resize(n_persist, 0);
+    read_idxs.resize((if overlap { 2 } else { 1 }) * ratio * n_blocks, 0);
+    write_idxs.resize(n_blocks, 0);
+    write_pos.resize(n_blocks, 0);
+    ds_keep(p, state_pos, n_visible, write_idxs, write_pos, read_idxs, persist_src, persist_dst);
 }
 
 // the reserve plans of a graph of n_tokens tokens (llama_kv_cache_dsv4_context's reserve_plans)
 fn ds_reserve_plans(c: Context&, m: model::Model&, n_tokens: i64) {
     let ns = c.n_seq_max;
+    ds_clear();
     if m.hp.arch == model::Arch.Deepseek41 {
         ds_reserve_plan(ds_csa, 2, false, 2, c.ds_csa_cells, ns, n_tokens, ns);
         ds_reserve_plan(ds_hca, 1, false, 1, c.ds_hca_cells, ns, n_tokens, ns);
@@ -6971,6 +7009,7 @@ fn ds_reserve_plans(c: Context&, m: model::Model&, n_tokens: i64) {
 // the three plans of a ubatch (llama_kv_cache_dsv4_context's)
 fn ds_plans(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:], n_tps: i64) {
     let ns = c.n_seq_max;
+    ds_clear();
     if m.hp.arch == model::Arch.Deepseek41 {
         // V4.1: CSA ratio 2, HCA ratio 1, no overlap, no indexer compressor
         ds_plan(ds_csa, 2, false, true, 2, c.ds_csa_cells, ns, pos, seqs, n_tps);
@@ -6990,18 +7029,18 @@ fn ds_set_inputs(b: Build&, p: DsPlan&, kind: i64) {
         let t = b.inp.ds[base + slot];
         if t.p != 0 && ggml::allocated(t) { ggml::backend_set_i32(t, v); }
     }
-    set32(0, p.state_pos);
-    set32(1, p.persist_src);
-    set32(2, p.persist_dst);
-    set32(3, p.read_idxs);
+    set32(0, ds_state_pos_of(p));
+    set32(1, ds_persist_src_of(p));
+    set32(2, ds_persist_dst_of(p));
+    set32(3, ds_read_idxs_of(p));
     let tw = b.inp.ds[base + 4];
-    if tw.p != 0 && ggml::allocated(tw) { ggml::backend_set_i64(tw, p.write_idxs); }
-    set32(5, p.write_pos);
+    if tw.p != 0 && ggml::allocated(tw) { ggml::backend_set_i64(tw, ds_write_idxs_of(p)); }
+    set32(5, ds_write_pos_of(p));
     let tm = b.inp.ds[base + 6];
     if tm.p != 0 && ggml::allocated(tm) {
         var mask: f32[>..] = [];
-        for i in p.n_visible.len {
-            for j in ggml::ne(tm, 0) { mask.push(if j < p.n_visible[i] { 0.0 } else { -1.0 / 0.0 }); }
+        for nv in ds_n_visible_of(p) {
+            for j in ggml::ne(tm, 0) { mask.push(if j < nv { 0.0 } else { -1.0 / 0.0 }); }
         }
         if ggml::tensor_type(tm) == ggml::TYPE_F16 { ggml::backend_set_f16(tm, mask); } else { ggml::backend_set_f32(tm, mask); }
     }
@@ -7017,12 +7056,12 @@ fn ds_build_inputs(b: Build&, p: DsPlan&, kind: i64, fa: bool) {
         ggml::set_input(t);
         b.inp.ds[base + slot] = t;
     }
-    input(0, ggml::TYPE_I32, p.state_pos.len);
-    input(1, ggml::TYPE_I32, p.persist_src.len);
-    input(2, ggml::TYPE_I32, p.persist_dst.len);
-    input(3, ggml::TYPE_I32, p.read_idxs.len);
-    input(4, ggml::TYPE_I64, p.write_idxs.len);
-    input(5, ggml::TYPE_I32, p.write_pos.len);
+    input(0, ggml::TYPE_I32, p.len[0]);
+    input(1, ggml::TYPE_I32, p.len[5]);
+    input(2, ggml::TYPE_I32, p.len[6]);
+    input(3, ggml::TYPE_I32, p.len[4]);
+    input(4, ggml::TYPE_I64, p.len[2]);
+    input(5, ggml::TYPE_I32, p.len[3]);
     // no mask while no compressed row is visible: the layer attends to its window alone
     guard p.n_kv > 0 else { return; }
     let ns = b.n_stream;
@@ -7355,7 +7394,7 @@ fn set_engram_inputs(b: Build&, m: model::Model&, tokens: const i32[:], pos: con
         for i in pos.len {
             let r = data.len;
             for q in n_blk { data.push(0.0); }
-            let nv: i64 = if csa { ds_csa.n_visible[i] } else { ds_hca.n_visible[i] };
+            let nv: i64 = if csa { ds_n_visible_of(ds_csa)[i] } else { ds_n_visible_of(ds_hca)[i] };
             if nv > 0 { data[r + (nv - 1) / bs] = 1.0e30; }
         }
         ggml::backend_set_f32(pin, data);
@@ -11562,9 +11601,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         kp_n_pool: kp_n_pool,
         kp_n_new: kp_n_new,
         kp_n_group: kp_sel_group(c, m, n_tokens, popcount(seqs_all(seqs))),
-        ds_csa_np: ds_csa.persist_src.len, ds_csa_nw: ds_csa.write_idxs.len, ds_csa_nkv: ds_csa.n_kv,
-        ds_hca_np: ds_hca.persist_src.len, ds_hca_nw: ds_hca.write_idxs.len, ds_hca_nkv: ds_hca.n_kv,
-        ds_lid_np: ds_lid.persist_src.len, ds_lid_nw: ds_lid.write_idxs.len, ds_lid_nkv: ds_lid.n_kv,
+        ds_csa_np: ds_csa.len[5], ds_csa_nw: ds_csa.len[2], ds_csa_nkv: ds_csa.n_kv,
+        ds_hca_np: ds_hca.len[5], ds_hca_nw: ds_hca.len[2], ds_hca_nkv: ds_hca.n_kv,
+        ds_lid_np: ds_lid.len[5], ds_lid_nw: ds_lid.len[2], ds_lid_nkv: ds_lid.n_kv,
     };
     c.rs_has_state = true;
     for q in pos { rs_pos = max(rs_pos, q); }

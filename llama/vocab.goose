@@ -97,11 +97,39 @@ var text_base = 0;
 var text_end: i64[>..];
 var scores: f32[>..];
 var attrs: i32[>..];
-var token_to_id = dictionary<const u8[:], i32> {};
 
-// BPE merges, keyed by their "left right" text.
+// The ids by their text, and the BPE merges by their "left right" text: hash
+// tables of ids + 1 (0 empty), probed linearly; flat, so that a worker
+// thread can load a model too.
+var token_slots: i32[>..];
 var merges_buf: u8[>..];
-var bpe_ranks = dictionary<const u8[:], i32> {};
+var merge_at: i64[>..];             // each merge's text in merges_buf, and its rank
+var merge_len: i64[>..];
+var merge_slots: i32[>..];
+
+// Room for n keys at half load: a power of two.
+fn table_size(n: i64) -> i64 {
+    var size = 16;
+    while size < 2 * n { size *= 2; }
+    return size;
+}
+
+// The slot of text: its id's, or the empty one where it would go.
+fn token_slot(text: const u8[:]) -> i64 {
+    let mask = token_slots.len - 1;
+    var i = (hash(text) as! i64) & mask;
+    while token_slots[i] != 0 && token_text(token_slots[i] - 1) != text { i = (i + 1) & mask; }
+    return i;
+}
+
+fn merge_text(e: i64) -> const u8[:] { merges_buf[merge_at[e]..merge_at[e] + merge_len[e]] }
+
+fn merge_slot(text: const u8[:]) -> i64 {
+    let mask = merge_slots.len - 1;
+    var i = (hash(text) as! i64) & mask;
+    while merge_slots[i] != 0 && merge_text(merge_slots[i] - 1) != text { i = (i + 1) & mask; }
+    return i;
+}
 
 var eog_ids: i32[>..];            // sorted
 var suppress_tokens: i32[>..];
@@ -128,9 +156,11 @@ fn token_piece(id: i64) -> const u8[:] {
 }
 
 fn text_to_token(text: const u8[:]) -> i32 {
-    let id = token_to_id.get(text);
-    return if id { id } else { TOKEN_NULL };
+    guard token_slots.len > 0 else { return TOKEN_NULL; }
+    return token_slots[token_slot(text)] - 1;
 }
+
+fn has_text(text: const u8[:]) -> bool { text_to_token(text) != TOKEN_NULL }
 
 fn has_attr(id: i64, a: i32) -> bool { attrs[id] & a != 0 }
 fn is_normal(id: i64) -> bool { has_attr(id, ATTR_NORMAL) }
@@ -233,8 +263,9 @@ fn find_bpe_rank(left: const u8[:], right: const u8[:], scratch: u8[>..]&) -> i3
     scratch.append(left);
     scratch.push(' ');
     scratch.append(right);
-    let r = bpe_ranks.get(scratch);
-    return if r { r } else { -1 };
+    guard merge_slots.len > 0 else { return -1; }
+    let e = merge_slots[merge_slot(scratch)] - 1;
+    return if e < 0 { -1 } else { e };
 }
 
 //
@@ -302,13 +333,18 @@ fn read_merges(ctx: gguf::Ctx, merges_id: i64) {
         gguf::get_arr_str(ctx, merges_id, i, merges_buf);
         ends.push(merges_buf.len);
     }
+    merge_slots.clear();
+    merge_slots.resize(table_size(n), 0);
     for e, i in ends {
         let word = merges_buf[start..e];
         // llama.cpp splits at the first space after the first character; a
-        // merge without one is ("", ""), which no lookup finds.
+        // merge without one is ("", ""), which no lookup finds. The rank is
+        // the merge's index: the first of the same text keeps it.
         let sep = if word.len > 0 { find(word[1..], " ") } else { -1 };
-        let key = if sep >= 0 { word } else { merges_buf[start..start] };
-        if !bpe_ranks.contains(key) { bpe_ranks.insert(key, i as i32); }
+        merge_at.push(start);
+        merge_len.push(if sep >= 0 { word.len } else { 0 });
+        let slot = merge_slot(merge_text(i));
+        if merge_slots[slot] == 0 { merge_slots[slot] = (i + 1) as i32; }
         start = e;
     }
 }
@@ -352,8 +388,10 @@ fn reset() {
     normalizer_lowercase = true;
     normalizer_strip_accents = true;
     metaspace_prepend_scheme = Metaspace.Never;
-    clear(token_to_id);
-    clear(bpe_ranks);
+    token_slots.clear();
+    merge_at.clear();
+    merge_len.clear();
+    merge_slots.clear();
     text_base = text_buf.len;
     text_end.clear();
     scores.clear();
@@ -615,8 +653,14 @@ fn load_tokens(ctx: gguf::Ctx) {
         attrs.push(attr);
     }
     // token_to_id[word] = i: a repeated text maps to its last id
-    for i in n { token_to_id.insert(token_text(i), i as i32); }
-    if token_to_id.count != n { abort("GGML_ASSERT(id_to_token.size() == token_to_id.size()) failed"); }
+    token_slots.resize(table_size(n), 0);
+    var n_texts = 0;
+    for i in n {
+        let slot = token_slot(token_text(i));
+        if token_slots[slot] == 0 { n_texts++; }
+        token_slots[slot] = (i + 1) as i32;
+    }
+    if n_texts != n { abort("GGML_ASSERT(id_to_token.size() == token_to_id.size()) failed"); }
     if tokenizer_model == "hybriddna" { abort("hybriddna vocab: not ported yet"); }
 }
 
@@ -829,7 +873,7 @@ fn load_special_tokens(ctx: gguf::Ctx) {
 
     // gemma4, plamo and beam have a normal </s> token, unlike paddleocr
     {
-        var has_normal_s_marker = token_to_id.contains("<rfl:parameter name=\"");
+        var has_normal_s_marker = has_text("<rfl:parameter name=\"");
         var has_s = false;
         var s_id: i32 = TOKEN_NULL;
         for tid in eog_ids {
@@ -869,9 +913,8 @@ fn contains_any(s: const u8[:], subs: const u8[:][:]) -> bool {
 }
 
 fn set_token_attr(text: const u8[:], attr: i32, value: bool) {
-    let id = token_to_id.get(text);
-    guard id else { abort(str("token not found: ", text)); }
-    let i: i64 = id;
+    let i: i64 = text_to_token(text);
+    guard i >= 0 else { abort(str("token not found: ", text)); }
     attrs[i] = if value { attrs[i] | attr } else { attrs[i] & ~attr };
 }
 
@@ -887,7 +930,7 @@ fn set_attributes_by_name(ctx: gguf::Ctx) {
 
     if contains_any(pre, ["jina-v2-de", "jina-v2-es", "jina-v2-code", "mmbert"])
        || contains_any(general_arch, ["nomic-bert-moe", "jina-bert-v3"]) {
-        if !token_to_id.contains("<mask>") {
+        if !has_text("<mask>") {
             log(str("load: Mask token is missing in vocab, please reconvert model!"));
         } else {
             set_token_attr("<mask>", ATTR_LSTRIP, true);
@@ -899,10 +942,10 @@ fn set_attributes_by_name(ctx: gguf::Ctx) {
     } else if general_arch == "aion" {
         for t in ["<|assistant|>", "<|end|>", "<|user|>", "<|system|>", "<|tool|>", "<|/tool|>", "<|tool_call|>",
                   "<|/tool_call|>", "<|tool_response|>", "<|tag|>"] {
-            if token_to_id.contains(t) { set_token_attr(t, ATTR_RSTRIP, true); }
+            if has_text(t) { set_token_attr(t, ATTR_RSTRIP, true); }
         }
     } else if contains_any(model_name, ["modern-bert"]) {
-        if !token_to_id.contains("[MASK]") {
+        if !has_text("[MASK]") {
             log(str("load: Mask token missing in vocab!"));
         } else {
             set_token_attr("[MASK]", ATTR_LSTRIP, true);
@@ -1936,7 +1979,7 @@ fn plamo_build() {
             let piece = suffix[0..offs[n]];
             let score = suffix_to_score.get(piece);
             if score {
-                let id = token_to_id.get(piece);
+                let id = text_to_token(piece);
                 let sid = suffix_to_id.get(piece);
                 let sc: f32 = score;
                 let finite = sc == sc && sc - sc == 0.0;
@@ -1946,7 +1989,7 @@ fn plamo_build() {
                     scaled = (if d >= 0.0 { floor(d + 0.5) } else { -floor(-d + 0.5) }) as i32;    // std::round
                 }
                 plamo_table.push(n as i32);
-                plamo_table.push(if id { id } else { -1 });
+                plamo_table.push(id);
                 plamo_table.push(scaled);
                 plamo_table.push(if sid { sid } else { 0 });
             }
