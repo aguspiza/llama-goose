@@ -585,6 +585,10 @@ How it was compared:
   `ngram-cache` on gemma-3 4B (a sliding window), Mamba 130M, RWKV7 1.5B and
   granite-4.0-h 350M (recurrent and hybrid); on Falcon-H1 0.5B with
   `ngram-simple` and `ngram-cache`. All on the CPU.
+- On GitHub (`regression.yml` with `scripts/compare-spec.sh`, `-t 4 -c 4096
+  -np 1 --spec-type ngram-map-k4v,ngram-cache`) the 12 requests are the same
+  on 67 of the 68 models of the regression list; PLM is the other, which
+  llama-server does not load.
 
 On a chat that copies 3000 characters of code with one name changed (600
 tokens, Qwen3 0.6B, `-t 8`), in tokens per second:
