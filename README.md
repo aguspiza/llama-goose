@@ -78,7 +78,7 @@ in part.
 |---|---|
 | ✅ ggml: unchanged C, built by `goose build` | `tests/ggml_smoke` |
 | ✅ Tokenizers: SPM, BPE, UGM, RWKV, PLaMo2, PLaMo3, test-llama-archs' TEST; Unicode and the pre-tokenizer splits | the same tokens on llama.cpp's 15 SPM and BPE test vocabs; the others through their models |
-| ✅ Models: loading, the graphs of 65 architectures, the KV cache for several sequences, recurrent states, T5's encoder | the same text as `llama-simple`, the same perplexities as `llama-perplexity`, the same batches as `llama-batched` and `llama-parallel` |
+| ✅ Models: loading (the weights' scales too: per tensor, channel or expert, and the inputs'), the graphs of 65 architectures, the KV cache for several sequences, recurrent states, T5's encoder | the same text as `llama-simple`, the same perplexities as `llama-perplexity`, the same batches as `llama-batched` and `llama-parallel` |
 | ✅ Sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, greedy, dist; the settings a model recommends | the same text as `llama-completion` with a seed |
 | ✅ Grammars: GBNF, lazy grammars, JSON schema to grammar | the 526 cases of llama.cpp's grammar tests and the 87 of its JSON schema test: the same parse, the same grammar text |
 | ✅ Chat templates: the 54 built-in ones and the Jinja engine | the 469 cases of `test-jinja.cpp`; 215 checks of prompts against libllama and libcommon |

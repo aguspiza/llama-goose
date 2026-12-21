@@ -24,6 +24,7 @@
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
+import ffi;
 import ggml from "../ggml";
 import ggml.gguf;
 import .vocab;
@@ -265,15 +266,8 @@ fn n_embd_v_gqa(hp: HParams&, il: i64) -> i64 { head_v(hp, il) * hp.n_head_kv[il
 struct Layer {
     attn_norm: ggml::Tensor,
     attn_norm_b: ggml::Tensor,
-    attn_sub_norm: ggml::Tensor,     // bitnet: norms before attn_output and ffn_down,
+    attn_sub_norm: ggml::Tensor,     // bitnet: norms before attn_output and ffn_down
     ffn_sub_norm: ggml::Tensor,
-    wq_s: ggml::Tensor,              // and scales of the matmuls' results
-    wk_s: ggml::Tensor,
-    wv_s: ggml::Tensor,
-    wo_s: ggml::Tensor,
-    ffn_up_s: ggml::Tensor,
-    ffn_gate_s: ggml::Tensor,
-    ffn_down_s: ggml::Tensor,
     wqkv: ggml::Tensor,
     wq: ggml::Tensor,
     wk: ggml::Tensor,
@@ -436,8 +430,6 @@ struct Layer {
     ssm_conv1d: ggml::Tensor,        // qwen35's gated delta nets, mamba's state space models
     ssm_conv1d_b: ggml::Tensor,
     ssm_in: ggml::Tensor,
-    ssm_in_s: ggml::Tensor,          // mamba: ssm_in's and ssm_out's scales, the layer's own
-    ssm_out_s: ggml::Tensor,
     ssm_beta_alpha: ggml::Tensor,    // qwen3next: beta and alpha's projections in one
     ssm_x: ggml::Tensor,
     ssm_dt: ggml::Tensor,            // qwen35: a bias; mamba: a weight,
@@ -3941,77 +3933,98 @@ fn unused_tensors(m: Model&) -> ggml::Tensor[>..] {
     return out;
 }
 
-// The weights' scales: llama_model::load_tensors' pass over every layer for
-// the "<weight>.scale" of the weights it has (and output.scale), then the
-// map of each weight to its scale, which build_lora_mm multiplies the
-// product by (get_w_scale): a scale of shape {1} for a 2D weight, {n_expert}
-// for a 3D one. context::mm applies it.
-let SCALED_WEIGHTS = ["attn_q", "attn_k", "attn_v", "attn_output", "attn_qkv", "attn_gate", "ffn_gate", "ffn_down",
-                      "ffn_up", "ffn_gate_shexp", "ffn_down_shexp", "ffn_up_shexp", "ffn_gate_exps", "ffn_down_exps",
-                      "ffn_up_exps", "ffn_gate_up_exps", "ssm_in", "ssm_out", "ssm_alpha", "ssm_beta"];
+// The weights' scales (llama_weight_scales): the "<base>.scale" and
+// "<base>.input_scale" of each weight the model reads with mul_mat or
+// mul_mat_id, when the file has them (llama_model_base::create_tensor),
+// checked as llama_model_loader::create_tensor does. context::mm passes them
+// to ggml_mul_mat_ext: the weight's, scalar or one per output channel (and
+// per expert), and the input's, scalar or one per expert.
 var w_scale_w: i64[>..] = [];     // the scaled weights, sorted,
 var w_scale_s: i64[>..] = [];     // and their scales
+var w_in_scale_w: i64[>..] = [];  // the weights with an input scale, sorted,
+var w_in_scale_s: i64[>..] = [];  // and those scales
+
+fn ggml_type_label(t: ggml::Tensor) -> u8[>..] { ffi::cstr(ggml::type_name(ggml::tensor_type(t))) }
 
 fn load_weight_scales(m: Model&) {
     sort(used_tensors);
-    var found: i64[>..] = [];
-    // each layer's own fields: "blk.<il>.<weight>.scale" by the layer's index (not the block's, where
-    // layers share blocks, as hrm_text's slots do), when the layer has the weight and no scale yet
-    fn own(il: i64, w: ggml::Tensor, sc: ggml::Tensor&, kind: const u8[:]) {
-        guard w.p != 0 && sc.p == 0 else { return; }
-        sc = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".scale"));
-        if sc.p != 0 { found.push(sc.p); }
-    }
-    for il in m.layers.len {
-        var ly = m.layers[il];
-        own(il, ly.wq, ly.wq_s, "attn_q");
-        own(il, ly.wk, ly.wk_s, "attn_k");
-        own(il, ly.wv, ly.wv_s, "attn_v");
-        own(il, ly.wo, ly.wo_s, "attn_output");
-        own(il, ly.ffn_gate, ly.ffn_gate_s, "ffn_gate");
-        own(il, ly.ffn_down, ly.ffn_down_s, "ffn_down");
-        own(il, ly.ffn_up, ly.ffn_up_s, "ffn_up");
-        own(il, ly.ssm_in, ly.ssm_in_s, "ssm_in");
-        own(il, ly.ssm_out, ly.ssm_out_s, "ssm_out");
-        m.layers[il] = ly;
-    }
-    for il in m.hp.n_layer as i64 {
-        for kind in SCALED_WEIGHTS {
-            let w = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".weight"));
-            guard w.p != 0 && is_used(w) else { continue; }
-            let sc = ggml::get_tensor(m.ctx, str("blk.", il, ".", kind, ".scale"));
-            if sc.p != 0 { found.push(sc.p); }
-        }
-    }
-    if m.output.p != 0 {
-        let sc = ggml::get_tensor(m.ctx, "output.scale");
-        if sc.p != 0 {
-            if m.output.p == m.tok_embd.p { abort("output scales require a separate output weight"); }
-            found.push(sc.p);
-        }
-    }
-    for t in found { used_tensors.push(t); }
-    sort(used_tensors);
-    // the map: every loaded "<base>.scale" whose "<base>.weight" is loaded and fits it
-    w_scale_w.clear();
-    w_scale_s.clear();
+    var ws: i64[>..] = [];      // weight, scale pairs
+    var wis: i64[>..] = [];     // weight, input scale pairs
     var name: u8[>..] = [];
-    var pairs: i64[>..] = [];
-    for id in gguf::get_n_tensors(m.meta) {
+    for p in copy(used_tensors) {
+        let w = ggml::Tensor { p: p };
         name.clear();
-        gguf::get_tensor_name(m.meta, id, name);
-        guard name.len > 6 && name[name.len - 6..] == ".scale" else { continue; }
-        let sc = ggml::get_tensor(m.ctx, name);
-        let w = ggml::get_tensor(m.ctx, str(name[..name.len - 6], ".weight"));
-        guard sc.p != 0 && w.p != 0 && is_used(sc) && is_used(w) else { continue; }
-        guard ggml::ne(w, 3) == 1 && ggml::nelements(sc) == ggml::ne(w, 2) && ggml::ne(sc, 0) == ggml::ne(w, 2) else { continue; }
-        pairs.push(w.p);
-        pairs.push(sc.p);
+        ggml::tensor_name(w, name);
+        guard name.len > 7 && name[name.len - 7..] == ".weight" else { continue; }
+        let base = name[..name.len - 7];
+        let op = llama::tensor_op(name, false, false);
+        guard op == llama::WeightOp.MulMat || op == llama::WeightOp.MulMatId else { continue; }
+        if !llama::takes_scale(base, m.hp.arch == Arch.Gemma4) {
+            if ggml::needs_scale(ggml::tensor_type(w)) {
+                abort(str("tensor '", name, "' takes no weight scale, so type ", ggml_type_label(w),
+                          " is not supported; re-convert the model"));
+            }
+            continue;
+        }
+        let s_name = str(base, ".scale");
+        let s = ggml::get_tensor(m.ctx, s_name);
+        if s.p == 0 && ggml::needs_scale(ggml::tensor_type(w)) {
+            abort(str("tensor '", name, "' of type ", ggml_type_label(w), " requires a weight scale, but '",
+                      s_name, "' is missing; re-convert the model"));
+        }
+        if s.p != 0 {
+            let ok = if op == llama::WeightOp.MulMat {
+                ggml::is_scalar(s) || (ggml::is_vector(s) && ggml::ne(s, 0) == ggml::ne(w, 1))
+            } else {
+                ggml::is_scalar(s) || (ggml::is_vector(s) && ggml::ne(s, 0) == ggml::ne(w, 2)) ||
+                (ggml::ne(s, 0) == ggml::ne(w, 1) && ggml::ne(s, 1) == ggml::ne(w, 2) && ggml::ne(s, 2) == 1 && ggml::ne(s, 3) == 1)
+            };
+            if !ok {
+                let what = if op == llama::WeightOp.MulMat { "scalar or have one value per output channel" }
+                           else { "scalar, per expert or per output channel and expert" };
+                abort(str("weight scale tensor '", s_name, "' must be ", what));
+            }
+            if ggml::tensor_type(s) != ggml::TYPE_F32 { abort(str("scale tensor ", s_name, " must be F32")); }
+            used_tensors.push(s.p);
+            ws.push(w.p);
+            ws.push(s.p);
+        }
+        let i_name = str(base, ".input_scale");
+        let si = ggml::get_tensor(m.ctx, i_name);
+        if si.p != 0 {
+            if ggml::tensor_type(si) != ggml::TYPE_F32 { abort(str("scale tensor ", i_name, " must be F32")); }
+            if !ggml::is_scalar(si) && !(op == llama::WeightOp.MulMatId && ggml::is_vector(si) && ggml::ne(si, 0) == ggml::ne(w, 2)) {
+                abort(str("input scale tensor ", i_name, " must be scalar or have one value per expert"));
+            }
+            used_tensors.push(si.p);
+            wis.push(w.p);
+            wis.push(si.p);
+        }
     }
-    var order: i64[>..] = [];
-    for k in pairs.len / 2 { order.push(k); }
-    sort(order) { a, b => pairs[2 * a] < pairs[2 * b] };
-    for k in order { w_scale_w.push(pairs[2 * k]); w_scale_s.push(pairs[2 * k + 1]); }
+    sort(used_tensors);
+    // every tensor of a type that needs a scale has one (done_getting_tensors)
+    for p in used_tensors {
+        let t = ggml::Tensor { p: p };
+        guard ggml::needs_scale(ggml::tensor_type(t)) else { continue; }
+        name.clear();
+        ggml::tensor_name(t, name);
+        let base = if name.len > 7 && name[name.len - 7..] == ".weight" { name[..name.len - 7] } else { name[..] };
+        let s = ggml::get_tensor(m.ctx, str(base, ".scale"));
+        if s.p == 0 || !is_used(s) {
+            abort(str("tensor '", name, "' of type ", ggml_type_label(t), " requires a weight scale, but '",
+                      base, ".scale' is missing or not used by this architecture; re-convert the model"));
+        }
+    }
+    fn sorted_pairs(pairs: const i64[:], keys: i64[>..]&, vals: i64[>..]&) {
+        var order: i64[>..] = [];
+        for k in pairs.len / 2 { order.push(k); }
+        sort(order) { a, b => pairs[2 * a] < pairs[2 * b] };
+        keys.clear();
+        vals.clear();
+        for k in order { keys.push(pairs[2 * k]); vals.push(pairs[2 * k + 1]); }
+    }
+    sorted_pairs(ws, w_scale_w, w_scale_s);
+    sorted_pairs(wis, w_in_scale_w, w_in_scale_s);
 }
 
 // llama_prec_policy: the accumulation precision load_tensors gives some
@@ -4054,11 +4067,28 @@ fn apply_prec(res: ggml::Tensor, w: ggml::Tensor) {
     if at < prec_acc_w.len && prec_acc_w[at] == w.p { ggml::prec_set_acc(res, ggml::PREC_BF16); }
 }
 
-// The scale of weight w (get_w_scale), or NONE.
-fn w_scale(w: ggml::Tensor) -> ggml::Tensor {
-    let at = lower_bound(w_scale_w) { it < w.p };
-    return if at < w_scale_w.len && w_scale_w[at] == w.p { ggml::Tensor { p: w_scale_s[at] } } else { ggml::NONE };
+// The scale in keys/vals of weight w, or of the weight it is a view of,
+// whose scale must then be per tensor (llama_weight_scales::get), or NONE.
+fn scale_of(keys: const i64[:], vals: const i64[:], w: ggml::Tensor) -> ggml::Tensor {
+    fn find(t: ggml::Tensor) -> ggml::Tensor {
+        let at = lower_bound(keys) { it < t.p };
+        return if at < keys.len && keys[at] == t.p { ggml::Tensor { p: vals[at] } } else { ggml::NONE };
+    }
+    let s = find(w);
+    guard s.p == 0 else { return s; }
+    let src = ggml::view_src(w);
+    guard src.p != 0 else { return ggml::NONE; }
+    let sv = find(src);
+    // only per-tensor scales are supported for views of a weight
+    assert(sv.p == 0 || ggml::nelements(sv) == 1);
+    return sv;
 }
+
+// The weight's scale (get_weight_scale), or NONE.
+fn w_scale(w: ggml::Tensor) -> ggml::Tensor { scale_of(w_scale_w, w_scale_s, w) }
+
+// The scale of the weight's input (get_input_scale), or NONE.
+fn w_input_scale(w: ggml::Tensor) -> ggml::Tensor { scale_of(w_in_scale_w, w_in_scale_s, w) }
 
 fn layer_tensor(m: Model&, il: i64, name: const u8[:], required: bool = true, suffix: const u8[:] = "weight") -> ggml::Tensor {
     return tensor(m, str("blk.", il, ".", name, ".", suffix), required);
@@ -4819,7 +4849,7 @@ fn load_tensors_nanbeige(m: Model&) {
 }
 
 // models/bitnet.cpp: ternary weights; norms before attn_output and
-// ffn_down, optional scales of the matmuls' results.
+// ffn_down (the matmuls' scales: load_weight_scales).
 fn load_tensors_bitnet(m: Model&) {
     m.tok_embd = tensor(m, "token_embd.weight");
     m.output_norm = tensor(m, "output_norm.weight");
@@ -4828,21 +4858,14 @@ fn load_tensors_bitnet(m: Model&) {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };
         ly.attn_sub_norm = layer_tensor(m, il, "attn_sub_norm");
         ly.wq = layer_tensor(m, il, "attn_q");
-        ly.wq_s = layer_tensor(m, il, "attn_q", false, "scale");
         ly.wk = layer_tensor(m, il, "attn_k");
-        ly.wk_s = layer_tensor(m, il, "attn_k", false, "scale");
         ly.wv = layer_tensor(m, il, "attn_v");
-        ly.wv_s = layer_tensor(m, il, "attn_v", false, "scale");
         ly.wo = layer_tensor(m, il, "attn_output");
-        ly.wo_s = layer_tensor(m, il, "attn_output", false, "scale");
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
         ly.ffn_sub_norm = layer_tensor(m, il, "ffn_sub_norm");
         ly.ffn_gate = layer_tensor(m, il, "ffn_gate");
-        ly.ffn_gate_s = layer_tensor(m, il, "ffn_gate", false, "scale");
         ly.ffn_down = layer_tensor(m, il, "ffn_down");
-        ly.ffn_down_s = layer_tensor(m, il, "ffn_down", false, "scale");
         ly.ffn_up = layer_tensor(m, il, "ffn_up");
-        ly.ffn_up_s = layer_tensor(m, il, "ffn_up", false, "scale");
         m.layers.push(ly);
     }
 }
@@ -5755,8 +5778,7 @@ fn load_tensors_metis16(m: Model&) {
         ly.ffn_down_shexp = layer_tensor(m, il, "ffn_down_shexp");
         m.layers.push(ly);
     }
-    // the later passes' logical layers share the physical layers' weights; load_weight_scales
-    // then gives each its own scales, by its own index
+    // the later passes' logical layers share the physical layers' weights, and so their scales
     for il in n_phys..hp.n_layer as i64 {
         let ly = m.layers[il % n_phys];
         m.layers.push(ly);
@@ -7513,6 +7535,7 @@ fn weight_ops(m: Model&) -> llama::WeightOps {
     return llama::WeightOps {
         ssm_scan: scan,
         kpool_ape: a == Arch.Glm5Next,
+        router_no_scale: a == Arch.Gemma4,
         n_expert_used: hp.n_expert_used,
         n_embd_head_v: hp.n_embd_head_v,
         n_head: hp.n_head[0],

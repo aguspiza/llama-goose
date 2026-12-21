@@ -20,6 +20,7 @@ let TYPE_F16 = 1;
 let TYPE_Q8_0 = 8;
 let TYPE_I32 = 26;
 let TYPE_I64 = 27;
+let TYPE_NVFP4 = 40;
 
 // enum ggml_prec
 let PREC_F32 = 10;
@@ -90,6 +91,7 @@ extern fn repeat(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_repeat";
 extern fn repeat_4d(ctx: Ctx, a: Tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64) -> Tensor = "ggml_repeat_4d";
 extern fn l2_norm(ctx: Ctx, a: Tensor, eps: f32) -> Tensor = "ggml_l2_norm";
 extern fn mul_mat(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_mul_mat";
+extern fn mul_mat_ext(ctx: Ctx, a: Tensor, b: Tensor, scale_a: Tensor, scale_b: Tensor) -> Tensor = "ggml_mul_mat_ext";
 extern fn rms_norm(ctx: Ctx, a: Tensor, eps: f32) -> Tensor = "ggml_rms_norm";
 extern fn norm(ctx: Ctx, a: Tensor, eps: f32) -> Tensor = "ggml_norm";
 extern fn tanh(ctx: Ctx, a: Tensor) -> Tensor = "ggml_tanh";
@@ -131,6 +133,9 @@ extern fn div_inplace(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_div_inpl
 extern fn sqrt_inplace(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sqrt_inplace";
 extern fn sqr_inplace(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sqr_inplace";
 extern fn mul_mat_id(ctx: Ctx, as_: Tensor, b: Tensor, ids: Tensor) -> Tensor = "ggml_mul_mat_id";
+extern fn mul_mat_id_ext(ctx: Ctx, as_: Tensor, b: Tensor, ids: Tensor, scale_as: Tensor, scale_b: Tensor) -> Tensor = "ggml_mul_mat_id_ext";
+extern fn is_scalar(t: Tensor) -> bool = "ggml_is_scalar";
+extern fn is_vector(t: Tensor) -> bool = "ggml_is_vector";
 extern fn reglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_reglu_split";
 extern fn cont(ctx: Ctx, a: Tensor) -> Tensor = "ggml_cont";
 extern fn dup(ctx: Ctx, a: Tensor) -> Tensor = "ggml_dup";

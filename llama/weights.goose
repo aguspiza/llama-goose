@@ -87,6 +87,7 @@ fn show_buffer(name: const u8[:], bytes: i64) {
 struct WeightOps {
     ssm_scan: bool,
     kpool_ape: bool,
+    router_no_scale: bool,   // gemma4's: its ffn_gate_inp takes no scale
     n_expert_used: i64,      // n_expert_used_max()
     n_embd_head_v: i64,
     n_head: i64,             // layer 0's
@@ -97,12 +98,16 @@ struct WeightOps {
 }
 
 // Whether dev runs op on the weight w in a buffer of buft (llama.cpp's
-// weight_buft_supported): the op built on w and inputs of no memory.
-fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Buft, dev: ggml::Dev) -> bool {
+// weight_buft_supported): the op built on w and inputs of no memory; a
+// product with the weight's scale sc, if it has one.
+fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Buft, dev: ggml::Dev,
+                    sc: ggml::Tensor = ggml::NONE) -> bool {
     guard op != WeightOp.None else { return true; }
     let c = ggml::init(ggml::tensor_overhead() * 8, true);
     let ne0 = ggml::ne(w, 0);
     let ne1 = ggml::ne(w, 1);
+    let s = if sc.p != 0 { ggml::new_tensor_4d(c, ggml::TYPE_F32, ggml::ne(sc, 0), ggml::ne(sc, 1), ggml::ne(sc, 2), ggml::ne(sc, 3)) }
+            else { ggml::NONE };
     var t = ggml::NONE;
     match op {
         GetRows => { t = ggml::get_rows(c, w, ggml::new_tensor_1d(c, ggml::TYPE_I32, 512)); },
@@ -111,11 +116,11 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
             t = ggml::set_rows(c, ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), ggml::new_tensor_2d(c, ggml::TYPE_F32, 1, ne0), w);
         },
         MulMat => {
-            t = ggml::mul_mat(c, w, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, 512, ggml::ne(w, 2), ggml::ne(w, 3)));
+            t = ggml::mul_mat_ext(c, w, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, 512, ggml::ne(w, 2), ggml::ne(w, 3)), s, ggml::NONE);
         },
         MulMatId => {
             let b = ggml::new_tensor_3d(c, ggml::TYPE_F32, ne0, wo.n_expert_used, 512);
-            t = ggml::mul_mat_id(c, w, b, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512));
+            t = ggml::mul_mat_id_ext(c, w, b, ggml::new_tensor_2d(c, ggml::TYPE_I32, wo.n_expert_used, 512), s, ggml::NONE);
         },
         Add => {
             t = ggml::add(c, ggml::new_tensor_4d(c, ggml::TYPE_F32, ne0, ne1, ggml::ne(w, 2), ggml::ne(w, 3)), w);
@@ -164,6 +169,30 @@ fn weight_supported(w: ggml::Tensor, op: WeightOp, wo: WeightOps, buft: ggml::Bu
     let ok = supported_on(w, t, buft, dev);
     ggml::free(c);
     return ok;
+}
+
+// The weights that take no scale (TENSOR_NO_SCALE): inkling2's and zaya1's,
+// and gemma4's router (router_no_scale), whose ".scale" is its input's own.
+let NO_SCALE_WEIGHTS = ["output_res_query", "blk.%d.attn_rel_bias", "blk.%d.attn_res_query", "blk.%d.ffn_res_query",
+                        "blk.%d.loop_msg_query", "blk.%d.cca_conv_grp"];
+
+// Whether the product's weight called base (its name without ".weight")
+// takes the scales of its file.
+fn takes_scale(base: const u8[:], router_no_scale: bool) -> bool {
+    return !any(NO_SCALE_WEIGHTS) { name_is(base, it) } && !(router_no_scale && name_is(base, "blk.%d.ffn_gate_inp"));
+}
+
+// The base of a scale's name ("blk.0.attn_q" of "blk.0.attn_q.scale" and of
+// "blk.0.attn_q.input_scale"), empty for another name.
+fn scale_base(name: const u8[:]) -> const u8[:] {
+    if name.len > 6 && name[name.len - 6..] == ".scale" { return name[..name.len - 6]; }
+    if name.len > 12 && name[name.len - 12..] == ".input_scale" { return name[..name.len - 12]; }
+    return name[..0];
+}
+
+fn index_of(ts: const ggml::Tensor[:], t: ggml::Tensor) -> i64 {
+    for x, i in ts { if x.p == t.p { return i; } }
+    return -1;
 }
 
 // op asked of dev with w in a buffer of buft (of no memory), for the question only.
@@ -316,9 +345,9 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
     for b in cpu_list { gpu_list.push(b); }
     // the first of list whose device runs op on t (select_weight_buft), -1
     // for none; its host buffer type the CPU's with mmap
-    fn select(t: ggml::Tensor, op: WeightOp, list: const i64[:]) -> i64 {
+    fn select(t: ggml::Tensor, op: WeightOp, list: const i64[:], sc: ggml::Tensor = ggml::NONE) -> i64 {
         for b in list {
-            guard weight_supported(t, op, wo, bufts[b], devs[b]) else { continue; }
+            guard weight_supported(t, op, wo, bufts[b], devs[b], sc) else { continue; }
             return if b == host_b && use_mmap { cpu } else { b };
         }
         return -1;
@@ -343,6 +372,10 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
     var lazy_i = -1;
     var lazy_size = 0;
     var tname: u8[>..] = [];
+    // the scales of the products' weights (".scale", ".input_scale"): placed
+    // where their weight is, after it (llama_model_loader::create_tensor)
+    var scales: i64[>..] = [];
+    var scaled: i64[>..] = [];      // the index in ts of each one's weight
     for t, i in ts {
         pick.push(cpu);
         tname.clear();
@@ -352,9 +385,25 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
             pick[i] = GROUP_UNUSED;
             continue;
         }
+        var op = tensor_op(tname, wo.ssm_scan, wo.kpool_ape);
+        let base = scale_base(tname);
+        var sc = ggml::NONE;
+        if (op == WeightOp.MulMat || op == WeightOp.MulMatId) && base.len > 0 {
+            let w = ggml::get_tensor(ctx, str(base, ".weight"));
+            let wi = if w.p != 0 && !has_tensor(unused, w) && takes_scale(base, wo.router_no_scale) { index_of(ts, w) } else { -1 };
+            if wi >= 0 {
+                scales.push(i);
+                scaled.push(wi);
+                continue;
+            }
+            op = WeightOp.Mul;      // a scale without its weight
+        } else if (op == WeightOp.MulMat || op == WeightOp.MulMatId) && tname.len > 7 && tname[tname.len - 7..] == ".weight" &&
+                  takes_scale(tname[..tname.len - 7], wo.router_no_scale) {
+            sc = ggml::get_tensor(ctx, str(tname[..tname.len - 7], ".scale"));
+        }
         // the lazy one in the CPU's (llama.cpp's lazy_read::buft)
         if t.p != lazy.p {
-            pick[i] = select(t, tensor_op(tname, wo.ssm_scan, wo.kpool_ape), if has_tensor(gpu, t) { gpu_list } else { cpu_list });
+            pick[i] = select(t, op, if has_tensor(gpu, t) { gpu_list } else { cpu_list }, sc);
             guard pick[i] >= 0 else {
                 write_stderr(str("llama_model_load: error loading model: failed to find a compatible buffer type for tensor ", tname, "\n"));
                 return false;
@@ -368,6 +417,12 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
         } else {
             size[pick[i]] += bytes;
         }
+    }
+    for i, k in scales {
+        // the CPU's extra buffer types (repack) only hold the layouts of their weights
+        pick[i] = if pick[scaled[k]] < cpu { cpu } else { pick[scaled[k]] };
+        let align = ggml::buft_get_alignment(bufts[pick[i]]);
+        size[pick[i]] += pad_align(ggml::buft_get_alloc_size(bufts[pick[i]], ts[i]), align);
     }
     // a tied output, the token embeddings that get_rows reads, read by
     // mul_mat too: a copy of its own where that takes another buffer type

@@ -44,5 +44,13 @@ python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek4-moe.gguf" "$models/de
 # and deepseek41's indexer keeping 8 compressed rows inside 2 candidate blocks
 python3 "$root/scripts/gguf-set-u32.py" "$models/deepseek41-moe.gguf" "$tmp/deepseek41-topk8.gguf"     deepseek41.attention.indexer.top_k 8
 python3 "$root/scripts/gguf-set-u32.py" "$tmp/deepseek41-topk8.gguf" "$models/deepseek41-topk8-moe.gguf"     deepseek41.attention.indexer.candidate_top_k_blocks 2
+# and the weights' scales llama.cpp's loader takes (".scale", ".input_scale"): one per
+# tensor, per output channel, per expert, per output channel and expert
+python3 "$root/scripts/gguf-add-scales.py" "$models/qwen3-dense.gguf" "$models/qwen3-scaled-dense.gguf" \
+    blk.0.attn_q.scale=tensor blk.0.ffn_down.scale=channel blk.1.attn_output.input_scale=tensor \
+    blk.1.ffn_up.scale=channel output.scale=channel
+python3 "$root/scripts/gguf-add-scales.py" "$models/qwen3moe-moe.gguf" "$models/qwen3moe-scaled-moe.gguf" \
+    blk.0.ffn_up_exps.scale=expert blk.0.ffn_gate_exps.scale=channel_expert blk.0.ffn_down_exps.input_scale=expert \
+    blk.1.attn_k.scale=channel blk.1.ffn_down_exps.scale=tensor
 "$tmp/extract.exe" "$root/tests/data/arch_logits.txt" "$models"/*.gguf
 echo "wrote tests/data/arch_logits.txt"

@@ -17,6 +17,7 @@ extern fn tensor_set_data(t: Tensor, src: const u8[:]) = "lg_tensor_set_data";
 extern fn ne(t: Tensor, i: i32) -> i64 = "lg_tensor_ne";
 extern fn nb(t: Tensor, i: i32) -> i64 = "lg_tensor_nb";
 extern fn src(t: Tensor, i: i32) -> Tensor = "lg_tensor_src";
+extern fn view_src(t: Tensor) -> Tensor = "lg_tensor_view_src";
 // the type's to_float: dst.len values from the blocks in src
 extern fn to_float(typ: i32, src: const u8[:], dst: f32[:]) = "lg_to_float";
 // 1 for a matrix product (MUL_MAT), 2 for one of experts (MUL_MAT_ID), else 0

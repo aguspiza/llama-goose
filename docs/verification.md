@@ -1335,6 +1335,29 @@ projects the same and picks 24064. Through the servers' `/props`
   model buffer was 4.90 MiB without it, and is 5.15 MiB with it, as
   llama-fit-params' 5 MiB (`-fitp on`) shows; the logits are unchanged.
 
+- The weights' scales (llama.cpp's `llama_weight_scales`): each weight a
+  product reads takes the file's `<base>.scale` and `<base>.input_scale`, and
+  `context::mm` passes them to `ggml_mul_mat_ext` (`mm_id` to
+  `ggml_mul_mat_id_ext`). Every product by a weight goes through `mm`, as
+  llama.cpp's graphs now go through `build_lora_mm`. The scales are checked
+  as llama.cpp's loader checks them: F32, a weight's scalar or one per
+  output channel (and per expert), an input's scalar or one per expert, and
+  a weight of a type that needs one (FP8, NVFP4) fails without it. The
+  weights that take none (`TENSOR_NO_SCALE`: gemma4's router, inkling2's
+  and zaya1's queries) keep theirs for what they are. A scale is placed
+  with its weight, in the CPU's own buffer type when the weight is
+  repacked, and the weight's buffer type is chosen by asking for the
+  product with its scale. The tiny models `qwen3-scaled-dense` and
+  `qwen3moe-scaled-moe` (`scripts/gguf-add-scales.py`, made by
+  `gen-arch-logits.sh`) carry each kind of scale: their logits are
+  llama.cpp's (the port without this change gives others), and their text
+  through `tools/completion` against llama.cpp's Vulkan build is the same,
+  with and without flash attention (the input scale counts only on the GPU,
+  which quantizes the activations with it). No model with FP8 or NVFP4
+  weights was run: their products are ggml's, and the port's part of them
+  is the path above. The FP8 KV cache's scales (`attn_k.k_scale`) are not
+  ported, since `-ctk` and `-ctv` are not.
+
 `cmpload.sh` runs llama-completion and tools/completion with the same flags
 and compares the text and the loader's lines (the buffers and their sizes,
 the warnings of mlock, unbuffered I/O, the overrides and the unused

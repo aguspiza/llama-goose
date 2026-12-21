@@ -138,9 +138,11 @@ qwen2-dense.gguf
 qwen2moe-moe.gguf
 qwen2vl-dense.gguf
 qwen3-dense.gguf
+qwen3-scaled-dense.gguf
 qwen35-dense.gguf
 qwen35moe-moe.gguf
 qwen3moe-moe.gguf
+qwen3moe-scaled-moe.gguf
 qwen3next-moe.gguf
 qwen3tts-dense.gguf
 qwen3vl-dense.gguf

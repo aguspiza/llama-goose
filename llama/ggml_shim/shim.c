@@ -57,6 +57,7 @@ void lg_tensor_read_f32_at(const struct ggml_tensor * t, lg_f32s dst, int64_t at
 }
 
 int64_t lg_tensor_ne(const struct ggml_tensor * t, int32_t i) { return t->ne[i]; }
+struct ggml_tensor * lg_tensor_view_src(const struct ggml_tensor * t) { return t->view_src; }
 int32_t lg_tensor_type(const struct ggml_tensor * t) { return (int32_t) t->type; }
 // Whether the graph allocator gave the tensor memory: false for an input no node reads.
 bool lg_tensor_allocated(const struct ggml_tensor * t) { return t->buffer != NULL; }
