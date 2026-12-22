@@ -63,10 +63,10 @@ import plod from "github.com/kaitk/plod@067b57c804435ea9479d58ba55e3cc103788a151
 let BUILD_INFO = "b0-goose";
 
 // task_response_type
-enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic }
+enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp }
 
 // stop_type
-enum Stop { None, Eos, Word, Limit }
+enum Stop { None, Eos, Word, LimitToken, LimitContext, LimitIndent, LimitTime }
 
 // error_type
 enum ErrorKind {
@@ -1472,6 +1472,8 @@ var n_prev_calls = 0;
 fn reset_chat_state() {
     anth_thinking_started = false;
     anth_text_started = false;
+    resp_created = false;
+    resp_fc_id.clear();
     prev_content.clear();
     prev_reasoning.clear();
     prev_calls.clear();
@@ -1827,6 +1829,22 @@ fn send_partial(tok: i32, text: const u8[:]) {
             }
             if ev.len > 0 { send_raw(ev); }
         },
+        OaiResp => {
+            fed.append(text);
+            var deltas: u8[>..] = [];
+            if parse_chat(fed, true) { chat_diffs(deltas); } else { diffs.clear(); }
+            let created0 = resp_created;
+            if !resp_created && n_gen == 1 { resp_created = true; }
+            var ev: u8[>..] = [];
+            resp_events(ev, created0, prev_reasoning.len > 0, with_stats);
+            // the blocks started and the last call begun, for the next chunk (task_result_state)
+            for d in diffs {
+                if d.kind == DiffKind.Reasoning && dt(d.text).len > 0 { anth_thinking_started = true; }
+                if d.kind == DiffKind.Content && dt(d.text).len > 0 { anth_text_started = true; }
+                if d.kind == DiffKind.Call && dt(d.name).len > 0 { resp_fc_id.clear(); resp_fc_id.append(dt(d.id)); }
+            }
+            if ev.len > 0 { send_raw(ev); }
+        },
         _ => {
             var deltas: u8[>..] = [];
             if n_gen == 1 { deltas.append("{\"role\":\"assistant\",\"content\":null}"); deltas.push(0); }
@@ -1900,11 +1918,11 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
     }
     if !ctx_shift && slots[loaded].n + 1 >= n_ctx_slot() {
         truncated = true;
-        stop_type = Stop.Limit;
+        stop_type = Stop.LimitContext;
         has_next = false;
     }
     if n_gen > 0 && has_next && t_n_predict != -1 && t_n_predict - n_gen <= 0 {
-        stop_type = Stop.Limit;
+        stop_type = Stop.LimitToken;
         has_next = false;
     }
     if has_new_line && t_n_indent > 0 {
@@ -1913,7 +1931,8 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
             var n_indent = 0;
             while pos < generated.len && (generated[pos] == ' ' || generated[pos] == '\t') { n_indent++; pos++; }
             if pos < generated.len && n_indent < t_n_indent {
-                stop_type = Stop.Limit;
+                // the token or context limit, when it stopped the generation, stays the reason
+                if stop_type != Stop.LimitToken && stop_type != Stop.LimitContext { stop_type = Stop.LimitIndent; }
                 has_next = false;
                 generated.resize(pos);
             }
@@ -1924,8 +1943,8 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
     if has_new_line_now {
         has_new_line = true;
         has_new_line_now = false;
-        if t_max_predict_ms > 0 && t_last - t_gen_start > t_max_predict_ms {
-            stop_type = Stop.Limit;
+        if stop_type == Stop.None && t_max_predict_ms > 0 && t_last - t_gen_start > t_max_predict_ms {
+            stop_type = Stop.LimitTime;
             has_next = false;
         }
     }
@@ -1993,6 +2012,9 @@ fn slot_state(st: stash::Stash&) {
     stash::keep_value(st, t_reasoning_format);
     stash::keep(st, t_gen_prompt);
     stash::keep(st, t_cmpl_id);
+    stash::keep(st, resp_id);
+    stash::keep(st, resp_rs_id);
+    stash::keep(st, resp_msg_id);
     // the generation
     stash::keep(st, generated);
     stash::keep(st, gen_itok);
@@ -2022,6 +2044,8 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, prev_calls);
     stash::keep_value(st, anth_thinking_started);
     stash::keep_value(st, anth_text_started);
+    stash::keep_value(st, resp_created);
+    stash::keep(st, resp_fc_id);
     stash::keep(st, call_ids);
     stash::keep_value(st, n_prev_calls);
     // the response
@@ -2532,6 +2556,14 @@ fn start(prompt: const i32[:]) {
     n_prompt = prompt.len;
     reset_chat_state();
     if t_cmpl_id.len == 0 { t_cmpl_id.append("chatcmpl-"); t_cmpl_id.append(random_string()); }
+    if t_res_type == ResponseKind.OaiResp {
+        resp_id.clear();
+        resp_id.append(str("resp_", random_string()));
+        resp_rs_id.clear();
+        resp_rs_id.append(str("rs_", random_string()));
+        resp_msg_id.clear();
+        resp_msg_id.append(str("msg_", random_string()));
+    }
 
     // the sampler (common_sampler_init) and the grammar
     sampler::init(ch, t_sp);
@@ -3398,7 +3430,7 @@ fn purge_idle_slot() -> bool {
 }
 
 fn stop_type_name(s: Stop) -> const u8[:] {
-    return match s { None => "none", Eos => "eos", Word => "word", Limit => "limit" };
+    return match s { None => "none", Eos => "eos", Word => "word", LimitToken, LimitContext, LimitIndent, LimitTime => "limit" };
 }
 
 // to_json_non_oaicompat of the final result.
@@ -3491,6 +3523,10 @@ fn send_final() {
         anth_final();
         return;
     }
+    if t_res_type == ResponseKind.OaiResp {
+        resp_final();
+        return;
+    }
     let chat_finish = if stop_type == Stop.Word || stop_type == Stop.Eos { if n_prev_calls > 0 { "tool_calls" } else { "stop" } } else { "length" };
     if !t_stream {
         o.push('{');
@@ -3567,7 +3603,7 @@ fn send_error(kind: ErrorKind, msg: const u8[:]) {
         var e: u8[>..] = [];
         error_json(e, kind, msg);
         var ev: u8[>..] = [];
-        anth_event(ev, "error", e);
+        sse_event(ev, "error", e);
         send_raw(ev);
         return;
     }
@@ -4875,41 +4911,84 @@ fn anthropic_billing(t: u8[>..]&) {
     }
 }
 
+// A JSON object's members in their order, as common_json keeps them: a
+// member set again keeps its place. Keys and values (as JSON) each end in a NUL.
+root struct Members { keys: u8[>..] = [], vals: u8[>..] = [] }
+
+fn members_find(m: Members&, key: const u8[:]) -> i64 {
+    for i in list_count(m.keys) { if nth(m.keys, i) == key { return i; } }
+    return -1;
+}
+
+fn members_get(m: Members&, key: const u8[:]) -> u8[>..] {
+    let i = members_find(m, key);
+    return if i >= 0 { str(nth(m.vals, i)) } else { str("") };
+}
+
+fn members_set(m: Members&, key: const u8[:], val: const u8[:]) {
+    let found = members_find(m, key);
+    if found < 0 {
+        m.keys.append(key);
+        m.keys.push(0);
+        m.vals.append(val);
+        m.vals.push(0);
+        return;
+    }
+    var nv: u8[>..] = [];
+    for i in list_count(m.vals) {
+        nv.append(if i == found { val } else { nth(m.vals, i) });
+        nv.push(0);
+    }
+    m.vals.clear();
+    m.vals.append(nv);
+}
+
+fn members_erase(m: Members&, key: const u8[:]) {
+    let found = members_find(m, key);
+    guard found >= 0 else { return; }
+    var nk: u8[>..] = [];
+    var nv: u8[>..] = [];
+    for i in list_count(m.keys) {
+        guard i != found else { continue; }
+        nk.append(nth(m.keys, i));
+        nk.push(0);
+        nv.append(nth(m.vals, i));
+        nv.push(0);
+    }
+    m.keys.clear();
+    m.keys.append(nk);
+    m.vals.clear();
+    m.vals.append(nv);
+}
+
+// The members of the object v, appended.
+fn members_load(m: Members&, v: i64) {
+    for i in jdoc::len(v) { members_set(m, jdoc::key(v, i), dumped(jdoc::at(v, i))); }
+}
+
+fn members_dump(m: Members&, out: u8[>..]&) {
+    out.push('{');
+    for i in list_count(m.keys) {
+        if i > 0 { out.push(','); }
+        jdoc::put_str(out, nth(m.keys, i));
+        out.push(':');
+        out.append(nth(m.vals, i));
+    }
+    out.push('}');
+}
+
+fn dumped(v: i64) -> u8[>..] {
+    var d: u8[>..] = [];
+    jdoc::dump(d, v);
+    return d;
+}
+
 // The request's body as a chat completion's, parsed.
 fn anthropic_body() -> i64 {
     let body = body_json();
-    // the converted object's members, in their order: a member set again keeps its place
-    var keys: u8[>..] = [];
-    var vals: u8[>..] = [];
-    fn set(key: const u8[:], val: const u8[:]) {
-        let n = list_count(keys);
-        var found = -1;
-        for i in n { if nth(keys, i) == key { found = i; } }
-        if found < 0 {
-            keys.append(key);
-            keys.push(0);
-            vals.append(val);
-            vals.push(0);
-            return;
-        }
-        var nk: u8[>..] = [];
-        for i in n {
-            nk.append(if i == found { val } else { nth(vals, i) });
-            nk.push(0);
-        }
-        vals.clear();
-        vals.append(nk);
-    }
-    fn dump_of(v: i64) -> u8[>..] {
-        var d: u8[>..] = [];
-        jdoc::dump(d, v);
-        return d;
-    }
-    fn str_json(t: const u8[:]) -> u8[>..] {
-        var d: u8[>..] = [];
-        jdoc::put_str(d, t);
-        return d;
-    }
+    // the converted object's members, in their order
+    var conv = Members {};
+    fn set(key: const u8[:], val: const u8[:]) { members_set(conv, key, val); }
     fn image_part(src: i64) -> u8[>..] {
         let ty = jdoc::get_str(src, "type", "");
         var url: u8[>..] = [];
@@ -4920,7 +4999,7 @@ fn anthropic_body() -> i64 {
         } else {
             return str("");
         }
-        return str("{\"type\":\"image_url\",\"image_url\":{\"url\":", str_json(url), "}}");
+        return str("{\"type\":\"image_url\",\"image_url\":{\"url\":", str_of_json(url), "}}");
     }
 
     var msgs: u8[>..] = [];             // the messages, each a JSON object, joined by commas
@@ -4944,7 +5023,7 @@ fn anthropic_body() -> i64 {
                 text.append(t);
             }
         }
-        add_msg(str("{\"role\":\"system\",\"content\":", str_json(text), "}"));
+        add_msg(str("{\"role\":\"system\",\"content\":", str_of_json(text), "}"));
     }
     let messages = jdoc::get(body, "messages");
     if messages < 0 { fail(ErrorKind.Server, "'messages' is required"); }
@@ -4954,11 +5033,11 @@ fn anthropic_body() -> i64 {
             let role = jdoc::get_str(msg, "role", "");
             let content = jdoc::get(msg, "content");
             if content < 0 {
-                if role != "assistant" { add_msg(dump_of(msg)); }
+                if role != "assistant" { add_msg(dumped(msg)); }
                 continue;
             }
             if !jdoc::is_arr(content) {
-                add_msg(dump_of(msg));
+                add_msg(dumped(msg));
                 continue;
             }
             var parts: u8[>..] = [];        // the converted content, each part a JSON object
@@ -4978,7 +5057,7 @@ fn anthropic_body() -> i64 {
                 let ty = jdoc::get_str(blk, "type", "");
                 if ty == "text" {
                     let t = jdoc::get_str(blk, "text", "");
-                    add_part(str("{\"type\":\"text\",\"text\":", str_json(t), "}"));
+                    add_part(str("{\"type\":\"text\",\"text\":", str_of_json(t), "}"));
                     if n_parts == 1 { single_text.clear(); single_text.append(t); }
                 } else if ty == "thinking" {
                     reasoning.append(jdoc::get_str(blk, "thinking", ""));
@@ -4987,18 +5066,18 @@ fn anthropic_body() -> i64 {
                     if part.len > 0 { add_part(part); }
                 } else if ty == "tool_use" {
                     let input = jdoc::get(blk, "input");
-                    let args: u8[>..] = if jdoc::is_null(input) { "{}" } else { dump_of(input) };
+                    let args: u8[>..] = if jdoc::is_null(input) { "{}" } else { dumped(input) };
                     if calls.len > 0 { calls.push(','); }
-                    calls.append(str("{\"id\":", str_json(jdoc::get_str(blk, "id", "")), ",\"type\":\"function\",\"function\":{\"name\":",
-                                     str_json(jdoc::get_str(blk, "name", "")), ",\"arguments\":",
-                                     str_json(args), "}}"));
+                    calls.append(str("{\"id\":", str_of_json(jdoc::get_str(blk, "id", "")), ",\"type\":\"function\",\"function\":{\"name\":",
+                                     str_of_json(jdoc::get_str(blk, "name", "")), ",\"arguments\":",
+                                     str_of_json(args), "}}"));
                     has_calls = true;
                 } else if ty == "tool_result" {
-                    let id = str_json(jdoc::get_str(blk, "tool_use_id", ""));
+                    let id = str_of_json(jdoc::get_str(blk, "tool_use_id", ""));
                     let rc = jdoc::get(blk, "content");
                     var tm: u8[>..] = [];
                     if jdoc::is_str(rc) {
-                        tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_json(jdoc::str_of(rc)), "}"));
+                        tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_of_json(jdoc::str_of(rc)), "}"));
                     } else if jdoc::is_arr(rc) {
                         var text: u8[>..] = [];
                         var cparts: u8[>..] = [];
@@ -5009,13 +5088,13 @@ fn anthropic_body() -> i64 {
                             var part: u8[>..] = [];
                             if cty == "text" {
                                 text.append(jdoc::get_str(c, "text", ""));
-                                part.append(str("{\"type\":\"text\",\"text\":", str_json(jdoc::get_str(c, "text", "")), "}"));
+                                part.append(str("{\"type\":\"text\",\"text\":", str_of_json(jdoc::get_str(c, "text", "")), "}"));
                             } else if cty == "image" {
                                 keep_parts = true;
                                 part.append(image_part(jdoc::get(c, "source")));
                             } else if cty == "tool_reference" {
                                 keep_parts = true;
-                                part.append(str("{\"type\":\"tool_reference\",\"name\":", str_json(jdoc::get_str(c, "tool_name", "")), "}"));
+                                part.append(str("{\"type\":\"tool_reference\",\"name\":", str_of_json(jdoc::get_str(c, "tool_name", "")), "}"));
                             }
                             if part.len > 0 {
                                 if cparts.len > 0 { cparts.push(','); }
@@ -5023,7 +5102,7 @@ fn anthropic_body() -> i64 {
                             }
                         }
                         if keep_parts { tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":[", cparts, "]}")); }
-                        else { tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_json(text), "}")); }
+                        else { tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_of_json(text), "}")); }
                     } else {
                         tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":\"\"}"));
                     }
@@ -5033,12 +5112,12 @@ fn anthropic_body() -> i64 {
             }
             if n_parts > 0 || has_calls || reasoning.len > 0 {
                 var m: u8[>..] = [];
-                m.append(str("{\"role\":", str_json(role)));
-                if n_parts == 1 && starts_with(parts, "{\"type\":\"text\"") { m.append(str(",\"content\":", str_json(single_text))); }
+                m.append(str("{\"role\":", str_of_json(role)));
+                if n_parts == 1 && starts_with(parts, "{\"type\":\"text\"") { m.append(str(",\"content\":", str_of_json(single_text))); }
                 else if n_parts > 0 { m.append(str(",\"content\":[", parts, "]")); }
                 else { m.append(",\"content\":\"\""); }
                 if calls.len > 0 { m.append(str(",\"tool_calls\":[", calls, "]")); }
-                if reasoning.len > 0 { m.append(str(",\"reasoning_content\":", str_json(reasoning))); }
+                if reasoning.len > 0 { m.append(str(",\"reasoning_content\":", str_of_json(reasoning))); }
                 m.push('}');
                 add_msg(m);
             }
@@ -5053,12 +5132,12 @@ fn anthropic_body() -> i64 {
             let t = jdoc::at(tools, i);
             if ts.len > 0 { ts.push(','); }
             let schema = jdoc::get(t, "input_schema");
-            let params: u8[>..] = if schema >= 0 { dump_of(schema) } else { "{}" };
-            ts.append(str("{\"type\":\"function\",\"function\":{\"name\":", str_json(jdoc::get_str(t, "name", "")),
-                          ",\"description\":", str_json(jdoc::get_str(t, "description", "")),
+            let params: u8[>..] = if schema >= 0 { dumped(schema) } else { "{}" };
+            ts.append(str("{\"type\":\"function\",\"function\":{\"name\":", str_of_json(jdoc::get_str(t, "name", "")),
+                          ",\"description\":", str_of_json(jdoc::get_str(t, "description", "")),
                           ",\"parameters\":", params, "}"));
             let dl = jdoc::get(t, "defer_loading");
-            if dl >= 0 { ts.append(str(",\"defer_loading\":", dump_of(dl))); }
+            if dl >= 0 { ts.append(str(",\"defer_loading\":", dumped(dl))); }
             ts.push('}');
         }
         set("tools", str("[", ts, "]"));
@@ -5068,18 +5147,18 @@ fn anthropic_body() -> i64 {
         let ty = jdoc::get_str(tc, "type", "");
         if ty == "auto" { set("tool_choice", "\"auto\""); }
         else if ty == "tool" {
-            set("tool_choice", str("{\"type\":\"function\",\"function\":{\"name\":", dump_of(json_at(tc, "name")), "}}"));
+            set("tool_choice", str("{\"type\":\"function\",\"function\":{\"name\":", dumped(json_at(tc, "name")), "}}"));
         }
         else if ty == "any" { set("tool_choice", "\"required\""); }
     }
     let ss = jdoc::get(body, "stop_sequences");
-    if ss >= 0 { set("stop", dump_of(ss)); }
+    if ss >= 0 { set("stop", dumped(ss)); }
     let mt = jdoc::get(body, "max_tokens");
-    let max_tokens: u8[>..] = if mt >= 0 { dump_of(mt) } else { "4096" };
+    let max_tokens: u8[>..] = if mt >= 0 { dumped(mt) } else { "4096" };
     set("max_tokens", max_tokens);
     fn pass(key: const u8[:]) {
         let v = jdoc::get(body, key);
-        if v >= 0 { set(key, dump_of(v)); }
+        if v >= 0 { set(key, dumped(v)); }
     }
     pass("temperature");
     pass("top_p");
@@ -5092,31 +5171,25 @@ fn anthropic_body() -> i64 {
         set("thinking_budget_tokens", str(jdoc::get_int(thinking, "budget_tokens", 10000)));
     }
     let oc = jdoc::get(body, "output_config");
-    if oc >= 0 && jdoc::get_str(oc, "effort", "").len > 0 { set("reasoning_effort", str_json(jdoc::get_str(oc, "effort", ""))); }
+    if oc >= 0 && jdoc::get_str(oc, "effort", "").len > 0 { set("reasoning_effort", str_of_json(jdoc::get_str(oc, "effort", ""))); }
     let md = jdoc::get(body, "metadata");
-    if md >= 0 && jdoc::get_str(md, "user_id", "").len > 0 { set("__metadata_user_id", str_json(jdoc::get_str(md, "user_id", ""))); }
+    if md >= 0 && jdoc::get_str(md, "user_id", "").len > 0 { set("__metadata_user_id", str_of_json(jdoc::get_str(md, "user_id", ""))); }
     let extra = jdoc::get(body, "extra_params");
     if jdoc::is_obj(extra) {
-        for i in jdoc::len(extra) { set(jdoc::key(extra, i), dump_of(jdoc::at(extra, i))); }
+        for i in jdoc::len(extra) { set(jdoc::key(extra, i), dumped(jdoc::at(extra, i))); }
     }
     var out: u8[>..] = [];
-    out.push('{');
-    for i in list_count(keys) {
-        if i > 0 { out.push(','); }
-        jdoc::put_str(out, nth(keys, i));
-        out.push(':');
-        out.append(nth(vals, i));
-    }
-    out.push('}');
+    members_dump(conv, out);
     let v = jdoc::parse(out);
     assert(v >= 0);
     return v;
 }
 
-// /v1/messages/count_tokens: the converted request's prompt, its tokens
-fn route_count_tokens() {
-    let body = anthropic_body();
-    reset_task(ResponseKind.Anthropic);
+// /v1/messages/count_tokens, /v1/responses/input_tokens and
+// /v1/chat/completions/input_tokens (handle_count_tokens): the converted
+// request's prompt, its tokens
+fn route_count_tokens(body: i64, res_type: ResponseKind) {
+    reset_task(res_type);
     var prompt: u8[>..] = [];
     chat_prompt(body, prompt);
     var tokens: i32[>..] = [];
@@ -5126,12 +5199,13 @@ fn route_count_tokens() {
     var o: u8[>..] = [];
     o.push('{');
     ki(o, "input_tokens", tokens.len);
+    if res_type != ResponseKind.Anthropic { ks(o, "object", "response.input_tokens"); }
     o.push('}');
     respond_json(o);
 }
 
 // One event: its name, and its data, a JSON object.
-fn anth_event(ev: u8[>..]&, name: const u8[:], data: const u8[:]) {
+fn sse_event(ev: u8[>..]&, name: const u8[:], data: const u8[:]) {
     format(ev, "event: ", name, "\ndata: ", data, "\n\n");
 }
 
@@ -5141,7 +5215,7 @@ fn anth_block_start(ev: u8[>..]&, idx: i64, cb: const u8[:]) {
     ki(d, "index", idx);
     kraw(d, "content_block", cb);
     d.push('}');
-    anth_event(ev, "content_block_start", d);
+    sse_event(ev, "content_block_start", d);
 }
 
 fn anth_block_delta(ev: u8[>..]&, idx: i64, ty: const u8[:], field_name: const u8[:], text: const u8[:]) {
@@ -5152,7 +5226,7 @@ fn anth_block_delta(ev: u8[>..]&, idx: i64, ty: const u8[:], field_name: const u
     d.append(str("{\"type\":\"", ty, "\""));
     ks(d, field_name, text);
     d.append("}}");
-    anth_event(ev, "content_block_delta", d);
+    sse_event(ev, "content_block_delta", d);
 }
 
 fn anth_block_stop(ev: u8[>..]&, idx: i64) {
@@ -5160,7 +5234,7 @@ fn anth_block_stop(ev: u8[>..]&, idx: i64) {
     d.append("{\"type\":\"content_block_stop\"");
     ki(d, "index", idx);
     d.push('}');
-    anth_event(ev, "content_block_stop", d);
+    sse_event(ev, "content_block_stop", d);
 }
 
 fn anth_usage(o: u8[>..]&, output_tokens: i64) {
@@ -5184,7 +5258,7 @@ fn anth_message_start(ev: u8[>..]&) {
     k(d, "usage");
     anth_usage(d, 0);
     d.append("}}");
-    anth_event(ev, "message_start", d);
+    sse_event(ev, "message_start", d);
 }
 
 // server_task_result_cmpl_partial::to_json_anthropic: the events of a
@@ -5325,8 +5399,581 @@ fn anth_final() {
     k(d, "timings");
     stats_json(d);
     d.push('}');
-    anth_event(ev, "message_delta", d);
-    anth_event(ev, "message_stop", "{\"type\":\"message_stop\"}");
+    sse_event(ev, "message_delta", d);
+    sse_event(ev, "message_stop", "{\"type\":\"message_stop\"}");
+    send_raw(ev);
+}
+
+//
+// the OpenAI Responses API (/v1/responses): the request converted to a chat
+// completion's (server_chat_convert_responses_to_chatcmpl), the response as a
+// Responses object (to_json_oaicompat_resp), its stream as named events
+//
+
+var resp_id: u8[>..] = [];          // the response's ids (oai_resp_id, ..._reasoning_id, ..._message_id)
+var resp_rs_id: u8[>..] = [];
+var resp_msg_id: u8[>..] = [];
+var resp_created = false;           // the stream's response.created sent (task_result_state)
+var resp_fc_id: u8[>..] = [];       // the id of the last tool call begun
+
+// The request's body as a chat completion's, parsed.
+fn responses_body() -> i64 {
+    let body = body_json();
+    let bad = ErrorKind.InvalidRequest;
+    if !jdoc::contains(body, "input") { fail(bad, "'input' is required"); }
+    if jdoc::get_str(body, "previous_response_id", "").len > 0 { fail(bad, "llama.cpp does not support 'previous_response_id'."); }
+    let input = jdoc::get(body, "input");
+    var conv = Members {};
+    members_load(conv, body);
+    members_erase(conv, "input");
+
+    // the messages: those done, as JSON joined by commas, and the last, which
+    // items may still merge into
+    var msgs: u8[>..] = [];
+    var last = Members {};
+    var has_last = false;
+    fn next_msg() {
+        if has_last {
+            if msgs.len > 0 { msgs.push(','); }
+            members_dump(last, msgs);
+        }
+        last.keys.clear();
+        last.vals.clear();
+        has_last = true;
+    }
+    // the elements, joined by commas, appended to the array arr (another value becomes an array)
+    fn array_plus(arr: const u8[:], elems: const u8[:]) -> u8[>..] {
+        guard arr.len > 0 && arr[0] == '[' else { return str("[", elems, "]"); }
+        if elems.len == 0 { return str(arr); }
+        if arr == "[]" { return str("[", elems, "]"); }
+        return str(arr[..arr.len - 1], ",", elems, "]");
+    }
+    fn text_part(t: const u8[:]) -> u8[>..] { str("{\"text\":", t, ",\"type\":\"text\"}") }
+
+    if jdoc::contains(body, "instructions") {
+        next_msg();
+        members_set(last, "role", "\"system\"");
+        members_set(last, "content", str_of_json(jdoc::get_str(body, "instructions", "")));
+        members_erase(conv, "instructions");
+    }
+
+    if jdoc::is_str(input) {
+        next_msg();
+        members_set(last, "role", "\"user\"");
+        members_set(last, "content", dumped(input));
+    } else if jdoc::is_arr(input) {
+        for ii in jdoc::len(input) {
+            let item = jdoc::at(input, ii);
+            let merge_prev = has_last && members_get(last, "role") == "\"assistant\"";
+            let content = jdoc::get(item, "content");
+            // a string content is one input_text part
+            let str_content = jdoc::is_str(content);
+            let arr_content = str_content || jdoc::is_arr(content);
+            let n_content = if str_content { 1 } else { jdoc::len(content) };
+            let role = jdoc::get(item, "role");
+            let type_v = jdoc::get(item, "type");
+            let ty = jdoc::str_of(type_v);
+            fn is_str_member(name: const u8[:]) -> bool { jdoc::is_str(jdoc::get(item, name)) }
+            if arr_content && jdoc::is_str(role) && (jdoc::str_of(role) == "user" || jdoc::str_of(role) == "system" || jdoc::str_of(role) == "developer") {
+                var parts: u8[>..] = [];
+                for ci in n_content {
+                    if parts.len > 0 { parts.push(','); }
+                    if str_content { parts.append(text_part(dumped(content))); continue; }
+                    let part = jdoc::at(content, ci);
+                    let pty = jdoc::get_str(part, "type", "");
+                    if pty == "input_text" {
+                        let t = jdoc::get(part, "text");
+                        if t < 0 { fail(bad, "'Input text' requires 'text'"); }
+                        parts.append(text_part(dumped(t)));
+                    } else if pty == "input_image" {
+                        let url = jdoc::get(part, "image_url");
+                        if url < 0 { fail(bad, "'image_url' is required"); }
+                        parts.append(str("{\"image_url\":{\"url\":", dumped(url), "},\"type\":\"image_url\"}"));
+                    } else if pty == "input_file" {
+                        fail(bad, "'input_file' is not supported by llamacpp at this moment");
+                    } else {
+                        fail(bad, "'type' must be one of 'input_text', 'input_image', or 'input_file'");
+                    }
+                }
+                next_msg();
+                members_load(last, item);
+                members_erase(last, "type");
+                members_erase(last, "status");
+                members_set(last, "content", str("[", parts, "]"));
+            } else if jdoc::is_str(role) && jdoc::str_of(role) == "assistant" && jdoc::is_str(type_v) && ty == "message" {
+                var parts: u8[>..] = [];
+                for ci in if arr_content { n_content } else { 0 } {
+                    if parts.len > 0 { parts.push(','); }
+                    if str_content { parts.append(text_part(dumped(content))); continue; }
+                    let part = jdoc::at(content, ci);
+                    let pty = jdoc::get_str(part, "type", "");
+                    if pty == "output_text" || pty == "input_text" {
+                        let t = jdoc::get(part, "text");
+                        if !jdoc::is_str(t) { fail(bad, "'Output text' requires 'text'"); }
+                        parts.append(text_part(dumped(t)));
+                    } else if pty == "refusal" {
+                        let r = jdoc::get(part, "refusal");
+                        if !jdoc::is_str(r) { fail(bad, "'Refusal' requires 'refusal'"); }
+                        parts.append(str("{\"refusal\":", dumped(r), ",\"type\":\"refusal\"}"));
+                    } else {
+                        fail(bad, "'type' must be one of 'output_text' or 'refusal'");
+                    }
+                }
+                if merge_prev {
+                    members_set(last, "content", array_plus(members_get(last, "content"), parts));
+                } else {
+                    next_msg();
+                    members_load(last, item);
+                    members_erase(last, "status");
+                    members_erase(last, "type");
+                    members_set(last, "content", str("[", parts, "]"));
+                }
+            } else if is_str_member("arguments") && is_str_member("call_id") && is_str_member("name") && jdoc::is_str(type_v) && ty == "function_call" {
+                let call = str("{\"function\":{\"arguments\":", dumped(jdoc::get(item, "arguments")), ",\"name\":", dumped(jdoc::get(item, "name")),
+                               "},\"id\":", dumped(jdoc::get(item, "call_id")), ",\"type\":\"function\"}");
+                if merge_prev {
+                    members_set(last, "tool_calls", array_plus(members_get(last, "tool_calls"), call));
+                } else {
+                    next_msg();
+                    members_set(last, "role", "\"assistant\"");
+                    members_set(last, "tool_calls", str("[", call, "]"));
+                }
+            } else if is_str_member("call_id") && (is_str_member("output") || jdoc::is_arr(jdoc::get(item, "output"))) && jdoc::is_str(type_v) && ty == "function_call_output" {
+                let output = jdoc::get(item, "output");
+                var out_content: u8[>..] = [];
+                if jdoc::is_str(output) {
+                    out_content.append(dumped(output));
+                } else {
+                    out_content.push('[');
+                    for oi in jdoc::len(output) {
+                        let o = jdoc::at(output, oi);
+                        let oty = jdoc::get(o, "type");
+                        if oty < 0 { fail(bad, "Output of tool call missing 'type' field"); }
+                        let ot = jdoc::str_of(oty);
+                        if !jdoc::is_str(oty) || (ot != "input_text" && ot != "input_image") { fail(bad, "Output of tool call should be 'Input text' or 'Input image'"); }
+                        var om = Members {};
+                        members_load(om, o);
+                        if ot == "input_text" {
+                            members_set(om, "type", "\"text\"");
+                        } else {
+                            let url = jdoc::get(o, "image_url");
+                            if url < 0 { fail(bad, "'image_url' is required"); }
+                            members_set(om, "type", "\"image_url\"");
+                            members_set(om, "image_url", str("{\"url\":", dumped(url), "}"));
+                        }
+                        if oi > 0 { out_content.push(','); }
+                        members_dump(om, out_content);
+                    }
+                    out_content.push(']');
+                }
+                next_msg();
+                members_set(last, "content", out_content);
+                members_set(last, "role", "\"tool\"");
+                members_set(last, "tool_call_id", dumped(jdoc::get(item, "call_id")));
+            } else if jdoc::is_arr(jdoc::get(item, "summary")) && jdoc::is_str(type_v) && ty == "reasoning" {
+                if !arr_content { fail(bad, "item['content'] is not an array"); }
+                if n_content == 0 { fail(bad, "item['content'] is empty"); }
+                let text = if str_content { content } else { jdoc::get(jdoc::at(content, 0), "text") };
+                if !jdoc::is_str(text) { fail(bad, "item['content']['text'] is not a string"); }
+                if merge_prev {
+                    members_set(last, "reasoning_content", dumped(text));
+                } else {
+                    next_msg();
+                    members_set(last, "role", "\"assistant\"");
+                    members_set(last, "content", "[]");
+                    members_set(last, "reasoning_content", dumped(text));
+                }
+            } else {
+                fail(bad, "Cannot determine type of 'item'");
+            }
+        }
+    } else {
+        fail(bad, "'input' must be a string or array of objects");
+    }
+    if has_last {
+        if msgs.len > 0 { msgs.push(','); }
+        members_dump(last, msgs);
+    }
+    members_set(conv, "messages", str("[", msgs, "]"));
+
+    if jdoc::contains(body, "tools") {
+        let tools = jdoc::get(body, "tools");
+        if !jdoc::is_arr(tools) { fail(bad, "'tools' must be an array of objects"); }
+        var ts: u8[>..] = [];
+        for i in jdoc::len(tools) {
+            let t = jdoc::at(tools, i);
+            let tty = jdoc::get_str(t, "type", "");
+            if tty != "function" {
+                // non-function Responses tools have no Chat Completions equivalent
+                log(str("unsupported Responses tool type '", tty, "' skipped"));
+                continue;
+            }
+            var tm = Members {};
+            members_load(tm, t);
+            members_erase(tm, "type");
+            if !jdoc::contains(t, "strict") { members_set(tm, "strict", "true"); }
+            if ts.len > 0 { ts.push(','); }
+            ts.append("{\"type\":\"function\",\"function\":");
+            members_dump(tm, ts);
+            ts.push('}');
+        }
+        members_erase(conv, "tools");
+        if ts.len > 0 { members_set(conv, "tools", str("[", ts, "]")); }
+    }
+    let mot = jdoc::get(body, "max_output_tokens");
+    if mot >= 0 {
+        members_erase(conv, "max_output_tokens");
+        members_set(conv, "max_tokens", dumped(mot));
+    }
+    let reasoning = jdoc::get(body, "reasoning");
+    if reasoning >= 0 {
+        // only the effort, so far
+        let effort = jdoc::get(reasoning, "effort");
+        if effort >= 0 { members_set(conv, "reasoning_effort", dumped(effort)); }
+        members_erase(conv, "reasoning");
+    }
+    let text = jdoc::get(body, "text");
+    if text >= 0 {
+        if !jdoc::is_obj(text) { fail(bad, "'text' must be an object"); }
+        members_erase(conv, "text");
+        let format = jdoc::get(text, "format");
+        if format >= 0 {
+            if !jdoc::is_obj(format) { fail(bad, "'text.format' must be an object"); }
+            let fty = jdoc::get_str(format, "type", "");
+            if fty == "json_schema" {
+                var fm = Members {};
+                members_load(fm, format);
+                members_erase(fm, "type");
+                var schema: u8[>..] = [];
+                members_dump(fm, schema);
+                members_set(conv, "response_format", str("{\"type\":\"json_schema\",\"json_schema\":", schema, "}"));
+            } else if fty == "json_object" || fty == "text" {
+                members_set(conv, "response_format", dumped(format));
+            } else if fty.len > 0 {
+                fail(bad, "'text.format.type' must be one of 'text', 'json_object', or 'json_schema'");
+            }
+        }
+    }
+    // llama.cpp's parameters (seed, min_p...) under extra_params, merged into the body
+    let extra = jdoc::get(body, "extra_params");
+    if extra >= 0 {
+        members_erase(conv, "extra_params");
+        if jdoc::is_obj(extra) {
+            for i in jdoc::len(extra) { members_set(conv, jdoc::key(extra, i), dumped(jdoc::at(extra, i))); }
+        }
+    }
+    var out: u8[>..] = [];
+    members_dump(conv, out);
+    let v = jdoc::parse(out);
+    assert(v >= 0);
+    return v;
+}
+
+// responses_incomplete_reason: why the response is incomplete, or none
+fn resp_incomplete_reason() -> const u8[:] {
+    return match stop_type {
+        LimitToken => "max_output_tokens",
+        LimitContext => "context_limit",
+        LimitIndent => "indentation_limit",
+        LimitTime => "time_limit",
+        None, Eos, Word => "",
+    };
+}
+
+// server_task_result_cmpl_partial::to_json_oaicompat_resp: the events of a
+// chunk, with the blocks started before it and whether the message has
+// reasoning so far; the last event's data gets the timings
+fn resp_events(ev: u8[>..]&, created0: bool, has_reasoning: bool, with_stats: bool) {
+    var thinking_started = anth_thinking_started;
+    var text_started = anth_text_started;
+    var fc_id: u8[>..] = [];
+    fc_id.append(resp_fc_id);
+    let text_idx = if has_reasoning { 1 } else { 0 };
+    // each event's name and data, ended by NULs
+    var list: u8[>..] = [];
+    fn add(name: const u8[:], data: const u8[:]) {
+        list.append(name);
+        list.push(0);
+        list.append(data);
+        list.push(0);
+    }
+    fn in_progress(name: const u8[:]) {
+        var d: u8[>..] = [];
+        d.push('{');
+        ks(d, "type", name);
+        k(d, "response");
+        d.push('{');
+        ks(d, "id", resp_id);
+        ks(d, "object", "response");
+        ks(d, "status", "in_progress");
+        d.append("}}");
+        add(name, d);
+    }
+    if !created0 {
+        in_progress("response.created");
+        in_progress("response.in_progress");
+    }
+    for df in diffs {
+        match df.kind {
+            Reasoning => {
+                guard dt(df.text).len > 0 else { continue; }
+                if !thinking_started {
+                    var d: u8[>..] = [];
+                    d.append("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{");
+                    ks(d, "id", resp_rs_id);
+                    d.append(",\"summary\":[],\"type\":\"reasoning\",\"content\":[],\"encrypted_content\":\"\",\"status\":\"in_progress\"}}");
+                    add("response.output_item.added", d);
+                    thinking_started = true;
+                }
+                var d: u8[>..] = [];
+                d.append("{\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"content_index\":0");
+                ks(d, "delta", dt(df.text));
+                ks(d, "item_id", resp_rs_id);
+                d.push('}');
+                add("response.reasoning_text.delta", d);
+            },
+            Content => {
+                guard dt(df.text).len > 0 else { continue; }
+                if !text_started {
+                    var d: u8[>..] = [];
+                    d.append("{\"type\":\"response.output_item.added\"");
+                    ki(d, "output_index", text_idx);
+                    d.append(",\"item\":{\"content\":[]");
+                    ks(d, "id", resp_msg_id);
+                    d.append(",\"role\":\"assistant\",\"status\":\"in_progress\",\"type\":\"message\"}}");
+                    add("response.output_item.added", d);
+                    var p: u8[>..] = [];
+                    p.append("{\"type\":\"response.content_part.added\"");
+                    ks(p, "item_id", resp_msg_id);
+                    ki(p, "output_index", text_idx);
+                    p.append(",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\"}}");
+                    add("response.content_part.added", p);
+                    text_started = true;
+                }
+                var d: u8[>..] = [];
+                d.append("{\"type\":\"response.output_text.delta\"");
+                ks(d, "item_id", resp_msg_id);
+                ki(d, "output_index", text_idx);
+                ki(d, "content_index", 0);
+                ks(d, "delta", dt(df.text));
+                d.push('}');
+                add("response.output_text.delta", d);
+            },
+            Call => {
+                let idx = text_idx + (if text_started { 1 } else { 0 }) + df.idx;
+                if dt(df.name).len > 0 {
+                    var d: u8[>..] = [];
+                    d.append("{\"type\":\"response.output_item.added\"");
+                    ki(d, "output_index", idx);
+                    d.append(",\"item\":{");
+                    d.append("\"id\":");
+                    jdoc::put_str(d, str("fc_", dt(df.id)));
+                    ks(d, "arguments", "");
+                    ks(d, "call_id", str("call_", dt(df.id)));
+                    ks(d, "name", dt(df.name));
+                    ks(d, "type", "function_call");
+                    ks(d, "status", "in_progress");
+                    d.append("}}");
+                    add("response.output_item.added", d);
+                    fc_id.clear();
+                    fc_id.append(dt(df.id));
+                }
+                if dt(df.args).len > 0 {
+                    var d: u8[>..] = [];
+                    d.append("{\"type\":\"response.function_call_arguments.delta\"");
+                    ks(d, "delta", dt(df.args));
+                    ks(d, "item_id", str("fc_", fc_id));
+                    ki(d, "output_index", idx);
+                    d.push('}');
+                    add("response.function_call_arguments.delta", d);
+                }
+            },
+        }
+    }
+    let n = list_count(list) / 2;
+    for i in n {
+        let name = nth(list, 2 * i);
+        let data = nth(list, 2 * i + 1);
+        if i == n - 1 && with_stats {
+            var d: u8[>..] = [];
+            d.append(data[..data.len - 1]);
+            k(d, "timings");
+            stats_json(d);
+            d.push('}');
+            sse_event(ev, name, d);
+        } else {
+            sse_event(ev, name, data);
+        }
+    }
+}
+
+fn resp_usage(o: u8[>..]&) {
+    o.push('{');
+    ki(o, "input_tokens", n_prompt);
+    ki(o, "output_tokens", n_gen);
+    ki(o, "total_tokens", n_gen + n_prompt);
+    k(o, "input_tokens_details");
+    o.push('{');
+    ki(o, "cached_tokens", stats.cache_n);
+    o.append("}}");
+}
+
+// The final response (to_json_oaicompat_resp), or the stream's last events
+// (to_json_oaicompat_resp_stream), with the whole message in prev_*.
+fn resp_final() {
+    let reason = resp_incomplete_reason();
+    let incomplete = reason.len > 0;
+    let n_calls = n_prev_calls;
+    let message_incomplete = incomplete && n_calls == 0;
+    let reasoning_incomplete = message_incomplete && prev_content.len == 0;
+    fn status_of(inc: bool) -> const u8[:] { if inc { "incomplete" } else { "completed" } }
+    let t = unix_time();
+    let details: u8[>..] = if incomplete { str("{\"reason\":\"", reason, "\"}") } else { "null" };
+    let completed_at: u8[>..] = if incomplete { "null" } else { str(t) };
+    let rs_id: u8[>..] = if t_stream { str(resp_rs_id) } else { str("rs_", random_string()) };
+    var reasoning_item: u8[>..] = [];
+    if prev_reasoning.len > 0 {
+        reasoning_item.push('{');
+        ks(reasoning_item, "id", rs_id);
+        reasoning_item.append(",\"summary\":[],\"type\":\"reasoning\",\"content\":[{");
+        ks(reasoning_item, "text", prev_reasoning);
+        reasoning_item.append(",\"type\":\"reasoning_text\"}],\"encrypted_content\":\"\"");
+        ks(reasoning_item, "status", status_of(reasoning_incomplete));
+        reasoning_item.push('}');
+    }
+    var part: u8[>..] = [];
+    part.append("{\"type\":\"output_text\",\"annotations\":[],\"logprobs\":[]");
+    ks(part, "text", prev_content);
+    part.push('}');
+    fn call_item(i: i64) -> u8[>..] {
+        let id = nth(prev_calls, 3 * i + 2);
+        var c: u8[>..] = [];
+        c.push('{');
+        ks(c, "id", str("fc_", id));
+        ks(c, "type", "function_call");
+        ks(c, "status", status_of(incomplete && i + 1 == n_calls));
+        ks(c, "arguments", nth(prev_calls, 3 * i + 1));
+        ks(c, "call_id", str("call_", id));
+        ks(c, "name", nth(prev_calls, 3 * i));
+        c.push('}');
+        return c;
+    }
+    var output: u8[>..] = [];
+    fn add_output(item: const u8[:]) {
+        if output.len > 0 { output.push(','); }
+        output.append(item);
+    }
+    if !t_stream {
+        if reasoning_item.len > 0 { add_output(reasoning_item); }
+        if prev_content.len > 0 {
+            var m: u8[>..] = [];
+            m.append("{\"content\":[");
+            m.append(part);
+            m.push(']');
+            ks(m, "id", str("msg_", random_string()));
+            ks(m, "role", "assistant");
+            ks(m, "status", status_of(message_incomplete));
+            ks(m, "type", "message");
+            m.push('}');
+            add_output(m);
+        }
+        for i in n_calls { add_output(call_item(i)); }
+        var o: u8[>..] = [];
+        o.push('{');
+        kraw(o, "completed_at", completed_at);
+        ki(o, "created_at", t);
+        ks(o, "id", resp_id);
+        ks(o, "model", model_name);
+        ks(o, "object", "response");
+        kraw(o, "output", str("[", output, "]"));
+        ks(o, "status", status_of(incomplete));
+        kraw(o, "incomplete_details", details);
+        k(o, "usage");
+        resp_usage(o);
+        o.push('}');
+        respond_with(200, "application/json; charset=utf-8", o);
+        return;
+    }
+    var ev: u8[>..] = [];
+    fn item_done(idx: i64, item: const u8[:]) {
+        var d: u8[>..] = [];
+        d.append("{\"type\":\"response.output_item.done\"");
+        ki(d, "output_index", idx);
+        kraw(d, "item", item);
+        d.push('}');
+        sse_event(ev, "response.output_item.done", d);
+    }
+    var idx = 0;
+    if reasoning_item.len > 0 {
+        item_done(idx, reasoning_item);
+        add_output(reasoning_item);
+        idx++;
+    }
+    if prev_content.len > 0 {
+        var d: u8[>..] = [];
+        d.append("{\"type\":\"response.output_text.done\"");
+        ks(d, "item_id", resp_msg_id);
+        ki(d, "output_index", idx);
+        ki(d, "content_index", 0);
+        ks(d, "text", prev_content);
+        d.push('}');
+        sse_event(ev, "response.output_text.done", d);
+        var p: u8[>..] = [];
+        p.append("{\"type\":\"response.content_part.done\"");
+        ks(p, "item_id", resp_msg_id);
+        ki(p, "output_index", idx);
+        ki(p, "content_index", 0);
+        kraw(p, "part", part);
+        p.push('}');
+        sse_event(ev, "response.content_part.done", p);
+        var m: u8[>..] = [];
+        m.push('{');
+        ks(m, "type", "message");
+        ks(m, "status", status_of(message_incomplete));
+        ks(m, "id", resp_msg_id);
+        kraw(m, "content", str("[", part, "]"));
+        ks(m, "role", "assistant");
+        m.push('}');
+        item_done(idx, m);
+        add_output(m);
+        idx++;
+    }
+    for i in n_calls {
+        let c = call_item(i);
+        if !(incomplete && i + 1 == n_calls) {
+            var d: u8[>..] = [];
+            d.append("{\"type\":\"response.function_call_arguments.done\"");
+            ks(d, "item_id", str("fc_", nth(prev_calls, 3 * i + 2)));
+            ki(d, "output_index", idx);
+            ks(d, "arguments", nth(prev_calls, 3 * i + 1));
+            d.push('}');
+            sse_event(ev, "response.function_call_arguments.done", d);
+        }
+        item_done(idx, c);
+        add_output(c);
+        idx++;
+    }
+    let name = if incomplete { "response.incomplete" } else { "response.completed" };
+    var d: u8[>..] = [];
+    d.push('{');
+    ks(d, "type", name);
+    k(d, "response");
+    d.push('{');
+    ks(d, "id", resp_id);
+    ks(d, "object", "response");
+    ki(d, "created_at", t);
+    kraw(d, "completed_at", completed_at);
+    ks(d, "status", status_of(incomplete));
+    kraw(d, "incomplete_details", details);
+    ks(d, "model", model_name);
+    kraw(d, "output", str("[", output, "]"));
+    k(d, "usage");
+    resp_usage(d);
+    d.push('}');
+    k(d, "timings");
+    stats_json(d);
+    d.push('}');
+    sse_event(ev, name, d);
     send_raw(ev);
 }
 
@@ -5394,7 +6041,10 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
-        else if post && path == "/v1/messages/count_tokens" { route_count_tokens(); }
+        else if post && (path == "/responses" || path == "/v1/responses") { route_chat_body(responses_body(), ResponseKind.OaiResp); }
+        else if post && path == "/v1/messages/count_tokens" { route_count_tokens(anthropic_body(), ResponseKind.Anthropic); }
+        else if post && (path == "/responses/input_tokens" || path == "/v1/responses/input_tokens") { route_count_tokens(responses_body(), ResponseKind.OaiResp); }
+        else if post && (path == "/chat/completions/input_tokens" || path == "/v1/chat/completions/input_tokens") { route_count_tokens(body_json(), ResponseKind.OaiChat); }
         else if post && path == "/apply-template" { route_apply_template(); }
         else if post && path == "/tokenize" { route_tokenize(); }
         else if post && path == "/detokenize" { route_detokenize(); }
@@ -5565,7 +6215,8 @@ fn route(cx) {
     let b, err = http::shared_put(raw, 1);
     guard err == 0 else { plod::fail(cx, 503, "unavailable"); }
     let slot = method == "POST" && (path == "/completion" || path == "/completions" || path == "/v1/completions" ||
-                                    path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages");
+                                    path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" ||
+                                    path == "/responses" || path == "/v1/responses");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {
         http::shared_release(b);

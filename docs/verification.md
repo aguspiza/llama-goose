@@ -606,6 +606,40 @@ The reasoning budget is not ported (`common/reasoning-budget.cpp`): a
 `thinking` with a `budget_tokens` the model goes past would end its
 reasoning in llama-server and not here.
 
+### The OpenAI Responses API (/v1/responses)
+
+`/v1/responses` (and `/responses`) takes a Responses request and converts it
+to a chat completion's, as llama-server does
+(`server_chat_convert_responses_to_chatcmpl`): `instructions` as the system
+message, `input` as a text or as items (input messages with text and image
+parts, assistant messages, `function_call`, `function_call_output` and
+`reasoning` items, the last three merged into the assistant message before
+them), the function tools (others skipped), `max_output_tokens`,
+`reasoning.effort`, `text.format` as the `response_format`, and
+`extra_params` merged into the body. The converted body keeps the order of
+the request's members, as llama.cpp's JSON objects do. The response is a
+Responses object with reasoning, message and `function_call` items, its
+status and usage; a stream is named events (`response.created`,
+`response.output_item.added`, the text, reasoning and arguments deltas, the
+`.done` events and `response.completed`). A response cut short is
+`incomplete`, with its reason: the token limit, the context, the
+indentation (`n_indent`) or the time (`t_max_predict_ms`). These four were
+one stop type in the port, `limit` in `/completion`'s `stop_type`, and are
+four now, as in llama.cpp; with that, a stop string found on the token that
+also passes the time limit stays a `word` stop, as in llama-server.
+`/v1/responses/input_tokens` and `/v1/chat/completions/input_tokens` give the
+converted prompt's tokens.
+
+`scripts/compare-responses.py` sends 33 requests to both servers (Qwen3
+0.6B): text, streamed or not, instructions, several turns with each kind of
+item, stop strings, tools (with a non-function one), a turn with a tool
+result (a string, and parts), the JSON formats, `reasoning`, `extra_params`,
+the timings of each token, the cuts by tokens (in the reasoning and in the
+text), indentation and time, the errors and the token counts. The responses
+and the events are the same, members in their order, the random ids where
+they were. A server with `-c 128 --no-context-shift` gives the same
+`context_limit` response on both.
+
 ### Speculative decoding (--spec-type ngram-*)
 
 The n-gram types draft the tokens that followed the last ones earlier in
