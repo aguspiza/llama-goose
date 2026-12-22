@@ -620,6 +620,11 @@ Compared with `scripts/compare-spec.sh` (the 12 requests, `-t 4 -c 4096
 - Qwen3-VL 2B with Qwen3 0.6B as the draft (1710, 1268);
 - `ngram-mod,draft-simple` with `--spec-draft-n-max 8` (2559, 1863).
 
+The flat globals the worker needs (the vocabulary's hash tables, deepseek4's
+plans) and the thread pool and graph memory of each model left the other
+programs as they were: on GitHub, completion (`-p Hello`) and the server
+are the same on 67 of the 68 models, PLM the other, as before.
+
 With a draft that large for its target it does not pay, in llama-server
 either: on the chat that copies code (600 tokens, `-t 8`), Qwen3-VL 2B makes
 16.7 tokens per second alone on the CPU and 9.1 with Qwen3 0.6B drafting
