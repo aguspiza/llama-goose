@@ -44,6 +44,13 @@ jobs:
       - name: Install liburing
         run: sudo apt-get update -q && sudo apt-get install -y -q liburing-dev
 
+      # the runner's CPU and its vector extensions: a result that follows the
+      # runner the job gets shows on which
+      - name: The runner's CPU
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          grep -o -w -E 'avx512[a-z_0-9]*|avx_vnni|avx2|fma|f16c|amx[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' '; echo
+
       - name: Install Goose
         run: |
           curl -fsSL -o goose.tar.gz \
