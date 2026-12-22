@@ -63,7 +63,7 @@ import plod from "github.com/kaitk/plod@067b57c804435ea9479d58ba55e3cc103788a151
 let BUILD_INFO = "b0-goose";
 
 // task_response_type
-enum ResponseKind { None, OaiCmpl, OaiChat }
+enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic }
 
 // stop_type
 enum Stop { None, Eos, Word, Limit }
@@ -1470,6 +1470,8 @@ var call_ids: u8[>..] = [];         // the ids given to the calls so far, each e
 var n_prev_calls = 0;
 
 fn reset_chat_state() {
+    anth_thinking_started = false;
+    anth_text_started = false;
     prev_content.clear();
     prev_reasoning.clear();
     prev_calls.clear();
@@ -1549,7 +1551,23 @@ fn parse_chat(text: const u8[:], partial: bool) -> bool {
 
 // The message's diffs from the previous one, as chunks' deltas, into
 // deltas (each ended by a NUL); then the message becomes the previous one.
+// The diffs of the last chat_diffs, as common_chat_msg_diff: a reasoning or
+// content delta (text), or a tool call's (idx, and its id, name and arguments
+// deltas), the texts in diff_text.
+enum DiffKind { Reasoning, Content, Call }
+struct Diff { kind: DiffKind, idx: i64, text: Span, id: Span, name: Span, args: Span }
+var diffs: Diff[>..] = [];
+var diff_text: u8[>..] = [];
+fn diff_span(t: const u8[:]) -> Span {
+    let at = diff_text.len;
+    diff_text.append(t);
+    return Span { at: at, len: t.len };
+}
+fn dt(sp: Span) -> const u8[:] { diff_text[sp.at..sp.at + sp.len] }
+
 fn chat_diffs(deltas: u8[>..]&) {
+    diffs.clear();
+    diff_text.clear();
     fn string_diff(last: const u8[:], cur: const u8[:]) -> u8[>..] {
         if last.len == 0 { return str(cur); }
         if !starts_with(cur, last) {
@@ -1559,6 +1577,7 @@ fn chat_diffs(deltas: u8[>..]&) {
         return str(cur[last.len..]);
     }
     fn delta_call(idx: i64, id: const u8[:], name: const u8[:], args: const u8[:]) {
+        diffs.push(Diff { kind: DiffKind.Call, idx: idx, text: Span { at: 0, len: 0 }, id: diff_span(id), name: diff_span(name), args: diff_span(args) });
         var o: u8[>..] = [];
         o.push('{');
         k(o, "tool_calls");
@@ -1590,18 +1609,23 @@ fn chat_diffs(deltas: u8[>..]&) {
         calls.append(call_id(i, chat_peg::t(cl.id)));
         calls.push(0);
     }
+    let none = Span { at: 0, len: 0 };
     if prev_reasoning != reasoning {
+        let d = string_diff(prev_reasoning, reasoning);
+        diffs.push(Diff { kind: DiffKind.Reasoning, idx: -1, text: diff_span(d), id: none, name: none, args: none });
         var o: u8[>..] = [];
         o.push('{');
-        ks(o, "reasoning_content", string_diff(prev_reasoning, reasoning));
+        ks(o, "reasoning_content", d);
         o.push('}');
         deltas.append(o);
         deltas.push(0);
     }
     if prev_content != content {
+        let d = string_diff(prev_content, content);
+        diffs.push(Diff { kind: DiffKind.Content, idx: -1, text: diff_span(d), id: none, name: none, args: none });
         var o: u8[>..] = [];
         o.push('{');
-        ks(o, "content", string_diff(prev_content, content));
+        ks(o, "content", d);
         o.push('}');
         deltas.append(o);
         deltas.push(0);
@@ -1703,6 +1727,15 @@ fn chunk_tail(o: u8[>..]&, object: const u8[:]) {
 }
 
 // One event: "data: <text>\n\n".
+// Events already in SSE form (format_anthropic_sse).
+fn send_raw(events: const u8[:]) {
+    if !streaming {
+        reply_head(200, "text/event-stream", -1);
+        streaming = true;
+    }
+    if !reply_part(events, false) { client_gone = true; }
+}
+
 fn send(data: const u8[:]) {
     if !streaming {
         reply_head(200, "text/event-stream", -1);
@@ -1777,6 +1810,22 @@ fn send_partial(tok: i32, text: const u8[:]) {
             if with_stats { k(o, "timings"); stats_json(o); }
             o.push('}');
             send(o);
+        },
+        Anthropic => {
+            fed.append(text);
+            var deltas: u8[>..] = [];
+            if parse_chat(fed, true) { chat_diffs(deltas); } else { diffs.clear(); }
+            var ev: u8[>..] = [];
+            if n_gen == 1 { anth_message_start(ev); }
+            let thinking0 = anth_thinking_started;
+            let text0 = anth_text_started;
+            anth_events(ev, prev_reasoning.len > 0, thinking0, text0, false);
+            // the blocks started, for the next chunk (task_result_state)
+            for d in diffs {
+                if d.kind == DiffKind.Reasoning { anth_thinking_started = true; }
+                if d.kind == DiffKind.Content { anth_text_started = true; }
+            }
+            if ev.len > 0 { send_raw(ev); }
         },
         _ => {
             var deltas: u8[>..] = [];
@@ -1971,6 +2020,8 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, prev_content);
     stash::keep(st, prev_reasoning);
     stash::keep(st, prev_calls);
+    stash::keep_value(st, anth_thinking_started);
+    stash::keep_value(st, anth_text_started);
     stash::keep(st, call_ids);
     stash::keep_value(st, n_prev_calls);
     // the response
@@ -3433,8 +3484,13 @@ fn send_final() {
     }
     // chat: the whole output parsed, not partial
     var deltas: u8[>..] = [];
+    diffs.clear();
     if parse_chat(if t_stream { fed[..] } else { generated[..] }, false) { chat_diffs(deltas); }
     else if !t_stream && prev_content.len == 0 { prev_content.append(generated); }
+    if t_res_type == ResponseKind.Anthropic {
+        anth_final();
+        return;
+    }
     let chat_finish = if stop_type == Stop.Word || stop_type == Stop.Eos { if n_prev_calls > 0 { "tool_calls" } else { "stop" } } else { "length" };
     if !t_stream {
         o.push('{');
@@ -3507,6 +3563,14 @@ fn respond_error(kind: ErrorKind, msg: const u8[:]) {
 // else the whole response.
 fn send_error(kind: ErrorKind, msg: const u8[:]) {
     guard streaming else { respond_error(kind, msg); return; }
+    if t_res_type == ResponseKind.Anthropic {
+        var e: u8[>..] = [];
+        error_json(e, kind, msg);
+        var ev: u8[>..] = [];
+        anth_event(ev, "error", e);
+        send_raw(ev);
+        return;
+    }
     var o: u8[>..] = [];
     o.append("{\"error\":");
     error_json(o, kind, msg);
@@ -4763,8 +4827,11 @@ fn tokenize_chat_parts(out: i32[>..]&) {
 }
 
 fn route_chat() {
-    let body = body_json();
-    reset_task(ResponseKind.OaiChat);
+    route_chat_body(body_json(), ResponseKind.OaiChat);
+}
+
+fn route_chat_body(body: i64, res_type: ResponseKind) {
+    reset_task(res_type);
     var prompt: u8[>..] = [];
     chat_prompt(body, prompt);
     // the request as a completion's (the command line's grammar the default); the
@@ -4783,6 +4850,490 @@ fn route_chat() {
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     start(tokens);
+}
+
+//
+// the Anthropic Messages API (/v1/messages): the request converted to a chat
+// completion's (server_chat_convert_anthropic_to_oai), the response in
+// Anthropic's form, its stream as named events
+//
+
+var anth_thinking_started = false;  // the stream's blocks started (task_result_state)
+var anth_text_started = false;
+
+// normalize_anthropic_billing_header: Claude Code's changing cch=xxxxx, which defeats the prompt cache, as fffff
+fn anthropic_billing(t: u8[>..]&) {
+    let head = "x-anthropic-billing-header:";
+    guard starts_with(t, head) else { return; }
+    let at = find(t[head.len..], "cch=");
+    guard at >= 0 else { return; }
+    let i = head.len + at + 4;
+    if i + 5 < t.len && t[i + 5] == ';' {
+        for k in 5 { t[i + k] = 'f'; }
+    } else {
+        write_stderr(str("anthropic string not as expected: ", t));
+    }
+}
+
+// The request's body as a chat completion's, parsed.
+fn anthropic_body() -> i64 {
+    let body = body_json();
+    // the converted object's members, in their order: a member set again keeps its place
+    var keys: u8[>..] = [];
+    var vals: u8[>..] = [];
+    fn set(key: const u8[:], val: const u8[:]) {
+        let n = list_count(keys);
+        var found = -1;
+        for i in n { if nth(keys, i) == key { found = i; } }
+        if found < 0 {
+            keys.append(key);
+            keys.push(0);
+            vals.append(val);
+            vals.push(0);
+            return;
+        }
+        var nk: u8[>..] = [];
+        for i in n {
+            nk.append(if i == found { val } else { nth(vals, i) });
+            nk.push(0);
+        }
+        vals.clear();
+        vals.append(nk);
+    }
+    fn dump_of(v: i64) -> u8[>..] {
+        var d: u8[>..] = [];
+        jdoc::dump(d, v);
+        return d;
+    }
+    fn str_json(t: const u8[:]) -> u8[>..] {
+        var d: u8[>..] = [];
+        jdoc::put_str(d, t);
+        return d;
+    }
+    fn image_part(src: i64) -> u8[>..] {
+        let ty = jdoc::get_str(src, "type", "");
+        var url: u8[>..] = [];
+        if ty == "base64" {
+            url.append(str("data:", jdoc::get_str(src, "media_type", "image/jpeg"), ";base64,", jdoc::get_str(src, "data", "")));
+        } else if ty == "url" {
+            url.append(jdoc::get_str(src, "url", ""));
+        } else {
+            return str("");
+        }
+        return str("{\"type\":\"image_url\",\"image_url\":{\"url\":", str_json(url), "}}");
+    }
+
+    var msgs: u8[>..] = [];             // the messages, each a JSON object, joined by commas
+    fn add_msg(m: const u8[:]) {
+        if msgs.len > 0 { msgs.push(','); }
+        msgs.append(m);
+    }
+    let system = jdoc::get(body, "system");
+    if !jdoc::is_null(system) {
+        var text: u8[>..] = [];
+        if jdoc::is_str(system) {
+            text.append(jdoc::str_of(system));
+            anthropic_billing(text);
+        } else if jdoc::is_arr(system) {
+            for i in jdoc::len(system) {
+                let b = jdoc::at(system, i);
+                guard jdoc::get_str(b, "type", "") == "text" else { continue; }
+                var t: u8[>..] = [];
+                t.append(jdoc::get_str(b, "text", ""));
+                anthropic_billing(t);
+                text.append(t);
+            }
+        }
+        add_msg(str("{\"role\":\"system\",\"content\":", str_json(text), "}"));
+    }
+    let messages = jdoc::get(body, "messages");
+    if messages < 0 { fail(ErrorKind.Server, "'messages' is required"); }
+    if jdoc::is_arr(messages) {
+        for mi in jdoc::len(messages) {
+            let msg = jdoc::at(messages, mi);
+            let role = jdoc::get_str(msg, "role", "");
+            let content = jdoc::get(msg, "content");
+            if content < 0 {
+                if role != "assistant" { add_msg(dump_of(msg)); }
+                continue;
+            }
+            if !jdoc::is_arr(content) {
+                add_msg(dump_of(msg));
+                continue;
+            }
+            var parts: u8[>..] = [];        // the converted content, each part a JSON object
+            var n_parts = 0;
+            var single_text: u8[>..] = [];  // the text of a lone text part
+            var calls: u8[>..] = [];
+            var results: u8[>..] = [];      // the tool messages, NUL-separated
+            var reasoning: u8[>..] = [];
+            var has_calls = false;
+            fn add_part(p: const u8[:]) {
+                if parts.len > 0 { parts.push(','); }
+                parts.append(p);
+                n_parts++;
+            }
+            for bi in jdoc::len(content) {
+                let blk = jdoc::at(content, bi);
+                let ty = jdoc::get_str(blk, "type", "");
+                if ty == "text" {
+                    let t = jdoc::get_str(blk, "text", "");
+                    add_part(str("{\"type\":\"text\",\"text\":", str_json(t), "}"));
+                    if n_parts == 1 { single_text.clear(); single_text.append(t); }
+                } else if ty == "thinking" {
+                    reasoning.append(jdoc::get_str(blk, "thinking", ""));
+                } else if ty == "image" {
+                    let part = image_part(jdoc::get(blk, "source"));
+                    if part.len > 0 { add_part(part); }
+                } else if ty == "tool_use" {
+                    let input = jdoc::get(blk, "input");
+                    let args: u8[>..] = if jdoc::is_null(input) { "{}" } else { dump_of(input) };
+                    if calls.len > 0 { calls.push(','); }
+                    calls.append(str("{\"id\":", str_json(jdoc::get_str(blk, "id", "")), ",\"type\":\"function\",\"function\":{\"name\":",
+                                     str_json(jdoc::get_str(blk, "name", "")), ",\"arguments\":",
+                                     str_json(args), "}}"));
+                    has_calls = true;
+                } else if ty == "tool_result" {
+                    let id = str_json(jdoc::get_str(blk, "tool_use_id", ""));
+                    let rc = jdoc::get(blk, "content");
+                    var tm: u8[>..] = [];
+                    if jdoc::is_str(rc) {
+                        tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_json(jdoc::str_of(rc)), "}"));
+                    } else if jdoc::is_arr(rc) {
+                        var text: u8[>..] = [];
+                        var cparts: u8[>..] = [];
+                        var keep_parts = false;
+                        for ci in jdoc::len(rc) {
+                            let c = jdoc::at(rc, ci);
+                            let cty = jdoc::get_str(c, "type", "");
+                            var part: u8[>..] = [];
+                            if cty == "text" {
+                                text.append(jdoc::get_str(c, "text", ""));
+                                part.append(str("{\"type\":\"text\",\"text\":", str_json(jdoc::get_str(c, "text", "")), "}"));
+                            } else if cty == "image" {
+                                keep_parts = true;
+                                part.append(image_part(jdoc::get(c, "source")));
+                            } else if cty == "tool_reference" {
+                                keep_parts = true;
+                                part.append(str("{\"type\":\"tool_reference\",\"name\":", str_json(jdoc::get_str(c, "tool_name", "")), "}"));
+                            }
+                            if part.len > 0 {
+                                if cparts.len > 0 { cparts.push(','); }
+                                cparts.append(part);
+                            }
+                        }
+                        if keep_parts { tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":[", cparts, "]}")); }
+                        else { tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":", str_json(text), "}")); }
+                    } else {
+                        tm.append(str("{\"role\":\"tool\",\"tool_call_id\":", id, ",\"content\":\"\"}"));
+                    }
+                    results.append(tm);
+                    results.push(0);
+                }
+            }
+            if n_parts > 0 || has_calls || reasoning.len > 0 {
+                var m: u8[>..] = [];
+                m.append(str("{\"role\":", str_json(role)));
+                if n_parts == 1 && starts_with(parts, "{\"type\":\"text\"") { m.append(str(",\"content\":", str_json(single_text))); }
+                else if n_parts > 0 { m.append(str(",\"content\":[", parts, "]")); }
+                else { m.append(",\"content\":\"\""); }
+                if calls.len > 0 { m.append(str(",\"tool_calls\":[", calls, "]")); }
+                if reasoning.len > 0 { m.append(str(",\"reasoning_content\":", str_json(reasoning))); }
+                m.push('}');
+                add_msg(m);
+            }
+            for i in list_count(results) { add_msg(nth(results, i)); }
+        }
+    }
+    set("messages", str("[", msgs, "]"));
+    let tools = jdoc::get(body, "tools");
+    if jdoc::is_arr(tools) {
+        var ts: u8[>..] = [];
+        for i in jdoc::len(tools) {
+            let t = jdoc::at(tools, i);
+            if ts.len > 0 { ts.push(','); }
+            let schema = jdoc::get(t, "input_schema");
+            let params: u8[>..] = if schema >= 0 { dump_of(schema) } else { "{}" };
+            ts.append(str("{\"type\":\"function\",\"function\":{\"name\":", str_json(jdoc::get_str(t, "name", "")),
+                          ",\"description\":", str_json(jdoc::get_str(t, "description", "")),
+                          ",\"parameters\":", params, "}"));
+            let dl = jdoc::get(t, "defer_loading");
+            if dl >= 0 { ts.append(str(",\"defer_loading\":", dump_of(dl))); }
+            ts.push('}');
+        }
+        set("tools", str("[", ts, "]"));
+    }
+    let tc = jdoc::get(body, "tool_choice");
+    if jdoc::is_obj(tc) {
+        let ty = jdoc::get_str(tc, "type", "");
+        if ty == "auto" { set("tool_choice", "\"auto\""); }
+        else if ty == "tool" {
+            set("tool_choice", str("{\"type\":\"function\",\"function\":{\"name\":", dump_of(json_at(tc, "name")), "}}"));
+        }
+        else if ty == "any" { set("tool_choice", "\"required\""); }
+    }
+    let ss = jdoc::get(body, "stop_sequences");
+    if ss >= 0 { set("stop", dump_of(ss)); }
+    let mt = jdoc::get(body, "max_tokens");
+    let max_tokens: u8[>..] = if mt >= 0 { dump_of(mt) } else { "4096" };
+    set("max_tokens", max_tokens);
+    fn pass(key: const u8[:]) {
+        let v = jdoc::get(body, key);
+        if v >= 0 { set(key, dump_of(v)); }
+    }
+    pass("temperature");
+    pass("top_p");
+    pass("top_k");
+    pass("stream");
+    pass("chat_template_kwargs");
+    pass("id_slot");
+    let thinking = jdoc::get(body, "thinking");
+    if thinking >= 0 && jdoc::get_str(thinking, "type", "") == "enabled" {
+        set("thinking_budget_tokens", str(jdoc::get_int(thinking, "budget_tokens", 10000)));
+    }
+    let oc = jdoc::get(body, "output_config");
+    if oc >= 0 && jdoc::get_str(oc, "effort", "").len > 0 { set("reasoning_effort", str_json(jdoc::get_str(oc, "effort", ""))); }
+    let md = jdoc::get(body, "metadata");
+    if md >= 0 && jdoc::get_str(md, "user_id", "").len > 0 { set("__metadata_user_id", str_json(jdoc::get_str(md, "user_id", ""))); }
+    let extra = jdoc::get(body, "extra_params");
+    if jdoc::is_obj(extra) {
+        for i in jdoc::len(extra) { set(jdoc::key(extra, i), dump_of(jdoc::at(extra, i))); }
+    }
+    var out: u8[>..] = [];
+    out.push('{');
+    for i in list_count(keys) {
+        if i > 0 { out.push(','); }
+        jdoc::put_str(out, nth(keys, i));
+        out.push(':');
+        out.append(nth(vals, i));
+    }
+    out.push('}');
+    let v = jdoc::parse(out);
+    assert(v >= 0);
+    return v;
+}
+
+// /v1/messages/count_tokens: the converted request's prompt, its tokens
+fn route_count_tokens() {
+    let body = anthropic_body();
+    reset_task(ResponseKind.Anthropic);
+    var prompt: u8[>..] = [];
+    chat_prompt(body, prompt);
+    var tokens: i32[>..] = [];
+    if mm { mtmd_prompt(prompt, tokens); }
+    else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
+    else { tokenize_chat_parts(tokens); }
+    var o: u8[>..] = [];
+    o.push('{');
+    ki(o, "input_tokens", tokens.len);
+    o.push('}');
+    respond_json(o);
+}
+
+// One event: its name, and its data, a JSON object.
+fn anth_event(ev: u8[>..]&, name: const u8[:], data: const u8[:]) {
+    format(ev, "event: ", name, "\ndata: ", data, "\n\n");
+}
+
+fn anth_block_start(ev: u8[>..]&, idx: i64, cb: const u8[:]) {
+    var d: u8[>..] = [];
+    d.append("{\"type\":\"content_block_start\"");
+    ki(d, "index", idx);
+    kraw(d, "content_block", cb);
+    d.push('}');
+    anth_event(ev, "content_block_start", d);
+}
+
+fn anth_block_delta(ev: u8[>..]&, idx: i64, ty: const u8[:], field_name: const u8[:], text: const u8[:]) {
+    var d: u8[>..] = [];
+    d.append("{\"type\":\"content_block_delta\"");
+    ki(d, "index", idx);
+    k(d, "delta");
+    d.append(str("{\"type\":\"", ty, "\""));
+    ks(d, field_name, text);
+    d.append("}}");
+    anth_event(ev, "content_block_delta", d);
+}
+
+fn anth_block_stop(ev: u8[>..]&, idx: i64) {
+    var d: u8[>..] = [];
+    d.append("{\"type\":\"content_block_stop\"");
+    ki(d, "index", idx);
+    d.push('}');
+    anth_event(ev, "content_block_stop", d);
+}
+
+fn anth_usage(o: u8[>..]&, output_tokens: i64) {
+    o.push('{');
+    ki(o, "cache_read_input_tokens", stats.cache_n);
+    ki(o, "input_tokens", n_prompt - stats.cache_n);
+    ki(o, "output_tokens", output_tokens);
+    o.push('}');
+}
+
+fn anth_message_start(ev: u8[>..]&) {
+    var d: u8[>..] = [];
+    d.append("{\"type\":\"message_start\",\"message\":{");
+    ks(d, "id", t_cmpl_id);
+    ks(d, "type", "message");
+    ks(d, "role", "assistant");
+    kraw(d, "content", "[]");
+    ks(d, "model", model_name);
+    kraw(d, "stop_reason", "null");
+    kraw(d, "stop_sequence", "null");
+    k(d, "usage");
+    anth_usage(d, 0);
+    d.append("}}");
+    anth_event(ev, "message_start", d);
+}
+
+// server_task_result_cmpl_partial::to_json_anthropic: the events of a
+// chunk's diffs, with the blocks started before it and whether the message
+// has reasoning so far
+fn anth_events(ev: u8[>..]&, has_reasoning: bool, thinking0: bool, text0: bool, final_mode: bool) {
+    var thinking_started = thinking0;
+    var text_started = text0;
+    let text_idx = if has_reasoning { 1 } else { 0 };
+    for d in diffs {
+        match d.kind {
+            Reasoning => {
+                if !thinking_started {
+                    anth_block_start(ev, 0, "{\"type\":\"thinking\",\"thinking\":\"\"}");
+                    thinking_started = true;
+                }
+                anth_block_delta(ev, 0, "thinking_delta", "thinking", dt(d.text));
+            },
+            Content => {
+                if !text_started {
+                    anth_block_start(ev, text_idx, "{\"type\":\"text\",\"text\":\"\"}");
+                    text_started = true;
+                }
+                anth_block_delta(ev, text_idx, "text_delta", "text", dt(d.text));
+            },
+            Call => {
+                let idx = text_idx + (if text_started { 1 } else { 0 }) + d.idx;
+                if dt(d.name).len > 0 {
+                    var b: u8[>..] = [];
+                    b.append("{\"type\":\"tool_use\"");
+                    ks(b, "id", dt(d.id));
+                    ks(b, "name", dt(d.name));
+                    b.push('}');
+                    anth_block_start(ev, idx, b);
+                }
+                if dt(d.args).len > 0 { anth_block_delta(ev, idx, "input_json_delta", "partial_json", dt(d.args)); }
+            },
+        }
+    }
+}
+
+// The final response (to_json_anthropic), or the stream's last events
+// (to_json_anthropic_stream), with the whole message in prev_*.
+fn anth_final() {
+    let n_calls = n_prev_calls;
+    let stop_reason = if stop_type == Stop.Word || stop_type == Stop.Eos { if n_calls > 0 { "tool_use" } else { "end_turn" } } else { "max_tokens" };
+    var stop_seq: u8[>..] = [];
+    if stopping_word.len > 0 { jdoc::put_str(stop_seq, stopping_word); } else { stop_seq.append("null"); }
+    let has_thinking = prev_reasoning.len > 0;
+    let has_text = prev_content.len > 0;
+    if !t_stream {
+        var o: u8[>..] = [];
+        o.push('{');
+        ks(o, "id", t_cmpl_id);
+        ks(o, "type", "message");
+        ks(o, "role", "assistant");
+        k(o, "content");
+        o.push('[');
+        var first = true;
+        fn add_block(b: const u8[:]) {
+            if !first { o.push(','); }
+            first = false;
+            o.append(b);
+        }
+        if has_thinking { add_block(str("{\"type\":\"thinking\",\"thinking\":", str_of_json(prev_reasoning), ",\"signature\":\"\"}")); }
+        if has_text { add_block(str("{\"type\":\"text\",\"text\":", str_of_json(prev_content), "}")); }
+        for i in n_calls {
+            var input: u8[>..] = [];
+            let v = jdoc::parse(nth(prev_calls, 3 * i + 1));
+            if v >= 0 { jdoc::dump(input, v); } else { input.append("{}"); }
+            add_block(str("{\"type\":\"tool_use\",\"id\":", str_of_json(nth(prev_calls, 3 * i + 2)), ",\"name\":",
+                      str_of_json(nth(prev_calls, 3 * i)), ",\"input\":", input, "}"));
+        }
+        o.push(']');
+        ks(o, "model", model_name);
+        ks(o, "stop_reason", stop_reason);
+        kraw(o, "stop_sequence", stop_seq);
+        k(o, "usage");
+        anth_usage(o, n_gen);
+        k(o, "timings");
+        stats_json(o);
+        o.push('}');
+        respond_with(200, "application/json; charset=utf-8", o);
+        return;
+    }
+    // the diffs left, each block started again where they have one, as llama-server does
+    var ev: u8[>..] = [];
+    var thinking_started = false;
+    var text_started = false;
+    var calls_started: i64[>..] = [];
+    let text_idx = if has_thinking { 1 } else { 0 };
+    for d in diffs {
+        match d.kind {
+            Reasoning => {
+                if !thinking_started {
+                    anth_block_start(ev, 0, "{\"type\":\"thinking\",\"thinking\":\"\"}");
+                    thinking_started = true;
+                }
+                anth_block_delta(ev, 0, "thinking_delta", "thinking", dt(d.text));
+            },
+            Content => {
+                if !text_started {
+                    anth_block_start(ev, text_idx, "{\"type\":\"text\",\"text\":\"\"}");
+                    text_started = true;
+                }
+                anth_block_delta(ev, text_idx, "text_delta", "text", dt(d.text));
+            },
+            Call => {
+                let idx = text_idx + (if has_text { 1 } else { 0 }) + d.idx;
+                if !contains(calls_started, d.idx) {
+                    var b: u8[>..] = [];
+                    b.append("{\"type\":\"tool_use\"");
+                    ks(b, "id", nth(prev_calls, 3 * d.idx + 2));
+                    ks(b, "name", nth(prev_calls, 3 * d.idx));
+                    b.push('}');
+                    anth_block_start(ev, idx, b);
+                    calls_started.push(d.idx);
+                }
+                if dt(d.args).len > 0 { anth_block_delta(ev, idx, "input_json_delta", "partial_json", dt(d.args)); }
+            },
+        }
+    }
+    if has_thinking {
+        anth_block_delta(ev, 0, "signature_delta", "signature", "");
+        anth_block_stop(ev, 0);
+    }
+    if has_text { anth_block_stop(ev, text_idx); }
+    for i in n_calls { anth_block_stop(ev, text_idx + (if has_text { 1 } else { 0 }) + i); }
+    var d: u8[>..] = [];
+    d.append("{\"type\":\"message_delta\",\"delta\":{");
+    ks(d, "stop_reason", stop_reason);
+    kraw(d, "stop_sequence", stop_seq);
+    d.push('}');
+    k(d, "usage");
+    d.push('{');
+    ki(d, "output_tokens", n_gen);
+    d.push('}');
+    k(d, "timings");
+    stats_json(d);
+    d.push('}');
+    anth_event(ev, "message_delta", d);
+    anth_event(ev, "message_stop", "{\"type\":\"message_stop\"}");
+    send_raw(ev);
+}
+
+fn str_of_json(t: const u8[:]) -> u8[>..] {
+    var d: u8[>..] = [];
+    jdoc::put_str(d, t);
+    return d;
 }
 
 // A file of --path, for a GET of path ("/" is index.html): false if there
@@ -4842,6 +5393,8 @@ fn handle(raw: const u8[:]) {
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
+        else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
+        else if post && path == "/v1/messages/count_tokens" { route_count_tokens(); }
         else if post && path == "/apply-template" { route_apply_template(); }
         else if post && path == "/tokenize" { route_tokenize(); }
         else if post && path == "/detokenize" { route_detokenize(); }
@@ -5012,7 +5565,7 @@ fn route(cx) {
     let b, err = http::shared_put(raw, 1);
     guard err == 0 else { plod::fail(cx, 503, "unavailable"); }
     let slot = method == "POST" && (path == "/completion" || path == "/completions" || path == "/v1/completions" ||
-                                    path == "/chat/completions" || path == "/v1/chat/completions");
+                                    path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {
         http::shared_release(b);

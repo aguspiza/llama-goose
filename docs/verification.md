@@ -575,6 +575,31 @@ Not the same in one case: llama-server sorts the post-sampling candidates
 with `std::sort`, which can order equal probabilities another way; the port
 keeps them in the chain's order.
 
+### The Anthropic Messages API (/v1/messages)
+
+`/v1/messages` takes an Anthropic request and converts it to a chat
+completion's, as llama-server does (`server_chat_convert_anthropic_to_oai`):
+the system prompt, whose Claude Code `cch=` stamp becomes `fffff` so that
+the prompt cache works; text, thinking, image, `tool_use` and `tool_result`
+blocks as messages, tool calls and tool messages; the tools, `tool_choice`,
+`stop_sequences`, `max_tokens` (4096 if missing), `thinking` as a reasoning
+budget, `output_config.effort`, `extra_params`. The response is Anthropic's,
+with thinking, text and `tool_use` blocks, `stop_reason` and the usage; a
+stream is named events (`message_start`, `content_block_start`, `_delta`,
+`_stop`, `message_delta`, `message_stop`), and the final ones start a block
+again when the last chunk has more of it, as llama-server's do.
+`/v1/messages/count_tokens` gives the converted prompt's tokens.
+
+`scripts/compare-anthropic.py` sends 21 requests to both servers (Qwen3
+0.6B): text, streamed or not, the two kinds of system prompt, several
+turns, stop sequences, tools with each `tool_choice`, a turn with a tool
+result (a string, and blocks), thinking, `extra_params`, the errors and the
+token counts. The responses and the events are the same.
+
+The reasoning budget is not ported (`common/reasoning-budget.cpp`): a
+`thinking` with a `budget_tokens` the model goes past would end its
+reasoning in llama-server and not here.
+
 ### Speculative decoding (--spec-type ngram-*)
 
 The n-gram types draft the tokens that followed the last ones earlier in
