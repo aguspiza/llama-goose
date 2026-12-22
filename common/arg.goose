@@ -163,6 +163,7 @@ root struct Params {
     reasoning_format: ReasonFmt = ReasonFmt.Deepseek,
     enable_reasoning: i64 = -1,
     reasoning_budget: i64 = -1,         // the reasoning budget's tokens, -1 unlimited
+    spm_infill: bool = false,           // /infill's suffix before its prefix
     reasoning_budget_message: u8[>..] = [],
     prefill_assistant: bool = true,
     chat_input_special: bool = true,    // false: special tokens in the user input of chats tokenized as text
@@ -991,6 +992,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             if n < -1 { invalid("invalid value"); }
             params.reasoning_budget = n;
         },
+        SpmInfill => { params.spm_infill = true; },
         ReasoningBudgetMessage => { params.reasoning_budget_message.clear(); params.reasoning_budget_message.append(v); },
         ChatTemplate => { params.chat_template.clear(); params.chat_template.append(v); },
         ChatTemplateFile => { read_into(v, params.chat_template); },

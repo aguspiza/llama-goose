@@ -4916,6 +4916,110 @@ fn route_completion(res_type: ResponseKind) {
     start(tokens);
 }
 
+// /infill (post_infill): a fill-in-the-middle prompt (format_prompt_infill)
+// from input_prefix, input_suffix, input_extra (other files) and prompt (the
+// start of the middle), then a completion of it. llama-server's checks of
+// prompt, input_prefix and input_suffix set an error that its completion's
+// response replaces: a prompt not a string is taken as none, and a missing
+// prefix or suffix fails when it is read.
+fn route_infill() {
+    var missing: u8[>..] = [];
+    if vocab::special_fim_pre_id == vocab::TOKEN_NULL { missing.append("prefix token is missing. "); }
+    if vocab::special_fim_suf_id == vocab::TOKEN_NULL { missing.append("suffix token is missing. "); }
+    if vocab::special_fim_mid_id == vocab::TOKEN_NULL { missing.append("middle token is missing. "); }
+    if missing.len > 0 { fail(ErrorKind.NotSupported, str("Infill is not supported by this model: ", missing)); }
+    let body = body_json();
+    reset_task(ResponseKind.None);
+    let extra = jdoc::get(body, "input_extra");
+    if extra >= 0 && !jdoc::is_arr(extra) { fail(ErrorKind.InvalidRequest, "\"input_extra\" must be an array of {\"filename\": string, \"text\": string}"); }
+    for i in jdoc::len(extra) {
+        let chunk = jdoc::at(extra, i);
+        if !jdoc::is_str(jdoc::get(chunk, "text")) { fail(ErrorKind.InvalidRequest, "extra_context chunk must contain a \"text\" field with a string value"); }
+        let f = jdoc::get(chunk, "filename");
+        if f >= 0 && !jdoc::is_str(f) { fail(ErrorKind.InvalidRequest, "extra_context chunk's \"filename\" field must be a string"); }
+    }
+    var prompt: i32[>..] = [];
+    vocab::tokenize(jdoc::get_str(body, "prompt", ""), false, true, prompt);
+    // format_prompt_infill's arguments, read last to first as GCC does
+    let suffix_v = json_at(body, "input_suffix");
+    let prefix_v = json_at(body, "input_prefix");
+    // tokenize_mixed without the special tokens: a string, or an array of strings and token ids
+    fn tokens_of(v: i64, out: i32[>..]&) {
+        if !jdoc::is_arr(v) {
+            vocab::tokenize(json_str(v), false, false, out);
+            return;
+        }
+        for i in jdoc::len(v) {
+            let e = jdoc::at(v, i);
+            if jdoc::is_str(e) {
+                var part: i32[>..] = [];
+                vocab::tokenize(jdoc::str_of(e), false, false, part);
+                out.append(part);
+            } else {
+                if !jdoc::is_num(e) && !jdoc::is_bool(e) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be number, but is ", kind_name(e))); }
+                out.push(int_val(e) as! i32);
+            }
+        }
+    }
+    var prefix: i32[>..] = [];
+    tokens_of(prefix_v, prefix);
+    var suffix: i32[>..] = [];
+    tokens_of(suffix_v, suffix);
+
+    // the FIM repo-level pattern: [FIM_REP]myproject, then [FIM_SEP]filename
+    // and the text of each extra chunk, then [FIM_SEP]filename and
+    // [FIM_PRE]prefix[FIM_SUF]suffix[FIM_MID]prompt
+    var extra_tokens: i32[>..] = [];
+    fn add_text(t: const u8[:]) {
+        var ids: i32[>..] = [];
+        vocab::tokenize(t, false, false, ids);
+        extra_tokens.append(ids);
+    }
+    let sep = vocab::special_fim_sep_id;
+    if vocab::special_fim_rep_id != vocab::TOKEN_NULL {
+        extra_tokens.push(vocab::special_fim_rep_id);
+        add_text("myproject\n");
+    }
+    for i in jdoc::len(extra) {
+        let chunk = jdoc::at(extra, i);
+        if sep != vocab::TOKEN_NULL {
+            extra_tokens.push(sep);
+            add_text(str(jdoc::get_str(chunk, "filename", "tmp"), "\n"));
+        } else {
+            // the chunks' separator
+            add_text("\n\n--- snippet ---\n\n");
+        }
+        add_text(jdoc::get_str(chunk, "text", ""));
+    }
+    if sep != vocab::TOKEN_NULL {
+        extra_tokens.push(sep);
+        add_text("filename\n");
+    }
+    // the prefix and suffix that fit a batch, 3:1, and extra chunks in the rest of the context
+    let n_batch = arg::params.n_batch;
+    let n_prefix_take = min(prefix.len, 3 * (n_batch / 4));
+    let n_suffix_take = min(suffix.len, max(0, n_batch / 4 - (2 + prompt.len)));
+    let n_extra_take = min(max(0, n_ctx_slot() - n_batch - 2 * base_n_predict), extra_tokens.len);
+    var pre: i32[>..] = [];
+    pre.push(vocab::special_fim_pre_id);
+    pre.append(prefix[prefix.len - n_prefix_take..]);
+    pre.append(prompt);
+    var suf: i32[>..] = [];
+    suf.push(vocab::special_fim_suf_id);
+    suf.append(suffix[..n_suffix_take]);
+    var tokens: i32[>..] = [];
+    tokens.append(extra_tokens[extra_tokens.len - n_extra_take..]);
+    if vocab::add_bos { tokens.push(vocab::special_bos_id); }
+    tokens.append(if arg::params.spm_infill { suf[..] } else { pre[..] });
+    tokens.append(if arg::params.spm_infill { pre[..] } else { suf[..] });
+    tokens.push(vocab::special_fim_mid_id);
+    for t in tokens {
+        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
+    }
+    eval_params(body);
+    start(tokens);
+}
+
 // A prompt object: its prompt_string, and the images of its multimodal_data (base64).
 fn subprompt_object(p: i64, out: i32[>..]&) {
     let ps = jdoc::get(p, "prompt_string");
@@ -6197,6 +6301,7 @@ fn handle(raw: const u8[:]) {
         else if get && (path == "/models" || path == "/v1/models") { route_models(); }
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
+        else if post && path == "/infill" { route_infill(); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
@@ -6374,7 +6479,7 @@ fn route(cx) {
     let b, err = http::shared_put(raw, 1);
     guard err == 0 else { plod::fail(cx, 503, "unavailable"); }
     let slot = method == "POST" && (path == "/completion" || path == "/completions" || path == "/v1/completions" ||
-                                    path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" ||
+                                    path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" || path == "/infill" ||
                                     path == "/responses" || path == "/v1/responses");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {

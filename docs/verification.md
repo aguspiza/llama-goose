@@ -688,6 +688,31 @@ the message is the port's own (`parse error: json: expected a key at byte
 1`), not nlohmann's, which names the line, the column and the last bytes
 read.
 
+### Fill in the middle (/infill)
+
+`/infill` builds llama-server's fill-in-the-middle prompt
+(`format_prompt_infill`): the repository token and `myproject`, each
+`input_extra` chunk after a file separator and its name (or a `--- snippet
+---` line when the model has no separator), the separator and `filename`,
+then the FIM prefix, `input_prefix` (its end, up to three quarters of a
+batch), `prompt`, the FIM suffix, `input_suffix` (its start, in the quarter
+left) and the FIM middle token; the extra chunks take the end of what the
+context leaves past a batch and twice `-n`; `--spm-infill` puts the suffix
+first. Then it is a completion. llama-server checks `prompt`,
+`input_prefix` and `input_suffix` but goes on, the completion's response in
+place of the error: a `prompt` that is not a string is none, and a missing
+prefix or suffix fails when it is read (the suffix first, as GCC evaluates
+the arguments); the port does the same.
+
+`scripts/compare-infill.py` sends 17 requests to both servers: text,
+streamed, with a `prompt` (and one not a string), a prefix of text and
+tokens, extra chunks with and without a name, a prefix and suffix longer
+than a batch, sampling, and the errors (no prefix, no suffix, neither,
+values of the wrong type, `input_extra` not an array or its chunks wrong).
+The responses are the same with Qwen3 0.6B (repository and file
+separators), Refact 1.6B (a repository token, no separator) and GPT-2 (no
+FIM tokens: every request refused, 501).
+
 ### Speculative decoding (--spec-type ngram-*)
 
 The n-gram types draft the tokens that followed the last ones earlier in
