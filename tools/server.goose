@@ -2097,6 +2097,7 @@ fn slot_state(st: stash::Stash&) {
     stash::keep_value(st, t_reasoning_format);
     stash::keep(st, t_gen_prompt);
     stash::keep(st, t_cmpl_id);
+    stash::keep_value(st, t_rb_control);
     stash::keep(st, resp_id);
     stash::keep(st, resp_rs_id);
     stash::keep(st, resp_msg_id);
@@ -4949,6 +4950,57 @@ fn tokenize_chat_parts(out: i32[>..]&) {
     if vocab::add_eos { out.push(vocab::special_eos_id); }
 }
 
+// /v1/chat/completions/control (post_control): {"id", "action":
+// "reasoning_end"} ends the reasoning of the request with that completion id
+// now, at its next token, through its reasoning budget
+// (common_reasoning_budget_force), when the request armed it
+// (reasoning_control).
+fn route_control() {
+    let body = body_json();
+    let id = jdoc::get_str(body, "id", "");
+    let action = jdoc::get_str(body, "action", "");
+    if id.len == 0 { fail(ErrorKind.InvalidRequest, "missing completion id"); }
+    if action != "reasoning_end" { fail(ErrorKind.InvalidRequest, "unknown control action"); }
+    // each busy slot's request loaded in turn; this request's reply kept aside
+    let to = reply_to;
+    let piece0 = reply_piece;
+    let job = reply_job;
+    var found = false;
+    var armed = false;
+    for sl, s in slots {
+        guard sl.busy && !found else { continue; }
+        load(s);
+        guard t_cmpl_id == id else { continue; }
+        found = true;
+        armed = t_rb_control;
+        // only a budget counting down a reasoning block is forced
+        if armed && ch.rb.on && ch.rb.state == sampler::BudgetState.Counting {
+            sampler::budget_force(ch.rb);
+            ch.rb.end.seen.clear();
+        }
+    }
+    unload();
+    reply_to = to;
+    reply_piece = piece0;
+    reply_job = job;
+    streaming = false;
+    client_gone = false;
+    var o: u8[>..] = [];
+    o.push('{');
+    if !found {
+        log(str("control 1 on unknown completion id=", id, ", no live slot"));
+        kb(o, "success", false);
+        ks(o, "message", "no active completion for this id");
+    } else if !armed {
+        kb(o, "success", false);
+        ks(o, "message", "reasoning control not enabled for this completion");
+    } else {
+        kb(o, "success", true);
+    }
+    o.push('}');
+    respond_json(o);
+}
+
 fn route_chat() {
     route_chat_body(body_json(), ResponseKind.OaiChat);
 }
@@ -6146,6 +6198,7 @@ fn handle(raw: const u8[:]) {
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
+        else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
         else if post && (path == "/responses" || path == "/v1/responses") { route_chat_body(responses_body(), ResponseKind.OaiResp); }
         else if post && path == "/v1/messages/count_tokens" { route_count_tokens(anthropic_body(), ResponseKind.Anthropic); }

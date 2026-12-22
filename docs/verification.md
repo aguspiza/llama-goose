@@ -656,8 +656,10 @@ and `reasoning_budget_message`. The budget also exists, unlimited, with a
 lazy grammar (the tool calls'), which waits out a reasoning block: a tool
 call written while the model reasons does not start the grammar, as in
 llama-server, where before the port applied it. `reasoning_control` creates
-it too, but the endpoint that ends the reasoning
-(`/v1/chat/completions/control`) is not ported.
+it too, so that `/v1/chat/completions/control` (`{"id", "action":
+"reasoning_end"}`) can end the reasoning of a request at work: the server
+serves it between two steps of the generation, finds the slot by its
+completion id and forces the end at the next token.
 
 `scripts/compare-reasoning-budget.py` sends 26 requests to both servers
 (Qwen3 0.6B): budgets of 0, 1, 5 and 30 tokens, streamed or not, with a
@@ -669,6 +671,18 @@ wrong type; with `cli`, five more against servers started with
 `--reasoning-budget 12 --reasoning-budget-message " Stop."`. The responses
 are the same, with `--spec-type ngram-mod` on both too, and the earlier comparisons (server, prompt reuse,
 probabilities, Anthropic, Responses) still are.
+
+`scripts/compare-control.py` sends the control's errors (no id, an unknown
+action, an id no request has), the same; then a control to a streamed
+request that did not arm it, and one to a request that did, after its third
+reasoning chunk. Where that reasoning ends depends on when the control
+arrives, so it is compared by its shape: the same answers, a reasoning
+shorter than without the control, and an answer after it, on both.
+
+A body that is not JSON is refused on every route as in llama-server, but
+the message is the port's own (`parse error: json: expected a key at byte
+1`), not nlohmann's, which names the line, the column and the last bytes
+read.
 
 ### Speculative decoding (--spec-type ngram-*)
 
