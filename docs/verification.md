@@ -596,6 +596,12 @@ turns, stop sequences, tools with each `tool_choice`, a turn with a tool
 result (a string, and blocks), thinking, `extra_params`, the errors and the
 token counts. The responses and the events are the same.
 
+On GitHub the server's requests are the same on 66 of the 68 models with
+these two changes, PLM and gemma-3n E2B the others. gemma-3n differs on
+`main` too, on the same runs: a sampled request (`seed` 3) repeated from the
+cache gives another text there, not here. It passed every run before, so it
+follows the runner the job gets; not found yet.
+
 The reasoning budget is not ported (`common/reasoning-budget.cpp`): a
 `thinking` with a `budget_tokens` the model goes past would end its
 reasoning in llama-server and not here.
