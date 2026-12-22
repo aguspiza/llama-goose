@@ -602,9 +602,7 @@ these two changes, PLM and gemma-3n E2B the others. gemma-3n differs on
 cache gives another text there, not here. It passed every run before, so it
 follows the runner the job gets; not found yet.
 
-The reasoning budget is not ported (`common/reasoning-budget.cpp`): a
-`thinking` with a `budget_tokens` the model goes past would end its
-reasoning in llama-server and not here.
+A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
 ### The OpenAI Responses API (/v1/responses)
 
@@ -639,6 +637,38 @@ text), indentation and time, the errors and the token counts. The responses
 and the events are the same, members in their order, the random ids where
 they were. A server with `-c 128 --no-context-shift` gives the same
 `context_limit` response on both.
+
+### The reasoning budget (--reasoning-budget, thinking_budget_tokens)
+
+The reasoning budget (`common/reasoning-budget.cpp`, in
+`llama/sampler.goose`) counts the tokens of a reasoning block, from the
+template's start tag to one of its end tags, and past the budget forces the
+end: the message, then the first end tag, one token at a time, the others
+at -inf (after the last character of a cut UTF-8 sequence). A new start tag
+counts again. The tags are matched as token sequences, the longest that
+ends at a token, as llama.cpp's Aho-Corasick matcher does; the generation
+prompt's tokens go through it first. A chat takes the budget from
+`reasoning_budget_tokens`, `thinking_budget_tokens` or `--reasoning-budget`,
+the message from `reasoning_budget_message` or
+`--reasoning-budget-message`, and the tags from the template; a
+`/completion` from `reasoning_budget_start_tag`, `reasoning_budget_end_tags`
+and `reasoning_budget_message`. The budget also exists, unlimited, with a
+lazy grammar (the tool calls'), which waits out a reasoning block: a tool
+call written while the model reasons does not start the grammar, as in
+llama-server, where before the port applied it. `reasoning_control` creates
+it too, but the endpoint that ends the reasoning
+(`/v1/chat/completions/control`) is not ported.
+
+`scripts/compare-reasoning-budget.py` sends 26 requests to both servers
+(Qwen3 0.6B): budgets of 0, 1, 5 and 30 tokens, streamed or not, with a
+message, the two names together, values of the wrong type, out of range,
+reasoning off, tools with and without a budget (and a reasoning that writes
+the tool call tag), Anthropic's `budget_tokens`, the Responses API,
+`/completion` with its own tags, one end tag or two, and an end tag of the
+wrong type; with `cli`, five more against servers started with
+`--reasoning-budget 12 --reasoning-budget-message " Stop."`. The responses
+are the same, with `--spec-type ngram-mod` on both too, and the earlier comparisons (server, prompt reuse,
+probabilities, Anthropic, Responses) still are.
 
 ### Speculative decoding (--spec-type ngram-*)
 

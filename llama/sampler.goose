@@ -5,7 +5,7 @@
 // Sorting is stable, by logit, but the top-k of 128 or fewer, which is
 // libstdc++'s std::partial_sort: tokens with exactly equal logits come out
 // in its order. Only a full sort's equal logits may come out in another.
-// port-of: src/llama-sampler.cpp common/sampling.cpp
+// port-of: src/llama-sampler.cpp common/sampling.cpp common/reasoning-budget.cpp
 import std;
 import ggml from "../ggml";
 import ggml.gguf;
@@ -369,6 +369,189 @@ struct Chain {
     counts: Count[..4096],
     dry_last: i32[..4096],       // the last dry_penalty_last_n accepted tokens, oldest first
     has_grammar: bool = false,   // the tokens are checked against the grammar (llama/grammar.goose)
+    grammar_lazy: bool = false,  // the grammar waits for a trigger
+    rb: Budget,                  // the reasoning budget, when rb.on
+}
+
+//
+// the reasoning budget (common/reasoning-budget.cpp): it counts the tokens
+// of a reasoning block, from a start sequence to an end one, and past the
+// budget forces the end (a message, then the first end sequence); while a
+// block is open, a lazy grammar is not applied
+//
+
+enum BudgetState { Idle, Counting, Forcing, WaitingUtf8, Done }
+
+// token_matcher: token sequences (lens[i] tokens each, one after the other
+// in toks), and the tokens seen since the last match, as many as the longest
+// sequence. Those stand for the Aho-Corasick automaton's state: the longest
+// sequence that ends them is the longest that ends at the state.
+struct Matcher { toks: i32[..256], lens: i64[..8], seen: i32[..64] }
+
+// Adds a sequence (token_matcher::collect): neither an empty one nor one it
+// has already. False when it has no room.
+fn matcher_add(mt: Matcher&, seq: const i32[:]) -> bool {
+    guard seq.len > 0 else { return true; }
+    var at = 0;
+    for n in mt.lens {
+        if n == seq.len && mt.toks[at..at + n] == seq { return true; }
+        at += n;
+    }
+    guard mt.lens.len < mt.lens.cap && mt.toks.len + seq.len <= mt.toks.cap && seq.len <= mt.seen.cap else { return false; }
+    mt.toks.append(seq);
+    mt.lens.push(seq.len);
+    return true;
+}
+
+// token_matcher::advance: the index of the longest sequence that ends at
+// token, or -1; a match starts the matching again.
+fn matcher_advance(mt: Matcher&, token: i32) -> i64 {
+    var longest = 0;
+    for n in mt.lens { longest = max(longest, n); }
+    guard longest > 0 else { return -1; }
+    if mt.seen.len == longest { mt.seen.remove_at(0); }
+    mt.seen.push(token);
+    var found = -1;
+    var found_len = 0;
+    var at = 0;
+    for n, i in mt.lens {
+        if n > found_len && n <= mt.seen.len && mt.toks[at..at + n] == mt.seen[mt.seen.len - n..] {
+            found = i;
+            found_len = n;
+        }
+        at += n;
+    }
+    if found >= 0 { mt.seen.clear(); }
+    return found;
+}
+
+// The sequence i.
+fn matcher_seq(mt: Matcher&, i: i64) -> const i32[:] {
+    var at = 0;
+    for k in i { at += mt.lens[k]; }
+    return mt.toks[at..at + mt.lens[i]];
+}
+
+struct Budget {
+    on: bool = false,
+    start: Matcher,
+    end: Matcher,
+    forced: i32[..1024],         // the message and the first end sequence
+    budget: i64 = 0,             // the tokens a block may have
+    remaining: i64 = 0,
+    state: BudgetState = BudgetState.Idle,
+    force_pos: i64 = 0,          // the next forced token
+    end_match: i64 = -1,         // the end sequence that made it Done, or -1
+}
+
+// common_reasoning_budget_init: a budget over the start sequence, the end
+// ones (end_lens[i] tokens each, in ends), the tokens forced past it, and the
+// budget (negative: unlimited); then the generation prompt's tokens taken.
+// False when a sequence has no room.
+fn budget_init(ch: Chain&, start: const i32[:], ends: const i32[:], end_lens: const i64[:], forced: const i32[:], budget: i64, prefill: const i32[:]) -> bool {
+    ch.rb = Budget { start: Matcher { .. }, end: Matcher { .. }, .. };
+    guard matcher_add(ch.rb.start, start) else { return false; }
+    var at = 0;
+    for n in end_lens {
+        guard matcher_add(ch.rb.end, ends[at..at + n]) else { return false; }
+        at += n;
+    }
+    guard forced.len <= ch.rb.forced.cap else { return false; }
+    ch.rb.forced.append(forced);
+    ch.rb.budget = if budget < 0 { 2147483647 } else { budget };
+    ch.rb.remaining = ch.rb.budget;
+    ch.rb.on = true;
+    for t in prefill { budget_accept(ch.rb, t); }
+    return true;
+}
+
+fn budget_force(rb: Budget&) {
+    rb.state = BudgetState.Forcing;
+    rb.force_pos = 0;
+}
+
+// A block starts: the budget counts again (and forces at once when it is 0).
+fn budget_start(rb: Budget&) {
+    rb.state = BudgetState.Counting;
+    rb.remaining = rb.budget;
+    if rb.remaining <= 0 { budget_force(rb); }
+}
+
+// common_utf8_is_complete
+fn utf8_is_complete(s: const u8[:]) -> bool {
+    guard s.len > 0 else { return true; }
+    for i in 1..min(4, s.len) + 1 {
+        let c = s[s.len - i];
+        if (c & 0xC0) != 0x80 {
+            let expected = if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else if c >= 0xC0 { 2 } else { 1 };
+            return i >= expected;
+        }
+    }
+    return false;
+}
+
+// common_reasoning_budget_accept
+fn budget_accept(rb: Budget&, token: i32) {
+    match rb.state {
+        Idle => {
+            if matcher_advance(rb.start, token) >= 0 { budget_start(rb); }
+        },
+        Counting, WaitingUtf8 => {
+            let m = matcher_advance(rb.end, token);
+            if m >= 0 {
+                rb.state = BudgetState.Done;
+                rb.end_match = m;
+                return;
+            }
+            var pc: u8[>..] = [];
+            vocab::token_to_piece(token, pc, 0, false);
+            let complete = utf8_is_complete(pc);
+            if rb.state == BudgetState.WaitingUtf8 {
+                if complete {
+                    budget_force(rb);
+                    rb.end.seen.clear();
+                }
+            } else {
+                rb.remaining--;
+                if rb.remaining <= 0 {
+                    if complete { budget_force(rb); } else { rb.state = BudgetState.WaitingUtf8; }
+                    rb.end.seen.clear();
+                }
+            }
+        },
+        Forcing => {
+            // the end sequence among the forced tokens, so that Done names it too
+            let m = matcher_advance(rb.end, token);
+            rb.force_pos++;
+            // an end tag in the prompt already ("<think></think>") ends the forcing too
+            if m >= 0 || rb.force_pos >= rb.forced.len {
+                rb.state = BudgetState.Done;
+                rb.end_match = m;
+            }
+        },
+        Done => {
+            // a new start tag: some models write several blocks, each with its own budget
+            if matcher_advance(rb.start, token) >= 0 {
+                budget_start(rb);
+                rb.end.seen.clear();
+                rb.end_match = -1;
+            }
+        },
+    }
+}
+
+// common_reasoning_budget_apply: while forcing, every token but the forced one is -inf.
+fn budget_apply(rb: Budget&, cands: Cand[:]) {
+    guard rb.state == BudgetState.Forcing && rb.force_pos < rb.forced.len else { return; }
+    let forced = rb.forced[rb.force_pos];
+    for &c in cands { if c.id != forced { c.logit = NEG_INF; } }
+}
+
+// grammar_should_apply: a lazy grammar waits out a reasoning block.
+fn grammar_should_apply(ch: Chain&) -> bool {
+    guard ch.has_grammar else { return false; }
+    guard ch.rb.on && ch.grammar_lazy else { return true; }
+    return ch.rb.state == BudgetState.Idle || ch.rb.state == BudgetState.Done;
 }
 
 // Constrains the chain's tokens to a GBNF grammar, whose start symbol is
@@ -496,6 +679,8 @@ fn seeded(kind: Kind, seed: u32) -> Sampler {
 // common_sampler_init, without grammars.
 fn init(ch: Chain&, p: Params) {
     ch.samplers.clear();
+    ch.grammar_lazy = false;
+    ch.rb.on = false;
     ch.prev.clear();
     ch.counts.clear();
     // the model's suppressed tokens, as a logit bias of -inf
@@ -954,6 +1139,8 @@ fn accept(ch: Chain&, token: i32) {
 fn run_chain(ch: Chain&, cands: Cand[>..]&, logits: const f32[:], with_grammar: bool) -> i32 {
     cands.clear();
     for l, i in logits { cands.push(Cand { id: i as i32, logit: l, p: 0.0 }); }
+    // the reasoning budget first
+    if ch.rb.on { budget_apply(ch.rb, cands[..]); }
     if with_grammar {
         // the grammar first: what it cannot take is -inf
         var ids: i32[>..] = [];
@@ -990,17 +1177,30 @@ fn candidates(cands: Cand[>..]&) -> Cand[:] {
 // grammar allows (rejection sampling). cands is scratch for the candidates.
 // With forced, a token sampled before for this place, that one is accepted.
 fn sample(ch: Chain&, cands: Cand[>..]&, logits: const f32[:], forced: i32 = -1) -> i32 {
+    // whether the grammar applies, before the budget takes the token
+    let with_grammar = grammar_should_apply(ch);
     var token = run_chain(ch, cands, logits, false);
-    if ch.has_grammar {
+    if with_grammar {
         var rejected: bool[>..] = [];
         grammar::reject_tokens([token], rejected);
         if rejected[0] { token = run_chain(ch, cands, logits, true); }
-        if forced >= 0 { token = forced; }
-        grammar::accept_impl(token);
-        // refused (soft_fail): the exception leaves the chain as it was
-        if grammar::refused { return token; }
     }
     if forced >= 0 { token = forced; }
+    if ch.rb.on {
+        budget_accept(ch.rb, token);
+        // a block ended: the grammar takes its end sequence, which may hold the trigger
+        if ch.has_grammar && !with_grammar && ch.rb.state == BudgetState.Done && ch.rb.end_match >= 0 {
+            for t in matcher_seq(ch.rb.end, ch.rb.end_match) {
+                grammar::accept_impl(t);
+                // refused (soft_fail): the exception leaves the chain as it was
+                if grammar::refused { return token; }
+            }
+        }
+    }
+    if with_grammar {
+        grammar::accept_impl(token);
+        if grammar::refused { return token; }
+    }
     accept(ch, token);
     return token;
 }

@@ -22,7 +22,6 @@ common/debug.cpp           tensor dumps for debugging: replaced by LLAMA_GOOSE_T
 common/chat-tts-norm.cpp   text normalization for TTS: not ported yet
 common/llguidance.cpp      llguidance grammars: not ported yet
 common/preset.cpp          the server's model presets: not ported yet
-common/reasoning-budget.cpp  the reasoning budget: not ported yet
 
 # tools/server
 tools/server/server-connect.cpp     the server's outgoing connections (MCP, router): not ported yet

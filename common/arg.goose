@@ -162,6 +162,8 @@ root struct Params {
     enable_chat_template: bool = true,
     reasoning_format: ReasonFmt = ReasonFmt.Deepseek,
     enable_reasoning: i64 = -1,
+    reasoning_budget: i64 = -1,         // the reasoning budget's tokens, -1 unlimited
+    reasoning_budget_message: u8[>..] = [],
     prefill_assistant: bool = true,
     chat_input_special: bool = true,    // false: special tokens in the user input of chats tokenized as text
     webui: bool = true,              // ui
@@ -985,6 +987,11 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             else if is_autoy(v) { params.enable_reasoning = -1; }
             else { invalid(str("error: unknown value for --reasoning: '", v, "'\n")); }
         },
+        ReasoningBudget => {
+            if n < -1 { invalid("invalid value"); }
+            params.reasoning_budget = n;
+        },
+        ReasoningBudgetMessage => { params.reasoning_budget_message.clear(); params.reasoning_budget_message.append(v); },
         ChatTemplate => { params.chat_template.clear(); params.chat_template.append(v); },
         ChatTemplateFile => { read_into(v, params.chat_template); },
         PrefillAssistant => { params.prefill_assistant = b; },

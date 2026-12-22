@@ -465,6 +465,15 @@ var t_grammar_type = arg::GrammarType.None;  // a user's grammar is not prefille
 var t_trig_types: chat_render::Trigger[>..] = [];
 var t_trig_values: u8[>..] = [];        // each ended by a NUL
 var t_trig_tokens: i32[>..] = [];       // the token of a TOKEN trigger, else -1
+// the reasoning budget: its tokens (-1 unlimited), the start tag's tokens,
+// the end tags' (t_rb_end_lens[i] tokens each), the tokens forced past it,
+// and whether a request may end the reasoning (reasoning_control)
+var t_rb_tokens = -1;
+var t_rb_start: i32[>..] = [];
+var t_rb_ends: i32[>..] = [];
+var t_rb_end_lens: i64[>..] = [];
+var t_rb_forced: i32[>..] = [];
+var t_rb_control = false;
 var t_preserved: i32[>..] = [];         // sorted
 var t_chat = false;                     // the output is a chat message, parsed
 var t_chat_format = chat_render::Format.ContentOnly;
@@ -498,6 +507,12 @@ fn reset_task(res_type: ResponseKind) {
     t_trig_types.clear();
     t_trig_values.clear();
     t_trig_tokens.clear();
+    t_rb_tokens = arg::params.reasoning_budget;
+    t_rb_start.clear();
+    t_rb_ends.clear();
+    t_rb_end_lens.clear();
+    t_rb_forced.clear();
+    t_rb_control = false;
     t_preserved.clear();
     t_chat = false;
     t_chat_format = chat_render::Format.ContentOnly;
@@ -570,8 +585,9 @@ let F_INF: f32 = 1.0 / 0.0;
 let I32_MAX = 2147483647;
 
 // eval_llama_cmpl_schema: the task's parameters from the request, on the
-// server's defaults.
-fn eval_params(data: i64) {
+// server's defaults. A chat whose template has reasoning tags sets the
+// reasoning budget's itself (chat_rb).
+fn eval_params(data: i64, chat_rb: bool = false) {
     t_stream = flag(data, t_stream, "stream");
     t_timings_per_token = flag(data, t_timings_per_token, "timings_per_token");
     let so = jdoc::get(data, "stream_options");
@@ -695,6 +711,35 @@ fn eval_params(data: i64) {
         }
     }
 
+    if !chat_rb {
+        t_rb_control = flag(data, t_rb_control, "reasoning_control");
+        t_rb_tokens = num_i_hard(data, t_rb_tokens, -1, I32_MAX, "reasoning_budget_tokens");
+        {
+            let v, name = field(data, "reasoning_budget_start_tag");
+            if v >= 0 {
+                t_rb_start.clear();
+                vocab::tokenize(field_str(v, name), false, true, t_rb_start);
+            }
+        }
+        {
+            let v, name = field(data, "reasoning_budget_end_tags", "reasoning_budget_end_tag");
+            if v >= 0 {
+                t_rb_ends.clear();
+                t_rb_end_lens.clear();
+                let tags = jdoc::get(data, "reasoning_budget_end_tags");
+                if tags >= 0 {
+                    for i in jdoc::len(tags) { add_rb_end(field_str(jdoc::at(tags, i), name)); }
+                } else {
+                    add_rb_end(field_str(v, name));
+                }
+            }
+        }
+        {
+            let v, name = field(data, "reasoning_budget_message");
+            if v >= 0 { set_rb_forced(jdoc::get_str(data, "reasoning_budget_message", "")); }
+        }
+    }
+
     {
         let v, name = field(data, "logit_bias");
         if v >= 0 {
@@ -777,6 +822,32 @@ fn eval_params(data: i64) {
             }
         }
     }
+}
+
+// get<std::string>() of a field's value
+fn field_str(v: i64, name: const u8[:]) -> const u8[:] {
+    if !jdoc::is_str(v) { field_fail(name, str("[json.exception.type_error.302] type must be string, but is ", kind_name(v))); }
+    return jdoc::str_of(v);
+}
+
+// Whether json_value(body, key, an int) takes the value: a number or a boolean.
+fn json_int_ok(v: i64) -> bool { v >= 0 && (jdoc::is_num(v) || jdoc::is_bool(v)) }
+
+// An end tag of the reasoning budget, as tokens (an empty one left out).
+fn add_rb_end(tag: const u8[:]) {
+    guard tag.len > 0 else { return; }
+    var ids: i32[>..] = [];
+    vocab::tokenize(tag, false, true, ids);
+    t_rb_ends.append(ids);
+    t_rb_end_lens.push(ids.len);
+}
+
+// The tokens forced past the budget: the message's, then the first end tag's.
+fn set_rb_forced(message: const u8[:]) {
+    guard t_rb_end_lens.len > 0 else { return; }
+    t_rb_forced.clear();
+    if message.len > 0 { vocab::tokenize(message, false, true, t_rb_forced); }
+    t_rb_forced.append(t_rb_ends[..t_rb_end_lens[0]]);
 }
 
 fn list_has(list: const u8[:], s: const u8[:]) -> bool {
@@ -1513,6 +1584,20 @@ fn call_id(i: i64, parsed: const u8[:]) -> u8[>..] {
         call_ids.push(0);
     }
     return str(nth(call_ids, i));
+}
+
+// common_sampler_init's prefill tokens: the generation prompt's, less a
+// space some tokenizers put before the first special token.
+fn prefill_tokens() -> i32[>..] {
+    var ids: i32[>..] = [];
+    vocab::tokenize(t_gen_prompt, false, true, ids);
+    var out: i32[>..] = [];
+    for id, j in ids {
+        let p = piece(id, true);
+        if j == 0 && p.len > 0 && is_space(p[0]) && !is_space(t_gen_prompt[0]) { continue; }
+        out.push(id);
+    }
+    return out;
 }
 
 // The token each byte of the generation prompt starts (common_chat_input_tokenize);
@@ -2587,21 +2672,23 @@ fn start(prompt: const i32[:]) {
             }
         } else if needs_prefill(t_grammar_type) && t_gen_prompt.len > 0 {
             // the generation prompt is in the prompt already: the grammar goes past it
-            var ids: i32[>..] = [];
-            vocab::tokenize(t_gen_prompt, false, true, ids);
             // a piece the grammar refuses fails the request (common_sampler_init's catch)
             grammar::soft_fail = true;
             grammar::refused = false;
-            for id, j in ids {
-                let p = piece(id, true);
-                if j == 0 && p.len > 0 && is_space(p[0]) && !is_space(t_gen_prompt[0]) { continue; }
-                grammar::accept_impl(id);
-            }
+            for id in prefill_tokens() { grammar::accept_impl(id); }
             grammar::soft_fail = false;
             if grammar::refused {
                 write_stderr(str("common_sampler_init: error initializing grammar sampler for grammar:\n", t_grammar, "\n"));
                 fail(ErrorKind.InvalidRequest, "Failed to initialize samplers: std::exception");
             }
+        }
+    }
+    // the reasoning budget, with its tags, when there is a budget, a lazy
+    // grammar (which waits out a reasoning block) or reasoning_control
+    ch.grammar_lazy = t_grammar_lazy;
+    if t_rb_start.len > 0 && t_rb_end_lens.len > 0 && (t_grammar_lazy || t_rb_tokens >= 0 || t_rb_control) {
+        if !sampler::budget_init(ch, t_rb_start, t_rb_ends, t_rb_end_lens, t_rb_forced, t_rb_tokens, prefill_tokens()) {
+            fail(ErrorKind.InvalidRequest, "Failed to initialize samplers: the reasoning budget's tags or message are too long");
         }
     }
 
@@ -4872,7 +4959,26 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     chat_prompt(body, prompt);
     // the request as a completion's (the command line's grammar the default); the
     // template's grammar, when it has one, takes the place of the request's
-    eval_params(body);
+    let chat_rb = list_count(chat_render::thinking_ends) > 0;
+    eval_params(body, chat_rb);
+    // the reasoning budget, when the template has reasoning tags (oaicompat_chat_params_parse)
+    if chat_rb {
+        var budget = -1;
+        let rbt = jdoc::get(body, "reasoning_budget_tokens");
+        let tbt = jdoc::get(body, "thinking_budget_tokens");
+        if json_int_ok(tbt) { budget = int_val(tbt); }
+        if json_int_ok(rbt) { budget = int_val(rbt); }
+        if budget == -1 { budget = arg::params.reasoning_budget; }
+        if budget < -1 || budget > I32_MAX { field_fail("reasoning_budget_tokens", str("Value must be between -1 <= value <= ", I32_MAX, ", but got ", budget)); }
+        t_rb_tokens = budget;
+        t_rb_start.clear();
+        if chat_render::thinking_start.len > 0 { vocab::tokenize(chat_render::thinking_start, false, true, t_rb_start); }
+        t_rb_ends.clear();
+        t_rb_end_lens.clear();
+        for i in list_count(chat_render::thinking_ends) { add_rb_end(nth(chat_render::thinking_ends, i)); }
+        set_rb_forced(jdoc::get_str(body, "reasoning_budget_message", arg::params.reasoning_budget_message));
+        t_rb_control = jdoc::get_bool(body, "reasoning_control", false);
+    }
     // the session owns these
     t_grammar_lazy = false;
     t_trig_types.clear();
