@@ -600,7 +600,11 @@ On GitHub the server's requests are the same on 66 of the 68 models with
 these two changes, PLM and gemma-3n E2B the others. gemma-3n differs on
 `main` too, on the same runs: a sampled request (`seed` 3) repeated from the
 cache gives another text there, not here. It passed every run before, so it
-follows the runner the job gets; not found yet.
+follows the runner the job gets; not found yet. The regression prints the
+runner's CPU now (`regression.yml`): with the Responses API and the
+reasoning budget the server's requests are the same on 67 of the 68 models
+(PLM the other), gemma-3n among them on an AMD EPYC 9V74, and
+`tools/completion` on all 68.
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
