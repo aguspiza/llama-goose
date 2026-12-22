@@ -604,7 +604,8 @@ follows the runner the job gets; not found yet. The regression prints the
 runner's CPU now (`regression.yml`): with the Responses API and the
 reasoning budget the server's requests are the same on 67 of the 68 models
 (PLM the other), gemma-3n among them on an AMD EPYC 9V74, and
-`tools/completion` on all 68.
+`tools/completion` on all 68; with `/infill` 67 again, gemma-3n the same on
+an AMD EPYC 7763.
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
