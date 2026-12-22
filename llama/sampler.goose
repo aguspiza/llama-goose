@@ -965,7 +965,23 @@ fn run_chain(ch: Chain&, cands: Cand[>..]&, logits: const f32[:], with_grammar: 
     var a = Cands { start: 0, size: cands.len, selected: -1, sorted: false };
     for &s in ch.samplers { apply(ch, cands, s, a); }
     assert(a.selected >= 0 && a.selected < a.size);
+    last = a;
     return cands[a.start + a.selected].id;
+}
+
+// The candidates the chain left, in cands, after the last token sampled (the sampler's cur_p).
+var last = Cands { start: 0, size: 0, selected: -1, sorted: false };
+
+// common_sampler_get_candidates(do_sort): those candidates, by probability,
+// highest first. (llama.cpp's std::sort can order equal probabilities
+// another way; here they stay in the chain's order.)
+fn candidates(cands: Cand[>..]&) -> Cand[:] {
+    let xs = view(cands, last);
+    if !last.sorted {
+        stable_sort(xs) { a, b => a.p > b.p };
+        last.sorted = true;
+    }
+    return xs;
 }
 
 // common_sampler_sample and common_sampler_accept: a token from the logits,

@@ -455,6 +455,8 @@ var t_n_indent = 0;
 var t_max_predict_ms = -1;
 var t_sp = sampler::Params { .. };
 var t_ignore_eos = false;
+var t_post_probs = false;           // post_sampling_probs: the probabilities after the samplers
+var chat_n_probs = -1;              // a chat's logprobs: its top_logprobs, the request's n_probs
 var t_stops: u8[>..] = [];              // each ended by a NUL
 var t_logit_bias: LogitBias[>..] = [];
 var t_grammar: u8[>..] = [];
@@ -484,6 +486,8 @@ fn reset_task(res_type: ResponseKind) {
     t_max_predict_ms = -1;
     t_sp = base_sp;
     t_ignore_eos = false;
+    t_post_probs = false;
+    chat_n_probs = -1;
     t_stops.clear();
     t_stops.append(base_stops);
     t_logit_bias.clear();
@@ -514,9 +518,12 @@ fn field(data: i64, a: const u8[:], b: const u8[:] = "", c2: const u8[:] = "") -
 
 fn field_fail(name: const u8[:], msg: const u8[:]) { fail(ErrorKind.InvalidRequest, str("Field '", name, "': ", msg)); }
 
+// get<T>() of an arithmetic T: a number, or a boolean as 0 or 1
 fn want_num(v: i64, name: const u8[:]) {
-    if !jdoc::is_num(v) { field_fail(name, str("[json.exception.type_error.302] type must be number, but is ", kind_name(v))); }
+    if !jdoc::is_num(v) && !jdoc::is_bool(v) { field_fail(name, str("[json.exception.type_error.302] type must be number, but is ", kind_name(v))); }
 }
+fn int_val(v: i64) -> i64 { if jdoc::is_bool(v) { (if jdoc::bool_of(v) { 1 } else { 0 }) } else { jdoc::int_of(v) } }
+fn num_val(v: i64) -> f64 { if jdoc::is_bool(v) { (if jdoc::bool_of(v) { 1.0 } else { 0.0 }) } else { jdoc::num_of(v) } }
 
 fn kind_name(v: i64) -> const u8[:] {
     return match jdoc::kind(v) {
@@ -530,7 +537,7 @@ fn num_i(data: i64, cur: i64, lo: i64, hi: i64, a: const u8[:], b: const u8[:] =
     let v, name = field(data, a, b, c2);
     guard v >= 0 else { return cur; }
     want_num(v, name);
-    return max(lo, min(hi, jdoc::int_of(v)));
+    return max(lo, min(hi, int_val(v)));
 }
 
 // field_num with hard limits: out of them is an error
@@ -538,7 +545,7 @@ fn num_i_hard(data: i64, cur: i64, lo: i64, hi: i64, a: const u8[:], b: const u8
     let v, name = field(data, a, b, c2);
     guard v >= 0 else { return cur; }
     want_num(v, name);
-    let x = jdoc::int_of(v);
+    let x = int_val(v);
     if x < lo || x > hi { field_fail(name, str("Value must be between ", lo, " <= value <= ", hi, ", but got ", x)); }
     return x;
 }
@@ -547,7 +554,7 @@ fn num_f(data: i64, cur: f32, lo: f32, hi: f32, a: const u8[:], b: const u8[:] =
     let v, name = field(data, a, b);
     guard v >= 0 else { return cur; }
     want_num(v, name);
-    let x: f32 = jdoc::num_of(v) as f32;
+    let x: f32 = num_val(v) as f32;
     return max(lo, min(hi, x));
 }
 
@@ -580,7 +587,7 @@ fn eval_params(data: i64) {
         let v, name = field(data, "n_cmpl", "n");
         if v >= 0 {
             want_num(v, name);
-            if jdoc::int_of(v) != 1 { field_fail(name, str("Value must be between 1 <= value <= 1, but got ", jdoc::int_of(v))); }
+            if int_val(v) != 1 { field_fail(name, str("Value must be between 1 <= value <= 1, but got ", int_val(v))); }
         }
     }
 
@@ -603,7 +610,7 @@ fn eval_params(data: i64) {
         let v, name = field(data, "dry_base");
         if v >= 0 {
             want_num(v, name);
-            let x: f32 = jdoc::num_of(v) as f32;
+            let x: f32 = num_val(v) as f32;
             t_sp.dry_base = if x < 1.0 { base_sp.dry_base } else { x };
         }
     }
@@ -616,11 +623,12 @@ fn eval_params(data: i64) {
         let v, name = field(data, "seed");
         if v >= 0 {
             want_num(v, name);
-            t_sp.seed = (jdoc::int_of(v) & 0xFFFFFFFF) as! u32;
+            t_sp.seed = (int_val(v) & 0xFFFFFFFF) as! u32;
         }
     }
-    t_sp.n_probs = num_i(data, t_sp.n_probs, -I32_MAX, I32_MAX, "n_probs", "logprobs");
-    if t_sp.n_probs > 0 { fail(ErrorKind.NotSupported, "n_probs: token probabilities are not supported yet"); }
+    special_out = arg::params.special;
+    t_sp.n_probs = if chat_n_probs >= 0 { chat_n_probs } else { num_i(data, t_sp.n_probs, -I32_MAX, I32_MAX, "n_probs", "logprobs") };
+    t_post_probs = flag(data, t_post_probs, "post_sampling_probs");
     t_sp.min_keep = num_i_hard(data, t_sp.min_keep, 0, I32_MAX, "min_keep");
 
     {
@@ -926,7 +934,7 @@ fn params_json(o: u8[>..]&, only_metrics: bool) {
         ks(o, "speculative.types", types);
     }
     kb(o, "timings_per_token", t_timings_per_token);
-    kb(o, "post_sampling_probs", false);
+    kb(o, "post_sampling_probs", t_post_probs);
     kb(o, "backend_sampling", false);
     kraw(o, "lora", "[]");
     o.push('}');
@@ -1327,7 +1335,13 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
     if !chat_apply::apply(ts, inp) { fail(if chat_apply::err_server { ErrorKind.Server } else { ErrorKind.InvalidRequest }, chat_apply::err); }
     prompt.append(chat_render::prompt);
     gen_prompt_tokens(chat_render::gen_prompt, chat_apply::gen_prompt_toks);
-    if stream && jdoc::get_bool(body, "logprobs", false) && has_tools { fail(ErrorKind.InvalidRequest, "logprobs is not supported with tools + stream"); }
+    if jdoc::get_bool(body, "logprobs", false) {
+        if has_tools && stream { fail(ErrorKind.InvalidRequest, "logprobs is not supported with tools + stream"); }
+        let tl = jdoc::get(body, "top_logprobs");
+        chat_n_probs = if !jdoc::is_null(tl) { jdoc::int_of(tl) } else { 20 };
+    } else if !jdoc::is_null(jdoc::get(body, "top_logprobs")) {
+        fail(ErrorKind.InvalidRequest, "top_logprobs requires logprobs to be set to true");
+    }
 }
 
 // common_grammar_needs_prefill: a grammar of the server's own goes past the
@@ -1383,7 +1397,14 @@ struct Stats { cache_n: i64, prompt_n: i64, prompt_ms: f64, predicted_n: i64, pr
 var generated: u8[>..] = [];        // the text so far
 var gen_tokens: i32[>..] = [];
 var fed: u8[>..] = [];              // the text sent so far (the chat parser's input)
-var gen_itok: i32[>..] = [];        // the token each byte of generated starts, -1 for the rest of its piece
+var gen_itok: i32[>..] = [];
+// the probabilities of the tokens sent (completion_token_output, with n_probs): each token's
+// and its text, then those of the most likely ones (its top), whose texts are in gen_prob_text
+struct TokProb { tok: i32, p: f32, at: i64, len: i64, top_at: i64, top_n: i64 }
+var gen_probs: TokProb[>..] = [];
+var gen_top: TokProb[>..] = [];
+var gen_prob_text: u8[>..] = [];
+var cur_prob = TokProb { tok: 0, p: 1.0, at: 0, len: 0, top_at: 0, top_n: 0 };     // the token being processed        // the token each byte of generated starts, -1 for the rest of its piece
 var n_sent = 0;
 var stop_type = Stop.None;
 var stopping_word: u8[>..] = [];
@@ -1694,13 +1715,14 @@ fn send(data: const u8[:]) {
 var client_gone = false;
 
 // A chat chunk with one delta (a JSON object), unfinished.
-fn chat_chunk(o: u8[>..]&, delta: const u8[:], finish: const u8[:]) {
+fn chat_chunk(o: u8[>..]&, delta: const u8[:], finish: const u8[:], logprobs: const u8[:] = "") {
     o.push('{');
     k(o, "choices");
     o.append("[{");
     if finish.len > 0 { ks(o, "finish_reason", finish); } else { kraw(o, "finish_reason", "null"); }
     ki(o, "index", 0);
     kraw(o, "delta", delta);
+    if logprobs.len > 0 { kraw(o, "logprobs", logprobs); }
     o.append("}]");
     ki(o, "created", unix_time());
     ks(o, "id", t_cmpl_id);
@@ -1713,6 +1735,11 @@ fn chat_chunk(o: u8[>..]&, delta: const u8[:], finish: const u8[:]) {
 fn send_partial(tok: i32, text: const u8[:]) {
     let with_stats = stop_type != Stop.None || t_timings_per_token;
     if with_stats { finish_stats(); }
+    // the token's probabilities (prob_output), when it has any
+    var probs: u8[>..] = [];
+    if t_sp.n_probs > 0 && gen_probs.len > 0 && gen_probs[gen_probs.len - 1].top_n > 0 {
+        probs_json(probs, gen_probs[gen_probs.len - 1..]);
+    }
     match t_res_type {
         None => {
             var o: u8[>..] = [];
@@ -1728,6 +1755,7 @@ fn send_partial(tok: i32, text: const u8[:]) {
             ki(o, "tokens_predicted", n_gen);
             ki(o, "tokens_evaluated", n_prompt);
             if with_stats { k(o, "timings"); stats_json(o); }
+            if probs.len > 0 { kraw(o, "completion_probabilities", probs); }
             o.push('}');
             send(o);
         },
@@ -1738,7 +1766,7 @@ fn send_partial(tok: i32, text: const u8[:]) {
             o.append("[{");
             ks(o, "text", text);
             ki(o, "index", 0);
-            kraw(o, "logprobs", "null");
+            if probs.len > 0 { kraw(o, "logprobs", str("{\"content\":", probs, "}")); } else { kraw(o, "logprobs", "null"); }
             kraw(o, "finish_reason", "null");
             o.append("}]");
             ki(o, "created", unix_time());
@@ -1758,7 +1786,8 @@ fn send_partial(tok: i32, text: const u8[:]) {
             let n = list_count(deltas);
             for i in n {
                 var o: u8[>..] = [];
-                chat_chunk(o, nth(deltas, i), "");
+                let lp: u8[>..] = if i == n - 1 && probs.len > 0 { str("{\"content\":", probs, "}") } else { "" };
+                chat_chunk(o, nth(deltas, i), "", lp);
                 if i == n - 1 && with_stats { k(o, "timings"); stats_json(o); }
                 o.push('}');
                 send(o);
@@ -1808,6 +1837,14 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
         if send_text {
             text_to_send.append(generated[pos..]);
             n_sent += text_to_send.len;
+        }
+        // add_token: the token's probabilities, with the text it sent
+        if t_sp.n_probs > 0 {
+            var rec = cur_prob;
+            rec.at = gen_prob_text.len;
+            rec.len = text_to_send.len;
+            gen_prob_text.append(text_to_send);
+            gen_probs.push(rec);
         }
         if t_stream { send_partial(tok, text_to_send); }
         if find(text_to_send, "\n") >= 0 { has_new_line_now = true; }
@@ -1892,6 +1929,7 @@ fn slot_state(st: stash::Stash&) {
     stash::keep_value(st, t_max_predict_ms);
     stash::keep_value(st, t_sp);
     stash::keep_value(st, t_ignore_eos);
+    stash::keep_value(st, t_post_probs);
     stash::keep(st, t_stops);
     stash::keep(st, t_logit_bias);
     stash::keep(st, t_grammar);
@@ -1909,6 +1947,9 @@ fn slot_state(st: stash::Stash&) {
     // the generation
     stash::keep(st, generated);
     stash::keep(st, gen_itok);
+    stash::keep(st, gen_probs);
+    stash::keep(st, gen_top);
+    stash::keep(st, gen_prob_text);
     stash::keep(st, chat_apply::gen_prompt_toks);
     stash::keep(st, gen_tokens);
     stash::keep(st, fed);
@@ -2425,6 +2466,9 @@ fn start(prompt: const i32[:]) {
     generated.clear();
     gen_itok.clear();
     gen_tokens.clear();
+    gen_probs.clear();
+    gen_top.clear();
+    gen_prob_text.clear();
     fed.clear();
     n_sent = 0;
     stop_type = Stop.None;
@@ -3088,9 +3132,96 @@ fn draft_with_model(i: i64, drafting: const i64[:], n_max: const i64[:]) {
 // The recurrent state before the draft: such a model has one slot.
 var spec_state: u8[>..] = [];
 
+// populate_token_probs: the probability of token tok and the n_probs most
+// likely, in cur_prob: those of the model's logits row (get_token_probabilities),
+// or with post, those the samplers left (their candidates, cands).
+fn token_probs(tok: i32, row: const f32[:], post: bool, cands: sampler::Cand[>..]&) {
+    cur_prob = TokProb { tok: tok, p: 1.0, at: 0, len: 0, top_at: gen_top.len, top_n: 0 };
+    let n_req = t_sp.n_probs;
+    var all: sampler::Cand[>..] = [];
+    if post {
+        all.append(sampler::candidates(cands));
+    } else {
+        for l, i in row { all.push(sampler::Cand { id: i as i32, logit: l, p: 0.0 }); }
+        let n_top = min(n_req, all.len);
+        if n_top > 0 { sampler::top_k_desc(all[..], n_top); }
+        // the softmax, in the order the sort left them
+        var max_l = all[0].logit;
+        if n_top == 0 { for x in all { max_l = max(max_l, x.logit); } }
+        var sum: f32 = 0.0;
+        for &x in all {
+            x.p = sampler::expf(x.logit - max_l);
+            sum += x.p;
+        }
+        for &x in all { x.p /= sum; }
+    }
+    for x in all {
+        if x.id == tok { cur_prob.p = x.p; break; }
+    }
+    for x in all[..min(all.len, n_req)] {
+        // the samplers' zero probabilities are left out
+        if post && x.p == 0.0 { break; }
+        let text = piece(x.id, special_out);
+        gen_top.push(TokProb { tok: x.id, p: x.p, at: gen_prob_text.len, len: text.len, top_at: 0, top_n: 0 });
+        gen_prob_text.append(text);
+        cur_prob.top_n++;
+    }
+}
+
+// common_token_to_piece's special for the probabilities' texts: --special (params_base.special)
+var special_out = false;
+
+// completion_token_output::logarithm: log(p), the lowest float for 0 (the JSON library writes -inf as null)
+fn logarithm(p: f32) -> f32 { if p == 0.0 { -F_MAX } else { sampler::logf(p) } }
+
+// One text of a probability: its valid UTF-8, and all its bytes.
+fn prob_text(o: u8[>..]&, at: i64, len: i64) {
+    let t = gen_prob_text[at..at + len];
+    ks(o, "token", t[..utf8_complete(t)]);
+    k(o, "bytes");
+    o.push('[');
+    for b in t { ei(o, b); }
+    o.push(']');
+}
+
+// completion_token_output::probs_vector_to_json of records recs.
+fn probs_json(o: u8[>..]&, recs: const TokProb[:]) {
+    o.push('[');
+    for r, i in recs {
+        if i > 0 { o.push(','); }
+        o.push('{');
+        ki(o, "id", r.tok);
+        prob_text(o, r.at, r.len);
+        kf(o, if t_post_probs { "prob" } else { "logprob" }, if t_post_probs { r.p } else { logarithm(r.p) });
+        k(o, if t_post_probs { "top_probs" } else { "top_logprobs" });
+        o.push('[');
+        for t, j in gen_top[r.top_at..r.top_at + r.top_n] {
+            if j > 0 { o.push(','); }
+            o.push('{');
+            ki(o, "id", t.tok);
+            prob_text(o, t.at, t.len);
+            kf(o, if t_post_probs { "prob" } else { "logprob" }, if t_post_probs { t.p } else { logarithm(t.p) });
+            o.push('}');
+        }
+        o.push(']');
+        o.push('}');
+    }
+    o.push(']');
+}
+
+// The final response's probabilities: without the stop word's tokens, as many as tokenizing it gives.
+fn final_probs() -> const TokProb[:] {
+    guard stop_type == Stop.Word && !t_stream else { return gen_probs[..]; }
+    var toks: i32[>..] = [];
+    vocab::tokenize(stopping_word, false, false, toks);
+    return gen_probs[..gen_probs.len - min(gen_probs.len, toks.len)];
+}
+
 // A token sampled from its logits, or forced, one sampled before; false when
-// the grammar refuses it, which fails the request (iterate's catch).
-fn sample_row(s: i64, row: const f32[:], forced: i32) -> i32, bool {
+// the grammar refuses it, which fails the request (iterate's catch). With
+// n_probs, its probabilities in cur_prob; spec: it verifies a draft, where
+// post-sampling probabilities are not given.
+fn sample_row(s: i64, row: const f32[:], forced: i32, spec: bool) -> i32, bool {
     var logits: f32[>..] = [];
     logits.append(row);
     for lb in t_logit_bias { logits[lb.token] += lb.bias; }
@@ -3102,6 +3233,8 @@ fn sample_row(s: i64, row: const f32[:], forced: i32) -> i32, bool {
     grammar::refused = false;
     let tok = sampler::sample(ch, cands, logits, forced);
     grammar::soft_fail = false;
+    cur_prob = TokProb { tok: tok, p: 1.0, at: 0, len: 0, top_at: gen_top.len, top_n: 0 };
+    if t_sp.n_probs > 0 && !grammar::refused && !(spec && t_post_probs) { token_probs(tok, row, t_post_probs, cands); }
     if grammar::refused {
         log(str("slot      iterate: id  ", s, " | task ", slots[s].task, " | got exception: ", grammar::refused_msg));
         send_error(ErrorKind.Server, str("got exception: ", grammar::refused_msg));
@@ -3135,15 +3268,17 @@ fn sample_slot(s: i64, rows: const f32[:]) {
     let n_vocab = vocab::n_tokens();
     let at = s * c.n_ctx_seq + slots[s].n;
     var ids: i32[>..] = [];
+    var id_probs: TokProb[>..] = [];    // each one's probabilities
     for i in n_draft + 1 {
         let forced = if replay && i < n_draft { slot_tokens[at + i] } else { vocab::TOKEN_NULL };
-        let tok, ok = sample_row(s, rows[i * n_vocab..(i + 1) * n_vocab], forced);
+        let tok, ok = sample_row(s, rows[i * n_vocab..(i + 1) * n_vocab], forced, n_draft > 0);
         if !ok {
             slots[s].n = slots[s].n_kv;
             finish(s);
             return;
         }
         ids.push(tok);
+        id_probs.push(cur_prob);
         // nothing accepted after the end of the text
         if i < n_draft && (tok != slot_tokens[at + i] || (contains(vocab::eog_ids, tok) && i + 1 < n_draft)) { break; }
     }
@@ -3170,7 +3305,8 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         keep_first(s, slots[s].n);
     }
     var more = false;
-    for tok in ids {
+    for tok, k in ids {
+        cur_prob = id_probs[k];
         n_gen++;
         if n_gen == 1 {
             t_gen_start = t_last;
@@ -3238,6 +3374,10 @@ fn final_json(o: u8[>..]&) {
     ki(o, "tokens_cached", slots[loaded].n);
     k(o, "timings");
     stats_json(o);
+    if t_sp.n_probs > 0 && !t_stream && final_probs().len > 0 {
+        k(o, "completion_probabilities");
+        probs_json(o, final_probs());
+    }
     o.push('}');
 }
 
@@ -3267,7 +3407,14 @@ fn send_final() {
             o.append("[{");
             ks(o, "text", generated);
             ki(o, "index", 0);
-            kraw(o, "logprobs", "null");
+            if t_sp.n_probs > 0 && final_probs().len > 0 {
+                k(o, "logprobs");
+                o.append("{\"content\":");
+                probs_json(o, final_probs());
+                o.push('}');
+            } else {
+                kraw(o, "logprobs", "null");
+            }
             ks(o, "finish_reason", finish);
             o.append("}]");
         }
@@ -3297,6 +3444,12 @@ fn send_final() {
         ki(o, "index", 0);
         k(o, "message");
         chat_msg_json(o);
+        if t_sp.n_probs > 0 && final_probs().len > 0 {
+            k(o, "logprobs");
+            o.append("{\"content\":");
+            probs_json(o, final_probs());
+            o.push('}');
+        }
         o.append("}]");
         ki(o, "created", unix_time());
         ks(o, "model", model_name);

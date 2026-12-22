@@ -549,6 +549,32 @@ size has been exceeded." on both. The texts depend on which requests share
 a batch, which changes with their arrival from one run to the next in
 llama-server too; the port's are among llama-server's.
 
+### Token probabilities (n_probs, logprobs)
+
+With `n_probs` (or `logprobs` in `/completion` and `/v1/completions`, a
+chat's `logprobs` with `top_logprobs`, 20 by default), each token sent comes
+with its probability and those of the `n_probs` most likely, as llama-server
+gives them (`populate_token_probs`): the softmax of the model's logits, the
+first `n_probs` sorted as `std::partial_sort` sorts them, or with
+`post_sampling_probs` what the samplers left, those of probability 0 left
+out. They are in `completion_probabilities`, or `logprobs.content` in the
+OpenAI formats, with each text cut to valid UTF-8 and its bytes; a stop word's
+tokens are left out of the final response. A token whose text ends inside a
+UTF-8 character gets none, as in llama-server.
+
+`scripts/compare-probs.py` sends 17 requests to both servers (Qwen3 0.6B):
+greedy, sampled, after the samplers, with a stop word, `n_probs` 200, emoji
+and CJK text, streaming, the OpenAI completion and chat formats, and the
+errors. The responses are the same, with and without speculative decoding
+(`ngram-mod`), whose accepted tokens get the probabilities of their own
+logits. It found that nlohmann reads a boolean as the number 0 or 1, so a
+chat's `"logprobs": false` is `n_probs` 0 rather than an error: every
+numeric field of a request takes booleans now.
+
+Not the same in one case: llama-server sorts the post-sampling candidates
+with `std::sort`, which can order equal probabilities another way; the port
+keeps them in the chain's order.
+
 ### Speculative decoding (--spec-type ngram-*)
 
 The n-gram types draft the tokens that followed the last ones earlier in
