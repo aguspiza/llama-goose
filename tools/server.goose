@@ -296,8 +296,15 @@ struct Slot {
     kind: TaskKind = TaskKind.Completion,   // its request's task
     embd_req: i64 = -1,             // an embeddings request's task: the request (embd_reqs' id), and its input
     embd_index: i64 = 0,
+    // GET /slots: whether it has had a task (task_prev), that task's parameters (task_params::to_json
+    // with only_metrics) in slot_params, and has_next_token, which only a token or a stop changes
+    has_task: bool = false,
+    params_at: i64 = 0,
+    params_len: i64 = 0,
+    has_next_token: bool = true,
 }
 var slots: Slot[>..] = [];
+var slot_params = slice_pool<u8> {};
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
 
 fn tokens_of(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n] }
@@ -1015,7 +1022,9 @@ fn params_json(o: u8[>..]&, only_metrics: bool) {
     o.push(']');
     {
         var types: u8[>..] = [];
-        speculative::types_str(arg::spec.types, types);
+        // an embedding's or rerank's are the defaults
+        if t_kind == TaskKind.Embedding || t_kind == TaskKind.Rerank { types.append(speculative::type_to_str(speculative::Type.None)); }
+        else { speculative::types_str(arg::spec.types, types); }
         ks(o, "speculative.types", types);
     }
     kb(o, "timings_per_token", t_timings_per_token);
@@ -2051,6 +2060,7 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
         stop_type = Stop.Eos;
         has_next = false;
     }
+    slots[loaded].has_next_token = has_next;
     return has_next;
 }
 var has_new_line_now = false;
@@ -2380,6 +2390,31 @@ var ckpts: Checkpoint[>..] = [];    // oldest first
 var n_ctx_checkpoints = 32;         // a slot's most (--ctx-checkpoints)
 let CHECKPOINT_MIN_STEP = 8192;     // the fewest tokens between two
 var n_tasks = 0;
+var t_id = -1;          // the request's task id, which start gives its slot
+// the request's tasks posted: an error cancels them (server_response_reader::stop),
+// a CANCEL task for each, numbered too
+var t_n_posted = 0;
+
+// server_queue::get_new_id: every task has the next number, a request's, a
+// slot action's, GET /slots', and the NEXT_RESPONSE each step posts.
+fn new_id() -> i64 {
+    let id = n_tasks;
+    n_tasks++;
+    return id;
+}
+
+// The task of the request whose state is in the globals is now slot s's
+// (launch_slot_with_task): its number and parameters, for GET /slots.
+fn remember_task(s: i64) {
+    slots[s].task = t_id;
+    if slots[s].has_task { slot_params.free_slice(slot_params.items[slots[s].params_at..slots[s].params_at + slots[s].params_len]); }
+    var p: u8[>..] = [];
+    params_json(p, true);
+    let run = slot_params.alloc_copy(p);
+    slots[s].params_at = slot_params.items.range_index(run);
+    slots[s].params_len = run.len;
+    slots[s].has_task = true;
+}
 var user_starts: i64[>..] = [];     // slot * n_ctx + the position of a user message's start, in the slots' prompts
 
 // A model whose cache a slot cannot cut back is checkpointed: one with
@@ -2669,6 +2704,13 @@ fn start(prompt: const i32[:]) {
         resp_msg_id.append(str("msg_", random_string()));
     }
 
+    let s = pick_slot(prompt);
+    if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
+    // launch_slot_with_task: the prompt's tokens checked, then the sampler
+    for t in prompt {
+        guard t_media.len == 0 || t != vocab::TOKEN_NULL else { continue; }
+        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
+    }
     // the sampler (common_sampler_init) and the grammar
     sampler::init(ch, t_sp);
     ch.has_grammar = false;
@@ -2724,11 +2766,10 @@ fn start(prompt: const i32[:]) {
         }
     }
 
-    let s = pick_slot(prompt);
-    if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
     // after the launch, before the prompt is processed (and refused if it exceeds the context)
     cache_idle_slots(s);
     slots[s].kind = t_kind;
+    remember_task(s);
     // an embedding keeps no cache (is_stateless), and is read from the prompt's one ubatch
     // (can_split), but with last pooling, which reads the last token's
     let stateless = t_kind == TaskKind.Embedding || t_kind == TaskKind.Rerank;
@@ -2737,10 +2778,12 @@ fn start(prompt: const i32[:]) {
     if stateless && c.pooling != context::Pooling.Last && c.pooling != context::Pooling.Rank {
         if prompt.len > c.n_ubatch {
             slots[s].used_at = clock_ns();
+            n_tasks++;      // update_slots' NEXT_RESPONSE, before it refuses the prompt
             fail(ErrorKind.InvalidRequest, str("input (", prompt.len, " tokens) is too large to process. increase the physical batch size (current batch size: ", c.n_ubatch, ")"));
         }
         if prompt.len > n_ctx_slot() {
             slots[s].used_at = clock_ns();
+            n_tasks++;
             exceed_n_prompt = prompt.len;
             exceed_n_ctx = n_ctx_slot();
             fail(ErrorKind.ExceedContext, str("input (", prompt.len, " tokens) is larger than the max context size (", n_ctx_slot(), " tokens). skipping"));
@@ -2748,11 +2791,10 @@ fn start(prompt: const i32[:]) {
     }
     // an empty prompt: the slot answers with nothing and is released, its cache as it was
     if prompt.len == 0 {
-        log(str("slot update_slots: id  ", s, " | task ", n_tasks, " | empty prompt - releasing slot"));
+        log(str("slot update_slots: id  ", s, " | task ", slots[s].task, " | empty prompt - releasing slot"));
         slots[s].reply = reply_to;
         slots[s].busy = true;
-        slots[s].task = n_tasks;
-        n_tasks++;
+        n_tasks++;      // update_slots' NEXT_RESPONSE
         loaded = s;
         stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
         prompt_text.clear();
@@ -2766,6 +2808,7 @@ fn start(prompt: const i32[:]) {
     }
     if prompt.len >= n_ctx_slot() {
         slots[s].used_at = clock_ns();      // the slot took the request, and released it
+        n_tasks++;
         exceed_n_prompt = prompt.len;
         exceed_n_ctx = n_ctx_slot();
         fail(ErrorKind.ExceedContext, str("request (", prompt.len, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
@@ -2792,14 +2835,10 @@ fn start(prompt: const i32[:]) {
         slots[s].generating = false;
         slots[s].reply = reply_to;
         slots[s].busy = true;
-        slots[s].task = n_tasks;
-        n_tasks++;
         loaded = s;
         log(str("slot process_sing: id  ", s, " | task ", slots[s].task, " | waiting for slot ", donor, " to process the first ", n_donor, " tokens of the prompt"));
         return;
     }
-    slots[s].task = n_tasks;
-    n_tasks++;
     begin_prompt(s, prompt, true);
 }
 
@@ -2888,8 +2927,10 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
 // in all; and a token sampled for each slot whose logits the batch gives. A
 // slot whose client has gone stops first.
 fn step() {
+    n_tasks++;      // update_slots' NEXT_RESPONSE, posted while a slot is at work
     for s in slots.len {
         if slots[s].busy && !http::mail_live(slots[s].reply) {
+            n_tasks++;      // the reader's CANCEL
             slots[s].n = slots[s].n_kv;
             drop_media(s, slots[s].n);
             release(s);
@@ -3566,6 +3607,7 @@ fn sample_slot(s: i64, rows: const f32[:]) {
             if !more { finish_stats(); send_final(); }
         }
         exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); more = false; };
+        if more && client_gone { n_tasks++; }     // the reader's CANCEL
         if !more || client_gone { finish(s); return; }
     }
     slot_tokens[s * c.n_ctx_seq + slots[s].n] = ids[ids.len - 1];
@@ -3865,9 +3907,12 @@ fn serve_deferred() {
         reply_to = d.reply;
         reply_piece = d.piece;
         reply_job = d.job;
+        replaying = true;
         handle(raw);
+        replaying = false;
     }
 }
+var replaying = false;      // a deferred slot action served again
 
 // The filename of the request's body, checked.
 fn slot_filename(body: i64) -> u8[>..] {
@@ -3889,6 +3934,8 @@ fn route_slots(id_text: const u8[:], raw: const u8[:]) {
     guard action == "save" || action == "restore" || action == "erase" else { fail(ErrorKind.InvalidRequest, "Invalid action"); }
     var filename: u8[>..] = [];
     if action != "erase" { filename.append(slot_filename(body_json())); }
+    // the action's task, numbered once: a deferred one is served again
+    if !replaying { new_id(); }
     // get_slot_by_id: an id past the slots wraps around; the response names the one asked for
     let s = id % slots.len;
     guard s >= 0 else { fail(ErrorKind.InvalidRequest, "Invalid slot ID"); }
@@ -3901,6 +3948,58 @@ fn route_slots(id_text: const u8[:], raw: const u8[:]) {
     if action == "save" { slot_save(s, id, filename); }
     else if action == "restore" { slot_restore(s, id, filename); }
     else { slot_erase(s, id); }
+}
+
+// GET /slots (SERVER_TASK_TYPE_SLOT_GET, server_slot::to_json with only_metrics,
+// as LLAMA_SERVER_SLOTS_DEBUG is not ported): each slot, with its task's
+// state, or its last task's once it is idle (task_prev, its stats reset).
+fn route_slots_get() {
+    guard arg::params.endpoint_slots else {
+        fail(ErrorKind.NotSupported, "This server does not support slots endpoint. Start it with `--slots`");
+    }
+    new_id();
+    let to = reply_to;
+    let piece0 = reply_piece;
+    let job = reply_job;
+    var o: u8[>..] = [];
+    var n_idle = 0;
+    o.push('[');
+    for s in slots.len {
+        let busy = slots[s].busy;
+        if !busy { n_idle++; }
+        sep(o);
+        o.push('{');
+        ki(o, "id", s);
+        ki(o, "n_ctx", n_ctx_slot());
+        kb(o, "speculative", speculative::impls.len > 0);
+        kb(o, "is_processing", busy);
+        if slots[s].has_task {
+            if busy { load(s); }
+            ki(o, "id_task", slots[s].task);
+            // prompt.tokens: at work, with the token sampled last, which the next step decodes
+            ki(o, "n_prompt_tokens", if busy { slots[s].n } else { slots[s].n_kv });
+            ki(o, "n_prompt_tokens_processed", if busy { stats.prompt_n } else { 0 });
+            ki(o, "n_prompt_tokens_cache", if busy { stats.cache_n } else { 0 });
+            kraw(o, "params", slot_params.items[slots[s].params_at..slots[s].params_at + slots[s].params_len]);
+            k(o, "next_token");
+            o.append("[{");
+            kb(o, "has_next_token", slots[s].has_next_token);
+            kb(o, "has_new_line", busy && has_new_line);
+            ki(o, "n_remain", if busy { slots[s].n_remaining } else { -1 });
+            ki(o, "n_decoded", if busy { n_gen } else { 0 });
+            o.append("}]");
+        }
+        o.push('}');
+    }
+    o.push(']');
+    unload();
+    reply_to = to;
+    reply_piece = piece0;
+    reply_job = job;
+    streaming = false;
+    client_gone = false;
+    if query_param("fail_on_no_slot").len > 0 && n_idle == 0 { fail(ErrorKind.Unavailable, "no slot available"); }
+    respond_json(o);
 }
 
 let SLOT_CKPT_MAGIC = 0x504b4353;      // "SCKP"
@@ -4990,11 +5089,9 @@ fn route_completion(res_type: ResponseKind) {
     } else {
         tokenize_mixed(pv, true, true, tokens);
     }
-    for t in tokens {
-        guard t_media.len == 0 || t != vocab::TOKEN_NULL else { continue; }
-        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
-    }
+    t_id = new_id();
     eval_params(body);
+    t_n_posted = 1;
     start(tokens);
 }
 
@@ -5095,10 +5192,9 @@ fn route_infill() {
     tokens.append(if arg::params.spm_infill { suf[..] } else { pre[..] });
     tokens.append(if arg::params.spm_infill { pre[..] } else { suf[..] });
     tokens.push(vocab::special_fim_mid_id);
-    for t in tokens {
-        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
-    }
+    t_id = new_id();
     eval_params(body);
+    t_n_posted = 1;
     start(tokens);
 }
 
@@ -5155,7 +5251,11 @@ fn route_embeddings(oai: bool) {
         if !jdoc::is_num(en) && !jdoc::is_bool(en) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be number, but is ", kind_name(en))); }
         t_embd_norm = int_val(en);
     }
-    // what the tasks would fail with, in their order, before any is given a slot
+    // the tasks (one for each input) numbered; what they would fail with, in their order,
+    // before any is given a slot, cancels them all
+    let id0 = n_tasks;
+    n_tasks += lens.len;
+    t_n_posted = lens.len;
     var at = 0;
     for n in lens {
         for t in all[at..at + n] {
@@ -5189,7 +5289,7 @@ fn route_embeddings(oai: bool) {
     at = 0;
     for n, i in lens {
         let run = embd_tokens.alloc_copy(all[at..at + n]);
-        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len });
+        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len, id: id0 + i });
         at += n;
     }
     launch_embd_tasks();
@@ -5311,7 +5411,7 @@ fn route_rerank() {
     var at = 0;
     for n, i in lens {
         let run = embd_tokens.alloc_copy(all[at..at + n]);
-        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len });
+        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len, id: new_id() });
         at += n;
     }
     launch_embd_tasks();
@@ -5394,7 +5494,7 @@ struct EmbdReq { id: i64, n: i64, n_done: i64 = 0, n_tokens: i64 = 0, oai: bool,
                  // a rerank request: TEI's format (else Jina's), its documents' texts (NUL-ended) to return, top_n
                  rerank: bool = false, tei: bool = false, return_text: bool = false, top_n: i64 = 0,
                  docs_at: i64 = 0, docs_len: i64 = 0 }
-struct EmbdTask { req: i64, index: i64, at: i64, len: i64 }
+struct EmbdTask { req: i64, index: i64, at: i64, len: i64, id: i64 }
 // an answer: its request, its index and its JSON in embd_text; a rerank's score and tokens
 struct EmbdOut { req: i64, index: i64, at: i64, len: i64, score: f32 = 0.0, n_tokens: i64 = 0 }
 var embd_reqs: EmbdReq[>..] = [];
@@ -5433,6 +5533,13 @@ fn launch_embd_tasks() {
         t_embd_model.clear();
         t_embd_model.append(embd_text.items[r.model_at..r.model_at + r.model_len]);
         t_kind = if r.rerank { TaskKind.Rerank } else { TaskKind.Embedding };
+        // its parameters are task_params' defaults, not the command line's (GET /slots shows them)
+        t_sp = sampler::Params { .. };
+        t_n_predict = -1;
+        t_n_keep = 0;
+        t_reasoning_format = chat_render::ReasoningFormat.None;
+        t_id = et.id;
+        t_n_posted = r.n;
         start(tokens);
         slots[loaded].embd_req = et.req;
         slots[loaded].embd_index = et.index;
@@ -5590,6 +5697,7 @@ fn route_control() {
     let action = jdoc::get_str(body, "action", "");
     if id.len == 0 { fail(ErrorKind.InvalidRequest, "missing completion id"); }
     if action != "reasoning_end" { fail(ErrorKind.InvalidRequest, "unknown control action"); }
+    new_id();
     // each busy slot's request loaded in turn; this request's reply kept aside
     let to = reply_to;
     let piece0 = reply_piece;
@@ -5641,6 +5749,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     // the request as a completion's (the command line's grammar the default); the
     // template's grammar, when it has one, takes the place of the request's
     let chat_rb = list_count(chat_render::thinking_ends) > 0;
+    t_id = new_id();
     eval_params(body, chat_rb);
     // the reasoning budget, when the template has reasoning tags (oaicompat_chat_params_parse)
     if chat_rb {
@@ -5672,6 +5781,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     if mm { mtmd_prompt(prompt, tokens); }
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
+    t_n_posted = 1;
     start(tokens);
 }
 
@@ -6840,11 +6950,16 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/apply-template" { route_apply_template(); }
         else if post && path == "/tokenize" { route_tokenize(); }
         else if post && path == "/detokenize" { route_detokenize(); }
+        else if get && path == "/slots" { route_slots_get(); }
         else if post && starts_with(path, "/slots/") { route_slots(path[7..], raw); }
         else if get && static_dir.len > 0 && serve_file(path) {}
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
     }
-    exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); };
+    t_n_posted = 0;
+    exception::try<Fail>(body) { f =>
+        n_tasks += t_n_posted;
+        send_error(f.kind, fail_msg);
+    };
 }
 
 //
@@ -6957,7 +7072,11 @@ fn engine(box: http::Box) {
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => run(u, a); }; };
         // the tasks of embeddings requests at work first, then the requests that wait
         fn launch() { launch_embd_tasks(); }
-        exception::try<Fail>(launch) { f => send_error(f.kind, fail_msg); };
+        t_n_posted = 0;
+        exception::try<Fail>(launch) { f =>
+            n_tasks += t_n_posted;
+            send_error(f.kind, fail_msg);
+        };
         var served = 0;
         while served < waiting.len && any_free() && !any_paused() { serve(waiting[served]); served++; }
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }

@@ -866,7 +866,7 @@ its checkpoints in the file) and gemma-3 270M (its sliding-window cells).
 `scripts/warm-start.py demo` (a 3989-token system prompt, LFM2.5) gives on
 `tools/server` what it gives on llama-server: a file of 49364332 bytes, and
 513 tokens evaluated after the restore, 3473 from the cache. Not ported:
-`GET /slots`, and saving a slot that holds images.
+saving a slot that holds images.
 
 On GitHub (`regression.yml` with `scripts/compare-slots.sh`, `-c 4096`) the
 first run over the 68 models found three things the server did otherwise,
@@ -890,6 +890,53 @@ none of them in the slot files themselves:
 At llama.cpp 8f3abefc7 (`-t 4 -c 4096 --cache-ram 2048`) the slot files and
 the responses are the same on 67 of the 68 models; PLM, which llama.cpp does
 not load, is the other.
+
+### GET /slots (--slots, --no-slots)
+
+`GET /slots` lists the slots as llama-server's `SERVER_TASK_TYPE_SLOT_GET`
+does (`server_slot::to_json` with `only_metrics`, as
+`LLAMA_SERVER_SLOTS_DEBUG` is not ported): each one's id, context,
+whether it drafts and whether it is at work; once it has had a task, that
+task's number, its tokens, the prompt tokens processed and taken from the
+cache, its parameters (`task_params::to_json` with `only_metrics`) and the
+next token's state, or, once it is idle, its last task's (`task_prev`)
+with those counts reset as `reset` leaves them. An embedding's or rerank's
+parameters are `task_params`' defaults, not the command line's.
+`?fail_on_no_slot=1` fails with a 503 when every slot is at work, and
+`--no-slots` turns it off with llama-server's 501.
+
+The task numbers are llama-server's: one counter (`server_queue`'s
+`get_new_id`) for each request's task, an embeddings request's input,
+a slot action, a control, a `GET /slots`, the `NEXT_RESPONSE` each step
+posts while a slot is at work, and the `CANCEL` a reader posts for each of
+its tasks when one fails (`server_response_reader::stop`) or its client
+leaves ([ADR 0021](../decisions/0021-task-numbers-follow-llama-server-queue.md)).
+For that `start` now does what `launch_slot_with_task` does in its order: the slot chosen and the prompt cache updated, then the prompt's
+tokens checked, then the sampler; so a request with invalid tokens and
+invalid parameters fails with the parameters' error, as llama-server's.
+
+`scripts/compare-slots-get.py` sends requests one at a time, each followed
+by `GET /slots`, and compares those responses member by member (of the
+requests, their status). With Qwen3 0.6B, `-np 2 -c 2048 --slot-save-path`:
+27 requests (completions with seeds, stops, `n_probs`, a stream, the OAI
+completion and chat with `logprobs`, `/infill`, an empty prompt, invalid
+tokens, a prompt past the context, invalid parameters, a grammar that does
+not parse, no prompt, two controls, a save, erase and restore, two invalid
+slot actions, `id_slot`, `/tokenize`, `/props`) and `?fail_on_no_slot=1`:
+57 responses the same; again with `--spec-type ngram-simple` and with
+llama-server's 4 slots. With `--embeddings --pooling mean` (and `--temp
+0.5 --top-k 3 -n 9`, which the embeddings' parameters do not take), an
+input, three, five, an empty one and a completion; with Qwen3-Reranker, two `/rerank`
+requests and a refused `/v1/embeddings`: the same. `--no-slots` gives the
+same 501, byte for byte, and a slot at work mid-generation the same
+members in the same order.
+
+A known difference: after an embeddings request whose input fails
+(invalid tokens, too large), the numbers of the tasks that follow and the
+slots' last tasks differ. llama-server launches the request's tasks and
+cancels them when the first one fails, some during a step; the port
+refuses the request before any is launched, numbering its tasks and their
+cancels but not the steps between.
 
 ### Session files (--prompt-cache)
 
