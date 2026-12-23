@@ -9,9 +9,11 @@ and, for a model with one slot in the Goose server (a recurrent one), -np 1
     scripts/compare-server.py [ref_port] [goose_port] [image]
 Each request goes to both in turn, so the caches of the two see the same
 prompts in the same order. With an image (both servers given --mmproj, and
-LLAMA_MEDIA_MARKER=<__media__> in their environment), requests with it too."""
+LLAMA_MEDIA_MARKER=<__media__> in their environment), requests with it too;
+a chat's marker is new for each request, random on both."""
 import base64
 import json
+import re
 import sys
 import urllib.request
 
@@ -39,6 +41,8 @@ def clean(v):
         return {k: clean(x) for k, x in v.items() if k not in VOLATILE}
     if isinstance(v, list):
         return [clean(x) for x in v]
+    if isinstance(v, str):
+        return re.sub(r"<__media_[A-Za-z0-9]{32}__>", "<__media_random__>", v)
     return v
 
 

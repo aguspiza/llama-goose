@@ -127,6 +127,7 @@ var mmproj_path: u8[>..] = [];
 var mm = false;
 var clip = mtmd::Clip { .. };
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
+var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
 var slot_save_path: u8[>..] = [];       // --slot-save-path, ending with a separator: where slots are saved
 var media_path: u8[>..] = [];           // --media-path, ending with a separator: where file:// URLs are
 
@@ -219,8 +220,10 @@ fn media_file_ok(p: const u8[:]) -> bool {
 }
 
 // handle_media: an image's file, from a URL of data: (base64), file:// (under
-// --media-path) or bare base64, decoded into mtmd's next bitmap.
-fn load_media(url: const u8[:]) {
+// --media-path) or bare base64, decoded into mtmd's next bitmap. A file that
+// is no image fails with decode_kind: the chat's tokenizing catches it (a
+// 400), the embeddings' does not (a 500).
+fn load_media(url: const u8[:], decode_kind: ErrorKind = ErrorKind.InvalidRequest) {
     var data: u8[>..] = [];
     if starts_with(url, "http") {
         fail(ErrorKind.InvalidRequest, "downloading media from a URL is not supported yet");
@@ -239,20 +242,40 @@ fn load_media(url: const u8[:]) {
         if !ends_with(head, "base64") { fail(ErrorKind.InvalidRequest, "uri must be base64 encoded"); }
         base64::decode(data, url[comma + 1..]);
     } else {
-        if !base64::decode(data, url) || data.len == 0 { fail(ErrorKind.InvalidRequest, "Invalid base64 value"); }
+        // a runtime_error: a 500
+        if !base64::decode(data, url) || data.len == 0 { fail(ErrorKind.Server, "Invalid base64 value"); }
     }
-    add_file(data);
+    add_file(data, decode_kind);
 }
 
 // mtmd_helper_bitmap_init_from_buf: the file decoded, or the request fails.
-fn add_file(data: const u8[:]) {
-    if !mtmd::add_bitmap(data) { fail(ErrorKind.InvalidRequest, "Failed to load image or audio file"); }
+fn add_file(data: const u8[:], kind: ErrorKind = ErrorKind.InvalidRequest) {
+    if !mtmd::add_bitmap(data) { fail(kind, "Failed to load image or audio file"); }
 }
 
 // process_mtmd_prompt: the prompt's text, with its markers, into tokens and images.
-fn mtmd_prompt(text: const u8[:], out: i32[>..]&) {
-    if !mtmd::tokenize(clip, text, true, media_marker) { fail(ErrorKind.InvalidRequest, "Failed to tokenize prompt"); }
+fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: ErrorKind = ErrorKind.InvalidRequest) {
+    if !mtmd::tokenize(clip, text, true, marker) { fail(kind, "Failed to tokenize prompt"); }
     tokens_of_chunks(out);
+}
+
+// oaicompat_content_load_media, for a content part of type ty: an image
+// loaded (true), audio and video refused (runtime_errors: 500s); false for
+// a part that is no media.
+fn load_media_part(part: i64, ty: const u8[:], decode_kind: ErrorKind) -> bool {
+    if ty == "image_url" {
+        if !mm { fail(ErrorKind.Server, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
+        let iu = jdoc::get(part, "image_url");
+        load_media(if jdoc::is_obj(iu) { jdoc::get_str(iu, "url", "") } else { "" }, decode_kind);
+        return true;
+    }
+    if ty == "input_audio" {
+        fail(ErrorKind.Server, "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+    }
+    if ty == "input_video" || ty == "video_url" {
+        fail(ErrorKind.Server, "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+    }
+    return false;
 }
 
 // A slot: one of the requests served together, and the tokens it leaves in
@@ -1206,6 +1229,9 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
     guard jdoc::contains(body, "messages") else { fail(ErrorKind.InvalidRequest, "'messages' is required"); }
     let msgs_v = jdoc::get(body, "messages");
     guard jdoc::is_arr(msgs_v) else { fail(ErrorKind.InvalidRequest, "Expected 'messages' to be an array"); }
+    // a new marker for each request, so that its text cannot hold one
+    chat_marker.clear();
+    chat_marker.append(str("<__media_", random_string(), "__>"));
 
     // the messages and tools as spans of chat_text
     chat_text.clear();
@@ -1241,16 +1267,9 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
                         parts.push(PartRaw { kind: keep(ty), text: keep(jdoc::get_str(part, "text", "")), name: Span { at: 0, len: 0 } });
                     } else if ty == "tool_reference" {
                         parts.push(PartRaw { kind: keep(ty), text: Span { at: 0, len: 0 }, name: keep(jdoc::get_str(part, "name", "")) });
-                    } else if ty == "image_url" {
+                    } else if load_media_part(part, ty, ErrorKind.InvalidRequest) {
                         // oaicompat_content_load_media: the image loaded, a marker in its place
-                        if !mm { fail(ErrorKind.InvalidRequest, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
-                        let iu = jdoc::get(part, "image_url");
-                        load_media(if jdoc::is_obj(iu) { jdoc::get_str(iu, "url", "") } else { "" });
-                        parts.push(PartRaw { kind: keep("media_marker"), text: keep(media_marker), name: Span { at: 0, len: 0 } });
-                    } else if ty == "input_audio" {
-                        fail(ErrorKind.InvalidRequest, "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
-                    } else if ty == "input_video" || ty == "video_url" {
-                        fail(ErrorKind.InvalidRequest, "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+                        parts.push(PartRaw { kind: keep("media_marker"), text: keep(chat_marker), name: Span { at: 0, len: 0 } });
                     } else {
                         fail(ErrorKind.InvalidRequest, "unsupported content[].type");
                     }
@@ -2962,6 +2981,7 @@ fn start(prompt: const i32[:]) {
     cache_idle_slots(s);
     slots[s].kind = t_kind;
     remember_task(s);
+    log(str("slot launch_slot_: id ", if s < 10 { " " } else { "" }, s, " | task ", t_id, " | processing task, is_child = 0"));
     // an embedding keeps no cache (is_stateless), and is read from the prompt's one ubatch
     // (can_split), but with last pooling, which reads the last token's
     let stateless = t_kind == TaskKind.Embedding || t_kind == TaskKind.Rerank;
@@ -3105,6 +3125,13 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // as the slot reaches them), to be decoded in the steps to come
     for md in t_media {
         guard with_media && md.at >= n_past else { continue; }
+        // an embeddings task's, encoded as its request came
+        if md.embd_len > 0 {
+            var mine = md;
+            mine.slot = s;
+            medias.push(mine);
+            continue;
+        }
         let k = mtmd::chunks[md.chunk];
         var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
         img.buf.append(mtmd::chunk_image(k));
@@ -3201,7 +3228,8 @@ fn step() {
         } else if slots[s].busy && !slots[s].generating && slots[s].donor < 0 {
             let bit: u64 = 1 << s;
             in_prompt[s] = true;
-            var do_checkpoint = checkpointing();
+            // only a completion's (not an infill's, an embedding's or a rerank's)
+            var do_checkpoint = checkpointing() && slots[s].kind == TaskKind.Completion;
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
             var has_mtmd = false;
             while slots[s].n_kv < slots[s].n && slot_tokens[s * c.n_ctx_seq + slots[s].n_kv] == vocab::TOKEN_NULL {
@@ -5336,6 +5364,7 @@ fn route_infill() {
     if missing.len > 0 { fail(ErrorKind.NotSupported, str("Infill is not supported by this model: ", missing)); }
     let body = body_json();
     reset_task(ResponseKind.None);
+    t_kind = TaskKind.Infill;       // SERVER_TASK_TYPE_INFILL: no checkpoints, not batched with completions
     let extra = jdoc::get(body, "input_extra");
     if extra >= 0 && !jdoc::is_arr(extra) { fail(ErrorKind.InvalidRequest, "\"input_extra\" must be an array of {\"filename\": string, \"text\": string}"); }
     for i in jdoc::len(extra) {
@@ -5426,9 +5455,8 @@ fn route_infill() {
 }
 
 // /embedding, /embeddings and /v1/embeddings (handle_embeddings_impl): the
-// embedding of one input, a text or tokens, as the server's pooling makes it.
-// Not yet: several inputs in one request (several tasks), and the OAI
-// content parts (images, audio).
+// embedding of each input, a text, tokens or OAI content parts (a text and
+// its images), as the server's pooling makes it, a task each.
 fn route_embeddings(oai: bool) {
     if !arg::params.embedding { fail(ErrorKind.NotSupported, "This server does not support embeddings. Start it with `--embeddings`"); }
     if oai && c.pooling == context::Pooling.None { fail(ErrorKind.InvalidRequest, "Pooling type 'none' is not OAI compatible. Please use a different pooling type"); }
@@ -5463,13 +5491,49 @@ fn route_embeddings(oai: bool) {
     }
     var all: i32[>..] = [];
     var lens: i64[>..] = [];
+    // each input's images (t_media's, at their positions), with their pixels, encoded once the inputs pass
+    var imgs: Media[>..] = [];
+    var img_sizes: i64[>..] = [];       // nx, ny of each
+    var img_pixels: f32[>..] = [];
+    var img_from: i64[>..] = [];        // where each input's images start in imgs
     for e in entries {
-        if jdoc::is_obj(e) && jdoc::contains(e, "content") { fail(ErrorKind.NotSupported, "OAI content parts in embeddings are not supported yet"); }
         var tokens: i32[>..] = [];
-        if jdoc::is_obj(e) { subprompt_object(e, tokens); } else { tokenize_mixed(e, true, true, tokens); }
+        img_from.push(imgs.len);
+        if jdoc::is_obj(e) && jdoc::contains(e, "content") {
+            // tokenize_oai_content_array: the parts' texts, a marker for each image; a runtime_error is a 500 here
+            let content = jdoc::get(e, "content");
+            guard jdoc::is_arr(content) else { fail(ErrorKind.InvalidRequest, "\"content\" must be an array"); }
+            mtmd::clear_bitmaps();
+            var text: u8[>..] = [];
+            for k in jdoc::len(content) {
+                let part = jdoc::at(content, k);
+                let ty = jdoc::get_str(part, "type", "");
+                if load_media_part(part, ty, ErrorKind.Server) { text.append(media_marker); continue; }
+                guard ty == "text" || ty == "tool_reference" else { fail(ErrorKind.InvalidRequest, "unsupported content[].type"); }
+                text.append(jdoc::get_str(part, "text", ""));
+            }
+            if mtmd::bitmaps.len == 0 {
+                vocab::tokenize(text, true, true, tokens);
+            } else {
+                t_media.clear();
+                mtmd_prompt(text, media_marker, tokens, ErrorKind.Server);
+                for md in t_media {
+                    let k = mtmd::chunks[md.chunk];
+                    imgs.push(md);
+                    img_sizes.append([k.nx, k.ny]);
+                    img_pixels.append(mtmd::chunk_image(k));
+                }
+                t_media.clear();
+            }
+        } else if jdoc::is_obj(e) {
+            subprompt_object(e, tokens);
+        } else {
+            tokenize_mixed(e, true, true, tokens);
+        }
         all.append(tokens);
         lens.push(tokens.len);
     }
+    img_from.push(imgs.len);
     if entries.len == 0 { fail(ErrorKind.InvalidRequest, "\"input\" must not be empty"); }
     for n in lens { if n == 0 { fail(ErrorKind.InvalidRequest, "Input content cannot be empty"); } }
     t_embd_norm = arg::params.embd_normalize;
@@ -5484,8 +5548,11 @@ fn route_embeddings(oai: bool) {
     n_tasks += lens.len;
     t_n_posted = lens.len;
     var at = 0;
-    for n in lens {
+    for n, i in lens {
+        // an image's tokens are TOKEN_NULL
+        let has_img = img_from[i + 1] > img_from[i];
         for t in all[at..at + n] {
+            guard !has_img || t != vocab::TOKEN_NULL else { continue; }
             if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
         }
         if c.pooling != context::Pooling.Last {
@@ -5513,10 +5580,26 @@ fn route_embeddings(oai: bool) {
     embd_reqs.push(EmbdReq { id: id, n: entries.len, oai: t_res_type == ResponseKind.OaiEmbd, b64: t_embd_b64, norm: t_embd_norm,
                              model_at: embd_text.items.range_index(mrun), model_len: mrun.len,
                              w: Waiting { reply: reply_to, piece: reply_piece, job: reply_job } });
+    // the images encoded (each task's, which begin_prompt takes as they are)
+    var px = 0;
+    for md, j in imgs {
+        let nx = img_sizes[2 * j];
+        let ny = img_sizes[2 * j + 1];
+        var img = mtmd::ImageF32 { nx: nx, ny: ny, buf: [] };
+        img.buf.append(img_pixels[px..px + nx * ny * 3]);
+        px += nx * ny * 3;
+        var embd: f32[>..] = [];
+        mtmd::encode_image(clip, img, embd);
+        let run = media_embd.alloc_copy(embd);
+        embd_medias.push(Media { slot: -1, at: md.at, n: md.n, id: md.id, chunk: -1,
+                                 embd_at: media_embd.items.range_index(run), embd_len: run.len });
+    }
+    let m0 = embd_medias.len - imgs.len;
     at = 0;
     for n, i in lens {
         let run = embd_tokens.alloc_copy(all[at..at + n]);
-        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len, id: id0 + i });
+        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len, id: id0 + i,
+                                   m_at: m0 + img_from[i], m_len: img_from[i + 1] - img_from[i] });
         at += n;
     }
     launch_embd_tasks();
@@ -5721,7 +5804,9 @@ struct EmbdReq { id: i64, n: i64, n_done: i64 = 0, n_tokens: i64 = 0, oai: bool,
                  // a rerank request: TEI's format (else Jina's), its documents' texts (NUL-ended) to return, top_n
                  rerank: bool = false, tei: bool = false, return_text: bool = false, top_n: i64 = 0,
                  docs_at: i64 = 0, docs_len: i64 = 0 }
-struct EmbdTask { req: i64, index: i64, at: i64, len: i64, id: i64 }
+// a task: its request, its input's index and tokens in embd_tokens, its number, and its
+// images in embd_medias (encoded already, slot -1)
+struct EmbdTask { req: i64, index: i64, at: i64, len: i64, id: i64, m_at: i64 = 0, m_len: i64 = 0 }
 // an answer: its request, its index and its JSON in embd_text; a rerank's score and tokens
 struct EmbdOut { req: i64, index: i64, at: i64, len: i64, score: f32 = 0.0, n_tokens: i64 = 0 }
 var embd_reqs: EmbdReq[>..] = [];
@@ -5729,6 +5814,7 @@ var embd_tasks: EmbdTask[>..] = [];
 var embd_outs: EmbdOut[>..] = [];
 var embd_text = slice_pool<u8> {};
 var embd_tokens = slice_pool<i32> {};
+var embd_medias: Media[>..] = [];
 var n_embd_reqs = 0;
 
 fn embd_req_at(id: i64) -> i64 {
@@ -5746,7 +5832,11 @@ fn launch_embd_tasks() {
         tokens.append(embd_tokens.items[et.at..et.at + et.len]);
         embd_tokens.free_slice(embd_tokens.items[et.at..et.at + et.len]);
         let ri = embd_req_at(et.req);
-        guard ri >= 0 && http::mail_live(embd_reqs[ri].w.reply) else { continue; }
+        if ri < 0 || !http::mail_live(embd_reqs[ri].w.reply) {
+            for md in embd_medias[et.m_at..et.m_at + et.m_len] { media_embd.free_slice(embd_of(md)); }
+            if embd_tasks.len == 0 { embd_medias.clear(); }
+            continue;
+        }
         let r = embd_reqs[ri];
         unload();
         reply_to = r.w.reply;
@@ -5767,6 +5857,8 @@ fn launch_embd_tasks() {
         t_reasoning_format = chat_render::ReasoningFormat.None;
         t_id = et.id;
         t_n_posted = r.n;
+        t_media.append(embd_medias[et.m_at..et.m_at + et.m_len]);
+        if embd_tasks.len == 0 { embd_medias.clear(); }
         start(tokens);
         slots[loaded].embd_req = et.req;
         slots[loaded].embd_index = et.index;
@@ -5890,7 +5982,7 @@ fn subprompt_object(p: i64, out: i32[>..]&) {
         base64::decode(data, jdoc::str_of(jdoc::at(md, i)));
         add_file(data);
     }
-    mtmd_prompt(need_str(ps, "\"prompt_string\" must be a string: "), out);
+    mtmd_prompt(need_str(ps, "\"prompt_string\" must be a string: "), media_marker, out);
 }
 
 fn has_number(v: i64) -> bool {
@@ -6005,7 +6097,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     if jdoc::contains(body, "reasoning_format") { t_reasoning_format = reasoning_format_from_name(jdoc::get_str(body, "reasoning_format", "")); }
     apply_chat_session();
     var tokens: i32[>..] = [];
-    if mm { mtmd_prompt(prompt, tokens); }
+    if mm { mtmd_prompt(prompt, chat_marker, tokens); }
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     t_n_posted = 1;
@@ -6317,7 +6409,7 @@ fn route_count_tokens(body: i64, res_type: ResponseKind) {
     var prompt: u8[>..] = [];
     chat_prompt(body, prompt);
     var tokens: i32[>..] = [];
-    if mm { mtmd_prompt(prompt, tokens); }
+    if mm { mtmd_prompt(prompt, chat_marker, tokens); }
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     var o: u8[>..] = [];

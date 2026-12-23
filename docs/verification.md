@@ -742,7 +742,10 @@ first. Then it is a completion. llama-server checks `prompt`,
 `input_prefix` and `input_suffix` but goes on, the completion's response in
 place of the error: a `prompt` that is not a string is none, and a missing
 prefix or suffix fails when it is read (the suffix first, as GCC evaluates
-the arguments); the port does the same.
+the arguments); the port does the same. Its task is an infill's
+(`SERVER_TASK_TYPE_INFILL`), not a completion's: it keeps no context
+checkpoints, which llama-server makes only for completions, and is not
+decoded in the batch of a completion.
 
 `scripts/compare-infill.py` sends 17 requests to both servers: text,
 streamed, with a `prompt` (and one not a string), a prefix of text and
@@ -751,7 +754,9 @@ than a batch, sampling, and the errors (no prefix, no suffix, neither,
 values of the wrong type, `input_extra` not an array or its chunks wrong).
 The responses are the same with Qwen3 0.6B (repository and file
 separators), Refact 1.6B (a repository token, no separator) and GPT-2 (no
-FIM tokens: every request refused, 501).
+FIM tokens: every request refused, 501), and, since the infill keeps no
+checkpoints, with granite-4.0-h 350M (a hybrid) and StarCoder2 3B (a
+sliding window).
 
 ### Speculative decoding (--spec-type ngram-*)
 
@@ -1474,7 +1479,7 @@ with are found first, in their order. Without pooling a batch of several
 ubatches keeps the hidden states of all of them, as llama.cpp's output
 buffer does.
 
-`scripts/compare-embeddings.py` sends 28 requests to both (Qwen3 0.6B),
+`scripts/compare-embeddings.py` sends 30 requests to both (Qwen3 0.6B),
 with each pooling (mean, cls, last, none): the three routes, a text, an
 array of one, tokens, base64, each normalization, a model's name, three
 inputs, six (more than the slots), arrays of tokens, completions before,
@@ -1483,7 +1488,34 @@ input, an input longer than a ubatch, alone and among others); a server
 without `--embeddings` refuses them alike. The responses are the same,
 and compare-server's 31 requests still are.
 
-Not yet: the OAI content parts (images, audio).
+An input can be OAI content parts (`{"content": [...]}`,
+`tokenize_oai_content_array`): their texts joined, a marker for each image,
+and the images through mtmd as in a chat. The images are encoded as the
+request comes, since its tasks wait for slots and mtmd's chunks are the
+last request's by then; each task takes its own, decoded on their own
+before its text as `process_mtmd_chunk` does. The errors are
+llama-server's, with its status: an image that is no image, bare base64
+that decodes to nothing, and audio are runtime errors there (500s), not
+an array of parts and a part of another type are 400s. With
+`LLAMA_MEDIA_MARKER=<__media__>`, `scripts/compare-embeddings.py` adds 8
+cases of text parts, and with an image (its third argument, both servers
+given `--mmproj`) 10 more: an image before a text and after it, alone,
+among inputs of text, five inputs of the image (more than the slots), two
+images in one input, a completion after them, and the errors of a bad
+image, an empty URL, a `file://` URL and two images in one input (past a
+ubatch with gemma-3). The inputs that fail go last: llama-server launches
+their tasks and so takes slots the port does not (above), and an input with
+an image gives another embedding in another slot, in llama-server too (the
+same request twice in a row gives two values there, and the port the same
+two). The slots each task takes and the task numbers are the same in both
+logs (`launch_slot_: ... processing task`, which the port now writes too) up
+to the first input that fails. With SmolVLM 256M (mean, last and
+cls pooling) and gemma-3 4B (mean), on the jpeg of llama.cpp's tests: the
+same. gemma-3 found that the port made context checkpoints for any task
+(a sliding window): an embedding's prompt was cut 4 tokens before its end
+for one, and only its last part was read; llama-server makes them only for
+completions, and so does the port now (gemma-3 270M, the 38 cases the same). Not video, which llama-server built with a video decoder reads, nor
+images in `/rerank`.
 
 ### Reranking (/rerank, --rerank)
 
@@ -2497,7 +2529,9 @@ another.
 With an mmproj the server reads images as llama-server does: a chat
 message's `image_url` parts (a `data:` URL or bare base64; `file://` under
 `--media-path`; not http URLs yet) and `/completion`'s `multimodal_data`
-become markers in the prompt, and `mtmd` turns them into the image's
+become markers in the prompt (a chat's a new one for each request, as
+`oaicompat_chat_params_parse` makes it so that the text cannot hold one,
+`LLAMA_MEDIA_MARKER` or not), and `mtmd` turns them into the image's
 tokens, `TOKEN_NULL` in the slot's tokens with the image beside them, its
 id the SHA-256 of its file (llama.cpp's `vendor/hash/sha256`, unchanged).
 A slot's cache is reused up to the first image that is not the same; an
@@ -2505,11 +2539,17 @@ image the cache lacks is encoded when its request takes the slot and
 decoded on its own when the slot reaches it, before the batch of the step,
 as `process_mtmd_chunk`. Context shift is turned off, as llama-server turns
 it off. `scripts/compare-server.py` with an image (the third argument, and
-`LLAMA_MEDIA_MARKER=<__media__>` for both servers) adds 11 requests: chat
+`LLAMA_MEDIA_MARKER=<__media__>` for both servers; a chat's marker is
+random on both, the same for the comparison) adds 11 requests: chat
 with one image, the same image again from the cache, streamed, two images
 in one message, text after them, `multimodal_data`, `/apply-template`, and
 the errors of a bad image, a `file://` URL without `--media-path` and more
-markers than images. With SmolVLM 256M and gemma-3 4B, on the jpeg of llama.cpp's tests: 38 of the 40 requests the same; the other two are `/models`, where llama-server, built with a video decoder, lists `video` among the input modalities, and this port reads no video.
+markers than images. With SmolVLM 256M and gemma-3 4B, on the jpeg of llama.cpp's tests: 40 of the 42 requests the same; the other two are `/models`, where llama-server, built with a video decoder, lists `video` among the input modalities, and this port reads no video.
+
+The chat's media errors have llama-server's status too, which follows the
+exception's type: bare base64 that decodes to nothing, an image without
+`--mmproj`, audio and video are runtime errors (500s, `server_error`); an
+image that is no image is a 400 there, as the chat's tokenizing catches it.
 
 Two bugs this found. The vision encoder built its graph in the memory of the
 text model's, which a context keeps from one decode to the next: the first

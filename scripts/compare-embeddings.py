@@ -3,14 +3,18 @@
 (/embedding, /embeddings, /v1/embeddings): the same requests to both, the
 responses compared, members in their order. Both run the same model with
 --embeddings and a --pooling (scripts/compare-server.sh's ports); a
-completion before and after checks that generation goes on as before:
-    scripts/compare-embeddings.py [ref_port] [goose_port]"""
+completion before and after checks that generation goes on as before.
+With an image (both servers given --mmproj, and LLAMA_MEDIA_MARKER=<__media__>
+in their environment), inputs of OAI content parts with it too:
+    scripts/compare-embeddings.py [ref_port] [goose_port] [image]"""
+import base64
 import json
 import sys
 import urllib.request
 
 REF = int(sys.argv[1]) if len(sys.argv) > 1 else 18431
 GOOSE = int(sys.argv[2]) if len(sys.argv) > 2 else 18432
+IMAGE = sys.argv[3] if len(sys.argv) > 3 else None
 VOLATILE = {"timings", "id_slot", "tokens_cached", "system_fingerprint", "created", "id"}
 
 
@@ -64,7 +68,16 @@ def cases():
     yield "/v1/embeddings", {"input": [[9707, 1879], [785, 3974, 13876]]}
     yield "/v1/embeddings", {"input": three, "encoding_format": "base64"}
     yield "/completion", done
-    # errors
+    # OAI content parts, text only
+    yield "/v1/embeddings", {"input": {"content": [{"type": "text", "text": hi}]}}
+    yield "/v1/embeddings", {"input": [{"content": [{"type": "text", "text": "One. "}, {"type": "text", "text": "Two."}]}, hi]}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "text", "text": 5}, {"type": "text", "text": hi}]}}
+
+
+# after the others: an input that fails a task's checks is launched by llama-server (its slot taken)
+# and refused first by the port, and the slots differ after it
+def error_cases():
+    hi = "The quick brown fox jumps over the lazy dog."
     yield "/v1/embeddings", {}
     yield "/v1/embeddings", {"input": hi, "encoding_format": "yaml"}
     yield "/v1/embeddings", {"input": hi, "encoding_format": 5}
@@ -74,11 +87,47 @@ def cases():
     yield "/v1/embeddings", {"input": hi * 200}
     yield "/v1/embeddings", {"input": [hi, ""]}
     yield "/v1/embeddings", {"input": [hi, hi * 200]}
+    yield "/v1/embeddings", {"input": {"content": hi}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "x"}]}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "input_audio", "input_audio": {"data": "AAAA"}}]}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "media_marker", "text": "<__media__>"}]}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]}}
+
+
+def media_parts(path):
+    with open(path, "rb") as f:
+        b64 = base64.b64encode(f.read()).decode()
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + b64}}, \
+        {"type": "text", "text": "A picture of something."}
+
+
+def media_cases(path):
+    image, text = media_parts(path)
+    yield "/v1/embeddings", {"input": {"content": [image, text]}}
+    yield "/v1/embeddings", {"input": {"content": [text, image]}}
+    yield "/embedding", {"content": [{"content": [image]}]}
+    yield "/v1/embeddings", {"input": [{"content": [image, text]}, "Only text.", {"content": [text, image, text]}]}
+    yield "/v1/embeddings", {"input": [{"content": [image]}, {"content": [image]}, {"content": [image]},
+                                       {"content": [image]}, {"content": [image]}]}
+    yield "/completion", {"prompt": "The sky is", "n_predict": 8, "temperature": 0}
+
+
+def media_error_cases(path):
+    image, text = media_parts(path)
+    yield "/v1/embeddings", {"input": {"content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "image_url", "image_url": {"url": ""}}]}}
+    yield "/v1/embeddings", {"input": {"content": [{"type": "image_url", "image_url": {"url": "file://x.jpg"}}]}}
+    # not video: llama-server built with a video decoder reads it, the port reads none
+    # two images in an input: past a ubatch with gemma-3's 256 tokens each, an error there
+    yield "/v1/embeddings", {"input": {"content": [image, image, text]}}
 
 
 def main():
     n_diff = 0
-    for path, body in cases():
+    # the inputs that fail last (error_cases); an image's embedding depends on its slot, in
+    # llama-server too, so the images come first
+    media, media_errors = (list(media_cases(IMAGE)), list(media_error_cases(IMAGE))) if IMAGE else ([], [])
+    for path, body in media + list(cases()) + list(error_cases()) + media_errors:
         a, b = (call(p, path, body) for p in (REF, GOOSE))
         same = a == b
         n_diff += not same
