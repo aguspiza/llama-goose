@@ -1000,6 +1000,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             params.reasoning_budget = n;
         },
         SpmInfill => { params.spm_infill = true; },
+        Embedding => { params.embedding = true; },
         Pooling => {
             if v == "none" { params.pooling_type = 0; }
             else if v == "mean" { params.pooling_type = 1; }

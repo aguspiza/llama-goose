@@ -1311,8 +1311,37 @@ others refuse embeddings.
 Not ported: rank pooling (rerankers, with their classifier head), a stream
 per sequence (`-np` without `-kvu`), non-causal attention, and more than 64
 lines in one batch (the port's sequences are bits of a 64-bit word). A
-pooled batch in several ubatches (`--attention causal` with a small `-ub`)
-fails an assertion in llama.cpp; the port refuses it.
+batch pooled by its mean in several ubatches (`--attention causal` with a
+small `-ub`) fails an assertion in llama.cpp; the port refuses it.
+
+### The server's embeddings (/embedding, /v1/embeddings)
+
+With `--embeddings`, `/embedding`, `/embeddings` and `/v1/embeddings` give
+an input's embedding as llama-server does (`handle_embeddings_impl`): the
+text or tokens of `input` (or `content`, which is not OAI's), the
+pooling's row normalized (`embd_normalize`, else `--embd-normalize`), or
+each token's hidden state without pooling (not OAI's then), floats or
+base64 (`encoding_format`), the request's `model`. The task keeps no cache
+(`is_stateless`): its slot forgets its tokens when it answers. Its prompt
+is read in one ubatch, or with last pooling in as many batches as it
+takes (`can_split`), and only slots of one task share a batch
+(`can_batch_with`): an embedding never shares one with a completion, nor
+`/infill` with `/completion` (the port mixed those before). The context
+outputs every token's hidden state for that batch (`llama_set_embeddings`)
+and pools it; with `--embeddings` the outputs of a batch are its tokens
+(`n_outputs_max`).
+
+`scripts/compare-embeddings.py` sends 21 requests to both (Qwen3 0.6B),
+with each pooling (mean, cls, last, none): the three routes, a text, an
+array of one, tokens, base64, each normalization, a model's name,
+completions before and after, and the errors (no input, a wrong format,
+an empty input, an input longer than a ubatch); a server without
+`--embeddings` refuses them alike. The responses are the same, and
+compare-server's 31 requests still are.
+
+Not yet: several inputs in one request (llama-server makes a task of each,
+decoded in one batch), the OAI content parts (images, audio), and
+`/rerank` (rank pooling, which needs a reranker model).
 
 ## tools/mtmd_cli
 

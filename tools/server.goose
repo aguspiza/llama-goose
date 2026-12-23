@@ -49,6 +49,7 @@ import common.json_schema;
 import common.download;
 import common.fit;
 import common.arg;
+import common.embd;
 import common.speculative;
 import common.chat_render;
 import common.chat_peg;
@@ -63,7 +64,10 @@ import plod from "github.com/kaitk/plod@067b57c804435ea9479d58ba55e3cc103788a151
 let BUILD_INFO = "b0-goose";
 
 // task_response_type
-enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp }
+enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp, OaiEmbd }
+
+// server_task_type, of the tasks the port serves: only slots of one kind share a batch (can_batch_with)
+enum TaskKind { Completion, Infill, Embedding }
 
 // stop_type
 enum Stop { None, Eos, Word, LimitToken, LimitContext, LimitIndent, LimitTime }
@@ -288,6 +292,7 @@ struct Slot {
     n_remaining: i64 = -1,          // the tokens its request can still generate, -1 no limit
     n_drafted: i64 = 0,             // the tokens drafted in it, and those the model gave too
     n_accepted: i64 = 0,
+    kind: TaskKind = TaskKind.Completion,   // its request's task
 }
 var slots: Slot[>..] = [];
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
@@ -443,6 +448,11 @@ fn tokenize_mixed(v: i64, add_special: bool, parse_special: bool, out: i32[>..]&
 struct LogitBias { token: i32, bias: f32 }
 
 var t_res_type = ResponseKind.None;
+var t_kind = TaskKind.Completion;
+// an embedding task: its normalization, the vectors in base64, and the model it names
+var t_embd_norm = 2;
+var t_embd_b64 = false;
+var t_embd_model: u8[>..] = [];
 var t_stream = false;
 var t_include_usage = false;
 var t_timings_per_token = false;
@@ -483,6 +493,7 @@ var t_cmpl_id: u8[>..] = [];
 
 fn reset_task(res_type: ResponseKind) {
     t_res_type = res_type;
+    t_kind = TaskKind.Completion;
     t_stream = false;
     t_include_usage = false;
     t_timings_per_token = false;
@@ -2098,6 +2109,9 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, t_gen_prompt);
     stash::keep(st, t_cmpl_id);
     stash::keep_value(st, t_rb_control);
+    stash::keep_value(st, t_embd_norm);
+    stash::keep_value(st, t_embd_b64);
+    stash::keep(st, t_embd_model);
     stash::keep(st, resp_id);
     stash::keep(st, resp_rs_id);
     stash::keep(st, resp_msg_id);
@@ -2697,6 +2711,22 @@ fn start(prompt: const i32[:]) {
     if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
     // after the launch, before the prompt is processed (and refused if it exceeds the context)
     cache_idle_slots(s);
+    slots[s].kind = t_kind;
+    // an embedding keeps no cache (is_stateless), and is read from the prompt's one ubatch
+    // (can_split), but with last pooling, which reads the last token's
+    if t_kind == TaskKind.Embedding { t_cache_prompt = false; }
+    if t_kind == TaskKind.Embedding && c.pooling != context::Pooling.Last {
+        if prompt.len > c.n_ubatch {
+            slots[s].used_at = clock_ns();
+            fail(ErrorKind.InvalidRequest, str("input (", prompt.len, " tokens) is too large to process. increase the physical batch size (current batch size: ", c.n_ubatch, ")"));
+        }
+        if prompt.len > n_ctx_slot() {
+            slots[s].used_at = clock_ns();
+            exceed_n_prompt = prompt.len;
+            exceed_n_ctx = n_ctx_slot();
+            fail(ErrorKind.ExceedContext, str("input (", prompt.len, " tokens) is larger than the max context size (", n_ctx_slot(), " tokens). skipping"));
+        }
+    }
     // an empty prompt: the slot answers with nothing and is released, its cache as it was
     if prompt.len == 0 {
         log(str("slot update_slots: id  ", s, " | task ", n_tasks, " | empty prompt - releasing slot"));
@@ -2724,8 +2754,15 @@ fn start(prompt: const i32[:]) {
     slots[s].n_task = prompt.len;
     var has_media = false;
     for t in prompt { if t == vocab::TOKEN_NULL { has_media = true; } }
-    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media;
-    let donor, n_donor = find_donor(s, prompt);
+    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media && t_kind != TaskKind.Embedding;
+    // only completions give or take the start of a prompt (can_share_task)
+    var donor = -1;
+    var n_donor = 0;
+    if t_kind != TaskKind.Embedding {
+        let d, nd = find_donor(s, prompt);
+        donor = d;
+        n_donor = nd;
+    }
     if donor >= 0 {
         let run = wait_prompts.alloc_copy(prompt);
         slots[s].wait_at = wait_prompts.items.range_index(run);
@@ -2872,8 +2909,16 @@ fn step() {
     var pos: i64[>..] = [];
     var seqs: u64[>..] = [];
     var want: i64[>..] = [];        // the slots to sample for, in the batch's order
+    // the batch's task (slot_batched): a slot of another waits for a later step
+    var has_kind = false;
+    var batch_kind = TaskKind.Completion;
+    fn batches_with(s: i64) -> bool { !has_kind || slots[s].kind == batch_kind }
+    fn take_kind(s: i64) {
+        if !has_kind { batch_kind = slots[s].kind; has_kind = true; }
+    }
     for s in slots.len {
-        guard slots[s].busy && slots[s].generating && !slots[s].paused else { continue; }
+        guard slots[s].busy && slots[s].generating && !slots[s].paused && batches_with(s) else { continue; }
+        take_kind(s);
         let bit: u64 = 1 << s;
         slots[s].out = tokens.len;
         want.push(s);
@@ -2885,6 +2930,7 @@ fn step() {
         }
     }
     for s in slots.len {
+        guard batches_with(s) else { continue; }
         if slots[s].busy && slots[s].paused {
             // the tokens it had, decoded again; not prompt tokens: no output, no checkpoint
             if can_resume(s) {
@@ -2959,8 +3005,12 @@ fn step() {
                 }
             }
         }
+        if slots[s].busy && slots[s].donor < 0 { take_kind(s); }
         if tokens.len >= n_batch { break; }
     }
+    // an embedding task's batch outputs every token's hidden state (llama_set_embeddings)
+    let embd_batch = has_kind && batch_kind == TaskKind.Embedding;
+    c.embeddings = embd_batch;
 
     let n_vocab = vocab::n_tokens();
     var logits: f32[>..] = [];
@@ -2986,6 +3036,10 @@ fn step() {
             }
             if slots[s].out >= i && slots[s].out < i + n { whose.push(s); }
         }
+        if embd_batch {
+            outs.clear();
+            for j in n { outs.push(j as! i32); }
+        }
         context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs);
         // the draft model decodes the batch too (common_speculative_process)
         if has_draft {
@@ -3009,6 +3063,10 @@ fn step() {
         var row = 0;
         for s in whose {
             slots[s].out = -1;
+            if embd_batch {
+                send_embedding(s, seqs[i..i + n]);
+                continue;
+            }
             let n_rows = 1 + slots[s].n_draft;
             sample_slot(s, logits[row * n_vocab..(row + n_rows) * n_vocab]);
             row += n_rows;
@@ -5020,6 +5078,128 @@ fn route_infill() {
     start(tokens);
 }
 
+// /embedding, /embeddings and /v1/embeddings (handle_embeddings_impl): the
+// embedding of one input, a text or tokens, as the server's pooling makes it.
+// Not yet: several inputs in one request (several tasks), and the OAI
+// content parts (images, audio).
+fn route_embeddings(oai: bool) {
+    if !arg::params.embedding { fail(ErrorKind.NotSupported, "This server does not support embeddings. Start it with `--embeddings`"); }
+    if oai && c.pooling == context::Pooling.None { fail(ErrorKind.InvalidRequest, "Pooling type 'none' is not OAI compatible. Please use a different pooling type"); }
+    if c.pooling == context::Pooling.Rank { fail(ErrorKind.InvalidRequest, "Pooling type 'rank' does not produce embeddings. Please use the /rerank endpoint instead"); }
+    let body = body_json();
+    reset_task(ResponseKind.None);
+    var res_oai = oai;
+    var prompt = -1;
+    if jdoc::contains(body, "input") {
+        prompt = jdoc::get(body, "input");
+    } else if jdoc::contains(body, "content") {
+        // "content" is not OAI's
+        res_oai = false;
+        prompt = jdoc::get(body, "content");
+    } else {
+        fail(ErrorKind.InvalidRequest, "\"input\" or \"content\" must be provided");
+    }
+    t_res_type = if res_oai { ResponseKind.OaiEmbd } else { ResponseKind.None };
+    t_embd_b64 = false;
+    let ef = jdoc::get(body, "encoding_format");
+    if ef >= 0 {
+        let f = json_str(ef);
+        if f == "base64" { t_embd_b64 = true; }
+        else if f != "float" { fail(ErrorKind.InvalidRequest, "The format to return the embeddings in. Can be either float or base64"); }
+    }
+    // an array of inputs, unless it holds tokens
+    var entry = prompt;
+    if jdoc::is_arr(prompt) && !has_number(prompt) {
+        if jdoc::len(prompt) == 0 { fail(ErrorKind.InvalidRequest, "\"input\" must not be empty"); }
+        if jdoc::len(prompt) > 1 { fail(ErrorKind.NotSupported, "several inputs in one request are not supported yet"); }
+        entry = jdoc::at(prompt, 0);
+    }
+    if jdoc::is_obj(entry) && jdoc::contains(entry, "content") { fail(ErrorKind.NotSupported, "OAI content parts in embeddings are not supported yet"); }
+    var tokens: i32[>..] = [];
+    if jdoc::is_obj(entry) { subprompt_object(entry, tokens); } else { tokenize_mixed(entry, true, true, tokens); }
+    if tokens.len == 0 { fail(ErrorKind.InvalidRequest, "Input content cannot be empty"); }
+    for t in tokens {
+        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
+    }
+    t_embd_norm = arg::params.embd_normalize;
+    let en = jdoc::get(body, "embd_normalize");
+    if en >= 0 {
+        if !jdoc::is_num(en) && !jdoc::is_bool(en) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be number, but is ", kind_name(en))); }
+        t_embd_norm = int_val(en);
+    }
+    t_embd_model.clear();
+    t_embd_model.append(jdoc::get_str(body, "model", model_name));
+    t_kind = TaskKind.Embedding;
+    start(tokens);
+}
+
+// send_embedding: the embedding task of slot s, from the batch its prompt
+// ended in (seqs_sub, the sub-batch's sequences): without pooling each of
+// its tokens' hidden states, else its sequence's row, normalized; then the
+// response, and the slot released with its cache forgotten (prompt_clear:
+// no task reuses it).
+fn send_embedding(s: i64, seqs_sub: const u64[:]) {
+    load(s);
+    let n_embd = m.hp.n_embd as i64;
+    let bit: u64 = 1 << s as! u64;
+    var vecs: u8[>..] = [];         // the vectors, JSON arrays joined by commas
+    var first: f32[>..] = [];
+    fn add_vec(v: const f32[:]) {
+        if vecs.len > 0 { vecs.push(','); }
+        vecs.push('[');
+        for x, i in v {
+            if i > 0 { vecs.push(','); }
+            jdoc::put_f32(vecs, x);
+        }
+        vecs.push(']');
+        if first.len == 0 { first.append(v); }
+    }
+    if c.pooling == context::Pooling.None {
+        for bits, j in seqs_sub {
+            guard bits & bit != 0 else { continue; }
+            add_vec(context::embd_out[j * n_embd..(j + 1) * n_embd]);
+        }
+    } else {
+        var v: f32[>..] = [];
+        v.resize(n_embd, 0.0);
+        let e = context::embeddings_seq(s);
+        if e.len == n_embd { embd::normalize(e, v, t_embd_norm); }
+        add_vec(v);
+    }
+    var o: u8[>..] = [];
+    if t_res_type == ResponseKind.OaiEmbd {
+        o.push('{');
+        ks(o, "model", t_embd_model);
+        ks(o, "object", "list");
+        k(o, "usage");
+        o.push('{');
+        ki(o, "prompt_tokens", n_prompt);
+        ki(o, "total_tokens", n_prompt);
+        o.push('}');
+        k(o, "data");
+        o.append("[{");
+        if t_embd_b64 {
+            var b: u8[>..] = [];
+            base64::encode(b, bytes_of(first));
+            ks(o, "embedding", b);
+        } else {
+            kraw(o, "embedding", str("[", vecs[1..vecs.len - 1], "]"));
+        }
+        ki(o, "index", 0);
+        ks(o, "object", "embedding");
+        if t_embd_b64 { ks(o, "encoding_format", "base64"); }
+        o.append("}]}");
+    } else {
+        o.append("[{");
+        ki(o, "index", 0);
+        kraw(o, "embedding", str("[", vecs, "]"));
+        o.append("}]");
+    }
+    respond_json(o);
+    forget(s);
+    release(s);
+}
+
 // A prompt object: its prompt_string, and the images of its multimodal_data (base64).
 fn subprompt_object(p: i64, out: i32[>..]&) {
     let ps = jdoc::get(p, "prompt_string");
@@ -6302,6 +6482,8 @@ fn handle(raw: const u8[:]) {
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
         else if post && path == "/infill" { route_infill(); }
+        else if post && (path == "/embedding" || path == "/embeddings") { route_embeddings(false); }
+        else if post && path == "/v1/embeddings" { route_embeddings(true); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
@@ -6480,6 +6662,7 @@ fn route(cx) {
     guard err == 0 else { plod::fail(cx, 503, "unavailable"); }
     let slot = method == "POST" && (path == "/completion" || path == "/completions" || path == "/v1/completions" ||
                                     path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" || path == "/infill" ||
+                                    path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
                                     path == "/responses" || path == "/v1/responses");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {
@@ -6642,9 +6825,13 @@ fn setup() {
     c.n_seq_max = n_slots;
     // a token of each slot, and its draft (server_output_limits)
     c.n_outputs_max = min(n_slots * (1 + speculative::n_max(arg::spec)), n_batch);
+    // embeddings: every token of a batch is output; the context's pooling, and its rows for the slots
+    if arg::params.embedding { c.n_outputs_max = n_batch; }
+    c.n_pool = max(64, n_slots);
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
+    c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
     context::init(c, m, n_ctx_fit);
     if p.warmup { warmup(); }
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))

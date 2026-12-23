@@ -11088,8 +11088,8 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
 // decode_seqs gives them.
 fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                       logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64) {
-    // llama.cpp fails an assertion on a pooled batch of several ubatches
-    if pools(c) && tokens.len > n_ubatch { abort("embeddings with pooling: the batch must fit in one ubatch"); }
+    // llama.cpp fails an assertion on a batch of several ubatches pooled by their mean
+    if pools(c) && c.pooling == Pooling.Mean && tokens.len > n_ubatch { abort("embeddings with mean pooling: the batch must fit in one ubatch"); }
     let n_marked = if outputs.len > 0 { outputs.len } else { 1 };
     if n_marked < tokens.len {
         write_stderr("init: embeddings required but some input tokens were not marked as outputs -> overriding\n");
