@@ -711,10 +711,19 @@ reasoning chunk. Where that reasoning ends depends on when the control
 arrives, so it is compared by its shape: the same answers, a reasoning
 shorter than without the control, and an answer after it, on both.
 
-A body that is not JSON is refused on every route as in llama-server, but
-the message is the port's own (`parse error: json: expected a key at byte
-1`), not nlohmann's, which names the line, the column and the last bytes
-read.
+A body that is not JSON is refused on every route with nlohmann's message,
+as llama-server's (`common_json::parse` throws it): before the body is
+parsed, `jdoc::parse_error_of` goes through it as nlohmann's lexer and
+parser do, and gives the first error's message: its line and column (in
+bytes), the context (value, object key, object separator, array, object),
+the lexer's error (each of the string's, the number's, the literal's, the
+BOM's) with what was read last since the last string or number, control
+characters as `<U+XXXX>`, or the token found and the one expected, and a
+number out of range (`out_of_range.406`). A UTF-8 BOM before the JSON is
+skipped, as nlohmann skips it. `scripts/compare-json-errors.py` sends 69
+bodies to both (cut objects and arrays, trailing commas and text, every
+string error, ill-formed UTF-8, bad numbers and literals, NUL bytes,
+several lines, BOMs): the responses are the same.
 
 ### Fill in the middle (/infill)
 

@@ -3,7 +3,7 @@
 // in order, read by index, and JSON written as nlohmann's dump() writes
 // it, with invalid UTF-8 replaced (error_handler_t::replace). The values
 // of all the documents parsed since the last reset() stay valid.
-// port-of: vendor/nlohmann/json.hpp (dump, the serializer's UTF-8 handling)
+// port-of: vendor/nlohmann/json.hpp (dump, the serializer's UTF-8 handling, the parser's errors)
 import std;
 import json;
 import .number;
@@ -260,3 +260,296 @@ recursive fn dump(out: u8[>..]&, v: i64) {
     }
 }
 
+
+//
+// nlohmann's parse errors (lexer::scan, parser::sax_parse_internal): the
+// message ordered_json::parse throws for a text, found before the text is
+// parsed here, so that a request's error is llama.cpp's
+//
+
+enum Tok { Uninit, True, False, Null, Str, Unsigned, Integer, Float, BeginArr, BeginObj, EndArr, EndObj,
+           NameSep, ValueSep, ParseError, EndOfInput, LiteralOrValue }
+
+// lexer::token_type_name
+fn tok_name(t: Tok) -> const u8[:] {
+    return match t {
+        Uninit => "<uninitialized>", True => "true literal", False => "false literal", Null => "null literal",
+        Str => "string literal", Unsigned, Integer, Float => "number literal", BeginArr => "'['", BeginObj => "'{'",
+        EndArr => "']'", EndObj => "'}'", NameSep => "':'", ValueSep => "','", ParseError => "<parse error>",
+        EndOfInput => "end of input", LiteralOrValue => "'[', '{', or a literal",
+    };
+}
+
+// The control characters' names, U+0000 to U+001F, and the short escapes some have.
+let CTRL_NAMES = ["NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI",
+                  "DLE", "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US"];
+
+fn hex4(out: u8[>..]&, v: i64) {
+    let digits = "0123456789ABCDEF";
+    for k in 4 { out.push(digits[(v >> (12 - 4 * k)) & 15]); }
+}
+
+// The message nlohmann's parse(src) throws, or nothing when src parses.
+fn parse_error_of(src: const u8[:]) -> u8[>..] {
+    var at = 0;                     // the next byte to read
+    var current = 0;                // the byte read last, -1 at the end
+    var next_unget = false;
+    var chars_total = 0;            // position_t
+    var chars_line = 0;
+    var lines = 0;
+    var tok: u8[>..] = [];          // token_string: the bytes read since the last string's or number's start
+    var err: u8[>..] = [];          // error_message
+    fn get() -> i64 {
+        chars_total++;
+        chars_line++;
+        if next_unget { next_unget = false; }
+        else {
+            current = if at < src.len { src[at] } else { -1 };
+            at++;
+        }
+        if current != -1 { tok.push(current as! u8); }
+        if current == '\n' {
+            lines++;
+            chars_line = 0;
+        }
+        return current;
+    }
+    fn unget() {
+        next_unget = true;
+        chars_total--;
+        if chars_line == 0 { if lines > 0 { lines--; } } else { chars_line--; }
+        if current != -1 { tok.pop(); }
+    }
+    fn reset() {
+        tok.clear();
+        tok.push(current as! u8);
+    }
+    fn fail_with(msg: const u8[:]) -> Tok {
+        err.clear();
+        err.append(msg);
+        return Tok.ParseError;
+    }
+    fn codepoint() -> i64 {
+        var cp = 0;
+        for k in 4 {
+            let ch = get();
+            let d = if ch >= '0' && ch <= '9' { ch - '0' } else if ch >= 'A' && ch <= 'F' { ch - 'A' + 10 }
+                    else if ch >= 'a' && ch <= 'f' { ch - 'a' + 10 } else { -1 };
+            if d < 0 { return -1; }
+            cp += d << (12 - 4 * k);
+        }
+        return cp;
+    }
+    // next_byte_in_range: the bytes after a lead byte, each in its range
+    fn in_ranges(r: const i64[:]) -> bool {
+        var k = 0;
+        while k < r.len {
+            let ch = get();
+            if ch < r[k] || ch > r[k + 1] { return false; }
+            k += 2;
+        }
+        return true;
+    }
+    fn scan_string() -> Tok {
+        reset();
+        loop {
+            let ch = get();
+            if ch == -1 { return fail_with("invalid string: missing closing quote"); }
+            if ch == '"' { return Tok.Str; }
+            if ch == '\\' {
+                let e = get();
+                if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' { continue; }
+                if e != 'u' { return fail_with("invalid string: forbidden character after backslash"); }
+                let cp1 = codepoint();
+                if cp1 == -1 { return fail_with("invalid string: '\\u' must be followed by 4 hex digits"); }
+                if cp1 >= 0xD800 && cp1 <= 0xDBFF {
+                    if !(get() == '\\' && get() == 'u') { return fail_with("invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"); }
+                    let cp2 = codepoint();
+                    if cp2 == -1 { return fail_with("invalid string: '\\u' must be followed by 4 hex digits"); }
+                    if cp2 < 0xDC00 || cp2 > 0xDFFF { return fail_with("invalid string: surrogate U+D800..U+DBFF must be followed by U+DC00..U+DFFF"); }
+                } else if cp1 >= 0xDC00 && cp1 <= 0xDFFF {
+                    return fail_with("invalid string: surrogate U+DC00..U+DFFF must follow U+D800..U+DBFF");
+                }
+                continue;
+            }
+            if ch < 0x20 {
+                var m: u8[>..] = [];
+                m.append("invalid string: control character U+");
+                hex4(m, ch);
+                m.append(str(" (", CTRL_NAMES[ch], ") must be escaped to \\u"));
+                hex4(m, ch);
+                let short: const u8[:] = match ch { 8 => "b", 9 => "t", 10 => "n", 12 => "f", 13 => "r", _ => "" };
+                if short.len > 0 { m.append(str(" or \\", short)); }
+                return fail_with(m);
+            }
+            if ch < 0x80 { continue; }
+            let ok = if ch >= 0xC2 && ch <= 0xDF { in_ranges([0x80, 0xBF]) }
+                     else if ch == 0xE0 { in_ranges([0xA0, 0xBF, 0x80, 0xBF]) }
+                     else if (ch >= 0xE1 && ch <= 0xEC) || ch == 0xEE || ch == 0xEF { in_ranges([0x80, 0xBF, 0x80, 0xBF]) }
+                     else if ch == 0xED { in_ranges([0x80, 0x9F, 0x80, 0xBF]) }
+                     else if ch == 0xF0 { in_ranges([0x90, 0xBF, 0x80, 0xBF, 0x80, 0xBF]) }
+                     else if ch >= 0xF1 && ch <= 0xF3 { in_ranges([0x80, 0xBF, 0x80, 0xBF, 0x80, 0xBF]) }
+                     else if ch == 0xF4 { in_ranges([0x80, 0x8F, 0x80, 0xBF, 0x80, 0xBF]) }
+                     else { false };
+            if !ok { return fail_with("invalid string: ill-formed UTF-8 byte"); }
+        }
+        return Tok.Str;
+    }
+    fn is_digit(ch: i64) -> bool { ch >= '0' && ch <= '9' }
+    fn scan_number() -> Tok {
+        reset();
+        var t = Tok.Unsigned;
+        var ch = current;
+        if ch == '-' {
+            t = Tok.Integer;
+            ch = get();
+            if !is_digit(ch) { return fail_with("invalid number; expected digit after '-'"); }
+        }
+        // the integer part: 0, or a digit and more
+        if ch != '0' { while is_digit(get()) {} } else { get(); }
+        if current == '.' {
+            t = Tok.Float;
+            if !is_digit(get()) { return fail_with("invalid number; expected digit after '.'"); }
+            while is_digit(get()) {}
+        }
+        if current == 'e' || current == 'E' {
+            t = Tok.Float;
+            var e = get();
+            if e == '+' || e == '-' {
+                if !is_digit(get()) { return fail_with("invalid number; expected digit after exponent sign"); }
+            } else if !is_digit(e) {
+                return fail_with("invalid number; expected '+', '-', or digit after exponent");
+            }
+            while is_digit(get()) {}
+        }
+        unget();
+        return t;
+    }
+    fn scan_literal(text: const u8[:], t: Tok) -> Tok {
+        for i in 1..text.len {
+            if get() != text[i] { return fail_with("invalid literal"); }
+        }
+        return t;
+    }
+    fn scan() -> Tok {
+        if chars_total == 0 {
+            // skip_bom
+            var bom_ok = true;
+            if get() == 0xEF { bom_ok = get() == 0xBB && get() == 0xBF; } else { unget(); }
+            if !bom_ok { return fail_with("invalid BOM; must be 0xEF 0xBB 0xBF if given"); }
+        }
+        loop {
+            get();
+            if !(current == ' ' || current == '\t' || current == '\n' || current == '\r') { break; }
+        }
+        return match current {
+            '[' => Tok.BeginArr, ']' => Tok.EndArr, '{' => Tok.BeginObj, '}' => Tok.EndObj,
+            ':' => Tok.NameSep, ',' => Tok.ValueSep,
+            't' => scan_literal("true", Tok.True),
+            'f' => scan_literal("false", Tok.False),
+            'n' => scan_literal("null", Tok.Null),
+            '"' => scan_string(),
+            '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' => scan_number(),
+            0, -1 => Tok.EndOfInput,
+            _ => fail_with("invalid literal"),
+        };
+    }
+
+    var last = Tok.Uninit;
+    fn next() -> Tok {
+        last = scan();
+        return last;
+    }
+    // get_token_string: the control characters as <U+XXXX>
+    fn token_string() -> u8[>..] {
+        var o: u8[>..] = [];
+        for b in tok {
+            if b <= 0x1F { o.append("<U+"); hex4(o, b); o.push('>'); } else { o.push(b); }
+        }
+        return o;
+    }
+    // parse_error::create(101) with exception_message(expected, context)
+    fn syntax(expected: Tok, context: const u8[:]) -> u8[>..] {
+        var m: u8[>..] = [];
+        m.append(str("[json.exception.parse_error.101] parse error at line ", lines + 1, ", column ", chars_line, ": syntax error "));
+        if context.len > 0 { m.append(str("while parsing ", context, " ")); }
+        m.append("- ");
+        if last == Tok.ParseError { m.append(str(err, "; last read: '", token_string(), "'")); }
+        else { m.append(str("unexpected ", tok_name(last))); }
+        if expected != Tok.Uninit { m.append(str("; expected ", tok_name(expected))); }
+        return m;
+    }
+
+    // sax_parse_internal, with the parser's first token read
+    next();
+    var states: bool[>..] = [];     // array (true) or object
+    var skip = false;
+    loop {
+        if !skip {
+            match last {
+                BeginObj => {
+                    if next() != Tok.EndObj {
+                        if last != Tok.Str { return syntax(Tok.Str, "object key"); }
+                        if next() != Tok.NameSep { return syntax(Tok.NameSep, "object separator"); }
+                        states.push(false);
+                        next();
+                        continue;
+                    }
+                },
+                BeginArr => {
+                    if next() != Tok.EndArr {
+                        states.push(true);
+                        continue;
+                    }
+                },
+                Float, Unsigned, Integer => {
+                    // a number out of a double's range (an integer too large is read as a float)
+                    var used = 0;
+                    let d = number::c_strtod(tok, used);
+                    if d - d != 0.0 {
+                        return str("[json.exception.out_of_range.406] number overflow parsing '", token_string(), "'");
+                    }
+                },
+                True, False, Null, Str => {},
+                ParseError => { return syntax(Tok.Uninit, "value"); },
+                EndOfInput => {
+                    if chars_total == 1 {
+                        return str("[json.exception.parse_error.101] parse error at line ", lines + 1, ", column ", chars_line,
+                                   ": attempting to parse an empty input; check that your input string or stream contains the expected JSON");
+                    }
+                    return syntax(Tok.LiteralOrValue, "value");
+                },
+                _ => { return syntax(Tok.LiteralOrValue, "value"); },
+            }
+        } else {
+            skip = false;
+        }
+        if states.len == 0 { break; }
+        if states[states.len - 1] {
+            if next() == Tok.ValueSep {
+                next();
+                continue;
+            }
+            if last == Tok.EndArr {
+                states.pop();
+                skip = true;
+                continue;
+            }
+            return syntax(Tok.EndArr, "array");
+        }
+        if next() == Tok.ValueSep {
+            if next() != Tok.Str { return syntax(Tok.Str, "object key"); }
+            if next() != Tok.NameSep { return syntax(Tok.NameSep, "object separator"); }
+            next();
+            continue;
+        }
+        if last == Tok.EndObj {
+            states.pop();
+            skip = true;
+            continue;
+        }
+        return syntax(Tok.EndObj, "object");
+    }
+    if next() != Tok.EndOfInput { return syntax(Tok.EndOfInput, "value"); }
+    return [];
+}

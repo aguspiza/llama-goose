@@ -3765,7 +3765,12 @@ fn send_error(kind: ErrorKind, msg: const u8[:]) {
 // The request's body as JSON, or a 400.
 fn body_json() -> i64 {
     jdoc::reset();
-    let v = jdoc::parse(net::body);
+    // nlohmann's message for a text it does not parse
+    let e = jdoc::parse_error_of(net::body);
+    if e.len > 0 { fail(ErrorKind.InvalidRequest, e); }
+    // past a UTF-8 BOM, as nlohmann's lexer skips it
+    let bom = net::body.len >= 3 && net::body[0] == 0xEF && net::body[1] == 0xBB && net::body[2] == 0xBF;
+    let v = jdoc::parse(net::body[if bom { 3 } else { 0 }..]);
     if v < 0 { fail(ErrorKind.InvalidRequest, str("[json.exception.parse_error.101] parse error: ", jdoc::err)); }
     return v;
 }
