@@ -622,8 +622,17 @@ the same on an Intel Xeon Platinum 8573C and on AMD EPYC 7763, 9V45 and
 how both builds compile ggml-cpu: on a 6975P-C the same (`-O3
 -march=native -DNDEBUG`; llama.cpp's `-std=gnu11`, the port's `-fPIC`,
 neither of which changes a float). AMX is not it either: the 8573C has it
-too, and is the same there. Next: the node sums on such a runner
-(`llama-eval-callback` against `LLAMA_GOOSE_TRACE_NODES=1`).
+too, and is the same there.
+
+What differs settles it: on those runners the first step (a prompt from
+an empty cache) is the same, and the steps that restore gemma-3n's state
+from the prompt cache give nonsense on both sides, llama.cpp's included
+("Mixing two of them gives burial** ইহা`؟. ومع"), each other nonsense;
+here and on the other runners both give the right text ("you a secondary
+color"). So llama.cpp itself goes wrong there, in the ggml both build, on
+that CPU after a restored state, and the two wrong outputs part; the port
+is not where the difference starts. Not followed further: a matter for
+ggml on Granite Rapids.
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
