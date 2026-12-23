@@ -613,7 +613,13 @@ of ggml-cpu). With the embeddings the server's requests are the same on 67
 of the 68 models (PLM the other). `tools/completion` differs on gemma-3n
 too, on Intel Xeon 6973P-C and 6975P-C runners: the same commit, run twice
 on gemma-3n alone, differed on a 6975P-C and was the same on an AMD EPYC
-9V74. So the difference follows the CPU, not the code.
+9V74. So the difference follows the CPU, not the code. With the port's
+program C built for x86-64-v3 (`regression.yml`'s `march`; ggml-cpu still
+native, as the reference's), gemma-3n still differed on a 6975P-C and was
+the same on an Intel Xeon Platinum 8573C and on AMD EPYC 7763, 9V45 and
+9V74: not the program's own code, then, but ggml on what only the 6975P-C
+(Granite Rapids) has of those, AMX-FP16 among it. Next: the compile flags
+of both builds' ggml and the node sums on such a runner.
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
