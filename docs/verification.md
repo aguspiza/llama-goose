@@ -605,7 +605,12 @@ runner's CPU now (`regression.yml`): with the Responses API and the
 reasoning budget the server's requests are the same on 67 of the 68 models
 (PLM the other), gemma-3n among them on an AMD EPYC 9V74, and
 `tools/completion` on all 68; with `/infill` 67 again, gemma-3n the same on
-an AMD EPYC 7763.
+an AMD EPYC 7763. With the embeddings, gemma-3n differed on an Intel Xeon
+6975P-C (AMX, AVX-512 FP16) and was the same on an AMD EPYC 7763 in the
+next run: the difference follows that CPU so far, the next thing to look
+at being llama.cpp's and the port's kernels there (the AMX and FP16 paths
+of ggml-cpu). With the embeddings the server's requests are the same on 67
+of the 68 models (PLM the other).
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
