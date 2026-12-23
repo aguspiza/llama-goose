@@ -610,7 +610,10 @@ an AMD EPYC 7763. With the embeddings, gemma-3n differed on an Intel Xeon
 next run: the difference follows that CPU so far, the next thing to look
 at being llama.cpp's and the port's kernels there (the AMX and FP16 paths
 of ggml-cpu). With the embeddings the server's requests are the same on 67
-of the 68 models (PLM the other).
+of the 68 models (PLM the other). `tools/completion` differs on gemma-3n
+too, on Intel Xeon 6973P-C and 6975P-C runners: the same commit, run twice
+on gemma-3n alone, differed on a 6975P-C and was the same on an AMD EPYC
+9V74. So the difference follows the CPU, not the code.
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
