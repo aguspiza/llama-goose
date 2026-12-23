@@ -11535,9 +11535,6 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     };
     if c.embeddings {
         guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); }
-        // a cache of recurrent states alone (mamba, rwkv): its decode with every token output fails here
-        let recurrent_only = match m.hp.arch { Mamba, Mamba2, Rwkv6, Rwkv7 => true, _ => false };
-        if recurrent_only { abort("embeddings: not ported yet for models that are recurrent only"); }
     }
     if pools(c) {
         // build_pooling: a row per sequence, the mean of its tokens' or one of
@@ -11790,7 +11787,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if keep.len > 0 { ggml::backend_set_i32(b.inp.prune_keep, keep); }
     }
     var cut: f32[>..] = [];
-    if use_rows {
+    // a model without attention layers (mamba, rwkv) has no rows in its graph
+    if use_rows && ggml::allocated(b.inp.rows) {
         ggml::backend_set_i32(b.inp.rows, rows);
         mask.clear();
         fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal);

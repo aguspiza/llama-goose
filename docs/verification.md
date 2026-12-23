@@ -1334,9 +1334,12 @@ SmolLM3, SmolVLM, Spark, Trinity, AFM, BitNet, BLOOMZ, gemma 1, 2, 3, 3n
 and 4, glm-edge, GPT-2, granite 3.1, InternLM2.5, Jais, limite, Ministral
 3, openPangu, PLaMo 3, Pythia, Replit, StableLM 2, StarCoder 2, Hunyuan,
 tiny-aya and others; the hybrids (Falcon-H1, Jamba, granite-4.0-h, PLaMo 2)
-on one line, their cache holding one sequence. The builders that do not
-end in the head, and the models that are recurrent only (Mamba, RWKV),
-refuse embeddings.
+and the models that are recurrent only (Mamba, Mamba 2, RWKV 6 and 7) on
+one line, their cache holding one sequence. Those last failed at first: in
+a unified cache the port set the attention's rows, which a model without
+attention layers does not have in its graph; it sets them only when the
+graph has them now. The builders that do not end in the head refuse
+embeddings.
 
 Not ported: rank pooling (rerankers, with their classifier head), a stream
 per sequence (`-np` without `-kvu`), non-causal attention, and more than 64
