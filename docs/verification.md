@@ -720,10 +720,13 @@ the lexer's error (each of the string's, the number's, the literal's, the
 BOM's) with what was read last since the last string or number, control
 characters as `<U+XXXX>`, or the token found and the one expected, and a
 number out of range (`out_of_range.406`). A UTF-8 BOM before the JSON is
-skipped, as nlohmann skips it. `scripts/compare-json-errors.py` sends 69
-bodies to both (cut objects and arrays, trailing commas and text, every
-string error, ill-formed UTF-8, bad numbers and literals, NUL bytes,
-several lines, BOMs): the responses are the same.
+skipped, as nlohmann skips it. A chat's tool call whose arguments are not
+JSON fails with that message too, after "Failed to parse tool call
+arguments as JSON: " (`func_args_not_string`). `scripts/compare-json-errors.py`
+sends 69 bodies to both (cut objects and arrays, trailing commas and text,
+every string error, ill-formed UTF-8, bad numbers and literals, NUL bytes,
+several lines, BOMs) and 4 chats with such arguments: the responses are
+the same.
 
 ### Fill in the middle (/infill)
 

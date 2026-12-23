@@ -5,6 +5,7 @@ line and column, what was read last): the same bytes to both, the responses
 compared. Both run the same model (scripts/compare-server.sh's ports):
     scripts/compare-json-errors.py [ref_port] [goose_port]"""
 import http.client
+import json
 import sys
 
 REF = int(sys.argv[1]) if len(sys.argv) > 1 else 18431
@@ -24,10 +25,19 @@ BODIES = [
 
 
 def call(port, body):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
-    conn.request("POST", "/tokenize", body=body, headers={"Content-Type": "application/json"})
+    path, body = body if isinstance(body, tuple) else ("/tokenize", body)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
     r = conn.getresponse()
     return r.status, r.read().decode("utf-8", "replace")
+
+
+# a chat whose tool call's arguments are not JSON (func_args_not_string)
+for args in ["{bad", "{\"city\": }", "[1,", ""]:
+    BODIES.append(("/v1/chat/completions", json.dumps({"max_tokens": 4, "temperature": 0, "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": args}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"}]}).encode()))
 
 
 def main():
@@ -36,7 +46,7 @@ def main():
         a, b = call(REF, body), call(GOOSE, body)
         same = a == b
         n_diff += not same
-        print(f"{'same' if same else 'DIFF'} {body[:50]!r}")
+        print(f"{'same' if same else 'DIFF'} {(body[1] if isinstance(body, tuple) else body)[:50]!r}")
         if not same:
             print(f"  llama-server: {a}")
             print(f"  port:         {b}")

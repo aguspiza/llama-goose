@@ -17,6 +17,7 @@ import .chat_render;
 import .autoparser;
 import .ctype;
 import .chat_parsers;
+import .jdoc;
 
 namespace chat_apply;
 
@@ -252,6 +253,9 @@ fn fixed_messages(t: chat_render::Template, msgs_json: const u8[:], out: u8[>..]
                 let a = jinja::obj_get_name(f, "arguments");
                 guard a >= 0 && jinja::kind(a) == jinja::ValKind.String else { continue; }
                 let text = str(jinja::sbytes(a));
+                // func_args_not_string: nlohmann's error, named
+                let e = jdoc::parse_error_of(text);
+                if e.len > 0 { jinja::fail_plain(str("Failed to parse tool call arguments as JSON: ", e)); }
                 jinja::obj_set_name(f, "arguments", jinja::from_json(text, 0));
             }
         }
