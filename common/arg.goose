@@ -177,6 +177,7 @@ root struct Params {
     webui: bool = true,              // ui
     endpoint_slots: bool = true,
     endpoint_metrics: bool = false,
+    endpoint_props: bool = false,       // only POST /props, not GET
     media_path: u8[>..] = [],
     slot_save_path: u8[>..] = [],       // --slot-save-path, ending with a separator
 }
@@ -968,6 +969,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Ui => { params.webui = b; },
         ApiKey => { add_csv_row(v, params.api_keys, true); },
         Metrics => { params.endpoint_metrics = true; },
+        Props => { params.endpoint_props = true; },
         Slots => { params.endpoint_slots = b; },
         MediaPath => {
             params.media_path.clear();

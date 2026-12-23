@@ -1092,7 +1092,7 @@ fn add_options(ex: Example) {
     }
     if add(Opt.Props, Kind.Void, "--props", "", "", "", "LLAMA_ARG_ENDPOINT_PROPS", EX_SERVER, 0, 0) {
         h("enable changing global properties via POST /props (default: ");
-        h(if false { "enabled" } else { "disabled" });
+        h(if params.endpoint_props { "enabled" } else { "disabled" });
         h(")");
     }
     if add(Opt.Slots, Kind.Bool, "--slots", "--no-slots", "", "", "LLAMA_ARG_ENDPOINT_SLOTS", EX_SERVER, 0, 0) {

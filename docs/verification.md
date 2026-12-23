@@ -938,6 +938,39 @@ cancels them when the first one fails, some during a step; the port
 refuses the request before any is launched, numbering its tasks and their
 cancels but not the steps between.
 
+### GET /metrics (--metrics), POST /props (--props)
+
+`GET /metrics` gives llama-server's Prometheus text
+(`server_task_result_metrics::to_metrics`), with its content type and its
+`Process-Start-Time-Unix` (`ggml_time_us` at the start, as llama-server's
+is): the counters since the start (`server_metrics`) and the gauges, whose
+rates come from buckets each `/metrics` resets. They are counted where
+llama-server counts them: after each decode of the batch's parts, the
+prompt tokens in it, the busy slots and the longest sequence of a slot
+(`metrics_post_decode`), the tokens taken from the cache at a prompt's
+start, the generation of a request as its slot is released (its drafts,
+those accepted and their positions), a request paused when the KV cache is
+full, and the disk prompt cache's saves, loads, evictions and skips. A
+value is printed in full when it is a whole number, else as an ostream
+prints a double (`%g`). `POST /props` changes nothing, as in llama-server:
+with `--props` it answers `{"success":true}`, without it the same 501.
+
+`scripts/compare-metrics.py` sends requests one at a time, each followed by
+`GET /metrics`, and compares its lines, the values of the times and rates
+excepted (their lines must be there), and its status, content type and
+start-time field. With Qwen3 0.6B, `-np 2 -c 2048 --metrics --props`: 13
+requests (completions, one again from the cache, a stream, two chats, a
+prompt of 700 words, an empty one, invalid tokens, `n_predict` 0,
+`/tokenize`, `POST /props`); `--spec-type ngram-simple`, two prompts that
+repeat themselves (38 tokens drafted, 17 accepted, by position);
+`--embeddings --pooling mean`, one input and three; `--cache-disk` (each
+server its own directory, one slot, `-c 4096 --cache-ram 30
+--cache-disk-min-tokens 64`), six long prompts the RAM cache sends to the
+disk, one loaded back, and a short one, also with `--cache-disk-max-size`
+45 (evictions) and 15 (every save skipped for the quota); and a server
+without `--metrics` nor `--props`, whose 501s are the same. All the same,
+the disk files too.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens

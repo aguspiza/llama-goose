@@ -52,6 +52,7 @@ import common.fit;
 import common.arg;
 import common.embd;
 import common.speculative;
+import common.number;
 import common.chat_render;
 import common.chat_peg;
 import common.chat_apply;
@@ -302,8 +303,13 @@ struct Slot {
     params_at: i64 = 0,
     params_len: i64 = 0,
     has_next_token: bool = true,
+    // /metrics: its request's tokens generated and the time it took, the drafts it verified
+    gen_n: i64 = 0,
+    gen_us: i64 = 0,
+    n_verif: i64 = 0,
 }
 var slots: Slot[>..] = [];
+var slot_acc_pos: i64[>..] = [];    // each slot's drafts accepted up to each position (n_accepted_per_pos)
 var slot_params = slice_pool<u8> {};
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
 
@@ -1511,6 +1517,186 @@ var prompt_text: u8[>..] = [];      // the prompt's tokens as text, for the resp
 var streaming = false;              // the response is events, and has begun
 
 fn now_ms() -> f64 { clock_ns() / 1000000.0 }
+fn now_us() -> i64 { ggml::time_us() }       // ggml_time_us, as the metrics' times are
+
+//
+// server_metrics: what /metrics reports, cumulative since the server
+// started; the buckets give the rates, from one /metrics to the next
+//
+
+struct Bucket { count: i64 = 0, steps: i64 = 0, t_us: i64 = 0 }   // tokens, decode steps, microseconds
+struct Metrics {
+    t_start: i64 = 0,
+    prompt_bucket: Bucket = Bucket { .. },
+    predict_bucket: Bucket = Bucket { .. },
+    prompt: Bucket = Bucket { .. },     // the tokens processed, not those from the cache
+    predict: Bucket = Bucket { .. },
+    n_prompt_cached: i64 = 0,
+    n_tokens_max: i64 = 0,
+    n_decode: i64 = 0,
+    n_busy_slots: i64 = 0,
+    n_kv_preempted: i64 = 0,
+    n_kv_preempted_tokens: i64 = 0,
+    n_draft_tokens: i64 = 0,
+    n_draft_accepted: i64 = 0,
+    n_draft_verif_steps: i64 = 0,
+}
+var metrics = Metrics { .. };
+var metrics_acc_pos: i64[>..] = [];     // n_accepted_per_pos: the drafts accepted up to each position
+// the prompt tokens decoded since the last sync, and when the first of them was submitted
+var n_prompt_queued = 0;
+var t_prompt_queued = 0;
+var t_decode_start = 0;
+
+fn bucket_add(b: Bucket&, n: i64, n_steps: i64, t_us: i64) {
+    b.count += n;
+    b.steps += n_steps;
+    b.t_us += t_us;
+}
+
+// the rate of a bucket's decode steps, so that tokens that cost no step do not inflate it
+fn per_second(b: Bucket) -> f64 {
+    return if b.t_us > 0 { b.steps as f64 / b.t_us * 1e6 } else { 0.0 };
+}
+
+fn metrics_queue_prompt(n: i64) {
+    guard n > 0 else { return; }
+    if n_prompt_queued == 0 { t_prompt_queued = t_decode_start; }
+    n_prompt_queued += n;
+}
+
+fn metrics_flush_prompt() {
+    guard n_prompt_queued > 0 else { return; }
+    let t = now_us() - t_prompt_queued;
+    bucket_add(metrics.prompt, n_prompt_queued, n_prompt_queued, t);
+    bucket_add(metrics.prompt_bucket, n_prompt_queued, n_prompt_queued, t);
+    n_prompt_queued = 0;
+}
+
+// After a decode of n_prompt prompt tokens, with outputs or not (metrics_post_decode).
+fn metrics_post_decode(n_prompt_tokens: i64, has_output: bool) {
+    metrics.n_decode++;
+    for sl in slots {
+        if sl.busy { metrics.n_busy_slots++; }
+        metrics.n_tokens_max = max(metrics.n_tokens_max, sl.n_kv);
+    }
+    metrics_queue_prompt(n_prompt_tokens);
+    if has_output { metrics_flush_prompt(); }
+}
+
+// The generation of slot s's request, as it is released (metrics_on_prediction).
+fn metrics_on_prediction(s: i64) {
+    let sl = slots[s];
+    bucket_add(metrics.predict, sl.gen_n, sl.gen_n - 1, sl.gen_us);
+    bucket_add(metrics.predict_bucket, sl.gen_n, sl.gen_n - 1, sl.gen_us);
+    metrics.n_draft_tokens += sl.n_drafted;
+    metrics.n_draft_accepted += sl.n_accepted;
+    metrics.n_draft_verif_steps += sl.n_verif;
+    if sl.n_verif > 0 {
+        let n_max = speculative::n_max(arg::spec);
+        if metrics_acc_pos.len < n_max { metrics_acc_pos.resize(n_max, 0); }
+        for i in n_max { metrics_acc_pos[i] += slot_acc_pos[s * n_max + i]; }
+    }
+}
+
+// The disk prompt cache's counters (server_prompt_cache_disk_stats).
+struct DiskStats {
+    n_saves: i64 = 0, n_loads: i64 = 0, n_evictions: i64 = 0,
+    n_skips_lora: i64 = 0, n_skips_min_tokens: i64 = 0, n_skips_quota: i64 = 0,
+    size_saved: i64 = 0, size_loaded: i64 = 0, t_save: i64 = 0, t_load: i64 = 0,
+}
+var disk_stats = DiskStats { .. };
+
+// metric_value_str: a whole number in full, else as an ostream writes a double
+fn metric_value(o: u8[>..]&, v: f64) {
+    if v == floor(v) && abs(v) < 9007199254740992.0 {
+        format(o, v as i64);
+        return;
+    }
+    var buf: u8[64] = [0; 64];
+    let n = number::c_fmt_g(buf[..], v);
+    o.append(buf[..n]);
+}
+
+fn metric(o: u8[>..]&, kind: const u8[:], name: const u8[:], help: const u8[:], v: f64) {
+    format(o, "# HELP llamacpp:", name, " ", help, "\n# TYPE llamacpp:", name, " ", kind, "\nllamacpp:", name, " ");
+    metric_value(o, v);
+    o.push('\n');
+}
+
+// GET /metrics (server_task_result_metrics::to_metrics), in Prometheus' text
+// format; the buckets reset after it, as the task asks.
+fn route_metrics() {
+    guard arg::params.endpoint_metrics else {
+        fail(ErrorKind.NotSupported, "This server does not support metrics endpoint. Start it with `--metrics`");
+    }
+    new_id();
+    var n_processing = 0;
+    for sl in slots { if sl.busy { n_processing++; } }
+    let n_deferred = waiting.len + deferred.len + embd_tasks.len;
+    var d = disk_stats;
+    var n_files = 0;
+    var size = 0;
+    if disk_on {
+        n_files = disk_entries.len;
+        size = disk_size();
+    } else {
+        d = DiskStats { .. };
+    }
+    var o: u8[>..] = [];
+    let ctr = "counter";
+    metric(o, ctr, "prompt_tokens_total", "Number of prompt tokens processed, excluding cached tokens", metrics.prompt.count);
+    metric(o, ctr, "prompt_tokens_cached_total", "Number of prompt tokens reused from the cache", metrics.n_prompt_cached);
+    metric(o, ctr, "prompt_seconds_total", "Total time spent processing prompts", metrics.prompt.t_us / 1e6);
+    metric(o, ctr, "tokens_predicted_total", "Number of generation tokens processed", metrics.predict.count);
+    metric(o, ctr, "tokens_predicted_seconds_total", "Total time spent generating tokens", metrics.predict.t_us / 1e6);
+    metric(o, ctr, "n_decode_total", "Total number of llama_decode() calls, excluding speculative decoding and multimodal decoding", metrics.n_decode);
+    metric(o, ctr, "n_tokens_max", "Largest observed sequence length (prompt + generation)", metrics.n_tokens_max);
+    metric(o, ctr, "kv_preemptions_total", "Requests paused to recompute later because the KV cache was full", metrics.n_kv_preempted);
+    metric(o, ctr, "kv_preempted_tokens_total", "Tokens whose KV cells were freed by preemption and must be recomputed", metrics.n_kv_preempted_tokens);
+    metric(o, ctr, "spec_decode_num_draft_tokens_total", "Speculative: Total draft tokens generated", metrics.n_draft_tokens);
+    metric(o, ctr, "spec_decode_num_accepted_tokens_total", "Speculative: Total draft tokens accepted by the target model", metrics.n_draft_accepted);
+    metric(o, ctr, "spec_decode_num_drafts_total", "Speculative: Total speculative decoding verification steps", metrics.n_draft_verif_steps);
+    metric(o, ctr, "prompt_cache_disk_saves_total", "Disk prompt cache: Number of prompts saved", d.n_saves);
+    metric(o, ctr, "prompt_cache_disk_save_bytes_total", "Disk prompt cache: Number of bytes written", d.size_saved);
+    metric(o, ctr, "prompt_cache_disk_save_seconds_total", "Disk prompt cache: Total time spent saving prompts", d.t_save / 1e6);
+    metric(o, ctr, "prompt_cache_disk_loads_total", "Disk prompt cache: Number of prompts loaded", d.n_loads);
+    metric(o, ctr, "prompt_cache_disk_load_bytes_total", "Disk prompt cache: Number of bytes read", d.size_loaded);
+    metric(o, ctr, "prompt_cache_disk_load_seconds_total", "Disk prompt cache: Total time spent loading prompts", d.t_load / 1e6);
+    metric(o, ctr, "prompt_cache_disk_evictions_total", "Disk prompt cache: Number of files removed to stay under the size limit", d.n_evictions);
+    let gauge = "gauge";
+    metric(o, gauge, "prompt_tokens_seconds", "Average prompt throughput in tokens/s", per_second(metrics.prompt_bucket));
+    metric(o, gauge, "predicted_tokens_seconds", "Average generation throughput in tokens/s", per_second(metrics.predict_bucket));
+    metric(o, gauge, "requests_processing", "Number of requests processing", n_processing);
+    metric(o, gauge, "requests_deferred", "Number of requests deferred", n_deferred);
+    metric(o, gauge, "n_busy_slots_per_decode", "Average number of busy slots per llama_decode() call",
+           metrics.n_busy_slots / max(metrics.n_decode as f64, 1.0));
+    metric(o, gauge, "prompt_cache_disk_files", "Disk prompt cache: Number of files in the directory", n_files);
+    metric(o, gauge, "prompt_cache_disk_bytes", "Disk prompt cache: Size of the directory in bytes", size);
+    o.append("# HELP llamacpp:prompt_cache_disk_skips_total Disk prompt cache: Number of saves skipped by reason\n");
+    o.append("# TYPE llamacpp:prompt_cache_disk_skips_total counter\n");
+    format(o, "llamacpp:prompt_cache_disk_skips_total{reason=\"lora\"} ", d.n_skips_lora, "\n");
+    format(o, "llamacpp:prompt_cache_disk_skips_total{reason=\"min_tokens\"} ", d.n_skips_min_tokens, "\n");
+    format(o, "llamacpp:prompt_cache_disk_skips_total{reason=\"quota\"} ", d.n_skips_quota, "\n");
+    if metrics_acc_pos.len > 0 {
+        o.append("# HELP llamacpp:spec_decode_num_accepted_tokens_per_pos_total Accepted tokens per draft position\n");
+        o.append("# TYPE llamacpp:spec_decode_num_accepted_tokens_per_pos_total counter\n");
+        for v, i in metrics_acc_pos {
+            format(o, "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position=\"", i, "\"} ", v, "\n");
+        }
+    }
+    metrics.prompt_bucket = Bucket { .. };
+    metrics.predict_bucket = Bucket { .. };
+    respond_with(200, str("text/plain; version=0.0.4\tProcess-Start-Time-Unix: ", metrics.t_start), o);
+}
+
+// POST /props: no global property is changed yet, as in llama-server.
+fn route_props_post() {
+    guard arg::params.endpoint_props else {
+        fail(ErrorKind.NotSupported, "This server does not support changing global properties. Start it with `--props`");
+    }
+    respond_json("{\"success\":true}");
+}
 
 // find_stopping_strings: the earliest stop string in text, at its end only
 // (with last_len, the last token's piece) when full, or a stop string's
@@ -2238,6 +2424,10 @@ fn warmup() {
 
 // The slot's request is over (release): the slot is free for another.
 fn release(s: i64) {
+    // callback_on_reset: the generation's metrics, before its stats are reset
+    if slots[s].gen_n > 0 { metrics_on_prediction(s); }
+    slots[s].gen_n = 0;
+    slots[s].gen_us = 0;
     if loaded == s { loaded = -1; } else { states.free_slice(state_of(s)); }
     slots[s].busy = false;
     slots[s].generating = false;
@@ -2358,6 +2548,8 @@ fn preempt_slot(i: i64, tokens: i32[>..]&, pos: i64[>..]&, seqs: u64[>..]&, want
     for s in want { if s != victim { want[w] = s; w++; } }
     want.resize(w, 0);
     slots[victim].n_kv -= n_removed;
+    metrics.n_kv_preempted++;
+    metrics.n_kv_preempted_tokens += slots[victim].n_kv;
     if !slots[victim].paused { slots[victim].preempt_n = slots[victim].n_kv; }
     // its cells freed, its tokens and checkpoints kept
     keep_first(victim, 0);
@@ -2903,6 +3095,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     find_user_starts(s, prompt);
     loaded = s;
     stats = Stats { cache_n: n_past, prompt_n: prompt.len - n_past, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
+    metrics.n_prompt_cached += n_past;
     prompt_text.clear();
     var text_tokens: i32[>..] = [];
     for t in prompt { if t != vocab::TOKEN_NULL { text_tokens.push(t); } }
@@ -2973,6 +3166,9 @@ fn step() {
     var has_kind = false;
     var batch_kind = TaskKind.Completion;
     fn batches_with(s: i64) -> bool { !has_kind || slots[s].kind == batch_kind }
+    // the slots whose tokens in the batch are their prompt's (is_prompt), for the metrics
+    var in_prompt: bool[>..] = [];
+    in_prompt.resize(slots.len, false);
     fn take_kind(s: i64) {
         if !has_kind { batch_kind = slots[s].kind; has_kind = true; }
     }
@@ -3004,6 +3200,7 @@ fn step() {
             }
         } else if slots[s].busy && !slots[s].generating && slots[s].donor < 0 {
             let bit: u64 = 1 << s;
+            in_prompt[s] = true;
             var do_checkpoint = checkpointing();
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
             var has_mtmd = false;
@@ -3020,10 +3217,12 @@ fn step() {
                     break;
                 }
                 var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
+                t_decode_start = now_us();
                 context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip));
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
                 slots[s].n_kv += md.n;
+                metrics_queue_prompt(md.n);
                 has_mtmd = true;
             }
             guard slots[s].busy else { continue; }
@@ -3100,7 +3299,16 @@ fn step() {
             outs.clear();
             for j in n { outs.push(j as! i32); }
         }
+        t_decode_start = now_us();
         context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs);
+        var n_prompt_view = 0;
+        for j in i..i + n {
+            for s2 in slots.len {
+                let bit: u64 = 1 << s2;
+                if in_prompt[s2] && seqs[j] == bit { n_prompt_view++; }
+            }
+        }
+        metrics_post_decode(n_prompt_view, outs.len > 0);
         // the draft model decodes the batch too (common_speculative_process)
         if has_draft {
             var cmd = DraftCmd { op: DraftOp.Decode, .. };
@@ -3545,6 +3753,9 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         slots[s].generating = true;
         slots[s].n_drafted = 0;
         slots[s].n_accepted = 0;
+        slots[s].n_verif = 0;
+        let n_max = speculative::n_max(arg::spec);
+        for i in n_max { slot_acc_pos[s * n_max + i] = 0; }
         begin_drafts(s);
     }
     let n_draft = slots[s].n_draft;
@@ -3588,7 +3799,11 @@ fn sample_slot(s: i64, rows: const f32[:]) {
     if n_draft > 0 {
         let n_accepted = ids.len - 1;
         speculative::accept(s, n_accepted);
-        slots[s].n_accepted += if replay { n_accepted - 1 } else { n_accepted };    // its last one is not the draft's
+        let n_acc = if replay && n_accepted > 0 { n_accepted - 1 } else { n_accepted };    // its last one is not the draft's
+        slots[s].n_accepted += n_acc;
+        slots[s].n_verif++;
+        let n_max = speculative::n_max(arg::spec);
+        for k in min(n_acc, n_max) { slot_acc_pos[s * n_max + k]++; }
         slots[s].n += n_accepted;
         slots[s].n_kv = slots[s].n;
         keep_first(s, slots[s].n);
@@ -3597,10 +3812,13 @@ fn sample_slot(s: i64, rows: const f32[:]) {
     for tok, k in ids {
         cur_prob = id_probs[k];
         n_gen++;
+        slots[s].gen_n = n_gen;
         if n_gen == 1 {
             t_gen_start = t_last;
             stats.prompt_ms = t_last - t_prompt_start;
         }
+        // t_gen_us: at least 1 us, the first token can land in the same us as the prompt's end
+        slots[s].gen_us = max(1, ((t_last - t_gen_start) * 1000.0) as! i64);
         let text = piece(tok, is_preserved(tok));
         fn body() {
             more = process_token(tok, text);
@@ -4662,7 +4880,8 @@ fn disk_save(i: i64) {
     let e = cache[i];
     let toks = entry_tokens(e);
     guard toks.len > 0 && e.state.len > 0 else { return; }
-    guard toks.len >= disk_min_tokens else { return; }
+    guard toks.len >= disk_min_tokens else { disk_stats.n_skips_min_tokens++; return; }
+    let t0 = now_us();
     var cks: i64[>..] = [];
     disk_checkpoints(entry_owner(e), e.n_system, e.last_user, cks);
     let name = disk_name_of(toks);
@@ -4672,6 +4891,7 @@ fn disk_save(i: i64) {
     for k in cks { size_cks += DISK_CKPT_HEADER_SIZE + ckpts[k].data.len; }
     let size_file = DISK_HEADER_SIZE + td.len + e.state.len + size_cks;
     if disk_limit > 0 && size_file > disk_limit {
+        disk_stats.n_skips_quota++;
         log(str("srv          save:  - prompt size ", mib(size_file), " MiB exceeds disk cache size limit ", mib(disk_limit), " MiB, skipping"));
         return;
     }
@@ -4744,9 +4964,12 @@ fn disk_save(i: i64) {
         if 0 < n_cur && n_cur < toks.len && lcp(toks, disk_toks(disk_entries[j])) == n_cur { disk_remove(j); } else { j++; }
     }
     if disk_limit > 0 {
-        while disk_entries.len > 0 && disk_size() > disk_limit - size_file { disk_remove(0); }
+        while disk_entries.len > 0 && disk_size() > disk_limit - size_file { disk_remove(0); disk_stats.n_evictions++; }
     }
     disk_entries.push(d);
+    disk_stats.n_saves++;
+    disk_stats.size_saved += size_file;
+    disk_stats.t_save += now_us() - t0;
     disk_dir_mtime = platform::file_mtime(disk_dir);
     log(str("srv          save: saved prompt with ", toks.len, " tokens to disk, ", mib(size_file), " MiB, '", name, "'"));
     platform::lock_release(fd);
@@ -4791,6 +5014,7 @@ struct DiskCk { n_tokens: i64, pos_min: i64, pos_max: i64, at: i64, len: i64 }
 
 // read: entry i's file into a new RAM entry, its checkpoints too
 fn disk_read(i: i64) -> bool {
+    let t0 = now_us();
     let d = disk_entries[i];
     let name: u8[..64] = d.name;
     let path = disk_path(name);
@@ -4841,6 +5065,9 @@ fn disk_read(i: i64) -> bool {
         return false;
     }
     log(str("srv          read: loaded prompt with ", toks.len, " tokens from disk, ", mib(d.size), " MiB, '", name, "'"));
+    disk_stats.n_loads++;
+    disk_stats.size_loaded += d.size;
+    disk_stats.t_load += now_us() - t0;
     disk_touch(i);
     let tr = cache_tokens.alloc_copy(toks);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
@@ -6933,6 +7160,8 @@ fn handle(raw: const u8[:]) {
     fn body() {
         if get && (path == "/health" || path == "/v1/health") { respond_json("{\"status\":\"ok\"}"); }
         else if get && path == "/props" { route_props(); }
+        else if post && path == "/props" { route_props_post(); }
+        else if get && path == "/metrics" { route_metrics(); }
         else if get && (path == "/models" || path == "/v1/models") { route_models(); }
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
@@ -7082,7 +7311,7 @@ fn engine(box: http::Box) {
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }
         waiting.resize(waiting.len - served);
         serve_deferred();
-        if any_busy() { step(); }
+        if any_busy() { step(); } else { metrics_flush_prompt(); }     // metrics_flush_idle
     }
     http::mail_close(box);
 }
@@ -7160,9 +7389,19 @@ fn resume(u: Use.Engine, cx) {
     let status, ok1 = parse_int(line[..sp]);
     let length, ok2 = parse_int(line[sp + 1..]);
     guard ok1 && ok2 else { plod::fail(cx, 502, "bad_reply"); }
-    let content_type = rest[..nl2];
+    // the content type, then the other fields, each "Name: value", after tabs
+    let fields = rest[..nl2];
+    let tab = find(fields, "\t");
+    let content_type = if tab >= 0 { fields[..tab] } else { fields };
     http::begin(cx.out, status as! i32, length);
     if content_type.len > 0 { http::field(cx.out, "Content-Type", content_type); }
+    if tab >= 0 {
+        let more = fields[tab + 1..];
+        each_split(more, '\t') { f =>
+            let colon = find(f, ": ");
+            if colon > 0 { http::field(cx.out, f[..colon], f[colon + 2..]); }
+        };
+    }
     http::field(cx.out, "Access-Control-Allow-Origin", "*");
     if length < 0 { http::field(cx.out, "Cache-Control", "no-cache"); }
     plod::relay_piece(cx.out, rest[nl2 + 1..], cx.more);
@@ -7352,6 +7591,8 @@ fn setup() {
         }
     }
     for s in n_slots { slots.push(Slot { .. }); }
+    slot_acc_pos.resize(n_slots * speculative::n_max(arg::spec), 0);
+    metrics.t_start = now_us();
     start_draft(n_slots);
     let spec_err = speculative::init(arg::spec, n_slots, has_draft);
     if spec_err.len > 0 { log(str("srv    load_model: failed to initialize speculative decoding context: ", spec_err)); }
