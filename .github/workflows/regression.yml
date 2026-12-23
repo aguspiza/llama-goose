@@ -26,6 +26,9 @@ on:
       models:
         description: "the models of the list: first-last, or several, comma-separated (3,15-16)"
         default: "1-68"
+      march:
+        description: "gcc's -march for the port's program C (ggml-cpu stays native, as the reference's)"
+        default: native
 
 env:
   GOOSE_VERSION: v2026.4
@@ -59,6 +62,8 @@ jobs:
           echo "GOOSE=$(ls -d "$HOME"/goose-$GOOSE_VERSION-linux-x64)/goose" >> "$GITHUB_ENV"
 
       - name: Build the port
+        env:
+          MARCH: ${{ inputs.march }}
         run: scripts/build.sh ${{ inputs.programs }}
 
       # static, no OpenMP, Release, as the reference built beside the port
