@@ -1286,6 +1286,34 @@ without `-kvu` (3 clients, 5 requests, greedy) then logs the same requests
 and responses as llama-parallel on Qwen3, gemma-3 4B, gemma-3n, gemma-4,
 Trinity Nano and tiny-aya.
 
+## tools/embedding
+
+`tools/embedding` is examples/embedding: each line of the prompt a sequence
+of one batch, in a cache unified for them, every token output; with pooling
+(`--pooling`, else the model's), one row per sequence. The context pools as
+llama.cpp's graph does (`build_pooling`): mean as the product of the
+transposed hidden states and a matrix of each sequence's weights, cls and
+last as the rows of a sequence's first and last position, the head left
+out of the graph, with as many pooled rows as llama.cpp's context gives
+(the larger of 64 and its sequences: 256 here), so that the graph is the
+same. The rows are normalized as `common_embd_normalize` does (each product
+in float, the sums in double) and printed in llama-embedding's formats.
+
+`scripts/compare-embedding.sh` runs 26 cases on both: each pooling type
+(and none) on one line and on three, each normalization (-1, 0, 1, 2, 3),
+the formats `json`, `json+`, `array` and `raw` (with the int16 range too),
+a separator of its own, `--verbose-prompt`, and the errors of `--pooling`
+and `--attention`. The output is the same, byte for byte, on Qwen3 0.6B and
+InternLM2.5 1.8B. Each architecture names its hidden state before the head
+(`t_embd`) for this: done for the llama and qwen builders so far, the
+others refuse embeddings.
+
+Not ported: rank pooling (rerankers, with their classifier head), a stream
+per sequence (`-np` without `-kvu`), non-causal attention, and more than 64
+lines in one batch (the port's sequences are bits of a 64-bit word). A
+pooled batch in several ubatches (`--attention causal` with a small `-ub`)
+fails an assertion in llama.cpp; the port refuses it.
+
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

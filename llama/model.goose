@@ -58,6 +58,7 @@ enum Arch {
 
 struct HParams {
     arch: Arch,
+    pooling_type: i64 = -1,      // the model's pooling (llama_pooling_type), -1 unspecified
     n_ctx_train: u32,
     n_embd: u32,
     n_layer: u32,
@@ -1179,6 +1180,10 @@ fn load_hparams(m: Model&) {
     for i in n { hp.n_head.push(0); hp.n_head_kv.push(0); hp.n_ff.push(0); hp.is_swa.push(false); hp.is_recr.push(false); hp.kv_source.push(i); }
     get_u32_or_arr(m, "feed_forward_length", hp.n_ff, n, false);
     get_u32(m, "expert_count", hp.n_expert, false);
+    {
+        var pt: u32 = 0;
+        if get_u32(m, "pooling_type", pt, false) { hp.pooling_type = pt; }
+    }
     {
         var used: u32[..512] = [];
         for i in n { used.push(0); }

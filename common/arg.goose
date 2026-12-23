@@ -164,6 +164,13 @@ root struct Params {
     enable_reasoning: i64 = -1,
     reasoning_budget: i64 = -1,         // the reasoning budget's tokens, -1 unlimited
     spm_infill: bool = false,           // /infill's suffix before its prefix
+    embedding: bool = false,            // the context's embeddings (--embeddings)
+    pooling_type: i64 = -1,             // llama_pooling_type, -1 unspecified
+    attention_type: i64 = -1,           // llama_attention_type: -1 unspecified, 0 causal, 1 non-causal
+    embd_normalize: i64 = 2,            // -1 none, 0 max absolute int16, 1 taxicab, 2 euclidean, >2 p-norm
+    embd_out: u8[>..] = [],             // llama-embedding's output: "", array, json, json+, raw
+    embd_sep: u8[>..] = "\n",           // the prompts' separator
+    cls_sep: u8[>..] = "\t",            // a classification pair's separator
     reasoning_budget_message: u8[>..] = [],
     prefill_assistant: bool = true,
     chat_input_special: bool = true,    // false: special tokens in the user input of chats tokenized as text
@@ -993,6 +1000,23 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             params.reasoning_budget = n;
         },
         SpmInfill => { params.spm_infill = true; },
+        Pooling => {
+            if v == "none" { params.pooling_type = 0; }
+            else if v == "mean" { params.pooling_type = 1; }
+            else if v == "cls" { params.pooling_type = 2; }
+            else if v == "last" { params.pooling_type = 3; }
+            else if v == "rank" { params.pooling_type = 4; }
+            else { invalid("invalid value"); }
+        },
+        Attention => {
+            if v == "causal" { params.attention_type = 0; }
+            else if v == "non-causal" { invalid("not ported"); }
+            else { invalid("invalid value"); }
+        },
+        EmbdNormalize => { params.embd_normalize = n; },
+        EmbdOutputFormat => { params.embd_out.clear(); params.embd_out.append(v); },
+        EmbdSeparator => { params.embd_sep.clear(); params.embd_sep.append(v); },
+        ClsSeparator => { params.cls_sep.clear(); params.cls_sep.append(v); },
         ReasoningBudgetMessage => { params.reasoning_budget_message.clear(); params.reasoning_budget_message.append(v); },
         ChatTemplate => { params.chat_template.clear(); params.chat_template.append(v); },
         ChatTemplateFile => { read_into(v, params.chat_template); },

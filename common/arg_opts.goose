@@ -24,7 +24,7 @@ enum Opt {
     XtcProbability, XtcThreshold, Typical, RepeatLastN, RepeatPenalty, PresencePenalty,
     FrequencyPenalty, DryMultiplier, DryBase, DryAllowedLength, DryPenaltyLastN, DrySequenceBreaker,
     AdaptiveTarget, AdaptiveDecay, DynatempRange, DynatempExp, Mirostat, MirostatLr, MirostatEnt,
-    LogitBias, Grammar, GrammarFile, JsonSchema, JsonSchemaFile, BackendSampling, Pooling,
+    LogitBias, Grammar, GrammarFile, JsonSchema, JsonSchemaFile, BackendSampling, Pooling, Attention,
     RopeScaling, RopeScale, RopeFreqBase, RopeFreqScale, YarnOrigCtx, YarnExtFactor, YarnAttnFactor,
     YarnBetaSlow, YarnBetaFast, GrpAttnN, GrpAttnW, KvOffload, Repack, NoHost, CacheTypeK,
     CacheTypeV, Hellaswag, HellaswagTasks, Winogrande, WinograndeTasks, MultipleChoice,
@@ -36,7 +36,7 @@ enum Opt {
     Fit, FitPrint, FitTarget, FitCtx, CheckTensors, OverrideKv, OpOffload, Lora, LoraScaled, ControlVector,
     ControlVectorScaled, ControlVectorLayerRange, Alias, Tags, Model, Ple, ModelUrl, DockerRepo,
     HfRepo, HfFile, HfToken, Junk, Output, OutputFrequency, ImatOutputFormat, SaveFrequency, ProcessOutput,
-    Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, DklProbe, ProbeChunks, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, Host, Port, ReusePort, Path,
+    Nextn, Ppl, FromChunk, ShowStatistics, ParseSpecial, DklProbe, ProbeChunks, InFile, Ids, Stdin, NoBos, NoParseSpecial, ShowCount, Pps, Tgs, Npp, Ntg, Npl, BenchOutputFormat, Check, EmbdNormalize, EmbdOutputFormat, EmbdSeparator, ClsSeparator, Host, Port, ReusePort, Path,
     CorsOrigins, CorsMethods, CorsHeaders, CorsCredentials, ApiPrefix, UiConfig, UiConfigFile,
     UiMcpProxy, UiMcpProxyAllowPrivateUrls, Tools, ToolsRuntime, AllowUnauthenticatedTools,
     McpServersConfig, McpServersJson, Agent, UiAgent, Ui, Connect, ConnectCode, Embedding, Rerank, ApiKey,
@@ -510,6 +510,9 @@ fn add_options(ex: Example) {
     if add(Opt.Pooling, Kind.Str, "--pooling", "", "{none,mean,cls,last,rank}", "", "LLAMA_ARG_POOLING", EX_EMBEDDING | EX_RETRIEVAL | EX_SERVER | EX_DEBUG, 0, 0) {
         h("pooling type for embeddings, use model default if unspecified");
     }
+    if add(Opt.Attention, Kind.Str, "--attention", "", "{causal,non-causal}", "", "", EX_EMBEDDING, 0, 0) {
+        h("attention type for embeddings, use model default if unspecified");
+    }
     if add(Opt.RopeScaling, Kind.Str, "--rope-scaling", "", "{none,linear,yarn}", "", "LLAMA_ARG_ROPE_SCALING_TYPE", EX_COMMON, 0, 0) {
         h("RoPE frequency scaling method, defaults to linear unless specified by the model");
     }
@@ -931,6 +934,15 @@ fn add_options(ex: Example) {
         h("normalisation for embeddings (default: ");
         hi(2);
         h(") (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm)");
+    }
+    if add(Opt.EmbdOutputFormat, Kind.Str, "--embd-output-format", "", "FORMAT", "", "", EX_EMBEDDING, 0, 0) {
+        h("empty = default, \"array\" = [[],[]...], \"json\" = openai style, \"json+\" = same \"json\" + cosine similarity matrix, \"raw\" = plain whitespace-delimited output (one embedding per line)");
+    }
+    if add(Opt.EmbdSeparator, Kind.Str, "--embd-separator", "", "STRING", "", "", EX_EMBEDDING, 0, 0) {
+        h("separator of embeddings (default \\n) for example \"<#sep#>\"");
+    }
+    if add(Opt.ClsSeparator, Kind.Str, "--cls-separator", "", "STRING", "", "", EX_EMBEDDING, 0, 0) {
+        h("separator of classification sequences (default \\t) for example \"<#seq#>\"");
     }
     if add(Opt.Host, Kind.Str, "--host", "", "HOST", "", "LLAMA_ARG_HOST", EX_SERVER, 0, 0) {
         h("IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: ");

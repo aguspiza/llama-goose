@@ -84,12 +84,43 @@ struct Context {
                                  // off from the start (not by -fa auto's probe)
     embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
                                  // hidden state (t_embd) kept in embd_out with its logits
+    pooling: Pooling = Pooling.None,   // cparams.pooling_type, resolved (resolve_pooling): with embeddings
+                                 // and mean, cls or last, one row per sequence in embeddings_seq, no logits
+    n_pool: i64 = 64,            // the pooled rows of a graph (llm_graph_n_pooled): max(64, the sequences
+                                 // llama.cpp's context was given), so that the graph's shape is fixed
     enc_seqs: u64 = 0,           // t5: the sequences of the encoder's tokens (cross.seq_ids_enc), a bit each
     embd_enc: f32[>..],          // t5: the encoder's output, [n_embd, n_enc]
 }
 
 // With c.embeddings, the hidden states of the last decode's outputs, n_embd each.
 var embd_out: f32[>..] = [];
+
+// llama_pooling_type
+enum Pooling { None, Mean, Cls, Last, Rank }
+
+// The context's pooling (llama_context's constructor): the one asked for (-1
+// for unspecified), else the model's, else none.
+fn resolve_pooling(asked: i64, hp: model::HParams&) -> Pooling {
+    let t = if asked >= 0 { asked } else if hp.pooling_type >= 0 { hp.pooling_type } else { 0 };
+    return match t { 1 => Pooling.Mean, 2 => Pooling.Cls, 3 => Pooling.Last, 4 => Pooling.Rank, _ => Pooling.None };
+}
+
+// llm_graph_pools_spans: the pooling that makes one row per sequence.
+fn pools(c: Context&) -> bool {
+    return c.embeddings && (c.pooling == Pooling.Mean || c.pooling == Pooling.Cls || c.pooling == Pooling.Last);
+}
+
+// With pooling, each sequence's row of the last decode (embd_seq): embd_seq_n
+// floats for each of the sequences whose bits embd_seq_has holds.
+var embd_seq: f32[>..] = [];
+var embd_seq_n = 0;
+var embd_seq_has: u64 = 0;
+
+// llama_get_embeddings_seq: sequence s's row, empty if the last decode had none.
+fn embeddings_seq(s: i64) -> const f32[:] {
+    guard (embd_seq_has >> s as! u64) & 1 != 0 else { return embd_seq[..0]; }
+    return embd_seq[s * embd_seq_n..(s + 1) * embd_seq_n];
+}
 
 // The flash attention nodes of the graph built last and their layers
 // (llm_graph_result's fused nodes), for resolve_flash_attn's probe.
@@ -698,6 +729,10 @@ struct Inputs {
     // inkling2 (llm_graph_input_mem_hybrid_iswa_rel): each token's distance to each cell, clipped at the extent
     rel_pos: ggml::Tensor = ggml::NONE,
     rel_pos_swa: ggml::Tensor = ggml::NONE,
+    // pooling (llm_graph_input_mean, llm_graph_input_cls): [n_tokens, n_pool], each
+    // sequence's weights of the tokens; [n_pool], each sequence's row
+    pool_mean: ggml::Tensor = ggml::NONE,
+    pool_cls: ggml::Tensor = ggml::NONE,
     ple_rows: ggml::Tensor = ggml::NONE,     // qwen4exp: each token's rows of the PLE table
     engram_ids: ggml::Tensor[..64] = [],     // deepseek41: each Engram layer's rows of its table, the candidate blocks' pin
     cand_pin: ggml::Tensor = ggml::NONE,
@@ -750,6 +785,7 @@ struct Build {
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
     t_inp_embd: ggml::Tensor = ggml::NONE,   // the input's rows before any scale (res->t_inp_embd)
     t_embd: ggml::Tensor = ggml::NONE,       // the output rows' hidden state before the head (res->t_embd)
+    t_pooled: ggml::Tensor = ggml::NONE,     // with pooling, a row per sequence (res->t_embd_pooled)
     inp: Inputs,
     // with the model offloaded: the scheduler, and whether each layer's norm
     // is set on its layer's device (fewer than 32 tokens or all offloaded)
@@ -3102,6 +3138,7 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = norm(inpL, m.output_norm, m.output_norm_b, -1);
+    b.t_embd = cur;
     return mm(b, m.output, cur);
 }
 
@@ -3176,6 +3213,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    b.t_embd = cur;
     // qwen2vl loads output.bias but does not add it (models/qwen2vl.cpp)
     return add_bias(b, mm(b, m.output, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
 }
@@ -11012,6 +11050,7 @@ fn decode(c: Context&, m: model::Model&, tokens: const i32[:], logits: f32[>..]&
 fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                logits: f32[>..]&, outputs: const i32[:] = [], n_ubatch: i64 = 512) {
     guard tokens.len > 0 else { abort("decode: no tokens"); }
+    embd_seq_has = 0;
     if any_recurrent(m) || m.hp.arch == model::Arch.T5 {
         for s in seqs { guard s == 1 else { abort("decode: this model's cache holds one sequence"); } }
     }
@@ -11049,6 +11088,8 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
 // decode_seqs gives them.
 fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                       logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64) {
+    // llama.cpp fails an assertion on a pooled batch of several ubatches
+    if pools(c) && tokens.len > n_ubatch { abort("embeddings with pooling: the batch must fit in one ubatch"); }
     let n_marked = if outputs.len > 0 { outputs.len } else { 1 };
     if n_marked < tokens.len {
         write_stderr("init: embeddings required but some input tokens were not marked as outputs -> overriding\n");
@@ -11201,6 +11242,7 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                n_stream: i64, s0: i64,  // the ubatch's streams, a slice each, and the first
                n_slice_outputs: i64,    // gemma4 prunes: the most outputs of a slice
                embd: bool,              // embeddings in place of tokens
+               pooled: bool = false,    // a row per sequence (pools)
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
                msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
                kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
@@ -11477,12 +11519,26 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },
     };
-    ggml::set_output(out);
-    if c.embeddings {
-        guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); }
-        ggml::set_output(b.t_embd);
+    if c.embeddings { guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); } }
+    if pools(c) {
+        // build_pooling: a row per sequence, the mean of its tokens' or one of
+        // them; the head is left out of the graph (build_logits)
+        if c.pooling == Pooling.Mean {
+            b.inp.pool_mean = ggml::new_tensor_2d(b.ctx, ggml::TYPE_F32, sh.n_tokens, c.n_pool);
+            ggml::set_input(b.inp.pool_mean);
+            b.t_pooled = ggml::mul_mat(b.ctx, ggml::cont(b.ctx, ggml::transpose(b.ctx, b.t_embd)), b.inp.pool_mean);
+        } else {
+            b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, c.n_pool);
+            ggml::set_input(b.inp.pool_cls);
+            b.t_pooled = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
+        }
+        ggml::set_output(b.t_pooled);
+        ggml::build_forward_expand(b.gf, b.t_pooled);
+    } else {
+        ggml::set_output(out);
+        if c.embeddings { ggml::set_output(b.t_embd); }
+        ggml::build_forward_expand(b.gf, out);
     }
-    ggml::build_forward_expand(b.gf, out);
     if split_only {
         // each node's backend assigned, nothing allocated (graph_reserve's split_only)
         ggml::sched_split_graph(c.sched, b.gf);
@@ -11595,6 +11651,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         s0: s0,
         n_slice_outputs: 0,
         embd: embd.len > 0,
+        pooled: pools(c),
         // the one recurrent state is set to zero before its first ubatch (find_slot's rs_z)
         rs_z: if c.rs_has_state { -1 } else { 0 },
         msa_n_ps: msa_positions(c, m),
@@ -11643,6 +11700,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }   // bloom reads no positions
     if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }   // gemma4 prunes without it
+    if sh.pooled { set_pooling(c, b, pos, seqs); }
     if ggml::allocated(b.inp.kv_idxs) { ggml::backend_set_i64(b.inp.kv_idxs, idxs); }   // no attention: no cache cells
     if b.inp.kv_idxs_swa.p != 0 && ggml::allocated(b.inp.kv_idxs_swa) { ggml::backend_set_i64(b.inp.kv_idxs_swa, idxs_swa); }
     if b.inp.v_idxs.p != 0 && ggml::allocated(b.inp.v_idxs) {
@@ -11778,6 +11836,12 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     if c.sched.p != 0 && m.host_buft.p != 0 && !b.tracing {
         ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
         guard ggml::sched_graph_compute_async(c.sched, b.gf) == 0 else { abort("decode: graph compute failed"); }
+        if sh.pooled {
+            ggml::sched_synchronize(c.sched);
+            logits.clear();
+            read_pooled(b, seqs);
+            return;
+        }
         let n_logits = n_logits_read(c, out, n_outputs);
         let n_embd = if c.embeddings { ggml::nelements(b.t_embd) } else { 0 };
         let host = out_reserve(m, n_logits + n_embd);
@@ -11799,12 +11863,81 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
 
     print_traced(b);
     logits.clear();
+    if sh.pooled {
+        read_pooled(b, seqs);
+        return;
+    }
     logits.resize(n_logits_read(c, out, n_outputs), 0.0);
     ggml::backend_get_f32(out, logits, 0);
     if c.embeddings {
         embd_out.clear();
         embd_out.resize(ggml::nelements(b.t_embd), 0.0);
         ggml::backend_get_f32(b.t_embd, embd_out, 0);
+    }
+}
+
+// The pooling's inputs (llm_graph_input_mean, llm_graph_input_cls) for a
+// ubatch: a sequence's row is its place among the ubatch's sequences, in
+// order (seq_idx). Mean weighs each of its tokens by one over their number;
+// cls takes its first position's row, last its last's.
+fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:]) {
+    let n_tokens = seqs.len;
+    var all: u64 = 0;
+    for bits in seqs { all |= bits; }
+    fn seq_idx(s: i64) -> i64 { popcount(all & ((1 << s as! u64) - 1)) }
+    if c.pooling == Pooling.Mean {
+        var sums: i64[>..] = [];
+        sums.resize(c.n_pool, 0);
+        for bits in seqs { for s in 64 { if (bits >> s as! u64) & 1 != 0 { sums[seq_idx(s)]++; } } }
+        var data: f32[>..] = [];
+        data.resize(n_tokens * c.n_pool, 0.0);
+        for bits, i in seqs {
+            for s in 64 {
+                guard (bits >> s as! u64) & 1 != 0 else { continue; }
+                let k = seq_idx(s);
+                data[k * n_tokens + i] = 1.0 / sums[k];
+            }
+        }
+        ggml::backend_set_f32(b.inp.pool_mean, data);
+        return;
+    }
+    let last = c.pooling == Pooling.Last;
+    var target_pos: i64[>..] = [];
+    var target_row: i64[>..] = [];
+    target_pos.resize(c.n_pool, -1);
+    target_row.resize(c.n_pool, -1);
+    for bits, i in seqs {
+        for s in 64 {
+            guard (bits >> s as! u64) & 1 != 0 else { continue; }
+            let k = seq_idx(s);
+            if target_pos[k] == -1 || (last && pos[i] >= target_pos[k]) || (!last && pos[i] < target_pos[k]) {
+                target_pos[k] = pos[i];
+                target_row[k] = i;
+            }
+        }
+    }
+    var data: i32[>..] = [];
+    data.resize(c.n_pool, 0);
+    for r, k in target_row { if r >= 0 { data[k] = r as i32; } }
+    ggml::backend_set_i32(b.inp.pool_cls, data);
+}
+
+// Each sequence's row of the pooled output, in embd_seq.
+fn read_pooled(b: Build&, seqs: const u64[:]) {
+    let n = ggml::ne(b.t_pooled, 0);
+    var rows: f32[>..] = [];
+    rows.resize(ggml::nelements(b.t_pooled), 0.0);
+    ggml::backend_get_f32(b.t_pooled, rows, 0);
+    var all: u64 = 0;
+    for bits in seqs { all |= bits; }
+    if embd_seq_n != n { embd_seq.clear(); embd_seq_n = n; }
+    if embd_seq.len < 64 * n { embd_seq.resize(64 * n, 0.0); }
+    var k = 0;
+    for s in 64 {
+        guard (all >> s as! u64) & 1 != 0 else { continue; }
+        for j in n { embd_seq[s * n + j] = rows[k * n + j]; }
+        embd_seq_has |= 1 << s as! u64;
+        k++;
     }
 }
 
