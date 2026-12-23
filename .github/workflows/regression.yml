@@ -73,8 +73,17 @@ jobs:
           git -C ../llama.cpp fetch -q --depth 1 https://github.com/ggml-org/llama.cpp "$(cat UPSTREAM)"
           git -C ../llama.cpp checkout -q FETCH_HEAD
           cmake -S ../llama.cpp -B ../llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-            -DGGML_OPENMP=OFF -DGGML_NATIVE=ON -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF > /dev/null
+            -DGGML_OPENMP=OFF -DGGML_NATIVE=ON -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > /dev/null
           cmake --build ../llama.cpp/build -j 4 --target ${{ inputs.targets }} > /dev/null
+
+      # how each build compiles ggml's CPU backend on this runner
+      - name: The compile flags of ggml-cpu
+        run: |
+          echo "llama.cpp:"
+          python3 -c "import json; [print(e['command']) for e in json.load(open('../llama.cpp/build/compile_commands.json')) if e['file'].endswith('ggml-cpu/ggml-cpu.c')]"
+          echo "port:"
+          "$GOOSE" build --dry-run ${{ inputs.programs }} | grep -- 'ggml-cpu/ggml-cpu.c' | head -1
 
       - name: Compare
         env:
