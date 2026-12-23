@@ -1310,8 +1310,20 @@ the formats `json`, `json+`, `array` and `raw` (with the int16 range too),
 a separator of its own, `--verbose-prompt`, and the errors of `--pooling`
 and `--attention`. The output is the same, byte for byte, on Qwen3 0.6B and
 InternLM2.5 1.8B. Each architecture names its hidden state before the head
-(`t_embd`) for this: done for the llama and qwen builders so far, the
-others refuse embeddings.
+(`t_embd`), as each of llama.cpp's models does: the builders that end in
+the model's head name the hidden state they give it (`lm_head`), minicpm3
+the one before the head's scale, as llama.cpp's. Over the local models
+(mean pooling on three lines, last on one), 55 give the same output as
+llama-embedding: ERNIE 4.5, EXAONE 3.5 and 4, GLM-OCR, K2-Horizon, Mellum,
+MiniCPM 2B and 3, Nanbeige, Nemotron-Mini, OLMo and OLMo 2, OpenELM, Phi
+3.5 and 2, Qwen, Qwen2-VL, Qwen2.5, Qwen3, Qwen3-VL, Refact, SmallThinker,
+SmolLM3, SmolVLM, Spark, Trinity, AFM, BitNet, BLOOMZ, gemma 1, 2, 3, 3n
+and 4, glm-edge, GPT-2, granite 3.1, InternLM2.5, Jais, limite, Ministral
+3, openPangu, PLaMo 3, Pythia, Replit, StableLM 2, StarCoder 2, Hunyuan,
+tiny-aya and others; the hybrids (Falcon-H1, Jamba, granite-4.0-h, PLaMo 2)
+on one line, their cache holding one sequence. The builders that do not
+end in the head, and the models that are recurrent only (Mamba, RWKV),
+refuse embeddings.
 
 Not ported: rank pooling (rerankers, with their classifier head), a stream
 per sequence (`-np` without `-kvu`), non-causal attention, and more than 64

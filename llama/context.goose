@@ -1463,7 +1463,7 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/t5.cpp, the encoder: its output for every token, [n_embd, n_tokens]
@@ -1695,7 +1695,7 @@ fn build_apertus(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     let n_vocab = vocab::n_tokens();
     if hp.n_vocab_out > 0 && hp.n_vocab_out < n_vocab {
         let padding = ggml::fill(ctx, ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_vocab - hp.n_vocab_out, ggml::ne(cur, 1)), -3.4028234663852886e38);
@@ -1747,7 +1747,7 @@ fn build_ergo(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ggml::mul(ctx, ffn_inp, ly.ffn_resid_scale)), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/minicpm5-moe.cpp
@@ -1791,7 +1791,7 @@ fn build_minicpm5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // Raon delta attention (raon1's build_rda_layer): kimi delta attention whose
@@ -1974,7 +1974,7 @@ fn build_raon1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     cur = ggml::scale(ctx, cur, 1.0 / hc);
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // hy_v4_flash: the weights keep the reference's interleaved rope pairs,
@@ -2264,7 +2264,7 @@ fn build_hy_v4_flash(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = if cur.p != 0 { ggml::add(ctx, cur, t) } else { t };
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // hy_v4_flash's pools (llama_kv_cache::set_input_kpool): kpool consecutive
@@ -2445,7 +2445,7 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
 
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     let cap = hp.f_final_logit_softcapping;
     if cap != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / cap);
@@ -2484,7 +2484,7 @@ fn build_phi2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return ggml::add(ctx, mm(b, m.output, cur), m.output_b);
+    return ggml::add(ctx, lm_head(b, m, cur), m.output_b);
 }
 
 // models/phi3.cpp
@@ -2522,7 +2522,7 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, residual, cur), il);
     }
     let cur = add_bias(b, build_norm_rms(b, m, inpL, m.output_norm, -1), m.output_norm_b);
-    return add_bias(b, mm(b, m.output, cur), m.output_b);
+    return add_bias(b, lm_head(b, m, cur), m.output_b);
 }
 
 // models/stablelm.cpp
@@ -2555,7 +2555,7 @@ fn build_stablelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/smollm3.cpp, models/granite.cpp: llama's graph; smollm3 skips the
@@ -2613,7 +2613,7 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    let logits = mm(b, m.output, cur);
+    let logits = lm_head(b, m, cur);
     return if granite { ggml::scale(ctx, logits, 1.0 / hp.f_logit_scale) } else { logits };
 }
 
@@ -2672,7 +2672,7 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return add_bias(b, mm(b, m.output, cur), m.output_b);    // gpt2's output.bias
+    return add_bias(b, lm_head(b, m, cur), m.output_b);    // gpt2's output.bias
 }
 
 // A GELU feed-forward without gate, with biases (build_ffn, LLM_FFN_GELU, LLM_FFN_SEQ).
@@ -2723,6 +2723,7 @@ fn build_bitnet(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    b.t_embd = cur;
     return mm(b, m.tok_embd, cur);
 }
 
@@ -2752,7 +2753,7 @@ fn build_chatglm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/gemma.cpp
@@ -2784,7 +2785,7 @@ fn build_gemma(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, sa_out), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/olmo.cpp, models/refact.cpp: llama's layers; olmo's norms are
@@ -2820,7 +2821,7 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = norm(inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/openelm.cpp
@@ -2851,7 +2852,7 @@ fn build_openelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/smallthinker.cpp
@@ -2888,7 +2889,7 @@ fn build_smallthinker(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/arcee.cpp
@@ -2920,7 +2921,7 @@ fn build_arcee(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/olmo2.cpp, models/exaone4.cpp: no norm before the attention and the
@@ -2982,7 +2983,7 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/hunyuan-vl.cpp: llama's graph with Q and K normed after their rope.
@@ -3029,7 +3030,7 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/gemma2.cpp
@@ -3069,7 +3070,7 @@ fn build_gemma2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
 
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     // final logit soft-capping
     cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
     cur = ggml::tanh(ctx, cur);
@@ -3138,8 +3139,7 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = norm(inpL, m.output_norm, m.output_norm_b, -1);
-    b.t_embd = cur;
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/qwen2.cpp, qwen3.cpp, qwen2vl.cpp, qwen3vl.cpp: llama's graph
@@ -3213,9 +3213,8 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    b.t_embd = cur;
     // qwen2vl loads output.bias but does not add it (models/qwen2vl.cpp)
-    return add_bias(b, mm(b, m.output, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
+    return add_bias(b, lm_head(b, m, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
 }
 
 // A mamba layer (build_mamba_layer, one sequence in the one state slot).
@@ -3412,7 +3411,7 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, if arch == model::Arch.Jamba { ggml::add(ctx, ffn_inp, cur) } else { ggml::add(ctx, cur, ffn_inp) }, il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, 1.0 / hp.f_logit_scale); }
     return cur;
 }
@@ -3480,6 +3479,8 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    b.t_embd = cur;
+    // the head's scale, after the embeddings' hidden state
     let n_embd_f: f32 = hp.n_embd;
     cur = ggml::scale(ctx, cur, n_embd_base / n_embd_f);
     return mm(b, m.output, cur);
@@ -3704,7 +3705,7 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, cur, il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // plamo2's mamba layer (build_plamo2_mamba_layer, one sequence).
@@ -3806,7 +3807,7 @@ fn build_plamo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = ggml::add(ctx, cur, residual);    // no l_out: llama.cpp's plamo2 names none
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/nemotron-h.cpp (without experts), nemotron-h-moe.cpp's trunk
@@ -3839,7 +3840,7 @@ fn build_nemotron_h(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = ggml::add(ctx, cur, inpSA);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/plamo3.cpp
@@ -3876,7 +3877,7 @@ fn build_plamo3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/cohere2.cpp: attention and feed-forward side by side, both on the
@@ -3914,7 +3915,7 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, attn_out), il);
     }
     var cur = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_logit_scale); }
     return cur;
 }
@@ -3965,7 +3966,7 @@ fn build_cohere2moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, attn_out), il);
     }
     var cur = norm(inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_logit_scale != 0.0 { cur = ggml::scale(ctx, cur, hp.f_logit_scale); }
     return cur;
 }
@@ -3997,7 +3998,7 @@ fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/limite.cpp
@@ -4090,7 +4091,7 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, ggml::mul(ctx, ffn_inp, ly.ffn_resid_scale), cur), il);
     }
     var cur = build_norm_rms(b, m, inpL, ggml::NONE, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     // scale * sigmoid((x + shift) / temperature)
     let cap = hp.final_logit_sigmoid_capping;
     if cap[0] != 0.0 && cap[2] != 0.0 {
@@ -4142,7 +4143,7 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         zH = stack(ggml::add(ctx, zH, zL), (h * (n_l + 1) + n_l) * lps);
     }
     let cur = ggml::get_rows(ctx, zH, b.inp.out_ids);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/spark2-5.cpp
@@ -4189,7 +4190,7 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/k2-horizon.cpp
@@ -4272,7 +4273,7 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = group_rms_norm(inpL, m.output_norm);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // k2-horizon's MoVA: each token's value from n_value_expert_used value
@@ -4358,7 +4359,7 @@ fn build_talkie(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, cur, il);
     }
     let cur = build_norm_rms(b, m, inpL, ggml::NONE, -1);
-    return ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    return ggml::scale(ctx, lm_head(b, m, cur), hp.f_logit_scale);
 }
 
 // models/ernie4-5-moe.cpp: experts in every n_moe_layer_step-th layer
@@ -4401,7 +4402,7 @@ fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/deepseek2.cpp: multi-head latent attention, Q's no-rope part
@@ -4489,7 +4490,7 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // The indexer's rope (get_rope_params_indexer): NEOX (glm-dsa's NORM), the
@@ -4706,7 +4707,7 @@ fn build_xing4_0(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     for s in 1..hc { acc = ggml::add(ctx, acc, ggml::view_2d(ctx, x, ggml::ne(x, 0), ggml::ne(x, 2), ggml::nb(x, 2), s * ggml::nb(x, 1))); }
     var cur = ggml::scale(ctx, acc, 1.0 / hc);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // hy_v4's sum of the streams of x, [n_embd, hc, nt], weighed by w, [hc, nt].
@@ -4874,7 +4875,7 @@ fn build_hy_v4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     pre = ggml::scale_bias(ctx, pre, 1.0, hp.hc_eps);
     var cur = hy_v4_hc_reduce(ctx, inpL, pre, hc, n_embd, n_outputs, ggml::tensor_type(inpL));
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/dots3note.cpp: MLA attention, the sliding-window layers with sizes
@@ -4955,7 +4956,7 @@ fn build_dots3note(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/mistral-large4.cpp: MLA attention (Q without low rank, rope on a
@@ -5047,7 +5048,7 @@ fn build_mistral_large4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tenso
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -5129,7 +5130,7 @@ fn build_llama4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/beam.cpp: the residual sums scaled by the depth (beam_residual_add)
@@ -5192,7 +5193,7 @@ fn build_beam(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, beam_residual_add(b, cur, ffn_inp, i_attn + 1), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -5255,7 +5256,7 @@ fn build_muse_spark(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, cur, il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    cur = ggml::scale(ctx, lm_head(b, m, cur), hp.f_logit_scale);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -5309,7 +5310,7 @@ fn build_muse_glimmer(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    cur = ggml::scale(ctx, lm_head(b, m, cur), hp.f_logit_scale);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -5357,7 +5358,7 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // Kimi delta attention (KDA): Q, K or V (qkv 0, 1, 2) projected without bias
@@ -5727,7 +5728,7 @@ fn build_metis16(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var cur = mt_stream_mean(ctx, x);
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // llm_graph_input_msa::set_input: the MSA inputs by position, of the base
@@ -6057,7 +6058,7 @@ fn build_minimax_m3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // llama_kv_cache_msa_context::get_n_pos, padded to whole blocks: every
@@ -6509,7 +6510,7 @@ fn build_glm5_next(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hc_f: f32 = hc;
     var cur = ggml::scale(ctx, acc, 1.0 / hc_f);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // The token of each cell (llama_kv_cell_ext's tok), for the PLE n-gram
@@ -6841,7 +6842,7 @@ fn build_qwen4exp(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     var none = ggml::NONE;
     let cur = q4_hc_mix(b, m, res_hc, m.hc_head_norm, m.hc_head_down, m.hc_head_up, ggml::NONE, none, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // llama_kv_cache_dsv4's compressed caches: a plan per ubatch for each of
@@ -7380,7 +7381,7 @@ fn build_deepseek4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = if cur.p != 0 { ggml::add(ctx, cur, term) } else { term };
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // deepseek41's Engram (engram.py NgramHashState): each Engram layer's rows
@@ -7812,7 +7813,7 @@ fn build_deepseek41(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = if cur.p != 0 { ggml::add(ctx, cur, term) } else { term };
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // llama_kv_cache::set_input_relative_pos: each token's distance to each of
@@ -8056,7 +8057,7 @@ fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     cur = ggml::reshape_2d(ctx, ink_mix(b, m, blocks, cur, m.output_res_query), n_embd, n_tokens);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_final_logit_softcapping != 0.0 {
         let cap = hp.f_final_logit_softcapping;
         cur = ggml::scale(ctx, ggml::tanh(ctx, ggml::scale(ctx, cur, 1.0 / cap)), cap);
@@ -8208,7 +8209,7 @@ fn build_minimax_01(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // kimi-k3's SiTU: beta tanh(gate / beta) sigmoid(gate) times, with a linear
@@ -8353,7 +8354,7 @@ fn build_kimi_k3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     if use_attn_res { cur = kimi_k3_res_mix(b, m, stack, cur, m.output_res_score); }
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/kimi-linear.cpp: MLA attention without rope, kimi delta attention;
@@ -8418,7 +8419,7 @@ fn build_kimi_linear(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/bailingmoe3.cpp
@@ -8452,7 +8453,7 @@ fn build_bailingmoe3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // zonos3's residual (attn_res_route): every earlier output in bank, weighed
@@ -8529,7 +8530,7 @@ fn build_zonos3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var cur = zonos3_res_route(b, m, bank, m.output_res_score);
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // zaya1's residual: hs * s_hs + res * s_res + b
@@ -8690,7 +8691,7 @@ fn build_zaya1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = l_out(b, cur, il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/mimo2.cpp: Q, K and V without their biases (the graph has none),
@@ -8750,7 +8751,7 @@ fn build_mimo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/mellum.cpp: qwen3's attention, the sliding-window layers roped
@@ -8783,7 +8784,7 @@ fn build_mellum(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/laguna.cpp: qwen3's attention, a softplus gate (per head or per
@@ -8837,7 +8838,7 @@ fn build_laguna(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/pockettts.cpp: LayerNorms with biases, rope, a GELU FFN without
@@ -8866,7 +8867,7 @@ fn build_pockettts(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/moshi.cpp: llama's layers, without the FFN's scales; the logits of
@@ -8895,7 +8896,7 @@ fn build_moshi(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     let n_pad = ggml::ne(m.tok_embd, 1) - ggml::ne(m.output, 1);
     if n_pad > 0 {
         var neg_inf = ggml::scale_bias(ctx, ggml::view_1d(ctx, m.output_norm, 1, 0), 0.0, NEG_INF);
@@ -8947,7 +8948,7 @@ fn build_maion_coder(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/domyn-edge.cpp: sliding windows with heads of their own size, rope
@@ -8984,7 +8985,7 @@ fn build_domyn_edge(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/openai-moe.cpp: sliding windows and full layers, a sink per head,
@@ -9019,7 +9020,7 @@ fn build_gpt_oss(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/granite-swa.cpp: granite's graph with sliding windows, a sink per
@@ -9072,7 +9073,7 @@ fn build_granite_swa(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return ggml::scale(ctx, mm(b, m.output, cur), 1.0 / hp.f_logit_scale);
+    return ggml::scale(ctx, lm_head(b, m, cur), 1.0 / hp.f_logit_scale);
 }
 
 // models/ricursive.cpp: the embeddings scaled; sliding windows (roped) and
@@ -9130,7 +9131,7 @@ fn build_ricursive(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/maple.cpp: sliding windows (roped) and full layers, Q/K norms,
@@ -9164,7 +9165,7 @@ fn build_maple(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/grovemoe.cpp: qwen3's attention; the experts, then the chunk
@@ -9206,7 +9207,7 @@ fn build_grovemoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/bienenelfe1.cpp: sliding windows (with rope) and full layers
@@ -9250,7 +9251,7 @@ fn build_bienenelfe1(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/cogvlm.cpp: the text's weights or, for embeddings, the visual
@@ -9291,7 +9292,7 @@ fn build_cogvlm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/arctic.cpp: the dense feed-forward on the attention's output, the
@@ -9324,7 +9325,7 @@ fn build_arctic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_out), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/grok.cpp: embeddings and logits scaled, norms after the attention
@@ -9364,7 +9365,7 @@ fn build_grok(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = ggml::scale(ctx, mm(b, m.output, cur), hp.f_logit_scale);
+    cur = ggml::scale(ctx, lm_head(b, m, cur), hp.f_logit_scale);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -9401,7 +9402,7 @@ fn build_falcon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/plamo.cpp: attention and feed-forward side by side, on the same
@@ -9433,7 +9434,7 @@ fn build_plamo(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/olmoe.cpp: Q and K normed over all their heads at once, before
@@ -9473,7 +9474,7 @@ fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/glm4-moe.cpp: optional Q/K norms before the rope (M-RoPE with
@@ -9523,7 +9524,7 @@ fn build_glm4moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/glm4.cpp
@@ -9561,7 +9562,7 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/afmoe.cpp
@@ -9613,7 +9614,7 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // x's slice idx along its 3rd dimension (gemma3n_view_2d_slice).
@@ -9798,7 +9799,7 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     // final logit soft-capping
     cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
     cur = ggml::tanh(ctx, cur);
@@ -9997,7 +9998,7 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         b.inp.pos = full_pos;
     }
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    cur = mm(b, m.output, cur);
+    cur = lm_head(b, m, cur);
     if hp.f_final_logit_softcapping != 0.0 {
         cur = ggml::scale(ctx, cur, 1.0 / hp.f_final_logit_softcapping);
         cur = ggml::tanh(ctx, cur);
@@ -10024,7 +10025,7 @@ fn build_mamba(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, inpL), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/qwen35.cpp: a gated delta net layer (build_layer_attn_linear,
@@ -10272,7 +10273,7 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // A short convolution over the layer's last l_cache - 1 inputs, which its
@@ -10346,7 +10347,7 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = l_out(b, ggml::add(ctx, cur, ffn_out), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
-    return mm(b, m.output, cur);
+    return lm_head(b, m, cur);
 }
 
 // models/lfm3.cpp
@@ -10397,6 +10398,13 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = l_out(b, ggml::add(ctx, ffn_out, cur), il);
     }
     cur = build_norm_rms(b, m, cur, m.output_norm, -1);
+    b.t_embd = cur;
+    return lm_head(b, m, cur);
+}
+
+// The model's head over the hidden state after its last norm, which the
+// embeddings read (res->t_embd).
+fn lm_head(b: Build&, m: model::Model&, cur: ggml::Tensor) -> ggml::Tensor {
     b.t_embd = cur;
     return mm(b, m.output, cur);
 }
@@ -11525,7 +11533,12 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },
     };
-    if c.embeddings { guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); } }
+    if c.embeddings {
+        guard b.t_embd.p != 0 else { abort("embeddings: not ported for this architecture"); }
+        // a cache of recurrent states alone (mamba, rwkv): its decode with every token output fails here
+        let recurrent_only = match m.hp.arch { Mamba, Mamba2, Rwkv6, Rwkv7 => true, _ => false };
+        if recurrent_only { abort("embeddings: not ported yet for models that are recurrent only"); }
+    }
     if pools(c) {
         // build_pooling: a row per sequence, the mean of its tokens' or one of
         // them; the head is left out of the graph (build_logits)
