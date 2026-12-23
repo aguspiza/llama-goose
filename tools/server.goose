@@ -39,6 +39,7 @@ import llama.backend;
 import llama.context;
 import llama.sampler;
 import llama.grammar;
+import llama.trigger_regex;
 import common from "../common";
 import common.jinja;
 import common.peg;
@@ -916,7 +917,7 @@ fn add_trigger(ty: chat_render::Trigger, value: const u8[:]) {
         var ids: i32[>..] = [];
         vocab::tokenize(value, false, true, ids);
         if ids.len == 1 {
-            if !is_preserved(ids[0]) { fail(ErrorKind.InvalidRequest, str("Grammar trigger word should be marked as preserved token: ", value)); }
+            if !is_preserved(ids[0]) { field_fail("grammar_triggers", str("Grammar trigger word should be marked as preserved token: ", value)); }
             kind = chat_render::Trigger.Token;
             tok = ids[0];
         }
@@ -2076,6 +2077,7 @@ fn sampler_state(st: stash::Stash&) {
     stash::keep(st, grammar::ttokens);
     stash::keep(st, grammar::twords);
     stash::keep(st, grammar::tword_at);
+    stash::keep(st, grammar::tpat);
 }
 
 // What a slot's request keeps from one token to the next, here and in the
@@ -2685,7 +2687,20 @@ fn start(prompt: const i32[:]) {
             for ty, i in t_trig_types {
                 if ty == chat_render::Trigger.Token && t_trig_tokens[i] >= 0 { grammar::add_trigger_token(t_trig_tokens[i]); }
                 else if ty == chat_render::Trigger.Word { grammar::add_trigger_word(nth(t_trig_values, i)); }
-                else { fail(ErrorKind.NotSupported, "regex grammar triggers are not supported yet"); }
+                else {
+                    // a pattern; a full one anchored at both ends (common_sampler_init)
+                    let pat = nth(t_trig_values, i);
+                    var p: u8[>..] = [];
+                    if ty == chat_render::Trigger.PatternFull {
+                        if pat.len == 0 { p.append("^$"); }
+                        else { p.append(str(if pat[0] != '^' { "^" } else { "" }, pat, if pat[pat.len - 1] != '$' { "$" } else { "" })); }
+                    } else {
+                        p.append(pat);
+                    }
+                    let rx_err = trigger_regex::error_of(p);
+                    if rx_err.len > 0 { fail(ErrorKind.InvalidRequest, str("Failed to initialize samplers: ", rx_err)); }
+                    grammar::add_trigger_pattern(p);
+                }
             }
         } else if needs_prefill(t_grammar_type) && t_gen_prompt.len > 0 {
             // the generation prompt is in the prompt already: the grammar goes past it

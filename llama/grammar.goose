@@ -9,6 +9,7 @@
 import std;
 import exception;
 import .vocab;
+import .trigger_regex;
 
 namespace grammar;
 
@@ -972,6 +973,7 @@ fn init(text: const u8[:], root: const u8[:], with_vocab: bool) -> bool {
     ttokens.clear();
     twords.clear();
     tword_at.clear();
+    tpat.clear();
     if !parse(text, with_vocab) || prules.len == 0 { return false; }
     return init_parsed(root);
 }
@@ -985,7 +987,8 @@ fn init(text: const u8[:], root: const u8[:], with_vocab: bool) -> bool {
 // text generated so far. Then the tokens from the word on are replayed
 // into it. The words are what common_sampler makes of chat's word
 // triggers: regex_escape(word), which std::regex_search finds where the
-// word itself is.
+// word itself is; the patterns are regular expressions
+// (llama/trigger_regex.goose), tried with the words in their order.
 var awaiting = false;
 var tbuf: u8[>..<] = [];                 // the text since the start, while awaiting
 struct TPos { token: i32, start: i64, end: i64 }
@@ -993,6 +996,7 @@ var tpos: TPos[>..<] = [];               // each token's piece in tbuf
 var ttokens: i32[>..<] = [];
 var twords: u8[>..<] = [];
 var tword_at: Range[>..<] = [];
+var tpat: bool[>..<] = [];               // each trigger: a pattern, else a word
 
 // Makes the grammar just initialized lazy, its triggers to be added.
 fn make_lazy() { awaiting = true; }
@@ -1000,6 +1004,12 @@ fn add_trigger_token(token: i32) { ttokens.push(token); }
 fn add_trigger_word(word: const u8[:]) {
     tword_at.push(Range { at: twords.len, len: word.len });
     twords.append(word);
+    tpat.push(false);
+}
+fn add_trigger_pattern(pattern: const u8[:]) {
+    tword_at.push(Range { at: twords.len, len: pattern.len });
+    twords.append(pattern);
+    tpat.push(true);
 }
 
 fn awaiting_trigger() -> bool { awaiting }
@@ -1015,8 +1025,9 @@ fn accept_awaiting(token: i32, piece: const u8[:]) {
     }
     tpos.push(TPos { token: token, start: tbuf.len, end: tbuf.len + piece.len });
     tbuf.append(piece);
-    for r in tword_at {
-        let start = find(tbuf, twords[r.at..r.at + r.len]);
+    for r, i in tword_at {
+        let t = twords[r.at..r.at + r.len];
+        let start = if tpat[i] { trigger_regex::find(t, tbuf) } else { find(tbuf, t) };
         guard start >= 0 else { continue; }
         awaiting = false;
         // the tokens from start on, the first maybe in part

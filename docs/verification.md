@@ -19,8 +19,8 @@ has the summary.
 | sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, greedy, dist; the model's recommended settings | ported | `tools/completion` |
 | GBNF grammars: the parser, the engine, constrained sampling (rejection sampling, as common_sampler) | ported | `tests/grammar`: the 526 cases of `test-grammar-parser.cpp` and `test-grammar-integration.cpp`; `tools/completion --grammar` |
 | JSON schema to grammar | ported | `tests/json_schema`: the 87 cases of `test-json-schema-to-grammar.cpp`, the same grammar text; `tools/completion -j`/`-jf` |
-| lazy grammars (word and token triggers) | ported | through the tool call grammars below |
-| sampling: adaptive-p, infill; regex grammar triggers | not yet | |
+| lazy grammars (word, token and regex triggers) | ported | through the tool call grammars below; the regex triggers by `tests/trigger_regex` and `scripts/compare-triggers.py` |
+| sampling: adaptive-p, infill | not yet | |
 | built-in chat templates (`llama_chat_apply_template`, 54 of them, and their detection from a Jinja source) | ported | `tests/chat_template`, `tools/simple_chat` |
 | Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marks as a bitmask, caps) | ported | `tests/jinja`: all 469 cases of `test-jinja.cpp`, and its caps, stats, string-parts, custom-mark and `value_mark_input` checks |
 | Jinja chat templates (`common_chat_templates_init`/`apply`, the prompt) | ported | `tests/chat_template`, `tools/completion --jinja` |
@@ -2253,6 +2253,25 @@ grammars of llama.cpp's `grammars/` (JSON, lists, arithmetic, chess, C,
 Japanese) and a conversation with a grammar, `tools/completion --grammar`
 writes the same text as `llama-completion` on the three models.
 `scripts/gen-grammar-cases.sh` regenerates `tests/data/grammar_cases.txt`.
+
+A lazy grammar starts on a token, a word, or a regular expression (the
+chat formats' pattern triggers: functionary's `>>>(?!all)`, gpt-oss's
+channels, the autoparser's for a call without a marker; and a request's
+`grammar_triggers` of type 2 and 3). `llama/trigger_regex.goose` matches
+them as llama.cpp's `std::regex` does (ECMAScript, libstdc++): a
+backtracking machine that tries alternatives and repetitions in the
+pattern's order, lazy repetitions, lookaheads, `^` and `$` at the text's
+ends, and a quantifier of a quantifier as libstdc++ takes it; a pattern
+from `^` to `$` must match the whole output (`regex_match`), another is
+searched for (`regex_search`), and the grammar starts at the first group
+that matched something, else at the match (`llama_grammar_trigger_pattern::find`).
+Words and patterns are tried in the order given. A pattern that does not
+parse fails with libstdc++'s message. `tests/trigger_regex` runs 1036
+cases (28 patterns, 37 outputs) against what llama.cpp's `find` gave
+(`scripts/gen-regex-cases.sh`, `tests/data/regex_cases.txt`): all the
+same. `scripts/compare-triggers.py` sends 23 lazy grammars started by
+patterns (and 11 patterns that do not parse) to both servers: the same
+responses.
 
 ## Tool calls and reasoning
 
