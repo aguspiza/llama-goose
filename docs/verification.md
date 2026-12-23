@@ -618,8 +618,12 @@ program C built for x86-64-v3 (`regression.yml`'s `march`; ggml-cpu still
 native, as the reference's), gemma-3n still differed on a 6975P-C and was
 the same on an Intel Xeon Platinum 8573C and on AMD EPYC 7763, 9V45 and
 9V74: not the program's own code, then, but ggml on what only the 6975P-C
-(Granite Rapids) has of those, AMX-FP16 among it. Next: the compile flags
-of both builds' ggml and the node sums on such a runner.
+(Granite Rapids) has of those, AMX-FP16 among it. The regression prints
+how both builds compile ggml-cpu: on a 6975P-C the same (`-O3
+-march=native -DNDEBUG`; llama.cpp's `-std=gnu11`, the port's `-fPIC`,
+neither of which changes a float). AMX is not it either: the 8573C has it
+too, and is the same there. Next: the node sums on such a runner
+(`llama-eval-callback` against `LLAMA_GOOSE_TRACE_NODES=1`).
 
 A `thinking` with a `budget_tokens` is the reasoning budget (below).
 
