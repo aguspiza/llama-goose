@@ -1403,8 +1403,35 @@ input, an input longer than a ubatch, alone and among others); a server
 without `--embeddings` refuses them alike. The responses are the same,
 and compare-server's 31 requests still are.
 
-Not yet: the OAI content parts (images, audio), and `/rerank` (rank
-pooling, which needs a reranker model).
+Not yet: the OAI content parts (images, audio).
+
+### Reranking (/rerank, --rerank)
+
+Rank pooling is a reranker's (`build_pooling`'s rank): the last token's row
+of each sequence of the ubatch (a causal reranker), through the
+classifier's head (`cls.output`), and qwen3's softmax over its labels (yes,
+no); a row of `n_cls_out` scores per sequence. With `--rerank` (embeddings,
+rank pooling) `/rerank`, `/reranking`, `/v1/rerank` and `/v1/reranking`
+score each document against the query, as llama-server does
+(`handle_rerank_impl`): a task for each document, the model's rerank
+template filled with them (`format_rerank_template`), or the query and the
+document between the vocabulary's BOS, EOS and SEP; the first score of
+each, sorted highest first, cut to `top_n`, in Jina's format, or TEI's
+(`texts`, `return_text`). A causal reranker's prompt can be split across
+batches (`can_split`). `tools/embedding --pooling rank` prints the scores
+(`rerank score i: ...`), a line's query and document split at
+`--cls-separator`.
+
+`scripts/compare-rerank.py` sends 20 requests to both (Qwen3-Reranker 0.6B
+Q8_0, ggml-org's conversion): the four routes, three and six documents and
+nine (more than the slots), `top_n`, a model's name, TEI's format with and
+without the texts, objects with texts, and the errors (no query, no or
+empty documents, a negative `top_n`, items of the wrong types, a video, an
+image without `--mmproj`); `/v1/embeddings` refuses rank pooling alike. The
+responses are the same. `tools/embedding --pooling rank --embd-normalize -1`
+prints the same scores as llama-embedding, as text and raw. With another
+normalization llama-embedding normalizes n_embd floats from a row of
+`n_cls_out` (past its end); the port normalizes the scores.
 
 ## tools/mtmd_cli
 

@@ -4,9 +4,10 @@
 // of each and their cosine similarities, or as JSON, arrays or plain lines.
 //   embedding -m model.gguf -p "text" [--pooling mean|cls|last|none]
 //             [--embd-normalize N] [--embd-output-format json|json+|array|raw]
-// The arguments are llama-embedding's (common/arg; -h lists them). Not
-// ported: rank pooling (rerankers), a stream per sequence (-np without
-// -kvu), and more than 64 lines in one batch.
+// The arguments are llama-embedding's (common/arg; -h lists them). With
+// rank pooling (a reranker) a line is a query and a document, split at
+// --cls-separator. Not ported: a stream per sequence (-np without -kvu),
+// and more than 64 lines in one batch.
 // port-of: examples/embedding/embedding.cpp
 import std;
 import os;
@@ -24,6 +25,7 @@ import common.download;
 import common.arg;
 import common.embd;
 import common.number;
+import llama.sampler;
 
 // llama_max_parallel_sequences: the sequences a batch may hold
 let MAX_SEQ = 256;
@@ -99,7 +101,6 @@ fn main() {
     c.n_ubatch = min(min(n_ctx_req, n_batch), n_ubatch);
     context::init(c, m, n_ctx_req);
     let pooling = c.pooling;
-    if pooling == context::Pooling.Rank { abort("rank pooling: not ported yet"); }
     if model::has_encoder(m) { abort("encoder models: not ported here"); }
     if c.n_ctx > m.hp.n_ctx_train {
         write_stderr(str("main: warning: model was trained on only ", m.hp.n_ctx_train, " context tokens (", c.n_ctx, " specified)\n"));
@@ -113,9 +114,44 @@ fn main() {
     // the lines' tokens, and where each starts
     var inputs: i32[>..] = [];
     var starts: i64[>..] = [];
+    // a reranker's pairs: through the model's rerank template, else with its EOS and SEP between them
+    var rerank_tmpl: u8[>..] = [];
+    let has_rerank_tmpl = sampler::meta_str(m.meta, "tokenizer.chat_template.rerank", rerank_tmpl);
+    fn replace_all(t: u8[>..]&, what: const u8[:], with: const u8[:]) {
+        var o: u8[>..] = [];
+        var i = 0;
+        while i < t.len {
+            if i + what.len <= t.len && t[i..i + what.len] == what { o.append(with); i += what.len; } else { o.push(t[i]); i++; }
+        }
+        t.clear();
+        t.append(o);
+    }
     for k in n_prompts {
         var inp: i32[>..] = [];
-        vocab::tokenize(nth(prompts, k), true, true, inp);
+        let prompt = nth(prompts, k);
+        if pooling == context::Pooling.Rank && find(prompt, p.cls_sep) >= 0 {
+            var pairs: u8[>..] = [];
+            split_lines(prompt, p.cls_sep, pairs);
+            var final_prompt: u8[>..] = [];
+            if has_rerank_tmpl {
+                final_prompt.append(rerank_tmpl);
+                replace_all(final_prompt, "{query}", nth(pairs, 0));
+                replace_all(final_prompt, "{document}", nth(pairs, 1));
+            } else {
+                var n_pairs = 0;
+                for b in pairs { if b == 0 { n_pairs++; } }
+                for i in n_pairs {
+                    final_prompt.append(nth(pairs, i));
+                    if i != n_pairs - 1 {
+                        if vocab::add_eos { vocab::token_to_piece(vocab::special_eos_id, final_prompt, 0, true); }
+                        if vocab::add_sep { vocab::token_to_piece(vocab::special_sep_id, final_prompt, 0, true); }
+                    }
+                }
+            }
+            vocab::tokenize(final_prompt, true, true, inp);
+        } else {
+            vocab::tokenize(prompt, true, true, inp);
+        }
         if inp.len > n_batch {
             write_stderr(str("main: number of tokens in input line (", inp.len, ") exceeds batch size (", n_batch, "), increase batch size and re-run\n"));
             exit(1);
@@ -170,8 +206,10 @@ fn main() {
             if pooling == context::Pooling.None {
                 embd::normalize(context::embd_out[i * n_embd..(i + 1) * n_embd], emb[(out + i) * n_embd..(out + i + 1) * n_embd], p.embd_normalize);
             } else {
+                // a reranker's scores, n_cls_out of them (llama.cpp reads n_embd from there: past them)
                 let s = ctz(seqs[i]);
-                embd::normalize(context::embeddings_seq(s), emb[(out + s) * n_embd..(out + s + 1) * n_embd], p.embd_normalize);
+                let e = context::embeddings_seq(s);
+                embd::normalize(e, emb[(out + s) * n_embd..(out + s) * n_embd + e.len], p.embd_normalize);
             }
         }
     }
@@ -205,6 +243,21 @@ fn main() {
                 o.append(" ... ");
                 for i in n_embd - 3..n_embd { value(o, j, i, if int16 { 6 } else { 9 }); o.push(' '); }
                 o.push('\n');
+            }
+        } else if pooling == context::Pooling.Rank {
+            let n_cls = m.hp.n_cls_out;
+            for j in n_embd_count {
+                for i in n_cls {
+                    o.append(str("rerank score ", j, ": "));
+                    fmt_f(o, 8, 3, emb[j * n_embd + i]);
+                    if n_cls > 1 {
+                        var label: u8[>..] = [];
+                        model::cls_label(m, i, label);
+                        if label.len == 0 { label.append(str(i)); }
+                        o.append(str(" [", label, "]"));
+                    }
+                    o.push('\n');
+                }
             }
         } else {
             // the start of each, or the whole of a single prompt's
@@ -258,10 +311,11 @@ fn main() {
         }
         if not_array { o.append("\n}\n"); }
     } else if fmt == "raw" {
+        let cols = if pooling == context::Pooling.Rank { min(n_embd, m.hp.n_cls_out) } else { n_embd };
         for j in n_embd_count {
-            for i in n_embd {
+            for i in cols {
                 fmt_f(o, 1, if int16 { 0 } else { 7 }, emb[j * n_embd + i]);
-                if i + 1 < n_embd { o.push(' '); }
+                if i + 1 < cols { o.push(' '); }
             }
             o.push('\n');
         }

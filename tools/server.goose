@@ -68,7 +68,7 @@ let BUILD_INFO = "b0-goose";
 enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp, OaiEmbd }
 
 // server_task_type, of the tasks the port serves: only slots of one kind share a batch (can_batch_with)
-enum TaskKind { Completion, Infill, Embedding }
+enum TaskKind { Completion, Infill, Embedding, Rerank }
 
 // stop_type
 enum Stop { None, Eos, Word, LimitToken, LimitContext, LimitIndent, LimitTime }
@@ -2731,8 +2731,10 @@ fn start(prompt: const i32[:]) {
     slots[s].kind = t_kind;
     // an embedding keeps no cache (is_stateless), and is read from the prompt's one ubatch
     // (can_split), but with last pooling, which reads the last token's
-    if t_kind == TaskKind.Embedding { t_cache_prompt = false; }
-    if t_kind == TaskKind.Embedding && c.pooling != context::Pooling.Last {
+    let stateless = t_kind == TaskKind.Embedding || t_kind == TaskKind.Rerank;
+    if stateless { t_cache_prompt = false; }
+    // a causal reranker reads its last token too
+    if stateless && c.pooling != context::Pooling.Last && c.pooling != context::Pooling.Rank {
         if prompt.len > c.n_ubatch {
             slots[s].used_at = clock_ns();
             fail(ErrorKind.InvalidRequest, str("input (", prompt.len, " tokens) is too large to process. increase the physical batch size (current batch size: ", c.n_ubatch, ")"));
@@ -2771,11 +2773,11 @@ fn start(prompt: const i32[:]) {
     slots[s].n_task = prompt.len;
     var has_media = false;
     for t in prompt { if t == vocab::TOKEN_NULL { has_media = true; } }
-    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media && t_kind != TaskKind.Embedding;
+    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media && !stateless;
     // only completions give or take the start of a prompt (can_share_task)
     var donor = -1;
     var n_donor = 0;
-    if t_kind != TaskKind.Embedding {
+    if !stateless {
         let d, nd = find_donor(s, prompt);
         donor = d;
         n_donor = nd;
@@ -3026,7 +3028,7 @@ fn step() {
         if tokens.len >= n_batch { break; }
     }
     // an embedding task's batch outputs every token's hidden state (llama_set_embeddings)
-    let embd_batch = has_kind && batch_kind == TaskKind.Embedding;
+    let embd_batch = has_kind && (batch_kind == TaskKind.Embedding || batch_kind == TaskKind.Rerank);
     c.embeddings = embd_batch;
 
     let n_vocab = vocab::n_tokens();
@@ -5193,14 +5195,208 @@ fn route_embeddings(oai: bool) {
     launch_embd_tasks();
 }
 
+// /rerank (handle_rerank_impl): each document's relevance to the query, a
+// task each through the reranker (rank pooling), the model's rerank
+// template filled with them, or the query and the document between the
+// vocabulary's BOS, EOS and SEP; then the scores sorted, highest first, in
+// Jina's format, or TEI's when the request has texts. Not yet: images.
+fn route_rerank() {
+    if !(arg::params.embedding && arg::params.pooling_type == 4) {
+        fail(ErrorKind.NotSupported, "This server does not support reranking. Start it with `--reranking`");
+    }
+    let body = body_json();
+    reset_task(ResponseKind.None);
+    let tei = jdoc::contains(body, "texts");
+    // a string, or {"text": a string or strings, "image": ...}: its text, and how many images
+    fn parse_item(v: i64, out: u8[>..]&) -> i64 {
+        if jdoc::is_str(v) {
+            out.append(jdoc::str_of(v));
+            return 0;
+        }
+        if !jdoc::is_obj(v) { fail(ErrorKind.InvalidRequest, "rerank input must be a string or an object of the form {\"text\": ..., \"image\": ...}"); }
+        if jdoc::contains(v, "video") || jdoc::contains(v, "fps") || jdoc::contains(v, "max_frames") {
+            fail(ErrorKind.InvalidRequest, "video/fps/max_frames are not supported for rerank input");
+        }
+        let t = jdoc::get(v, "text");
+        if jdoc::is_str(t) { out.append(jdoc::str_of(t)); }
+        else if jdoc::is_arr(t) {
+            for i in jdoc::len(t) {
+                let e = jdoc::at(t, i);
+                if !jdoc::is_str(e) { fail(ErrorKind.InvalidRequest, "\"text\" array elements must be strings"); }
+                out.append(jdoc::str_of(e));
+            }
+        } else if !jdoc::is_null(t) { fail(ErrorKind.InvalidRequest, "\"text\" must be a string or an array of strings"); }
+        let img = jdoc::get(v, "image");
+        var n_img = 0;
+        if jdoc::is_str(img) { n_img = 1; }
+        else if jdoc::is_arr(img) {
+            for i in jdoc::len(img) {
+                if !jdoc::is_str(jdoc::at(img, i)) { fail(ErrorKind.InvalidRequest, "\"image\" array elements must be strings"); }
+            }
+            n_img = jdoc::len(img);
+        } else if !jdoc::is_null(img) { fail(ErrorKind.InvalidRequest, "\"image\" must be a string or an array of strings"); }
+        return n_img;
+    }
+    var query: u8[>..] = [];
+    if !jdoc::contains(body, "query") { fail(ErrorKind.InvalidRequest, "\"query\" must be provided"); }
+    let q_img = parse_item(jdoc::get(body, "query"), query);
+    var docs_v = jdoc::get(body, "documents");
+    if jdoc::is_null(docs_v) { docs_v = jdoc::get(body, "texts"); }
+    if !jdoc::is_arr(docs_v) || jdoc::len(docs_v) == 0 { fail(ErrorKind.InvalidRequest, "\"documents\" must be a non-empty array of strings or objects"); }
+    var docs: u8[>..] = [];          // each document's text, NUL-ended
+    var images = q_img > 0;
+    for i in jdoc::len(docs_v) {
+        var d: u8[>..] = [];
+        if parse_item(jdoc::at(docs_v, i), d) > 0 { images = true; }
+        docs.append(d);
+        docs.push(0);
+    }
+    let n_docs = jdoc::len(docs_v);
+    let tn = jdoc::get(body, "top_n");
+    let top_n = if json_int_ok(tn) { int_val(tn) } else { n_docs };
+    if top_n < 0 { fail(ErrorKind.InvalidRequest, "\"top_n\" must be >= 0"); }
+    if images && !mm { fail(ErrorKind.InvalidRequest, "multimodal rerank input requires --mmproj"); }
+    if images { fail(ErrorKind.NotSupported, "images in rerank input are not supported yet"); }
+    // format_prompt_rerank for each document
+    var tmpl: u8[>..] = [];
+    let has_tmpl = sampler::meta_str(m.meta, "tokenizer.chat_template.rerank", tmpl);
+    var all: i32[>..] = [];
+    var lens: i64[>..] = [];
+    for i in n_docs {
+        let doc = nth(docs, i);
+        var toks: i32[>..] = [];
+        if has_tmpl {
+            // format_rerank_template: each {query} and {document}, in one pass
+            var prompt: u8[>..] = [];
+            var k = 0;
+            while k < tmpl.len {
+                if k + 7 <= tmpl.len && tmpl[k..k + 7] == "{query}" { prompt.append(query); k += 7; }
+                else if k + 10 <= tmpl.len && tmpl[k..k + 10] == "{document}" { prompt.append(doc); k += 10; }
+                else { prompt.push(tmpl[k]); k++; }
+            }
+            vocab::tokenize(prompt, false, true, toks);
+        } else {
+            var qt: i32[>..] = [];
+            vocab::tokenize(query, false, false, qt);
+            var dt2: i32[>..] = [];
+            vocab::tokenize(doc, false, false, dt2);
+            let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { vocab::special_eos_id } else { vocab::special_sep_id };
+            if vocab::add_bos { toks.push(vocab::special_bos_id); }
+            toks.append(qt);
+            if vocab::add_eos { toks.push(eos); }
+            if vocab::add_sep { toks.push(vocab::special_sep_id); }
+            toks.append(dt2);
+            if vocab::add_eos { toks.push(eos); }
+        }
+        // a causal reranker's task can be split: only the context bounds it
+        if toks.len >= n_ctx_slot() {
+            exceed_n_prompt = toks.len;
+            exceed_n_ctx = n_ctx_slot();
+            fail(ErrorKind.ExceedContext, str("request (", toks.len, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
+        }
+        all.append(toks);
+        lens.push(toks.len);
+    }
+    let id = n_embd_reqs;
+    n_embd_reqs++;
+    var model: u8[>..] = [];
+    model.append(jdoc::get_str(body, "model", model_name));
+    let mrun = embd_text.alloc_copy(model);
+    let drun = embd_text.alloc_copy(docs);
+    embd_reqs.push(EmbdReq { id: id, n: n_docs, oai: false, b64: false, norm: -1,
+                             model_at: embd_text.items.range_index(mrun), model_len: mrun.len,
+                             w: Waiting { reply: reply_to, piece: reply_piece, job: reply_job },
+                             rerank: true, tei: tei, return_text: tei && jdoc::get_bool(body, "return_text", false), top_n: top_n,
+                             docs_at: embd_text.items.range_index(drun), docs_len: drun.len });
+    var at = 0;
+    for n, i in lens {
+        let run = embd_tokens.alloc_copy(all[at..at + n]);
+        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len });
+        at += n;
+    }
+    launch_embd_tasks();
+}
+
+// send_rerank: the rerank task of slot s, its score the first of its
+// sequence's row (-1e6 without one); with all of its request's, the
+// response (format_response_rerank).
+fn send_rerank(s: i64) {
+    let e = context::embeddings_seq(s);
+    let score: f32 = if e.len > 0 { e[0] } else { -1e6 };
+    let req = slots[s].embd_req;
+    let idx = slots[s].embd_index;
+    embd_outs.push(EmbdOut { req: req, index: idx, at: 0, len: 0, score: score, n_tokens: n_prompt });
+    let ri = embd_req_at(req);
+    embd_reqs[ri].n_done++;
+    slots[s].embd_req = -1;
+    forget(s);
+    if embd_reqs[ri].n_done == embd_reqs[ri].n {
+        let r = embd_reqs[ri];
+        // the scores by index, then sorted, highest first
+        var order: i64[>..] = [];
+        var n_tokens = 0;
+        for i in r.n {
+            for k in embd_outs.len {
+                guard embd_outs[k].req == req && embd_outs[k].index == i else { continue; }
+                order.push(k);
+                n_tokens += embd_outs[k].n_tokens;
+            }
+        }
+        stable_sort(order) { a, b => embd_outs[a].score > embd_outs[b].score };
+        let label = if r.tei { "score" } else { "relevance_score" };
+        let docs = embd_text.items[r.docs_at..r.docs_at + r.docs_len];
+        var results: u8[>..] = [];
+        results.push('[');
+        for oi, j in order {
+            guard j < r.top_n else { break; }
+            if j > 0 { results.push(','); }
+            results.push('{');
+            ki(results, "index", embd_outs[oi].index);
+            k(results, label);
+            jdoc::put_f32(results, embd_outs[oi].score);
+            if r.return_text { ks(results, "text", nth(docs, embd_outs[oi].index)); }
+            results.push('}');
+        }
+        results.push(']');
+        var o: u8[>..] = [];
+        if r.tei {
+            o.append(results);
+        } else {
+            o.push('{');
+            ks(o, "model", embd_text.items[r.model_at..r.model_at + r.model_len]);
+            ks(o, "object", "list");
+            k(o, "usage");
+            o.push('{');
+            ki(o, "prompt_tokens", n_tokens);
+            ki(o, "total_tokens", n_tokens);
+            o.push('}');
+            kraw(o, "results", results);
+            o.push('}');
+        }
+        respond_json(o);
+        var j = embd_outs.len - 1;
+        while j >= 0 {
+            if embd_outs[j].req == req { embd_outs.remove_at(j); }
+            j--;
+        }
+        embd_text.free_slice(embd_text.items[r.model_at..r.model_at + r.model_len]);
+        embd_text.free_slice(embd_text.items[r.docs_at..r.docs_at + r.docs_len]);
+        embd_reqs.remove_at(ri);
+    }
+    release(s);
+}
+
 // The embeddings requests whose tasks are at work, and their tasks that wait
 // for a slot (process_single_task defers them), in order; the text of the
 // requests' model names and of the answers, and the tasks' tokens.
 struct EmbdReq { id: i64, n: i64, n_done: i64 = 0, n_tokens: i64 = 0, oai: bool, b64: bool, norm: i64,
-                 model_at: i64, model_len: i64, w: Waiting }
+                 model_at: i64, model_len: i64, w: Waiting,
+                 // a rerank request: TEI's format (else Jina's), its documents' texts (NUL-ended) to return, top_n
+                 rerank: bool = false, tei: bool = false, return_text: bool = false, top_n: i64 = 0,
+                 docs_at: i64 = 0, docs_len: i64 = 0 }
 struct EmbdTask { req: i64, index: i64, at: i64, len: i64 }
-// an answer: its request, its index and its JSON in embd_text
-struct EmbdOut { req: i64, index: i64, at: i64, len: i64 }
+// an answer: its request, its index and its JSON in embd_text; a rerank's score and tokens
+struct EmbdOut { req: i64, index: i64, at: i64, len: i64, score: f32 = 0.0, n_tokens: i64 = 0 }
 var embd_reqs: EmbdReq[>..] = [];
 var embd_tasks: EmbdTask[>..] = [];
 var embd_outs: EmbdOut[>..] = [];
@@ -5236,7 +5432,7 @@ fn launch_embd_tasks() {
         t_embd_norm = r.norm;
         t_embd_model.clear();
         t_embd_model.append(embd_text.items[r.model_at..r.model_at + r.model_len]);
-        t_kind = TaskKind.Embedding;
+        t_kind = if r.rerank { TaskKind.Rerank } else { TaskKind.Embedding };
         start(tokens);
         slots[loaded].embd_req = et.req;
         slots[loaded].embd_index = et.index;
@@ -5250,6 +5446,10 @@ fn launch_embd_tasks() {
 // no task reuses it).
 fn send_embedding(s: i64, seqs_sub: const u64[:]) {
     load(s);
+    if slots[s].kind == TaskKind.Rerank {
+        send_rerank(s);
+        return;
+    }
     let n_embd = m.hp.n_embd as i64;
     let bit: u64 = 1 << s as! u64;
     var vecs: u8[>..] = [];         // the vectors, JSON arrays joined by commas
@@ -6629,6 +6829,7 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/infill" { route_infill(); }
         else if post && (path == "/embedding" || path == "/embeddings") { route_embeddings(false); }
         else if post && path == "/v1/embeddings" { route_embeddings(true); }
+        else if post && (path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking") { route_rerank(); }
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
@@ -6812,6 +7013,7 @@ fn route(cx) {
     let slot = method == "POST" && (path == "/completion" || path == "/completions" || path == "/v1/completions" ||
                                     path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" || path == "/infill" ||
                                     path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
+                                    path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
                                     path == "/responses" || path == "/v1/responses");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {

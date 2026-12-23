@@ -107,7 +107,7 @@ fn resolve_pooling(asked: i64, hp: model::HParams&) -> Pooling {
 
 // llm_graph_pools_spans: the pooling that makes one row per sequence.
 fn pools(c: Context&) -> bool {
-    return c.embeddings && (c.pooling == Pooling.Mean || c.pooling == Pooling.Cls || c.pooling == Pooling.Last);
+    return c.embeddings && c.pooling != Pooling.None;
 }
 
 // With pooling, each sequence's row of the last decode (embd_seq): embd_seq_n
@@ -11257,6 +11257,7 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                n_slice_outputs: i64,    // gemma4 prunes: the most outputs of a slice
                embd: bool,              // embeddings in place of tokens
                pooled: bool = false,    // a row per sequence (pools)
+               n_rank: i64 = 0,         // rank pooling: the ubatch's sequences, a row each
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
                msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
                kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
@@ -11543,6 +11544,18 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             b.inp.pool_mean = ggml::new_tensor_2d(b.ctx, ggml::TYPE_F32, sh.n_tokens, c.n_pool);
             ggml::set_input(b.inp.pool_mean);
             b.t_pooled = ggml::mul_mat(b.ctx, ggml::cont(b.ctx, ggml::transpose(b.ctx, b.t_embd)), b.inp.pool_mean);
+        } else if c.pooling == Pooling.Rank {
+            // a row per sequence of the ubatch, its last token's (a causal reranker), through
+            // the classifier's head; qwen3's scores are a softmax
+            b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, sh.n_rank);
+            ggml::set_input(b.inp.pool_cls);
+            var cur = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
+            if m.cls_out.p != 0 {
+                cur = mm(b, m.cls_out, cur);
+                if m.cls_out_b.p != 0 { cur = ggml::add(b.ctx, cur, m.cls_out_b); }
+            }
+            if m.hp.arch == model::Arch.Qwen3 || m.hp.arch == model::Arch.Qwen3vl { cur = ggml::soft_max(b.ctx, cur); }
+            b.t_pooled = cur;
         } else {
             b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, c.n_pool);
             ggml::set_input(b.inp.pool_cls);
@@ -11668,6 +11681,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         n_slice_outputs: 0,
         embd: embd.len > 0,
         pooled: pools(c),
+        n_rank: if pools(c) && c.pooling == Pooling.Rank { popcount(seqs_all(seqs)) } else { 0 },
         // the one recurrent state is set to zero before its first ubatch (find_slot's rs_z)
         rs_z: if c.rs_has_state { -1 } else { 0 },
         msa_n_ps: msa_positions(c, m),
@@ -11716,7 +11730,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }   // bloom reads no positions
     if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }   // gemma4 prunes without it
-    if sh.pooled { set_pooling(c, b, pos, seqs); }
+    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank); }
     if ggml::allocated(b.inp.kv_idxs) { ggml::backend_set_i64(b.inp.kv_idxs, idxs); }   // no attention: no cache cells
     if b.inp.kv_idxs_swa.p != 0 && ggml::allocated(b.inp.kv_idxs_swa) { ggml::backend_set_i64(b.inp.kv_idxs_swa, idxs_swa); }
     if b.inp.v_idxs.p != 0 && ggml::allocated(b.inp.v_idxs) {
@@ -11897,7 +11911,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
 // ubatch: a sequence's row is its place among the ubatch's sequences, in
 // order (seq_idx). Mean weighs each of its tokens by one over their number;
 // cls takes its first position's row, last its last's.
-fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:]) {
+fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_rank: i64) {
     let n_tokens = seqs.len;
     var all: u64 = 0;
     for bits in seqs { all |= bits; }
@@ -11918,11 +11932,13 @@ fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:]) {
         ggml::backend_set_f32(b.inp.pool_mean, data);
         return;
     }
-    let last = c.pooling == Pooling.Last;
+    // rank pooling (a causal reranker's) reads the last token too, into a row for each of the ubatch's sequences
+    let last = c.pooling == Pooling.Last || c.pooling == Pooling.Rank;
+    let n_rows = if c.pooling == Pooling.Rank { n_rank } else { c.n_pool };
     var target_pos: i64[>..] = [];
     var target_row: i64[>..] = [];
-    target_pos.resize(c.n_pool, -1);
-    target_row.resize(c.n_pool, -1);
+    target_pos.resize(n_rows, -1);
+    target_row.resize(n_rows, -1);
     for bits, i in seqs {
         for s in 64 {
             guard (bits >> s as! u64) & 1 != 0 else { continue; }
@@ -11934,7 +11950,7 @@ fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:]) {
         }
     }
     var data: i32[>..] = [];
-    data.resize(c.n_pool, 0);
+    data.resize(n_rows, 0);
     for r, k in target_row { if r >= 0 { data[k] = r as i32; } }
     ggml::backend_set_i32(b.inp.pool_cls, data);
 }

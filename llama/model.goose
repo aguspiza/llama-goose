@@ -59,6 +59,7 @@ enum Arch {
 struct HParams {
     arch: Arch,
     pooling_type: i64 = -1,      // the model's pooling (llama_pooling_type), -1 unspecified
+    n_cls_out: i64 = 1,          // a classifier's outputs: its labels', else one
     n_ctx_train: u32,
     n_embd: u32,
     n_layer: u32,
@@ -588,6 +589,8 @@ struct Model {
     output_norm_b: ggml::Tensor,
     output: ggml::Tensor,
     output_b: ggml::Tensor,
+    cls_out: ggml::Tensor,       // a classifier's (a reranker's) output projection, and its bias
+    cls_out_b: ggml::Tensor,
     res_scale_in: ggml::Tensor,  // zaya1: the embeddings' scale and bias
     res_scale_in_b: ggml::Tensor,
     output_res_score: ggml::Tensor,  // zonos3
@@ -1183,6 +1186,8 @@ fn load_hparams(m: Model&) {
     {
         var pt: u32 = 0;
         if get_u32(m, "pooling_type", pt, false) { hp.pooling_type = pt; }
+        let n_labels = arr_len(m, "classifier.output_labels");
+        if n_labels > 0 { hp.n_cls_out = n_labels; }
     }
     {
         var used: u32[..512] = [];
@@ -3642,6 +3647,12 @@ fn load_hparams_raon1(m: Model&) {
 }
 
 // The length of an array key of the architecture, -1 when missing.
+// llama_model_cls_label: the classifier's label i, empty if it has none.
+fn cls_label(m: Model&, i: i64, out: u8[>..]&) {
+    let id = gguf::find_key(m.meta, akey(m, "classifier.output_labels"));
+    if id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY && i < gguf::get_arr_n(m.meta, id) { gguf::get_arr_str(m.meta, id, i, out); }
+}
+
 fn arr_len(m: Model&, key: const u8[:]) -> i64 {
     let id = gguf::find_key(m.meta, akey(m, key));
     return if id >= 0 && gguf::get_kv_type(m.meta, id) == gguf::ARRAY { gguf::get_arr_n(m.meta, id) } else { -1 };
@@ -4385,9 +4396,8 @@ fn load_tensors_qwen(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output = tensor(m, "output.weight", false);
     if m.hp.arch == Arch.Qwen2 || m.hp.arch == Arch.Qwen2vl { m.output_b = tensor(m, "output.bias", false); }
-    // qwen3's and qwen3vl's classifier, loaded as llama.cpp loads it: only
-    // rank pooling reads it, and the port has no pooling
-    if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Aion || m.hp.arch == Arch.Qwen3vl { tensor(m, "cls.output.weight", false); }
+    // qwen3's and qwen3vl's classifier, which rank pooling reads (a reranker's)
+    if m.hp.arch == Arch.Qwen3 || m.hp.arch == Arch.Aion || m.hp.arch == Arch.Qwen3vl { m.cls_out = tensor(m, "cls.output.weight", false); }
     if m.output.p == 0 {
         if m.hp.arch == Arch.Qwen2moe { abort("missing tensor 'output.weight'"); }   // required there
         m.output = m.tok_embd;
