@@ -11097,6 +11097,7 @@ fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
     logits.clear();
     var row: f32[>..] = [];
     var outs: i32[>..] = [];
+    var embd_all: f32[>..] = [];     // without pooling, every ubatch's hidden states (llama_context's embd)
     var start = 0;
     var k0 = 0;
     while start < tokens.len {
@@ -11104,6 +11105,7 @@ fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
         outs.clear();
         for j in end - start { outs.push(j as i32); }
         decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
+        if !pools(c) && (end < tokens.len || start > 0) { embd_all.append(embd_out); }
         let n_vocab = row.len / outs.len;
         // the rows asked for, or the batch's last token's
         while k0 < outputs.len && outputs[k0] < end {
@@ -11113,6 +11115,10 @@ fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
         }
         if outputs.len == 0 && end == tokens.len { logits.append(row[(end - start - 1) * n_vocab..]); }
         start = end;
+    }
+    if embd_all.len > 0 {
+        embd_out.clear();
+        embd_out.append(embd_all);
     }
     c.n_past = seq_pos_max(0) + 1;
 }

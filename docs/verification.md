@@ -1331,17 +1331,26 @@ outputs every token's hidden state for that batch (`llama_set_embeddings`)
 and pools it; with `--embeddings` the outputs of a batch are its tokens
 (`n_outputs_max`).
 
-`scripts/compare-embeddings.py` sends 21 requests to both (Qwen3 0.6B),
-with each pooling (mean, cls, last, none): the three routes, a text, an
-array of one, tokens, base64, each normalization, a model's name,
-completions before and after, and the errors (no input, a wrong format,
-an empty input, an input longer than a ubatch); a server without
-`--embeddings` refuses them alike. The responses are the same, and
-compare-server's 31 requests still are.
+Several inputs in one request are a task each (`rd.post_tasks`), given
+the free slots in their order (`get_available_slot`) and decoded in one
+batch, as llama-server does, since a batch's sums are not the same for
+other neighbours; those beyond the slots wait for one (deferred), and the
+answers are put back in the inputs' order. The errors a task would fail
+with are found first, in their order. Without pooling a batch of several
+ubatches keeps the hidden states of all of them, as llama.cpp's output
+buffer does.
 
-Not yet: several inputs in one request (llama-server makes a task of each,
-decoded in one batch), the OAI content parts (images, audio), and
-`/rerank` (rank pooling, which needs a reranker model).
+`scripts/compare-embeddings.py` sends 28 requests to both (Qwen3 0.6B),
+with each pooling (mean, cls, last, none): the three routes, a text, an
+array of one, tokens, base64, each normalization, a model's name, three
+inputs, six (more than the slots), arrays of tokens, completions before,
+between and after, and the errors (no input, a wrong format, an empty
+input, an input longer than a ubatch, alone and among others); a server
+without `--embeddings` refuses them alike. The responses are the same,
+and compare-server's 31 requests still are.
+
+Not yet: the OAI content parts (images, audio), and `/rerank` (rank
+pooling, which needs a reranker model).
 
 ## tools/mtmd_cli
 

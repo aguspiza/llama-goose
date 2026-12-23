@@ -293,6 +293,8 @@ struct Slot {
     n_drafted: i64 = 0,             // the tokens drafted in it, and those the model gave too
     n_accepted: i64 = 0,
     kind: TaskKind = TaskKind.Completion,   // its request's task
+    embd_req: i64 = -1,             // an embeddings request's task: the request (embd_reqs' id), and its input
+    embd_index: i64 = 0,
 }
 var slots: Slot[>..] = [];
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
@@ -5107,30 +5109,118 @@ fn route_embeddings(oai: bool) {
         if f == "base64" { t_embd_b64 = true; }
         else if f != "float" { fail(ErrorKind.InvalidRequest, "The format to return the embeddings in. Can be either float or base64"); }
     }
-    // an array of inputs, unless it holds tokens
-    var entry = prompt;
+    // the inputs: an array of them, unless it holds tokens
+    var entries: i64[>..] = [];
     if jdoc::is_arr(prompt) && !has_number(prompt) {
-        if jdoc::len(prompt) == 0 { fail(ErrorKind.InvalidRequest, "\"input\" must not be empty"); }
-        if jdoc::len(prompt) > 1 { fail(ErrorKind.NotSupported, "several inputs in one request are not supported yet"); }
-        entry = jdoc::at(prompt, 0);
+        for i in jdoc::len(prompt) { entries.push(jdoc::at(prompt, i)); }
+    } else {
+        entries.push(prompt);
     }
-    if jdoc::is_obj(entry) && jdoc::contains(entry, "content") { fail(ErrorKind.NotSupported, "OAI content parts in embeddings are not supported yet"); }
-    var tokens: i32[>..] = [];
-    if jdoc::is_obj(entry) { subprompt_object(entry, tokens); } else { tokenize_mixed(entry, true, true, tokens); }
-    if tokens.len == 0 { fail(ErrorKind.InvalidRequest, "Input content cannot be empty"); }
-    for t in tokens {
-        if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
+    var all: i32[>..] = [];
+    var lens: i64[>..] = [];
+    for e in entries {
+        if jdoc::is_obj(e) && jdoc::contains(e, "content") { fail(ErrorKind.NotSupported, "OAI content parts in embeddings are not supported yet"); }
+        var tokens: i32[>..] = [];
+        if jdoc::is_obj(e) { subprompt_object(e, tokens); } else { tokenize_mixed(e, true, true, tokens); }
+        all.append(tokens);
+        lens.push(tokens.len);
     }
+    if entries.len == 0 { fail(ErrorKind.InvalidRequest, "\"input\" must not be empty"); }
+    for n in lens { if n == 0 { fail(ErrorKind.InvalidRequest, "Input content cannot be empty"); } }
     t_embd_norm = arg::params.embd_normalize;
     let en = jdoc::get(body, "embd_normalize");
     if en >= 0 {
         if !jdoc::is_num(en) && !jdoc::is_bool(en) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be number, but is ", kind_name(en))); }
         t_embd_norm = int_val(en);
     }
-    t_embd_model.clear();
-    t_embd_model.append(jdoc::get_str(body, "model", model_name));
-    t_kind = TaskKind.Embedding;
-    start(tokens);
+    // what the tasks would fail with, in their order, before any is given a slot
+    var at = 0;
+    for n in lens {
+        for t in all[at..at + n] {
+            if t < 0 || t >= vocab::n_tokens() { fail(ErrorKind.InvalidRequest, "Prompt contains invalid tokens"); }
+        }
+        if c.pooling != context::Pooling.Last {
+            if n > c.n_ubatch {
+                fail(ErrorKind.InvalidRequest, str("input (", n, " tokens) is too large to process. increase the physical batch size (current batch size: ", c.n_ubatch, ")"));
+            }
+            if n > n_ctx_slot() {
+                exceed_n_prompt = n;
+                exceed_n_ctx = n_ctx_slot();
+                fail(ErrorKind.ExceedContext, str("input (", n, " tokens) is larger than the max context size (", n_ctx_slot(), " tokens). skipping"));
+            }
+        } else if n >= n_ctx_slot() {
+            exceed_n_prompt = n;
+            exceed_n_ctx = n_ctx_slot();
+            fail(ErrorKind.ExceedContext, str("request (", n, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
+        }
+        at += n;
+    }
+    // a task for each input (rd.post_tasks), given a slot as one is free
+    let id = n_embd_reqs;
+    n_embd_reqs++;
+    var model: u8[>..] = [];
+    model.append(jdoc::get_str(body, "model", model_name));
+    let mrun = embd_text.alloc_copy(model);
+    embd_reqs.push(EmbdReq { id: id, n: entries.len, oai: t_res_type == ResponseKind.OaiEmbd, b64: t_embd_b64, norm: t_embd_norm,
+                             model_at: embd_text.items.range_index(mrun), model_len: mrun.len,
+                             w: Waiting { reply: reply_to, piece: reply_piece, job: reply_job } });
+    at = 0;
+    for n, i in lens {
+        let run = embd_tokens.alloc_copy(all[at..at + n]);
+        embd_tasks.push(EmbdTask { req: id, index: i, at: embd_tokens.items.range_index(run), len: run.len });
+        at += n;
+    }
+    launch_embd_tasks();
+}
+
+// The embeddings requests whose tasks are at work, and their tasks that wait
+// for a slot (process_single_task defers them), in order; the text of the
+// requests' model names and of the answers, and the tasks' tokens.
+struct EmbdReq { id: i64, n: i64, n_done: i64 = 0, n_tokens: i64 = 0, oai: bool, b64: bool, norm: i64,
+                 model_at: i64, model_len: i64, w: Waiting }
+struct EmbdTask { req: i64, index: i64, at: i64, len: i64 }
+// an answer: its request, its index and its JSON in embd_text
+struct EmbdOut { req: i64, index: i64, at: i64, len: i64 }
+var embd_reqs: EmbdReq[>..] = [];
+var embd_tasks: EmbdTask[>..] = [];
+var embd_outs: EmbdOut[>..] = [];
+var embd_text = slice_pool<u8> {};
+var embd_tokens = slice_pool<i32> {};
+var n_embd_reqs = 0;
+
+fn embd_req_at(id: i64) -> i64 {
+    for r, i in embd_reqs { if r.id == id { return i; } }
+    return -1;
+}
+
+// The waiting tasks of embeddings requests, each given a free slot in their
+// order, with its request's parameters and reply.
+fn launch_embd_tasks() {
+    while embd_tasks.len > 0 && any_free() {
+        let et = embd_tasks[0];
+        embd_tasks.remove_at(0);
+        var tokens: i32[>..] = [];
+        tokens.append(embd_tokens.items[et.at..et.at + et.len]);
+        embd_tokens.free_slice(embd_tokens.items[et.at..et.at + et.len]);
+        let ri = embd_req_at(et.req);
+        guard ri >= 0 && http::mail_live(embd_reqs[ri].w.reply) else { continue; }
+        let r = embd_reqs[ri];
+        unload();
+        reply_to = r.w.reply;
+        reply_piece = r.w.piece;
+        reply_job = r.w.job;
+        streaming = false;
+        client_gone = false;
+        reset_task(if r.oai { ResponseKind.OaiEmbd } else { ResponseKind.None });
+        t_embd_b64 = r.b64;
+        t_embd_norm = r.norm;
+        t_embd_model.clear();
+        t_embd_model.append(embd_text.items[r.model_at..r.model_at + r.model_len]);
+        t_kind = TaskKind.Embedding;
+        start(tokens);
+        slots[loaded].embd_req = et.req;
+        slots[loaded].embd_index = et.index;
+    }
 }
 
 // send_embedding: the embedding task of slot s, from the batch its prompt
@@ -5166,37 +5256,72 @@ fn send_embedding(s: i64, seqs_sub: const u64[:]) {
         if e.len == n_embd { embd::normalize(e, v, t_embd_norm); }
         add_vec(v);
     }
-    var o: u8[>..] = [];
+    // its answer (server_task_result_embd), kept with its request's others
+    let idx = slots[s].embd_index;
+    var e: u8[>..] = [];
+    e.push('{');
     if t_res_type == ResponseKind.OaiEmbd {
-        o.push('{');
-        ks(o, "model", t_embd_model);
-        ks(o, "object", "list");
-        k(o, "usage");
-        o.push('{');
-        ki(o, "prompt_tokens", n_prompt);
-        ki(o, "total_tokens", n_prompt);
-        o.push('}');
-        k(o, "data");
-        o.append("[{");
         if t_embd_b64 {
             var b: u8[>..] = [];
             base64::encode(b, bytes_of(first));
-            ks(o, "embedding", b);
+            ks(e, "embedding", b);
         } else {
-            kraw(o, "embedding", str("[", vecs[1..vecs.len - 1], "]"));
+            kraw(e, "embedding", str("[", vecs[1..vecs.len - 1], "]"));
         }
-        ki(o, "index", 0);
-        ks(o, "object", "embedding");
-        if t_embd_b64 { ks(o, "encoding_format", "base64"); }
-        o.append("}]}");
+        ki(e, "index", idx);
+        ks(e, "object", "embedding");
+        if t_embd_b64 { ks(e, "encoding_format", "base64"); }
     } else {
-        o.append("[{");
-        ki(o, "index", 0);
-        kraw(o, "embedding", str("[", vecs, "]"));
-        o.append("}]");
+        ki(e, "index", idx);
+        kraw(e, "embedding", str("[", vecs, "]"));
     }
-    respond_json(o);
+    e.push('}');
+    let req = slots[s].embd_req;
+    let run = embd_text.alloc_copy(e);
+    embd_outs.push(EmbdOut { req: req, index: idx, at: embd_text.items.range_index(run), len: run.len });
+    let ri = embd_req_at(req);
+    embd_reqs[ri].n_done++;
+    embd_reqs[ri].n_tokens += n_prompt;
+    slots[s].embd_req = -1;
     forget(s);
+    if embd_reqs[ri].n_done == embd_reqs[ri].n {
+        // all of them: the response, the answers by index (wait_for_all, format_embeddings_response_oaicompat)
+        let r = embd_reqs[ri];
+        var items: u8[>..] = [];
+        for i in r.n {
+            for k in embd_outs.len {
+                guard embd_outs[k].req == req && embd_outs[k].index == i else { continue; }
+                if items.len > 0 { items.push(','); }
+                items.append(embd_text.items[embd_outs[k].at..embd_outs[k].at + embd_outs[k].len]);
+            }
+        }
+        var o: u8[>..] = [];
+        if r.oai {
+            o.push('{');
+            ks(o, "model", t_embd_model);
+            ks(o, "object", "list");
+            k(o, "usage");
+            o.push('{');
+            ki(o, "prompt_tokens", r.n_tokens);
+            ki(o, "total_tokens", r.n_tokens);
+            o.push('}');
+            kraw(o, "data", str("[", items, "]"));
+            o.push('}');
+        } else {
+            o.append(str("[", items, "]"));
+        }
+        respond_json(o);
+        var k = embd_outs.len - 1;
+        while k >= 0 {
+            if embd_outs[k].req == req {
+                embd_text.free_slice(embd_text.items[embd_outs[k].at..embd_outs[k].at + embd_outs[k].len]);
+                embd_outs.remove_at(k);
+            }
+            k--;
+        }
+        embd_text.free_slice(embd_text.items[r.model_at..r.model_at + r.model_len]);
+        embd_reqs.remove_at(ri);
+    }
     release(s);
 }
 
@@ -6606,8 +6731,12 @@ fn serve(w: Waiting) {
 fn engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     while !http::mail_stopped(box) {
-        if !any_busy() { http::mail_wait(box, -1); }
+        // nothing at work: a job to wait for, unless tasks wait for a slot
+        if !any_busy() && embd_tasks.len == 0 { http::mail_wait(box, -1); }
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => run(u, a); }; };
+        // the tasks of embeddings requests at work first, then the requests that wait
+        fn launch() { launch_embd_tasks(); }
+        exception::try<Fail>(launch) { f => send_error(f.kind, fail_msg); };
         var served = 0;
         while served < waiting.len && any_free() && !any_paused() { serve(waiting[served]); served++; }
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }

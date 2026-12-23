@@ -56,6 +56,14 @@ def cases():
         yield "/embedding", {"content": hi, "embd_normalize": norm}
     yield "/completion", done
     yield "/embedding", {"content": "Short."}
+    # several inputs: a task each, in one batch, more than the slots waiting for one
+    three = [hi, "A second, longer sentence about the weather today.", "Third."]
+    yield "/v1/embeddings", {"input": three}
+    yield "/embedding", {"content": three}
+    yield "/v1/embeddings", {"input": three + ["Four.", "Five is here.", "And six"]}
+    yield "/v1/embeddings", {"input": [[9707, 1879], [785, 3974, 13876]]}
+    yield "/v1/embeddings", {"input": three, "encoding_format": "base64"}
+    yield "/completion", done
     # errors
     yield "/v1/embeddings", {}
     yield "/v1/embeddings", {"input": hi, "encoding_format": "yaml"}
@@ -64,6 +72,8 @@ def cases():
     yield "/v1/embeddings", {"input": ""}
     yield "/v1/embeddings", {"input": hi, "embd_normalize": "x"}
     yield "/v1/embeddings", {"input": hi * 200}
+    yield "/v1/embeddings", {"input": [hi, ""]}
+    yield "/v1/embeddings", {"input": [hi, hi * 200]}
 
 
 def main():
