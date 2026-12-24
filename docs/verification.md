@@ -1544,8 +1544,7 @@ smollm3, bloom, phi-3, internlm2).
 
 ## tools/perplexity
 
-`tools/perplexity` is llama-perplexity's default mode (one sequence per
-batch). Over the first chunks of llama.cpp's README at `-c 512`, with
+`tools/perplexity` is llama-perplexity's default mode. Over the first chunks of llama.cpp's README at `-c 512`, with
 `-b 512` and `-b 128`, it prints the same perplexities as llama-perplexity
 for all three architectures. It scores the logits on a pool of Goose
 threads, as llama.cpp does with its own; with gemma3's 262k-token
@@ -1554,10 +1553,16 @@ llama-perplexity's (4.9 s against 5.4 s for gemma-3-270m, 4 chunks).
 Both tools default to llama.cpp's thread count (half the logical CPUs
 above 4); `-t` sets it. Its stdout is llama-perplexity's but for the ETA's
 time (the ETA after the first chunk, the chunks, the blank lines), and
-"Final estimate" goes to stderr, as `LOG_INF`. Still apart: llama.cpp puts
-`n_batch / n_ctx` chunks in a batch, one sequence each (`n_seq=16` with
-`-c 128`), where the port decodes one (`n_seq=1`, `batch_size` the
-context's); the perplexities are the same.
+"Final estimate" goes to stderr, as `LOG_INF`. `n_batch / n_ctx` chunks go
+in one batch, a sequence each in a context of that many times `n_ctx`, as
+llama.cpp packs them; a recurrent model or T5 holds one sequence in the
+port, so for them it stops and asks for `-b` at most `-c`, as imatrix
+does. Against llama-perplexity, Qwen3 0.6B and gemma-3-270m on llama.cpp's
+README: `-c 128` (16 chunks a batch), `-c 512` (4), `-b 512` (1), `-b 128`
+(4 batches a chunk), `-c 256 -b 1024 -t 4`: every chunk's perplexity and
+the final estimate the same, and the line that states `n_ctx`,
+`batch_size` and `n_seq`; the time of 32 chunks of 128 with gemma-3-270m,
+three runs each, alternating, 5.9 to 6.5 s against 5.8 to 5.9 s.
 
 ## tools/batched and tools/parallel
 
