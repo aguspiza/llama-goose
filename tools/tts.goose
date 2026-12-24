@@ -27,6 +27,7 @@ import common.download;
 import common.fit;
 import common.console;
 import common.arg;
+import common.cvec;
 import mtmd from "../mtmd";
 import ggml.gguf;
 
@@ -80,6 +81,7 @@ fn main() {
         n_batch = p.n_ubatch;
     }
     context::init(c, m, n_ctx_fit);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     n_batch = min(n_batch, c.n_ctx);     // llama_context's n_batch: at most n_ctx
     sampler::apply_model_defaults(sp, m.meta);
     var ch = sampler::Chain { .. };

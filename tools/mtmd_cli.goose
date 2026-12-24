@@ -25,6 +25,7 @@ import common.download;
 import common.fit;
 import common.console;
 import common.arg;
+import common.cvec;
 import mtmd from "../mtmd";
 
 fn fail(msg: const u8[:]) {
@@ -73,6 +74,7 @@ fn main() {
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     context::init(c, m, n_ctx_fit);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     sampler::apply_model_defaults(sp, m.meta);
     var ch = sampler::Chain { .. };
     sampler::init(ch, sp);

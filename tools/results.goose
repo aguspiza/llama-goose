@@ -20,6 +20,7 @@ import common.console;
 import common.number;
 import common.fit;
 import common.arg;
+import common.cvec;
 
 // mse(a, b) / mse(a, 0), each term as C computes it: the floats' products,
 // summed in double
@@ -65,6 +66,7 @@ fn main() {
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
     context::init(c, m, n_ctx);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     let n_vocab = vocab::n_tokens();
 
     // get_logits: the prompt with BOS as the vocab adds it, every token an output

@@ -26,6 +26,7 @@ import common from "../common";
 import common.download;
 import common.console;
 import common.arg;
+import common.cvec;
 import common.fit;
 import common.number;
 import eval_hook from "./eval_hook";
@@ -360,6 +361,7 @@ fn main() {
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
     context::init(c, m, n_ctx);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     // pass the callback to the backend scheduler
     eval_hook::set(c.sched);
 

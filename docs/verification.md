@@ -79,8 +79,7 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 
 The differences, all known:
 
-- The options of what is not ported (LoRA, control vectors outside
-  completion, perplexity, embedding, parallel, imatrix and the server, speculative
+- The options of what is not ported (LoRA, speculative
   decoding outside the server, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
@@ -1206,8 +1205,11 @@ order they finish, the port adds the rows in order.
 ## Control vectors (--control-vector)
 
 `--control-vector FNAME`, `--control-vector-scaled FNAME:SCALE` (comma
-lists) and `--control-vector-layer-range START END`, in `tools/completion`,
-`perplexity`, `embedding`, `parallel`, `imatrix` and the server: the files' `direction.N` tensors read and summed by their
+lists) and `--control-vector-layer-range START END`, taken by every
+program as llama.cpp's and applied by those that call
+`common_init_from_params` there (`tools/completion`, `perplexity`,
+`embedding`, `parallel`, `imatrix`, `mtmd_cli`, `tts`, `results`,
+`cvector_generator`, the server and `cli` through it): the files' `direction.N` tensors read and summed by their
 strengths (`common_control_vector_load`), then, after the context is made,
 a tensor for each layer but the first in its layer's buffer, zero where the
 files give none, added to that layer's output from START (1) to END (the
@@ -1232,7 +1234,16 @@ the same warnings on stderr. The server with a vector: `compare-server.py`
 31/31, and its disk cache's four files and their names byte for byte.
 `perplexity` (3 chunks of 128), `embedding` (mean pooling), `parallel` (2
 clients, 4 sequences) and `imatrix` (its file, byte for byte), with Qwen3
-and a vector and without: the same as llama.cpp's.
+and a vector and without: the same as llama.cpp's. Each against its
+llama.cpp program, in its own directory, stdout without its `\r` and the
+vectors' lines of stderr without llama.cpp's timestamps: `results` (a
+vector, two scaled with a layer range, another width: the file byte for
+byte), `mtmd_cli` with SmolVLM 256M and the test jpeg (a vector, scaled, a
+layer range, another width), `tts` with LFM3-Audio (the WAV byte for
+byte), `cvector_generator` (`--method mean`, its file byte for byte) and
+`cli` with Qwen3 (the reply the same; the rest as without a vector):
+the same. `tokenize` and `batched` take the options and do nothing with
+them, as llama.cpp's.
 
 ## tools/cvector_generator
 

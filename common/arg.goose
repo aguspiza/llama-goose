@@ -482,11 +482,6 @@ fn parse_bool_value(v: const u8[:]) -> bool {
 }
 
 // std::stoi, std::stof and std::stoul: the number at the start of the text.
-// The programs that apply control vectors (common_init_from_params' callers ported so far).
-fn cvec_takes(ex: Example) -> bool {
-    return match ex { Completion, Server, Perplexity, Embedding, Parallel, Imatrix => true, _ => false };
-}
-
 fn stoi(v: const u8[:]) -> i64 {
     var ok = 0;
     let n = number::c_stoi(v, 10, ok);
@@ -926,9 +921,9 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 params.lora_scales.push(scale);
             }
         },
-        // the control vectors: in the programs that apply them (common_init_from_params) so far
+        // the control vectors: every program takes them, those that call
+        // common_init_from_params apply them
         ControlVector => {
-            if !cvec_takes(ex_cur) { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;
@@ -941,7 +936,6 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             }
         },
         ControlVectorScaled => {
-            if !cvec_takes(ex_cur) { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;
@@ -960,7 +954,6 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             }
         },
         ControlVectorLayerRange => {
-            if !cvec_takes(ex_cur) { invalid("not ported"); }
             params.control_vector_layer_start = stoi(v);
             params.control_vector_layer_end = stoi(v2);
         },
