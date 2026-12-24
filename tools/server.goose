@@ -2596,6 +2596,7 @@ struct Checkpoint {
     pos_min: i64,                   // the positions of the slot's sequence then
     pos_max: i64,
     data: Blob,                     // its state
+    dft: Blob,                      // the draft context's (data_dft), empty without one or with no window
 }
 var ckpts: Checkpoint[>..] = [];    // oldest first
 var n_ctx_checkpoints = 32;         // a slot's most (--ctx-checkpoints)
@@ -2669,6 +2670,7 @@ fn blob_free(b: Blob) {
 
 fn drop_checkpoint(i: i64) {
     blob_free(ckpts[i].data);
+    blob_free(ckpts[i].dft);
     for j in i..ckpts.len - 1 { ckpts[j] = ckpts[j + 1]; }
     ckpts.pop();
 }
@@ -2735,8 +2737,10 @@ fn create_checkpoint(s: i64, n_cur: i64, pos_min: i64, pos_max: i64) {
     }
     var data: u8[>..] = [];
     context::state_seq_get_data(c, m, s, data, true);
+    var dft: u8[>..] = [];
+    draft_state_get(s, dft, true);
     ckpts.push(Checkpoint { slot: s, task: task, n_tokens: n_tokens, pos_min: pos_min, pos_max: pos_max,
-                            data: blob_new(data) });
+                            data: blob_new(data), dft: blob_new(dft) });
 }
 
 // Where the user messages of a chat prompt start (common_chat_msg_spans), for slot s.
@@ -3092,6 +3096,12 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
                 var st: u8[>..] = [];
                 blob_get(ck.data, st);
                 if context::state_seq_set_data(c, m, s, st, true) == 0 { abort("failed to restore context checkpoint"); }
+                // and the draft context's (load_dft)
+                if has_draft && ck.dft.len > 0 {
+                    var dst: u8[>..] = [];
+                    blob_get(ck.dft, dst);
+                    if draft_state_set(s, dst, true) != dst.len { abort("failed to restore context checkpoint"); }
+                }
             }
         }
     }
@@ -3383,8 +3393,8 @@ fn step() {
 
 enum DraftOp { Decode, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, StateGet, StateSet, CompatId, Quit }
 // Decode: (token, position, sequences) triples; Draft: (slot, last token, its position, longest draft)
-// for each slot; StateSet: the sequence a's state, b bytes packed in data; the others: their
-// arguments in a, b, c, d
+// for each slot; StateGet: the sequence a's state, partial (PARTIAL_ONLY) if b; StateSet: the
+// sequence a's state, b bytes packed in data, partial if c; the others: their arguments in a, b, c, d
 struct DraftCmd { op: DraftOp, a: i64 = 0, b: i64 = 0, c: i64 = 0, d: i64 = 0, data: i64[>..] = [] }
 // Draft: for each slot, the draft's length and its tokens; KeepFirst: what it kept; StateGet: the
 // sequence's state, its length then its bytes packed; StateSet: the bytes it read; CompatId:
@@ -3430,15 +3440,15 @@ fn draft_op(op: DraftOp, a: i64, b: i64 = 0, c2: i64 = 0, d: i64 = 0) -> DraftDo
 }
 
 // The draft context's state of sequence s (llama_state_seq_get_data_ext on ctx_dft), none without one.
-fn draft_state_get(s: i64, out: u8[>..]&) {
+fn draft_state_get(s: i64, out: u8[>..]&, partial: bool = false) {
     guard has_draft else { return; }
-    let done = draft_op(DraftOp.StateGet, s);
+    let done = draft_op(DraftOp.StateGet, s, if partial { 1 } else { 0 });
     unpack_bytes(done.data[1..], done.data[0], out);
 }
 
 // The state into the draft context's sequence s: the bytes it read.
-fn draft_state_set(s: i64, data: const u8[:]) -> i64 {
-    var cmd = DraftCmd { op: DraftOp.StateSet, a: s, b: data.len, .. };
+fn draft_state_set(s: i64, data: const u8[:], partial: bool = false) -> i64 {
+    var cmd = DraftCmd { op: DraftOp.StateSet, a: s, b: data.len, c: if partial { 1 } else { 0 }, .. };
     pack_bytes(data, cmd.data);
     return draft_cmd(cmd).data[0];
 }
@@ -3574,14 +3584,14 @@ thread_fn draft_worker() {
             SeqAdd => { context::seq_add(dc, cmd.a, cmd.b, cmd.c, cmd.d); },
             StateGet => {
                 var st: u8[>..] = [];
-                context::state_seq_get_data(dc, dm, cmd.a, st);
+                context::state_seq_get_data(dc, dm, cmd.a, st, cmd.b != 0);
                 done.data.push(st.len);
                 pack_bytes(st, done.data);
             },
             StateSet => {
                 var st: u8[>..] = [];
                 unpack_bytes(cmd.data, cmd.b, st);
-                done.data.push(context::state_seq_set_data(dc, dm, cmd.a, st));
+                done.data.push(context::state_seq_set_data(dc, dm, cmd.a, st, cmd.c != 0));
             },
             CompatId => { done.data.push(context::state_seq_compat_id(dc, dm) as! i64); },
             Quit => { return; },
@@ -3597,8 +3607,8 @@ fn start_draft(n_slots: i64) {
     guard p.draft_model.len > 0 && contains(p.types, speculative::Type.DraftSimple) else { return; }
     // what is not ported yet with a draft model
     if mm { die("-md with --mmproj: not ported yet"); }
-    if checkpointing() || model::has_encoder(m) {
-        die("-md with a model with checkpoints or an encoder: not ported yet");
+    if context::any_recurrent(m) || model::has_encoder(m) {
+        die("-md with a model with a recurrent state or an encoder: not ported yet");
     }
     log(str("common_speculative_init_result: loading draft model '", p.draft_model, "'"));
     var path: u8[..1024] = [];
@@ -3614,7 +3624,7 @@ fn start_draft(n_slots: i64) {
     let d = qget<DraftInfo>();
     has_draft = true;
     draft_kv_rows = d.kv_rows;
-    if d.recurrent || d.swa { die("a draft model with a recurrent state or a sliding window: not ported yet"); }
+    if d.recurrent { die("a draft model with a recurrent state: not ported yet"); }
     let n = vocab::n_tokens();
     let ok = d.vtype == vocab::vtype &&
         d.add_bos == vocab::add_bos && (!d.add_bos || d.bos == vocab::special_bos_id) &&
@@ -4338,7 +4348,8 @@ fn slot_save(s: i64, id: i64, filename: const u8[:]) {
             put_u(out, ck.pos_max, 4);
             put_u(out, ck.data.len, 8);
             blob_get(ck.data, out);
-            put_u(out, 0, 8);
+            put_u(out, ck.dft.len, 8);
+            blob_get(ck.dft, out);
             put_u(out, 0, 8);
         }
         log(str("slot save_slot_ch: id  ", s, " | task -1 | appended ", n_checkpoints(s), " context checkpoint(s) (",
@@ -4489,7 +4500,8 @@ fn slot_restore_checkpoints(s: i64, data: const u8[:], from: i64, path: const u8
         var tgt_at = at;
         if whole { at += n_tgt; }
         var spec_at = 0;
-        if whole && get_u(data, at, 8, n_dft) && at + n_dft <= data.len { spec_at = at + n_dft; }
+        var dft_at = 0;
+        if whole && get_u(data, at, 8, n_dft) && at + n_dft <= data.len { dft_at = at; spec_at = at + n_dft; }
         guard whole && spec_at > 0 && get_u(data, spec_at, 8, n_spec) && spec_at + n_spec <= data.len && n_tgt > 0 else {
             while ckpts.len > first { drop_checkpoint(ckpts.len - 1); }
             log(str("slot load_slot_ch: id  ", s, " | task -1 | ", if whole && n_tgt == 0 { "invalid" } else { "truncated" },
@@ -4498,8 +4510,23 @@ fn slot_restore_checkpoints(s: i64, data: const u8[:], from: i64, path: const u8
         }
         at = spec_at + n_spec;
         ckpts.push(Checkpoint { slot: s, task: -1, n_tokens: n_tokens, pos_min: i32_of(pos_min), pos_max: i32_of(pos_max),
-                                data: blob_new(data[tgt_at..tgt_at + n_tgt]) });
+                                data: blob_new(data[tgt_at..tgt_at + n_tgt]), dft: blob_new(data[dft_at..dft_at + n_dft]) });
         if ckpts.len - first > n_ctx_checkpoints { drop_checkpoint(first); }
+    }
+    // the file does not check the draft context: one draft checkpoint test-loaded, and the draft's
+    // data dropped from all if it does not fit
+    if has_draft && ckpts.len > first && ckpts[ckpts.len - 1].dft.len > 0 {
+        var dst: u8[>..] = [];
+        blob_get(ckpts[ckpts.len - 1].dft, dst);
+        let ok = draft_state_set(s, dst, true) == dst.len;
+        draft_op(DraftOp.SeqRm, s, -1, -1);
+        if !ok {
+            log(str("slot load_slot_ch: id  ", s, " | task -1 | draft context checkpoint data in '", path, "' does not match the draft context - dropped"));
+            for k in first..ckpts.len {
+                blob_free(ckpts[k].dft);
+                ckpts[k].dft = blob_new([]);
+            }
+        }
     }
     log(str("slot load_slot_ch: id  ", s, " | task -1 | restored ", ckpts.len - first, " context checkpoint(s) from '", path, "'"));
     return at - from;
@@ -4545,7 +4572,7 @@ fn slot_cached(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ct
 
 fn ckpts_size(owner: i64) -> i64 {
     var n = 0;
-    for ck in ckpts { if ck.slot == owner { n += ck.data.len; } }
+    for ck in ckpts { if ck.slot == owner { n += ck.data.len + ck.dft.len; } }
     return n;
 }
 fn entry_size(e: CacheEntry) -> i64 { e.state.len + e.dstate.len + ckpts_size(entry_owner(e)) }
@@ -4612,7 +4639,7 @@ fn prompt_save(s: i64) -> bool {
         let ck = ckpts[k];
         guard ck.slot == s else { continue; }
         ckpts.push(Checkpoint { slot: entry_owner(e), task: ck.task, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
-                                data: blob_copy(ck.data) });
+                                data: blob_copy(ck.data), dft: blob_copy(ck.dft) });
     }
     cache.push(e);
     return true;
@@ -5034,7 +5061,7 @@ fn disk_save(i: i64) {
     var td: u8[>..] = [];
     disk_tokens_data(toks, td);
     var size_cks = 0;
-    for k in cks { size_cks += DISK_CKPT_HEADER_SIZE + ckpts[k].data.len; }
+    for k in cks { size_cks += DISK_CKPT_HEADER_SIZE + ckpts[k].data.len + ckpts[k].dft.len; }
     let size_file = DISK_HEADER_SIZE + td.len + e.state.len + e.dstate.len + size_cks;
     if disk_limit > 0 && size_file > disk_limit {
         disk_stats.n_skips_quota++;
@@ -5084,9 +5111,10 @@ fn disk_save(i: i64) {
             put_u(cb, ck.pos_min, 4);
             put_u(cb, ck.pos_max, 4);
             put_u(cb, ck.data.len, 8);
-            put_u(cb, 0, 8);
+            put_u(cb, ck.dft.len, 8);
             put_u(cb, 0, 8);
             blob_get(ck.data, cb);
+            blob_get(ck.dft, cb);
             ok = platform::file_write(f, cb);
         }
         platform::file_close(f);
@@ -5161,7 +5189,7 @@ fn disk_load(toks: const i32[:], n_prefix_min: i64, n_tokens_max: i64, f_keep_mi
 }
 
 // a checkpoint read from a file: its data at at..at + len of the bytes read
-struct DiskCk { n_tokens: i64, pos_min: i64, pos_max: i64, at: i64, len: i64 }
+struct DiskCk { n_tokens: i64, pos_min: i64, pos_max: i64, at: i64, len: i64, dft_len: i64 }
 
 // read: entry i's file into a new RAM entry, its checkpoints too
 fn disk_read(i: i64) -> bool {
@@ -5198,14 +5226,14 @@ fn disk_read(i: i64) -> bool {
             let n_spec = get_u(cb, 32, 8);
             guard consume(rem, n_tgt) && consume(rem, n_dft) && consume(rem, n_spec) else { r = 2; disk_why.append("invalid cache file size"); break; }
             let from = data.len;
-            data.resize(from + n_tgt, 0);
+            data.resize(from + n_tgt + n_dft, 0);
             guard platform::file_read(f, at, data[from..]) else { r = 2; disk_why.append("unexpected end of file"); break; }
             at += n_tgt + n_dft + n_spec;
             var pmin = get_u(cb, 8, 4);
             var pmax = get_u(cb, 12, 4);
             if pmin >= 0x80000000 { pmin -= 0x100000000; }
             if pmax >= 0x80000000 { pmax -= 0x100000000; }
-            cks.push(DiskCk { n_tokens: get_u(cb, 0, 8), pos_min: pmin, pos_max: pmax, at: from, len: n_tgt });
+            cks.push(DiskCk { n_tokens: get_u(cb, 0, 8), pos_min: pmin, pos_max: pmax, at: from, len: n_tgt, dft_len: n_dft });
         }
         if r == 0 && rem != 0 { r = 2; disk_why.append("invalid checkpoint size"); }
     }
@@ -5230,7 +5258,7 @@ fn disk_read(i: i64) -> bool {
     cache_next_id++;
     for ck in cks {
         ckpts.push(Checkpoint { slot: entry_owner(e), task: -1, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
-                                data: blob_new(data[ck.at..ck.at + ck.len]) });
+                                data: blob_new(data[ck.at..ck.at + ck.len]), dft: blob_new(data[ck.at + ck.len..ck.at + ck.len + ck.dft_len]) });
     }
     cache.push(e);
     return true;

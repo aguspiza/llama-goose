@@ -844,9 +844,20 @@ on (1509 drafted, 1440 accepted, the same), `compare-server.py` 31/31 and
 one; `compare-slots.sh` the same, files included; and a slot file saved
 with a draft model restored without one (its draft state dropped, as
 llama-server logs it) and one saved without restored with one (the draft
-empty), the same responses and log lines. Not yet: a target or a draft
-with checkpoints (a sliding window, a recurrent state), an image projector,
-an encoder.
+empty), the same responses and log lines.
+
+With a sliding window, the model's or the draft's, a context checkpoint
+keeps the draft context's partial state too (`data_dft`, `PARTIAL_ONLY`:
+its window; nothing for a draft without one), restored with the target's,
+and carried in the RAM cache, the disk files and the slot files; a slot
+file's draft checkpoints are test-loaded, and dropped if they do not fit
+the draft context, as `load_slot_checkpoints` does. With gemma-3 4B and
+gemma-3 270M as its draft: `compare-spec.sh` (1388 drafted, 948 accepted),
+`compare-server.py` 31/31, `compare-reuse.py`, `compare-slots.sh` (files
+byte for byte, four checkpoints with their draft states) and the disk cache
+(`--cache-ram 120`: four files byte for byte, one loaded back): the same.
+Not yet: a recurrent state, the model's or the draft's (the draft's
+rollback restores a checkpoint there), an image projector, an encoder.
 
 The slot log lines name their function in 12 characters, as `SLT_INF`
 does (`load_slot_ch`, `launch_slot_`), and a save logs the checkpoints it
