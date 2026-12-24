@@ -23,6 +23,7 @@ import common from "../common";
 import common.console;
 import common.download;
 import common.arg;
+import common.cvec;
 import common.embd;
 import common.number;
 import llama.sampler;
@@ -100,6 +101,7 @@ fn main() {
     let n_ctx_req = if p.n_ctx > 0 { p.n_ctx } else { m.hp.n_ctx_train as i64 };
     c.n_ubatch = min(min(n_ctx_req, n_batch), n_ubatch);
     context::init(c, m, n_ctx_req);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     let pooling = c.pooling;
     if model::has_encoder(m) { abort("encoder models: not ported here"); }
     if c.n_ctx > m.hp.n_ctx_train {

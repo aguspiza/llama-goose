@@ -22,6 +22,7 @@ import common from "../common";
 import common.download;
 import common.console;
 import common.arg;
+import common.cvec;
 
 fn fail(msg: const u8[:]) {
     write_stderr(str("error: ", msg, "\n"));
@@ -82,6 +83,7 @@ fn main() {
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
     arg::context_flash_attn(c);
     context::init(c, m, n_ctx);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
 
     let n_vocab = vocab::n_tokens();
     let n_chunk_max = tokens.len / n_ctx;

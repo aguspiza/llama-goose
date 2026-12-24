@@ -27,6 +27,7 @@ import common from "../common";
 import common.download;
 import common.console;
 import common.arg;
+import common.cvec;
 import common.fit;
 import common.number;
 import common.imatrix_loader;
@@ -1847,6 +1848,7 @@ fn main() {
     let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
     context::init(c, m, n_ctx_fit);
+    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
     eval_hook::set(c.sched);

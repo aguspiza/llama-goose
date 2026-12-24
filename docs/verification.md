@@ -80,7 +80,7 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 The differences, all known:
 
 - The options of what is not ported (LoRA, control vectors outside
-  `tools/completion` and the server, speculative
+  completion, perplexity, embedding, parallel, imatrix and the server, speculative
   decoding outside the server, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
@@ -1206,8 +1206,8 @@ order they finish, the port adds the rows in order.
 ## Control vectors (--control-vector)
 
 `--control-vector FNAME`, `--control-vector-scaled FNAME:SCALE` (comma
-lists) and `--control-vector-layer-range START END`, in `tools/completion`
-and the server: the files' `direction.N` tensors read and summed by their
+lists) and `--control-vector-layer-range START END`, in `tools/completion`,
+`perplexity`, `embedding`, `parallel`, `imatrix` and the server: the files' `direction.N` tensors read and summed by their
 strengths (`common_control_vector_load`), then, after the context is made,
 a tensor for each layer but the first in its layer's buffer, zero where the
 files give none, added to that layer's output from START (1) to END (the
@@ -1230,6 +1230,9 @@ a name not `direction.N`, F16, 2-D, a layer past the model's, no file, two
 widths, `FNAME:SCALE` without a scale): the same text and exit status, and
 the same warnings on stderr. The server with a vector: `compare-server.py`
 31/31, and its disk cache's four files and their names byte for byte.
+`perplexity` (3 chunks of 128), `embedding` (mean pooling), `parallel` (2
+clients, 4 sequences) and `imatrix` (its file, byte for byte), with Qwen3
+and a vector and without: the same as llama.cpp's.
 
 ## tools/cvector_generator
 
