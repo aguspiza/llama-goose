@@ -5,11 +5,14 @@ scales changed between requests, and the slots and prompt cache that keep
 the state of each config. Both run the same model with two adapters, the
 same arguments (scripts/compare-server.sh's ports), e.g.
     --lora a.gguf,b.gguf -np 2 --slots -c 2048
-    scripts/compare-lora.py [ref_port] [goose_port] [server|disk]
+    scripts/compare-lora.py [ref_port] [goose_port] [server|disk|alora]
 disk: long prompts of several configs that the RAM cache drops to the
 disk, which keeps those of the server's config at its start, then the disk
 cache's counters (/metrics); each server with a --cache-disk of its own,
 -np 1 -c 4096 --cache-ram 30 --cache-disk-min-tokens 64 --metrics.
+alora: two aLoRA adapters (invocation tokens) and a plain one, in that
+order: chats whose prompt has an invocation, prompts without one, two
+aLoRAs at once, an aLoRA with the plain one.
 The responses are compared whole, members in their order, but for the
 times and the generated ids."""
 import json
@@ -114,6 +117,34 @@ def disk_cases():
     yield cmpl("Write about the city. " + "Some words to fill the prompt. " * 25, [{"id": 0, "scale": 1}, {"id": 1, "scale": 1}], n=2)
 
 
+def chat(text, lora=None, n=12):
+    body = {"messages": [{"role": "user", "content": text}], "max_tokens": n, "temperature": 0}
+    if lora is not None:
+        body["lora"] = lora
+    return "POST", "/v1/chat/completions", body
+
+
+def alora_cases():
+    yield "GET", "/lora-adapters", None
+    yield chat("Name a colour.", [{"id": 0, "scale": 1}])
+    yield chat("Name a colour.", [{"id": 0, "scale": 1}])
+    yield chat("Name a colour. And an animal.", [{"id": 0, "scale": 1}])
+    yield chat("Name a colour.")
+    yield chat("Name a colour.", [{"id": 1, "scale": 0.8}])
+    yield chat("Name a colour.", [])
+    yield cmpl(P, [{"id": 0, "scale": 1}])
+    yield cmpl(P, [{"id": 0, "scale": 1}])
+    yield chat("Name a colour.", [{"id": 0, "scale": 1}, {"id": 1, "scale": 1}])
+    yield chat("Name a colour.", [{"id": 0, "scale": 1}, {"id": 2, "scale": 1}])
+    yield chat("Name a colour.", [{"id": 2, "scale": 1}])
+    yield chat("Name a colour.", [{"id": 0, "scale": 1}])
+    yield "POST", "/lora-adapters", [{"id": 1, "scale": 1}]
+    yield chat("Name a fruit.")
+    yield chat("Name a fruit.", [{"id": 0, "scale": 1}])
+    yield cmpl("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello<|im_end|>\n<|im_start|>assistant\n",
+               [{"id": 0, "scale": 1}])
+
+
 def disk_metrics(port):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics") as r:
         text = r.read().decode()
@@ -165,7 +196,7 @@ def main():
             print("\n".join(f"  {x} | {y}" for x, y in zip(a, z) if x != y))
         print(f"{n_diff} different")
         sys.exit(n_diff != 0)
-    for method, path, body in cases():
+    for method, path, body in (alora_cases() if MODE == "alora" else cases()):
         for m, p, b in [(method, path, body), ("GET", "/slots", None)]:
             a, z = (call(port, m, p, b) for port in (REF, GOOSE))
             same = a == z
@@ -173,7 +204,7 @@ def main():
             print(f"{'same' if same else 'DIFF'} {m} {p} {json.dumps(b)[:90] if b is not None else ''}")
             if not same:
                 print(f"  llama-server | port at {first_diff(a, z)}")
-    for _ in range(2):
+    for _ in range(2 if MODE == "server" else 0):
         a, z = concurrent(REF), concurrent(GOOSE)
         same = a == z
         n_diff += not same

@@ -1299,9 +1299,14 @@ cache kept with the config they were made with, and not reused by a task
 of another (the slot's state cleared, an entry skipped, a save to the disk
 skipped and counted when its config is not the start's); the disk cache's
 file names with the adapters' files and scales; `--lora-init-without-apply`
-(the warmup without them, the first batch with the server's). aLoRA
-adapters (with `adapter.alora.invocation_tokens`) are refused at the start
-as not ported yet. `scripts/compare-lora.py` against llama-server, Qwen3
+(the warmup without them, the first batch with the server's). An aLoRA
+(an adapter with `adapter.alora.invocation_tokens`), when a task's
+adapters are all aLoRAs and one only: from where its invocation last
+starts in the prompt (off when it is not there), the tokens before it
+processed without it in a batch that ends there, the cache kept up to it
+and across aLoRA configs, its request never paused nor given a donor;
+two at once an error; `GET /lora-adapters` lists its invocation's tokens
+and text. `scripts/compare-lora.py` against llama-server, Qwen3
 0.6B with two adapters, `-np 2 --slots`: 30 requests (the default config,
 a request's own, empty, with an unknown id, malformed entries, not an
 array, streamed, chat and OpenAI completions, the server's scales changed
@@ -1310,8 +1315,12 @@ requests of other configs at once, twice: the same (with
 `--lora-init-without-apply` too); its `disk` mode, 11 requests of five
 configs through a RAM cache of 30 MiB to the disk, the server's scales
 changed halfway: the same responses and counters, and the three files and
-their names byte for byte. `compare-embeddings.py` with an adapter: the
-same. A broken adapter or none at the path: the same errors and exit
+their names byte for byte; its `alora` mode, two aLoRAs (one invoked by
+`<|im_start|>assistant`) and a plain adapter, `-np 1` and `-np 2`: 17
+requests (chats that invoke it, prompts that do not, the cache across
+them, two aLoRAs, an aLoRA with the plain one, the server's scales), each
+followed by `GET /slots`: the same, and the aLoRA changes the replies.
+`compare-embeddings.py` with an adapter: the same. A broken adapter or none at the path: the same errors and exit
 status.
 
 ## tools/cvector_generator

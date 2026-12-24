@@ -308,6 +308,7 @@ struct Slot {
     // tokens, then copies them; meanwhile its prompt is wait_at..wait_at + wait_len of wait_prompts
     n_task: i64 = 0,
     can_donate: bool = false,
+    alora_start: i64 = -1,          // aLoRA: where its invocation starts in the prompt (alora_invocation_start)
     donor: i64 = -1,
     donor_task: i64 = -1,
     n_donor: i64 = 0,
@@ -347,8 +348,9 @@ var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
 // disk cache's (those of the start), each slot's (slot.lora) and its cached
 // state's (slot.prompt.lora), each RAM cache entry's, and the task's
 // (get_task_lora): the request's own (task.params.lora, by id) if it gives
-// one. aLoRA adapters are refused at the start, so another config always
-// clears a cache (lora_should_clear_cache is !are_lora_equal).
+// one. An aLoRA adapter (one with invocation tokens) applies from where
+// they last start in the prompt: the tokens before it are processed
+// without it, and a state of them is kept across its configs.
 //
 var lora_global: f32[>..] = [];
 var lora_disk: f32[>..] = [];
@@ -375,6 +377,32 @@ fn apply_lora(cfg: const f32[:]) {
     var ids: i64[>..] = [];
     for k in cfg.len { ids.push(k); }
     context::set_loras(ids, cfg);
+}
+
+// lora_all_alora: the adapters of a scale are all aLoRAs, and there is one
+fn lora_all_alora(cfg: const f32[:]) -> bool {
+    var found = false;
+    for x, k in cfg {
+        guard x != 0.0 else { continue; }
+        if lora::alora_n[k] == 0 { return false; }
+        found = true;
+    }
+    return found;
+}
+
+// lora_get_enabled_ids: those of a scale above 0
+fn lora_enabled(cfg: const f32[:], ids: i64[>..]&) {
+    ids.clear();
+    for x, k in cfg { if x > 0.0 { ids.push(k); } }
+}
+
+// lora_should_clear_cache: a state of config cur is of no use to config
+// next, but going from none or aLoRAs to aLoRAs
+fn lora_should_clear(cur: const f32[:], next: const f32[:]) -> bool {
+    guard !lora_eq(cur, next) else { return false; }
+    var en: i64[>..] = [];
+    lora_enabled(cur, en);
+    return !(en.len == 0 || lora_all_alora(cur)) || !lora_all_alora(next);
 }
 
 // get_task_lora: the request's config (construct_lora_list: the adapters it
@@ -2648,6 +2676,8 @@ fn preempt_slot(i: i64, tokens: i32[>..]&, pos: i64[>..]&, seqs: u64[>..]&, want
         // a paused request only while it recomputes, else it holds no cells; images are not replayed
         guard (if slots[s].paused { slots[s].n_kv > 0 } else { slots[s].generating || slots[s].n_kv > 0 }) else { continue; }
         guard !has_media(s) else { continue; }
+        // the tokens before an aLoRA's invocation go without it, a recompute would not
+        guard !lora_all_alora(lora_of(s)) else { continue; }
         let bit: u64 = 1 << s;
         var n_undecoded = 0;
         for j in i..seqs.len { if seqs[j] == bit { n_undecoded++; } }
@@ -2929,9 +2959,9 @@ fn task_tokens(o: i64) -> const i32[:] {
 
 // find_donor: the busy slot with the longest start of prompt in common, past
 // the tokens slot s has by N_DONOR_MIN (the furthest along of two); -1 none.
-fn find_donor(s: i64, prompt: const i32[:]) -> i64, i64 {
-    guard slots[s].can_donate else { return -1, 0; }
-    let n_have = if lora_eq(lora_of(s), t_lora) { lcp(slot_cached(s), prompt) } else { 0 };
+fn find_donor(s: i64, prompt: const i32[:], lora_kept: bool) -> i64, i64 {
+    guard slots[s].can_donate && !lora_all_alora(t_lora) else { return -1, 0; }
+    let n_have = if lora_kept { lcp(slot_cached(s), prompt) } else { 0 };
     var best = -1;
     var n_best = 0;
     var n_done_best = 0;
@@ -2998,7 +3028,7 @@ fn pick_slot(prompt: const i32[:]) -> i64 {
     for sl, s in slots {
         guard !sl.busy && sl.n > 0 else { continue; }
         // the task would clear it: its state is of another LoRA config
-        guard lora_eq(prompt_lora_of(s), t_lora) else { continue; }
+        guard !lora_should_clear(prompt_lora_of(s), t_lora) else { continue; }
         let lcp = common_prefix(s, prompt);
         let sim = lcp as f32 / prompt.len;
         if sim > sim_best && sim > sim_min { sim_best = sim; ret = s; }
@@ -3052,6 +3082,33 @@ fn start(prompt: const i32[:]) {
     task_lora();
     let s = pick_slot(prompt);
     if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
+    // find_donor keeps the slot's tokens if its config was the task's already
+    let lora_kept = lora_eq(lora_of(s), t_lora);
+    // launch_slot_with_task: a state of another LoRA config cleared, the task's taken
+    if lora_should_clear(prompt_lora_of(s), t_lora) { forget(s); }
+    for v, k in t_lora { slot_lora[s * n_lora() + k] = v; }
+    // an aLoRA, one only, from the last start of its invocation tokens in the prompt; off without one
+    slots[s].alora_start = -1;
+    if lora_all_alora(lora_of(s)) {
+        var en: i64[>..] = [];
+        lora_enabled(lora_of(s), en);
+        if en.len != 1 { fail(ErrorKind.InvalidRequest, "Cannot run multiple aLoRAs in a single request"); }
+        let inv = lora::alora_tokens[lora::alora_at[en[0]]..lora::alora_at[en[0]] + lora::alora_n[en[0]]];
+        var start = prompt.len;
+        var match_idx = inv.len - 1;
+        var i = prompt.len - 1;
+        while i >= 0 {
+            if prompt[i] == inv[match_idx] {
+                if match_idx == 0 { start = i; break; }
+                match_idx--;
+            } else {
+                match_idx = inv.len - 1;
+            }
+            i--;
+        }
+        if start == prompt.len { slot_lora[s * n_lora() + en[0]] = 0.0; } else { slots[s].alora_start = start; }
+    }
+    for v, k in lora_of(s) { slot_prompt_lora[s * n_lora() + k] = v; }
     // launch_slot_with_task: the prompt's tokens checked, then the sampler
     for t in prompt {
         guard t_media.len == 0 || t != vocab::TOKEN_NULL else { continue; }
@@ -3168,15 +3225,9 @@ fn start(prompt: const i32[:]) {
     var donor = -1;
     var n_donor = 0;
     if !stateless {
-        let d, nd = find_donor(s, prompt);
+        let d, nd = find_donor(s, prompt, lora_kept);
         donor = d;
         n_donor = nd;
-    }
-    // launch_slot_with_task: a state of another LoRA config cleared, the task's taken
-    if !lora_eq(t_lora, prompt_lora_of(s)) { forget(s); }
-    for v, k in t_lora {
-        slot_lora[s * n_lora() + k] = v;
-        slot_prompt_lora[s * n_lora() + k] = v;
     }
     if donor >= 0 {
         let run = wait_prompts.alloc_copy(prompt);
@@ -3202,6 +3253,8 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // the cache: the common prefix kept, at least one token to evaluate
     var n_past = 0;
     if t_cache_prompt { n_past = common_prefix(s, prompt); }
+    // an aLoRA's: the cache kept up to the start of its invocation
+    if t_cache_prompt && slots[s].alora_start > 0 { n_past = min(n_past, slots[s].alora_start - 1); }
     // server_prompt::get_reuse: the cache is of use when it starts before the window of the
     // first token to evaluate (a SWA model), or before that token (others); else the newest
     // checkpoint that does, from which the prompt is evaluated
@@ -3340,6 +3393,8 @@ fn step() {
     var has_kind = false;
     var batch_kind = TaskKind.Completion;
     var batch_slot = -1;            // and its LoRA config: the same in the whole batch (can_batch_with)
+    var alora_scale: f32 = -1.0;    // an aLoRA turned off for the tokens before its invocation, to turn on after
+    var alora_id = 0;
     fn batches_with(s: i64) -> bool { !has_kind || (slots[s].kind == batch_kind && lora_eq(lora_of(s), lora_of(batch_slot))) }
     // the slots whose tokens in the batch are their prompt's (is_prompt), for the metrics
     var in_prompt: bool[>..] = [];
@@ -3376,6 +3431,14 @@ fn step() {
         } else if slots[s].busy && !slots[s].generating && slots[s].donor < 0 {
             let bit: u64 = 1 << s;
             in_prompt[s] = true;
+            // an aLoRA's tokens before its invocation: processed without it, in a batch that ends there
+            if lora_all_alora(lora_of(s)) && slots[s].alora_start - 1 > slots[s].n_kv {
+                var en: i64[>..] = [];
+                lora_enabled(lora_of(s), en);
+                alora_scale = slot_lora[s * n_lora() + en[0]];
+                slot_lora[s * n_lora() + en[0]] = 0.0;
+                alora_id = en[0];
+            }
             // only a completion's (not an infill's, an embedding's or a rerank's)
             var do_checkpoint = checkpointing() && slots[s].kind == TaskKind.Completion;
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
@@ -3408,6 +3471,8 @@ fn step() {
             while slots[s].n_kv < n_prompt_s && tokens.len < n_batch {
                 // the end of a text chunk: the image after it, in the next step
                 guard slot_tokens[s * c.n_ctx_seq + slots[s].n_kv] != vocab::TOKEN_NULL else { break; }
+                // the tokens before an aLoRA's invocation end the batch
+                if alora_scale > 0.0 && slots[s].n_kv == slots[s].alora_start - 1 { break; }
                 tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
                 pos.push(slots[s].n_kv);
                 seqs.push(bit);
@@ -3447,8 +3512,11 @@ fn step() {
     // an embedding task's batch outputs every token's hidden state (llama_set_embeddings)
     let embd_batch = has_kind && (batch_kind == TaskKind.Embedding || batch_kind == TaskKind.Rerank);
     c.embeddings = embd_batch;
-    // the batch's LoRA config, set once (common_set_adapter_lora)
-    if has_kind { apply_lora(lora_of(batch_slot)); }
+    // the batch's LoRA config, set once (common_set_adapter_lora), and an aLoRA turned off for it back on
+    if has_kind {
+        apply_lora(lora_of(batch_slot));
+        if alora_scale > 0.0 { slot_lora[batch_slot * n_lora() + alora_id] = alora_scale; }
+    }
 
     let n_vocab = vocab::n_tokens();
     var logits: f32[>..] = [];
@@ -4463,19 +4531,32 @@ fn route_slots(id_text: const u8[:], raw: const u8[:]) {
 // as LLAMA_SERVER_SLOTS_DEBUG is not ported): each slot, with its task's
 // state, or its last task's once it is idle (task_prev, its stats reset).
 // GET /lora-adapters (SERVER_TASK_TYPE_GET_LORA): each adapter with the
-// server's scale; aLoRA's fields are not written, as none is loaded.
+// server's scale, and an aLoRA's invocation tokens and their text.
 fn route_lora_get() {
     new_id();
     var o: u8[>..] = [];
     o.push('[');
-    for k in n_lora() {
-        if k > 0 { o.push(','); }
+    for ad in n_lora() {
+        if ad > 0 { o.push(','); }
         o.push('{');
-        ki(o, "id", k);
-        ks(o, "path", nth(arg::params.lora_paths, k));
-        kf(o, "scale", lora_global[k]);
-        ks(o, "task_name", nth(lora::task_names, k));
-        ks(o, "prompt_prefix", nth(lora::prompt_prefixes, k));
+        ki(o, "id", ad);
+        ks(o, "path", nth(arg::params.lora_paths, ad));
+        kf(o, "scale", lora_global[ad]);
+        ks(o, "task_name", nth(lora::task_names, ad));
+        ks(o, "prompt_prefix", nth(lora::prompt_prefixes, ad));
+        let inv = lora::alora_tokens[lora::alora_at[ad]..lora::alora_at[ad] + lora::alora_n[ad]];
+        if inv.len > 0 {
+            var text: u8[>..] = [];
+            for t in inv { text.append(piece(t, true)); }
+            ks(o, "alora_invocation_string", text);
+            k(o, "alora_invocation_tokens");
+            o.push('[');
+            for t, j in inv {
+                if j > 0 { o.push(','); }
+                jdoc::put_int(o, t);
+            }
+            o.push(']');
+        }
         o.push('}');
     }
     o.push(']');
@@ -4905,12 +4986,12 @@ fn is_better_match(n: i64, f_keep: f32, n_best: i64, f_keep_best: f32) -> bool {
 // with the new prompt and f_keep its fraction of it (slot s's if none).
 fn find_better(s: i64, toks_new: const i32[:], lcp_best: i64&, f_keep_best: f32&) -> i64 {
     let have = slot_cached(s);
-    let empty = have.len == 0 || !lora_eq(prompt_lora_of(s), t_lora);
+    let empty = have.len == 0 || lora_should_clear(prompt_lora_of(s), t_lora);
     lcp_best = if empty { 0 } else { lcp(have, toks_new) };
     f_keep_best = if empty { -1.0 } else { lcp_best as f32 / have.len };
     var best = -1;
     for e, i in cache {
-        guard lora_eq(entry_lora(e), t_lora) else { continue; }
+        guard !lora_should_clear(entry_lora(e), t_lora) else { continue; }
         let l_cur = lcp(entry_tokens(e), toks_new);
         let f_keep_cur: f32 = l_cur as f32 / e.tok_len;
         if is_better_match(l_cur, f_keep_cur, lcp_best, f_keep_best) {
@@ -4928,7 +5009,7 @@ fn has_better(s: i64, toks_new: const i32[:]) -> bool {
     var l = 0;
     var f_keep: f32 = -1.0;
     if find_better(s, toks_new, l, f_keep) >= 0 { return true; }
-    return disk_on && lora_eq(lora_disk, t_lora) && disk_find(toks_new, l, n_ctx_slot(), f_keep) >= 0;
+    return disk_on && !lora_should_clear(lora_disk, t_lora) && disk_find(toks_new, l, n_ctx_slot(), f_keep) >= 0;
 }
 
 // server_prompt_cache::load: the better entry's state, tokens and
@@ -4938,7 +5019,7 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     var l = 0;
     var f_keep: f32 = -1.0;
     var i = find_better(s, toks_new, l, f_keep);
-    if disk_on && lora_eq(lora_disk, t_lora) && disk_load(toks_new, l, n_ctx_slot(), f_keep) { i = cache.len - 1; }
+    if disk_on && !lora_should_clear(lora_disk, t_lora) && disk_load(toks_new, l, n_ctx_slot(), f_keep) { i = cache.len - 1; }
     guard i >= 0 else { return true; }
     let e = cache[i];
     // a file saved with a draft context or without one, the other way round now
@@ -8069,7 +8150,6 @@ fn setup() {
         write_stderr("srv          main: exiting due to model loading error\n");
         exit(1);
     }
-    for k in lora::n_adapters() { if lora::alora_n[k] > 0 { die("aLoRA adapters (adapter.alora.invocation_tokens): not ported yet"); } }
     lora_global.append(arg::params.lora_scales);
     lora_disk.append(lora_global);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
