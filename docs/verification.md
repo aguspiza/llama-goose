@@ -1286,7 +1286,10 @@ own directory, with an adapter, one scaled and a broken one: `perplexity`
 `mtmd_cli` with SmolVLM 256M and an image, `tts` with LFM3-Audio (the
 WAV): the same, but that with a broken adapter llama.cpp's `embedding`,
 `parallel`, `results` and `cvector_generator` go on with no context and
-crash, where the port's exit with 1 after the same errors.
+crash, where the port's exit with 1 after the same errors. On the GPU
+(Vulkan, against llama.cpp's Vulkan build): Qwen3 with an adapter and with
+two, `-ngl 99` and `-ngl 10` (the adapters of the offloaded weights in the
+GPU's buffer): the same text.
 
 The server (`server-context.cpp`'s adapters): the server's scales, which
 `POST /lora-adapters` sets (the adapters it does not name at 0) and
