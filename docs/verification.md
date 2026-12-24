@@ -1518,7 +1518,12 @@ threads, as llama.cpp does with its own; with gemma3's 262k-token
 vocabulary that is as much work as the model. Run time is within 10% of
 llama-perplexity's (4.9 s against 5.4 s for gemma-3-270m, 4 chunks).
 Both tools default to llama.cpp's thread count (half the logical CPUs
-above 4); `-t` sets it.
+above 4); `-t` sets it. Its stdout is llama-perplexity's but for the ETA's
+time (the ETA after the first chunk, the chunks, the blank lines), and
+"Final estimate" goes to stderr, as `LOG_INF`. Still apart: llama.cpp puts
+`n_batch / n_ctx` chunks in a batch, one sequence each (`n_seq=16` with
+`-c 128`), where the port decodes one (`n_seq=1`, `batch_size` the
+context's); the perplexities are the same.
 
 ## tools/batched and tools/parallel
 

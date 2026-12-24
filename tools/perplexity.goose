@@ -138,7 +138,22 @@ fn main() {
             }
         }
         if chunk == 0 {
-            write_stderr(str("perplexity: ", clock() - t0, " seconds per pass\n"));
+            // the ETA: LOG_INF's part on stderr, LOG's on stdout
+            let t_total = (clock() - t0) as f32;  // a float, as llama.cpp's
+            line.clear();
+            format(line, "perplexity: ");
+            fixed(line, t_total, 2);
+            format(line, " seconds per pass - ETA ");
+            write_stderr(line);
+            var total_seconds = (t_total * n_chunk as f32) as! i64;    // n_seq is 1
+            line.clear();
+            if total_seconds >= 60 * 60 {
+                format(line, total_seconds / (60 * 60), " hours ");
+                total_seconds = total_seconds % (60 * 60);
+            }
+            fixed(line, total_seconds as f64 / 60.0, 2);
+            format(line, " minutes\n");
+            write_stdout(line);
         }
         // score tokens first + 1 .. end - 1 from the logits of first .. end - 2
         // on the workers, as llama.cpp does: with a large vocabulary this
@@ -181,8 +196,9 @@ fn main() {
         format(line, " +/- ");
         fixed(line, nll2 * ppl, 5);
         format(line, "\n");
-        write_stdout(line);
+        write_stderr(line);     // LOG_INF
     } else {
         write_stderr("Unexpected negative standard deviation of log(prob)\n");
     }
+    write_stdout("\n");        // main's LOG after the results
 }
