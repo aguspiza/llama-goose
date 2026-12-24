@@ -864,9 +864,22 @@ positions contiguous. SmolVLM 256M as its own draft (the embeddings) and
 gemma-3 4B with gemma-3 270M (zero rows): the chats with images, the same
 texts, draft counts and cached tokens (one image, the same again from the
 cache, two images, text), and `compare-server.py` with the image 40/42, as
-without a draft (the two `/models`). Not yet: a recurrent state, the
-model's or the draft's (the draft's rollback restores a checkpoint
-there), an encoder.
+without a draft (the two `/models`).
+
+A recurrent draft model cannot take back what it drafted with `seq_rm`
+(its memory removes whole sequences only, `COMMON_CONTEXT_SEQ_RM_TYPE_FULL`,
+as `n_rs_seq` is 0 with `draft-simple`): its state before a draft is kept
+(the speculative checkpoint's `data_dft`) and restored after it, and when a
+recurrent model goes back to its state before a draft not all accepted,
+the draft model goes back too, then both forget what follows. A draft
+model's draft now keeps the recurrent model's state before it too, as the
+n-grams' did. granite-4.0-h 350M and LFM2.5 230M, each its own draft:
+`compare-spec.sh` (395 drafted, 384 accepted; 294, 279), `compare-server.py`
+31/31 with one slot, `compare-reuse.py`, `compare-slots.sh` (files byte
+for byte) and, for granite, the disk cache (`--cache-ram 200`: four files
+byte for byte, one loaded back): the same. Not yet: a recurrent state in
+only one of the model and the draft model (no pair of models here to
+compare it with), an encoder.
 
 The slot log lines name their function in 12 characters, as `SLT_INF`
 does (`load_slot_ch`, `launch_slot_`), and a save logs the checkpoints it

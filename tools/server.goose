@@ -3428,6 +3428,7 @@ struct DraftInfo {
 
 var has_draft = false;
 var draft_kv_rows = true;
+var draft_recurrent = false;
 var draft_n_embd = 0;
 var draft_zeros_warned = false;   // the zero rows reported once (zeros_warned)
 
@@ -3649,9 +3650,7 @@ fn start_draft(n_slots: i64) {
     let p = arg::spec;
     guard p.draft_model.len > 0 && contains(p.types, speculative::Type.DraftSimple) else { return; }
     // what is not ported yet with a draft model
-    if context::any_recurrent(m) || model::has_encoder(m) {
-        die("-md with a model with a recurrent state or an encoder: not ported yet");
-    }
+    if model::has_encoder(m) { die("-md with an encoder: not ported yet"); }
     log(str("common_speculative_init_result: loading draft model '", p.draft_model, "'"));
     var path: u8[..1024] = [];
     path.append(p.draft_model);
@@ -3667,7 +3666,11 @@ fn start_draft(n_slots: i64) {
     has_draft = true;
     draft_kv_rows = d.kv_rows;
     draft_n_embd = d.n_embd;
-    if d.recurrent { die("a draft model with a recurrent state: not ported yet"); }
+    // a recurrent state in both, or in neither: one with it and the other without is not ported yet
+    if d.recurrent != context::any_recurrent(m) {
+        die("-md with a recurrent state in only one of the model and the draft model: not ported yet");
+    }
+    draft_recurrent = d.recurrent;
     let n = vocab::n_tokens();
     let ok = d.vtype == vocab::vtype &&
         d.add_bos == vocab::add_bos && (!d.add_bos || d.bos == vocab::special_bos_id) &&
@@ -3708,6 +3711,14 @@ fn make_drafts() {
         if slots[s].n_remaining > 0 { n = min(n, slots[s].n_remaining - 1); }
         if n > 0 && !slots[s].replay { drafting.push(s); n_max.push(n); }
     }
+    // a recurrent draft model's state before it drafts (the speculative checkpoint's data_dft):
+    // drafting moves it on, and seq_rm cannot take it back
+    if has_draft && draft_recurrent {
+        for s in drafting {
+            spec_dstate.clear();
+            draft_state_get(s, spec_dstate, true);
+        }
+    }
     for i in speculative::impls.len {
         if speculative::impls[i] == speculative::Type.DraftSimple {
             draft_with_model(i, drafting, n_max);
@@ -3731,7 +3742,10 @@ fn make_drafts() {
         }
     }
     // the draft model forgets what it drafted: it decodes the batch of the draft with the model's
-    for s in drafting { draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1); }
+    for s in drafting {
+        if has_draft && draft_recurrent { draft_state_set(s, spec_dstate, true); }
+        draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
+    }
 }
 
 // draft-simple's drafts for the slots of drafting still without one, made by the draft model.
@@ -3753,11 +3767,18 @@ fn draft_with_model(i: i64, drafting: const i64[:], n_max: const i64[:]) {
         slots[s].n_draft = n;
         slots[s].n_drafted += n;
         if n > 0 { speculative::last_impl[s] = i; }
+        // the state to go back to if the draft is not all right (common_prompt_checkpoint)
+        if context::any_recurrent(m) && n > 0 {
+            spec_state.clear();
+            context::state_seq_get_data(c, m, s, spec_state, true);
+        }
     }
 }
 
-// The recurrent state before the draft: such a model has one slot.
+// The recurrent state before the draft: such a model has one slot. spec_dstate: the draft
+// model's, when it is recurrent too (refused otherwise).
 var spec_state: u8[>..] = [];
+var spec_dstate: u8[>..] = [];
 
 // populate_token_probs: the probability of token tok and the n_probs most
 // likely, in cur_prob: those of the model's logits row (get_token_probabilities),
@@ -3920,6 +3941,11 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         slots[s].n_kv = slots[s].n - 1;
         if context::state_seq_set_data(c, m, s, spec_state, true) == 0 { abort("failed to restore the state before a draft"); }
         context::keep_first(c, m, s, slots[s].n_kv);
+        // the draft model's too (load_dft, then the memory's seq_rm of both)
+        if has_draft {
+            if draft_recurrent && draft_state_set(s, spec_dstate, true) == 0 { abort("failed to restore the state before a draft"); }
+            draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
+        }
         for tok, i in ids { slot_tokens[at + i] = tok; }
         slots[s].n_draft = ids.len;
         slots[s].replay = true;
