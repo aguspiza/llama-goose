@@ -21,6 +21,7 @@
 // port-of: tools/server/server.cpp tools/server/server-context.cpp tools/server/server-task.cpp
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
 // port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, the slot's choice)
+// port-of: tools/server/server-stream.cpp
 // port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
 import os;
@@ -309,6 +310,7 @@ struct Slot {
     n_task: i64 = 0,
     can_donate: bool = false,
     alora_start: i64 = -1,          // aLoRA: where its invocation starts in the prompt (alora_invocation_start)
+    sess: i64 = -1,                 // its stream's session (the uid), -1 none
     donor: i64 = -1,
     donor_task: i64 = -1,
     n_donor: i64 = 0,
@@ -643,6 +645,8 @@ var t_cmpl_id: u8[>..] = [];
 
 fn reset_task(res_type: ResponseKind) {
     t_res_type = res_type;
+    t_conv.clear();
+    t_sess = -1;
     t_lora_ids.clear();
     t_lora_vals.clear();
     t_kind = TaskKind.Completion;
@@ -765,6 +769,7 @@ fn flag(data: i64, cur: bool, a: const u8[:]) -> bool {
 let F_MAX: f32 = 3.4028234663852886e38;
 let F_INF: f32 = 1.0 / 0.0;
 let I32_MAX = 2147483647;
+let I64_MAX = 9223372036854775807;
 
 // eval_llama_cmpl_schema: the task's parameters from the request, on the
 // server's defaults. A chat whose template has reasoning tags sets the
@@ -2197,18 +2202,32 @@ fn send_raw(events: const u8[:]) {
     if !streaming {
         reply_head(200, "text/event-stream", -1);
         streaming = true;
+        stream_begun();
     }
     if !reply_part(events, false) { client_gone = true; }
+    if t_sess >= 0 { sess_append(t_sess, events); }
 }
+
+// A stream begun with a conversation id: its session
+fn stream_begun() {
+    guard t_conv.len > 0 && t_sess < 0 else { return; }
+    t_sess = sess_create(t_conv);
+    if loaded >= 0 { slots[loaded].sess = t_sess; }
+}
+
+// The generation stops: its session cancelled, or without one, its client gone
+fn stopped() -> bool { if t_sess >= 0 { sess_cancelled(t_sess) } else { client_gone } }
 
 fn send(data: const u8[:]) {
     if !streaming {
         reply_head(200, "text/event-stream", -1);
         streaming = true;
+        stream_begun();
     }
     var o: u8[>..] = [];
     format(o, "data: ", data, "\n\n");
     if !reply_part(o, false) { client_gone = true; }
+    if t_sess >= 0 { sess_append(t_sess, o); }
 }
 var client_gone = false;
 
@@ -2466,6 +2485,8 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, t_stops);
     stash::keep(st, t_logit_bias);
     stash::keep(st, t_lora_ids);
+    stash::keep(st, t_conv);
+    stash::keep_value(st, t_sess);
     stash::keep(st, t_lora_vals);
     stash::keep(st, t_grammar);
     stash::keep_value(st, t_grammar_lazy);
@@ -2613,10 +2634,292 @@ fn release(s: i64) {
     n_slot_release++;
 }
 
-// The end of the response of slot s, whose state is loaded.
+// The end of the response of slot s, whose state is loaded: its session's too.
 fn finish(s: i64) {
     if streaming { reply_part("", true); }
+    if t_sess >= 0 { sess_finalize(t_sess); }
+    slots[s].sess = -1;
     release(s);
+}
+
+//
+// resumable streams (server-stream.cpp): a streamed completion of a request
+// with an X-Conversation-Id header also goes to a session of that id (its
+// last 4 MiB), which GET /v1/stream replays from an offset and follows,
+// POST /v1/streams/lookup lists and DELETE /v1/stream cancels; its
+// generation goes on when its client leaves. A session ends with its
+// stream and is dropped 300 s after, the drops checked every 60 s. A new
+// session of an id cancels the one before, whose readers follow it to its end.
+//
+let STREAM_MAX_BYTES = 4 * 1024 * 1024;
+let STREAM_TTL = 300;
+let STREAM_GC_INTERVAL = 60;
+struct Session { uid: i64, id_at: i64, id_len: i64, data_at: i64, data_len: i64, data_cap: i64, dropped: i64,
+                 done: bool = false, cancelled: bool = false, evicted: bool = false, started: i64, completed: i64 = 0 }
+var sessions: Session[>..] = [];
+var sess_ids = slice_pool<u8> {};
+var sess_data = slice_pool<u8> {};
+var sess_next_uid = 0;
+var sess_gc_at = 0;
+// the GET /v1/stream that follow a session (uid), up to offset sent
+struct Reader { sess: i64, reply: http::MailAddress, piece: i64, job: Job, offset: i64, begun: bool }
+var readers: Reader[>..] = [];
+var t_conv: u8[>..] = [];      // the request's conversation id, and its session's uid (-1 none)
+var t_sess = -1;
+
+fn sess_id_of(e: Session) -> const u8[:] { sess_ids.items[e.id_at..e.id_at + e.id_len] }
+fn sess_bytes(e: Session) -> const u8[:] { sess_data.items[e.data_at..e.data_at + e.data_len] }
+fn sess_at(uid: i64) -> i64 {
+    for e, i in sessions { if e.uid == uid { return i; } }
+    return -1;
+}
+// the live session of id conv (not evicted), -1 none
+fn sess_find(conv: const u8[:]) -> i64 {
+    for e, i in sessions { if !e.evicted && sess_id_of(e) == conv { return i; } }
+    return -1;
+}
+fn sess_cancelled(uid: i64) -> bool {
+    let i = sess_at(uid);
+    return i < 0 || sessions[i].cancelled;
+}
+
+// create_or_replace: a new session of id conv, the one before evicted and cancelled
+fn sess_create(conv: const u8[:]) -> i64 {
+    let old = sess_find(conv);
+    if old >= 0 { sessions[old].evicted = true; sessions[old].cancelled = true; }
+    let ir = sess_ids.alloc_copy(conv);
+    let cap = 64 * 1024;
+    let dr = sess_data.alloc_slice(cap);
+    let uid = sess_next_uid;
+    sess_next_uid++;
+    sessions.push(Session { uid: uid, id_at: sess_ids.items.range_index(ir), id_len: conv.len,
+                            data_at: sess_data.items.range_index(dr), data_len: 0, data_cap: cap, dropped: 0,
+                            started: unix_time() });
+    return uid;
+}
+
+// append: the bytes kept, the front dropped past the cap, sent on to the readers
+fn sess_append(uid: i64, data: const u8[:]) {
+    guard data.len > 0 else { return; }
+    let i = sess_at(uid);
+    guard i >= 0 && !sessions[i].done else { return; }
+    var buf: u8[>..] = [];
+    buf.append(sess_bytes(sessions[i]));
+    if data.len >= STREAM_MAX_BYTES {
+        let skip = data.len - STREAM_MAX_BYTES;
+        sessions[i].dropped += buf.len + skip;
+        buf.clear();
+        buf.append(data[skip..]);
+    } else {
+        let needed = buf.len + data.len;
+        if needed > STREAM_MAX_BYTES {
+            let to_drop = needed - STREAM_MAX_BYTES;
+            var rest: u8[>..] = [];
+            rest.append(buf[to_drop..]);
+            buf.clear();
+            buf.append(rest);
+            sessions[i].dropped += to_drop;
+        }
+        buf.append(data);
+    }
+    if buf.len > sessions[i].data_cap {
+        sess_data.free_slice(sess_data.items[sessions[i].data_at..sessions[i].data_at + sessions[i].data_cap]);
+        var cap = sessions[i].data_cap;
+        while cap < buf.len { cap *= 2; }
+        let dr = sess_data.alloc_slice(cap);
+        sessions[i].data_at = sess_data.items.range_index(dr);
+        sessions[i].data_cap = cap;
+    }
+    for b, k in buf { sess_data.items[sessions[i].data_at + k] = b; }
+    sessions[i].data_len = buf.len;
+    readers_feed(uid);
+}
+
+// finalize: no more bytes; its readers' responses ended
+fn sess_finalize(uid: i64) {
+    let i = sess_at(uid);
+    guard i >= 0 && !sessions[i].done else { return; }
+    sessions[i].done = true;
+    sessions[i].completed = unix_time();
+    readers_feed(uid);
+}
+
+fn sess_drop(i: i64) {
+    let e = sessions[i];
+    sess_ids.free_slice(sess_ids.items[e.id_at..e.id_at + e.id_len]);
+    sess_data.free_slice(sess_data.items[e.data_at..e.data_at + e.data_cap]);
+    sessions.remove_at(i);
+}
+
+// the GC: sessions done for 300 s dropped, and those evicted once done and unread
+fn sess_gc() {
+    let now = unix_time();
+    if sess_gc_at == 0 { sess_gc_at = now + STREAM_GC_INTERVAL; }
+    guard now >= sess_gc_at else { return; }
+    sess_gc_at = now + STREAM_GC_INTERVAL;
+    var i = 0;
+    while i < sessions.len {
+        let e = sessions[i];
+        var read = false;
+        for r in readers { if r.sess == e.uid { read = true; } }
+        if e.done && (e.completed <= now - STREAM_TTL || (e.evicted && !read)) { sess_drop(i); } else { i++; }
+    }
+}
+
+// Sends data to reader k, its response begun first; false once its client is gone.
+fn reader_send(k: i64, data: const u8[:], last: bool) -> bool {
+    let to = reply_to;
+    let pc = reply_piece;
+    let jb = reply_job;
+    let bg = begun;
+    var hm: u8[>..] = [];
+    hm.append(head_msg);
+    reply_to = readers[k].reply;
+    reply_piece = readers[k].piece;
+    reply_job = readers[k].job;
+    if readers[k].begun { begun = true; } else { reply_head(200, "text/event-stream", -1); }
+    let ok = reply_part(data, last);
+    readers[k].begun = true;
+    reply_to = to;
+    reply_piece = pc;
+    reply_job = jb;
+    begun = bg;
+    head_msg.clear();
+    head_msg.append(hm);
+    return ok;
+}
+
+// The readers of session uid sent what it has past their offset; those of a
+// session done ended, those whose client is gone dropped.
+fn readers_feed(uid: i64) {
+    let i = sess_at(uid);
+    var k = 0;
+    while k < readers.len {
+        guard readers[k].sess == uid else { k++; continue; }
+        var ok = http::mail_live(readers[k].reply);
+        var end = !ok;
+        if ok && i >= 0 {
+            let e = sessions[i];
+            let total = e.dropped + e.data_len;
+            let from = readers[k].offset;
+            let chunk = if from >= e.dropped && from < total { sess_bytes(e)[from - e.dropped..] } else { sess_bytes(e)[..0] };
+            if chunk.len > 0 || e.done || !readers[k].begun {
+                ok = reader_send(k, chunk, e.done);
+                readers[k].offset = from + chunk.len;
+            }
+            end = !ok || e.done;
+        }
+        if i < 0 && ok { reader_send(k, "", true); }
+        if end || i < 0 { readers.remove_at(k); } else { k++; }
+    }
+}
+
+// a conversation id of a query string, as httplib decodes it
+fn url_decode(v: const u8[:]) -> u8[>..] {
+    var o: u8[>..] = [];
+    var i = 0;
+    fn hexv(c: u8) -> i64 {
+        return if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { -1 };
+    }
+    while i < v.len {
+        if v[i] == '%' && i + 2 < v.len && hexv(v[i + 1]) >= 0 && hexv(v[i + 2]) >= 0 {
+            o.push((hexv(v[i + 1]) * 16 + hexv(v[i + 2])) as! u8);
+            i += 3;
+        } else {
+            o.push(if v[i] == '+' { ' ' } else { v[i] });
+            i++;
+        }
+    }
+    return o;
+}
+
+// GET /v1/stream?conv_id=<id>&from=N: the bytes from N, then the live ones until the session ends
+fn route_stream_get() {
+    let conv = url_decode(query_param("conv_id"));
+    guard conv.len > 0 else { fail(ErrorKind.InvalidRequest, "Missing conversation id in path"); }
+    let i = sess_find(conv);
+    // its 404's body is the HTTP server's, as every 404's ("Stream not found or expired" is not seen)
+    guard i >= 0 else { fail(ErrorKind.NotFound, "File Not Found"); }
+    var from = 0;
+    let from_str = query_param("from");
+    if from_str.len > 0 {
+        let v, ok = stoull(from_str);
+        guard ok else { fail(ErrorKind.InvalidRequest, "Invalid 'from' offset"); }
+        from = v;
+    }
+    guard from >= sessions[i].dropped else { fail(ErrorKind.InvalidRequest, "Stream offset lost, please restart"); }
+    readers.push(Reader { sess: sessions[i].uid, reply: reply_to, piece: reply_piece, job: reply_job, offset: from, begun: false });
+    readers_feed(sessions[i].uid);
+}
+
+// std::stoull: leading spaces, a sign, the digits; a negative one wraps (here: the largest)
+fn stoull(v: const u8[:]) -> i64, bool {
+    var i = 0;
+    while i < v.len && (v[i] == ' ' || v[i] == '\t' || v[i] == '\n' || v[i] == '\r') { i++; }
+    var neg = false;
+    if i < v.len && (v[i] == '-' || v[i] == '+') { neg = v[i] == '-'; i++; }
+    guard i < v.len && v[i] >= '0' && v[i] <= '9' else { return 0, false; }
+    var n = 0;
+    while i < v.len && v[i] >= '0' && v[i] <= '9' {
+        let d: i64 = v[i] - '0';
+        if n > (I64_MAX - d) / 10 { return 0, false; }
+        n = n * 10 + d;
+        i++;
+    }
+    return (if neg && n > 0 { I64_MAX } else { n }), true;
+}
+
+// POST /v1/streams/lookup {"conversation_ids": [...]}: the sessions of the ids
+// given (an id's own and those "<id>::<model>")
+fn route_streams_lookup() {
+    jdoc::reset();
+    let e = jdoc::parse_error_of(net::body);
+    if e.len > 0 {
+        var o: u8[>..] = [];
+        o.append("{\"error\":{\"message\":");
+        jdoc::put_str(o, str("invalid body: ", e));
+        o.append(",\"type\":\"invalid_request_error\"}}");
+        respond_with(400, "application/json; charset=utf-8", o);
+        return;
+    }
+    let body = jdoc::parse(net::body);
+    var o: u8[>..] = [];
+    o.push('[');
+    let ids = jdoc::get(body, "conversation_ids");
+    if jdoc::is_obj(body) && jdoc::is_arr(ids) {
+        for j in jdoc::len(ids) {
+            let v = jdoc::at(ids, j);
+            guard jdoc::is_str(v) && jdoc::str_of(v).len > 0 else { continue; }
+            let rid = jdoc::str_of(v);
+            for se in sessions {
+                guard !se.evicted else { continue; }
+                let sid = sess_id_of(se);
+                guard sid == rid || (sid.len >= rid.len + 2 && sid[..rid.len] == rid && sid[rid.len..rid.len + 2] == "::") else { continue; }
+                if o.len > 1 { o.push(','); }
+                o.push('{');
+                ks(o, "conversation_id", sid);
+                kb(o, "is_done", se.done);
+                ki(o, "total_bytes", se.dropped + se.data_len);
+                ki(o, "started_at", se.started);
+                ki(o, "completed_at", se.completed);
+                o.push('}');
+            }
+        }
+    }
+    o.push(']');
+    respond_with(200, "application/json; charset=utf-8", o);
+}
+
+// DELETE /v1/stream?conv_id=<id>: the session evicted and its generation cancelled; 204 even without one
+fn route_stream_delete() {
+    let conv = url_decode(query_param("conv_id"));
+    guard conv.len > 0 else { fail(ErrorKind.InvalidRequest, "Missing conversation id in path"); }
+    let i = sess_find(conv);
+    if i >= 0 {
+        sessions[i].evicted = true;
+        sessions[i].cancelled = true;
+    }
+    respond_with(204, "application/json", "");
 }
 
 // prompt_clear: the slot's tokens forgotten, their cells free.
@@ -3080,6 +3383,7 @@ fn start(prompt: const i32[:]) {
     }
 
     task_lora();
+    if t_kind == TaskKind.Completion || t_kind == TaskKind.Infill { t_conv.append(net::header("X-Conversation-Id")); }
     let s = pick_slot(prompt);
     if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
     // find_donor keeps the slot's tokens if its config was the task's already
@@ -3349,8 +3653,16 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
 fn step() {
     n_tasks++;      // update_slots' NEXT_RESPONSE, posted while a slot is at work
     for s in slots.len {
-        if slots[s].busy && !http::mail_live(slots[s].reply) {
+        // its client gone, or with a session, the session cancelled: its stream ended
+        let gone = if slots[s].sess >= 0 { sess_cancelled(slots[s].sess) } else { !http::mail_live(slots[s].reply) };
+        if slots[s].busy && gone {
             n_tasks++;      // the reader's CANCEL
+            if slots[s].sess >= 0 {
+                load(s);
+                if streaming { reply_part("", true); }
+                sess_finalize(slots[s].sess);
+                slots[s].sess = -1;
+            }
             slots[s].n = slots[s].n_kv;
             drop_media(s, slots[s].n);
             release(s);
@@ -4184,8 +4496,8 @@ fn sample_slot(s: i64, rows: const f32[:]) {
             if !more { finish_stats(); send_final(); }
         }
         exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); more = false; };
-        if more && client_gone { n_tasks++; }     // the reader's CANCEL
-        if !more || client_gone { finish(s); return; }
+        if more && stopped() { n_tasks++; }     // the reader's CANCEL
+        if !more || stopped() { finish(s); return; }
     }
     slot_tokens[s * c.n_ctx_seq + slots[s].n] = ids[ids.len - 1];
     slots[s].n++;
@@ -7758,6 +8070,7 @@ fn handle(raw: const u8[:]) {
     if !authorized() { respond_error(ErrorKind.Authentication, "Invalid API Key"); return; }
     let get = method == "GET";
     let post = method == "POST";
+    let del = method == "DELETE";
     fn body() {
         if get && (path == "/health" || path == "/v1/health") { respond_json("{\"status\":\"ok\"}"); }
         else if get && path == "/props" { route_props(); }
@@ -7782,6 +8095,9 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/detokenize" { route_detokenize(); }
         else if get && path == "/slots" { route_slots_get(); }
         else if get && path == "/lora-adapters" { route_lora_get(); }
+        else if get && path == "/v1/stream" { route_stream_get(); }
+        else if post && path == "/v1/streams/lookup" { route_streams_lookup(); }
+        else if del && path == "/v1/stream" { route_stream_delete(); }
         else if post && path == "/lora-adapters" { route_lora_post(); }
         else if post && starts_with(path, "/slots/") { route_slots(path[7..], raw); }
         else if get && static_dir.len > 0 && serve_file(path) {}
@@ -7900,7 +8216,11 @@ fn engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     while !http::mail_stopped(box) {
         // nothing at work: a job to wait for, unless tasks wait for a slot
-        if !any_busy() && embd_tasks.len == 0 { http::mail_wait(box, -1); }
+        if !any_busy() && embd_tasks.len == 0 {
+            let ms: i32 = if sessions.len > 0 { (max(1, sess_gc_at - unix_time()) * 1000) as! i32 } else { -1 };
+            http::mail_wait(box, ms);
+        }
+        sess_gc();
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => run(u, a); }; };
         // the tasks of embeddings requests at work first, then the requests that wait
         fn launch() { launch_embd_tasks(); }

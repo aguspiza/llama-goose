@@ -1014,6 +1014,35 @@ cancels them when the first one fails, some during a step; the port
 refuses the request before any is launched, numbering its tasks and their
 cancels but not the steps between.
 
+### Resumable streams (X-Conversation-Id, /v1/stream)
+
+A streamed completion (completion, chat, infill, messages, responses) of a
+request with an `X-Conversation-Id` header also goes to a session of that
+id in the engine (`server-stream.cpp`): its last 4 MiB, the front dropped
+past that. Its generation goes on when its client leaves, and stops when
+`DELETE /v1/stream?conv_id=` cancels it (204, also for an id with none).
+`GET /v1/stream?conv_id=&from=` replays it from an offset and follows it
+until it ends; `POST /v1/streams/lookup` lists the sessions of the ids it
+is given (an id's own and its `<id>::<model>` ones) with their state,
+size and times. A new stream of an id replaces its session; a session is
+dropped 300 s after its stream ends (checked every 60 s, when the engine
+next wakes). A request not streamed keeps none, as llama-server evicts its
+at once.
+
+`scripts/compare-stream.py` against llama-server, Qwen3 0.6B, `-np 2` and
+4 slots: 35 checks the same (events without their times, ids and build;
+the replays and sizes against each server's own stream): a stream with an
+id, its lookup, its replay whole, from 0, by an encoded id and from its
+fourth event, past its end, the errors of `from` (not a number, too large,
+negative) and of the id (none, empty, unknown: llama-server's generic
+404), a client gone after 300 bytes and the whole stream in the session
+afterwards, a reader following a stream as it is made, `DELETE` of a
+finished stream, of none and without an id, `DELETE` mid-stream (the
+stream ends without `[DONE]`, the session gone, a completion after it), a
+request not streamed, an id with a model, a stream that replaces a
+session, and lookups with bodies that are not JSON, not an object, not a
+list or with other values in the list.
+
 ### GET /metrics (--metrics), POST /props (--props)
 
 `GET /metrics` gives llama-server's Prometheus text
