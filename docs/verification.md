@@ -856,8 +856,17 @@ gemma-3 270M as its draft: `compare-spec.sh` (1388 drafted, 948 accepted),
 `compare-server.py` 31/31, `compare-reuse.py`, `compare-slots.sh` (files
 byte for byte, four checkpoints with their draft states) and the disk cache
 (`--cache-ram 120`: four files byte for byte, one loaded back): the same.
-Not yet: a recurrent state, the model's or the draft's (the draft's
-rollback restores a checkpoint there), an image projector, an encoder.
+With an image projector the draft model decodes each image too, as
+mtmd's decode callback hands it to `common_speculative_process`: the
+target's embeddings when they are as wide as the draft's input, else zero
+rows of its width (and llama-server's warning, once), which keep its
+positions contiguous. SmolVLM 256M as its own draft (the embeddings) and
+gemma-3 4B with gemma-3 270M (zero rows): the chats with images, the same
+texts, draft counts and cached tokens (one image, the same again from the
+cache, two images, text), and `compare-server.py` with the image 40/42, as
+without a draft (the two `/models`). Not yet: a recurrent state, the
+model's or the draft's (the draft's rollback restores a checkpoint
+there), an encoder.
 
 The slot log lines name their function in 12 characters, as `SLT_INF`
 does (`load_slot_ch`, `launch_slot_`), and a save logs the checkpoints it

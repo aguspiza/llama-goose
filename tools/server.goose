@@ -27,6 +27,7 @@ import os;
 import exception;
 import slice_pool;
 import base64;
+import binary;
 import ggml from "../ggml";
 import ggml_cpu from "../ggml/cpu";
 import ggml_shim from "../llama/ggml_shim";
@@ -3261,6 +3262,7 @@ fn step() {
                 var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
                 t_decode_start = now_us();
                 context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip));
+                draft_decode_media(s, embd_of(md), mpos);
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
                 slots[s].n_kv += md.n;
@@ -3391,7 +3393,7 @@ fn step() {
 // model, context and vocabulary (ADR 0020); the server asks and waits
 //
 
-enum DraftOp { Decode, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, StateGet, StateSet, CompatId, Quit }
+enum DraftOp { Decode, DecodeEmbd, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, StateGet, StateSet, CompatId, Quit }
 // Decode: (token, position, sequences) triples; Draft: (slot, last token, its position, longest draft)
 // for each slot; StateGet: the sequence a's state, partial (PARTIAL_ONLY) if b; StateSet: the
 // sequence a's state, b bytes packed in data, partial if c; the others: their arguments in a, b, c, d
@@ -3421,11 +3423,13 @@ struct DraftInit {
 // what the server checks the draft model with
 struct DraftInfo {
     vtype: vocab::Type, add_bos: bool, bos: i32, add_eos: bool, eos: i32, n_vocab: i64, texts: u64,
-    kv_rows: bool, recurrent: bool, swa: bool,
+    kv_rows: bool, recurrent: bool, swa: bool, n_embd: i64,
 }
 
 var has_draft = false;
 var draft_kv_rows = true;
+var draft_n_embd = 0;
+var draft_zeros_warned = false;   // the zero rows reported once (zeros_warned)
 
 fn draft_cmd(cmd: DraftCmd&) -> DraftDone {
     guard has_draft else { return DraftDone { .. }; }
@@ -3451,6 +3455,24 @@ fn draft_state_set(s: i64, data: const u8[:], partial: bool = false) -> i64 {
     var cmd = DraftCmd { op: DraftOp.StateSet, a: s, b: data.len, c: if partial { 1 } else { 0 }, .. };
     pack_bytes(data, cmd.data);
     return draft_cmd(cmd).data[0];
+}
+
+// The image's rows, at pos, decoded by the draft model too (common_speculative_process from
+// mtmd's decode callback): the target's embeddings when they are as wide as the draft's input,
+// else zero rows of its width, which keep its positions contiguous.
+fn draft_decode_media(s: i64, embd: const f32[:], pos: const i64[:]) {
+    guard has_draft else { return; }
+    let width = embd.len / pos.len;
+    let same = width == draft_n_embd;
+    if !same && !draft_zeros_warned {
+        write_stderr(str("spec      process: target embeddings of size ", width, " do not fit the draft input width ", draft_n_embd,
+                         ", the draft receives zero rows for them and drafts after multimodal input will be poor\n"));
+        draft_zeros_warned = true;
+    }
+    var cmd = DraftCmd { op: DraftOp.DecodeEmbd, a: s, b: pos.len, c: if same { 1 } else { 0 }, .. };
+    cmd.data.append(pos);
+    if same { pack_bytes(bytes_of(embd), cmd.data); }
+    draft_cmd(cmd);
 }
 
 // The memory operations, on the model's cache and the draft model's (server_slot_mem).
@@ -3499,6 +3521,7 @@ thread_fn draft_worker() {
         vtype: vocab::vtype, add_bos: vocab::add_bos, bos: vocab::special_bos_id, add_eos: vocab::add_eos,
         eos: vocab::special_eos_id, n_vocab: vocab::n_tokens(), texts: vocab_texts(min(vocab::n_tokens(), init.n_vocab_tgt)),
         kv_rows: context::uses_kv_rows(dc, dm), recurrent: context::any_recurrent(dm), swa: dc.n_swa_cells > 0,
+        n_embd: dm.hp.n_embd as i64,
     });
     // its sampler: top-k 10, whose first candidate is drafted
     var ch = sampler::Chain { .. };
@@ -3526,6 +3549,26 @@ thread_fn draft_worker() {
                 } else {
                     done.ok = false;
                 }
+            },
+            DecodeEmbd => {
+                // an image's rows for sequence a at the b positions in data: the target's embeddings
+                // (packed after the positions) when c, else zeros of the draft's width
+                let n = cmd.b;
+                var pos: i64[>..] = [];
+                pos.append(cmd.data[..n]);
+                var embd: f32[>..] = [];
+                if cmd.c != 0 {
+                    var raw: u8[>..] = [];
+                    unpack_bytes(cmd.data[n..], n * dm.hp.n_embd * 4, raw);
+                    for i in n * dm.hp.n_embd {
+                        let bits = (raw[4 * i] as u32) | ((raw[4 * i + 1] as u32) << 8) | ((raw[4 * i + 2] as u32) << 16) | ((raw[4 * i + 3] as u32) << 24);
+                        embd.push(binary::f32_of_bits(bits));
+                    }
+                } else {
+                    embd.resize(n * dm.hp.n_embd, 0.0);
+                }
+                var logits: f32[>..] = [];
+                context::decode_embd(dc, dm, embd, pos, cmd.a, logits, dc.n_ubatch, true);
             },
             Draft => {
                 // the last token of each slot, then a token at a time for those still drafting
@@ -3606,7 +3649,6 @@ fn start_draft(n_slots: i64) {
     let p = arg::spec;
     guard p.draft_model.len > 0 && contains(p.types, speculative::Type.DraftSimple) else { return; }
     // what is not ported yet with a draft model
-    if mm { die("-md with --mmproj: not ported yet"); }
     if context::any_recurrent(m) || model::has_encoder(m) {
         die("-md with a model with a recurrent state or an encoder: not ported yet");
     }
@@ -3624,6 +3666,7 @@ fn start_draft(n_slots: i64) {
     let d = qget<DraftInfo>();
     has_draft = true;
     draft_kv_rows = d.kv_rows;
+    draft_n_embd = d.n_embd;
     if d.recurrent { die("a draft model with a recurrent state: not ported yet"); }
     let n = vocab::n_tokens();
     let ok = d.vtype == vocab::vtype &&
