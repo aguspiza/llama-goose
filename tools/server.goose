@@ -52,6 +52,8 @@ import common.download;
 import common.fit;
 import common.arg;
 import common.cvec;
+import common.adapters;
+import llama.lora;
 import common.embd;
 import common.speculative;
 import common.number;
@@ -338,6 +340,85 @@ var slot_acc_pos: i64[>..] = [];    // each slot's drafts accepted up to each po
 var slot_params = slice_pool<u8> {};
 var slot_tokens: i32[>..] = [];     // room for c.n_ctx_seq tokens for each slot
 
+//
+// LoRA adapters (--lora): a config is a scale for each adapter loaded
+// (common_adapter_lora_info's; the adapters are the same everywhere): the
+// server's (params_base.lora_adapters, which POST /lora-adapters sets), the
+// disk cache's (those of the start), each slot's (slot.lora) and its cached
+// state's (slot.prompt.lora), each RAM cache entry's, and the task's
+// (get_task_lora): the request's own (task.params.lora, by id) if it gives
+// one. aLoRA adapters are refused at the start, so another config always
+// clears a cache (lora_should_clear_cache is !are_lora_equal).
+//
+var lora_global: f32[>..] = [];
+var lora_disk: f32[>..] = [];
+var slot_lora: f32[>..] = [];       // lora::n_adapters() for each slot
+var slot_prompt_lora: f32[>..] = [];
+var cache_loras = slice_pool<f32> {};
+var t_lora_ids: i64[>..] = [];      // the request's, by id (a std::map<int, float>)
+var t_lora_vals: f32[>..] = [];
+var t_lora: f32[>..] = [];
+
+fn n_lora() -> i64 { lora::n_adapters() }
+fn lora_of(s: i64) -> f32[:] { slot_lora[s * n_lora()..(s + 1) * n_lora()] }
+fn prompt_lora_of(s: i64) -> f32[:] { slot_prompt_lora[s * n_lora()..(s + 1) * n_lora()] }
+
+// are_lora_equal: the same scales (the adapters are)
+fn lora_eq(a: const f32[:], b: const f32[:]) -> bool {
+    guard a.len == b.len else { return false; }
+    for x, i in a { if x != b[i] { return false; } }
+    return true;
+}
+
+// common_set_adapter_lora: config cfg applied to the context
+fn apply_lora(cfg: const f32[:]) {
+    var ids: i64[>..] = [];
+    for k in cfg.len { ids.push(k); }
+    context::set_loras(ids, cfg);
+}
+
+// get_task_lora: the request's config (construct_lora_list: the adapters it
+// does not name at 0), or the server's
+fn task_lora() {
+    t_lora.clear();
+    if t_lora_ids.len == 0 { t_lora.append(lora_global); return; }
+    for k in n_lora() {
+        var v: f32 = 0.0;
+        for id, j in t_lora_ids { if id == k { v = t_lora_vals[j]; } }
+        t_lora.push(v);
+    }
+}
+
+// parse_lora_request: [{id, scale}], json_value's defaults -1 and 0; a
+// later entry for an id replaces the one before, the ids in their order
+fn parse_lora(v: i64, ids: i64[>..]&, vals: f32[>..]&) {
+    ids.clear();
+    vals.clear();
+    for i in jdoc::len(v) {
+        let e = jdoc::at(v, i);
+        let id = jdoc::get_int(e, "id", -1);
+        let scale = jdoc::get_num(e, "scale", 0.0) as f32;
+        var j = 0;
+        while j < ids.len && ids[j] < id { j++; }
+        if j < ids.len && ids[j] == id { vals[j] = scale; continue; }
+        ids.push(id);
+        vals.push(scale);
+        var q = ids.len - 1;
+        while q > j {
+            ids[q] = ids[q - 1];
+            vals[q] = vals[q - 1];
+            q--;
+        }
+        ids[j] = id;
+        vals[j] = scale;
+    }
+}
+
+// the scales of a cache entry's config (an empty one without adapters)
+fn entry_lora(e: CacheEntry) -> const f32[:] { if n_lora() == 0 { slot_lora[..0] } else { cache_loras.items[e.lora_at..e.lora_at + n_lora()] } }
+fn lora_keep(cfg: const f32[:]) -> i64 { if cfg.len == 0 { 0 } else { cache_loras.items.range_index(cache_loras.alloc_copy(cfg)) } }
+fn lora_free(e: CacheEntry) { if n_lora() > 0 { cache_loras.free_slice(cache_loras.items[e.lora_at..e.lora_at + n_lora()]); } }
+
 fn tokens_of(s: i64) -> const i32[:] { slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n] }
 
 //
@@ -534,6 +615,8 @@ var t_cmpl_id: u8[>..] = [];
 
 fn reset_task(res_type: ResponseKind) {
     t_res_type = res_type;
+    t_lora_ids.clear();
+    t_lora_vals.clear();
     t_kind = TaskKind.Completion;
     t_stream = false;
     t_include_usage = false;
@@ -720,6 +803,13 @@ fn eval_params(data: i64, chat_rb: bool = false) {
     t_post_probs = flag(data, t_post_probs, "post_sampling_probs");
     t_sp.min_keep = num_i_hard(data, t_sp.min_keep, 0, I32_MAX, "min_keep");
 
+    {
+        let v, name = field(data, "lora");
+        if v >= 0 {
+            guard jdoc::is_arr(v) else { field_fail(name, "Error: 'lora' must be an array of objects with 'id' and 'scale' fields"); }
+            parse_lora(v, t_lora_ids, t_lora_vals);
+        }
+    }
     {
         let v, name = field(data, "dry_sequence_breakers");
         if v >= 0 {
@@ -1082,7 +1172,16 @@ fn params_json(o: u8[>..]&, only_metrics: bool) {
     kb(o, "timings_per_token", t_timings_per_token);
     kb(o, "post_sampling_probs", t_post_probs);
     kb(o, "backend_sampling", false);
-    kraw(o, "lora", "[]");
+    k(o, "lora");
+    o.push('[');
+    for id, j in t_lora_ids {
+        if j > 0 { o.push(','); }
+        o.push('{');
+        ki(o, "id", id);
+        kf(o, "scale", t_lora_vals[j]);
+        o.push('}');
+    }
+    o.push(']');
     o.push('}');
 }
 
@@ -2338,6 +2437,8 @@ fn slot_state(st: stash::Stash&) {
     stash::keep_value(st, t_post_probs);
     stash::keep(st, t_stops);
     stash::keep(st, t_logit_bias);
+    stash::keep(st, t_lora_ids);
+    stash::keep(st, t_lora_vals);
     stash::keep(st, t_grammar);
     stash::keep_value(st, t_grammar_lazy);
     stash::keep_value(st, t_grammar_type);
@@ -2830,12 +2931,12 @@ fn task_tokens(o: i64) -> const i32[:] {
 // the tokens slot s has by N_DONOR_MIN (the furthest along of two); -1 none.
 fn find_donor(s: i64, prompt: const i32[:]) -> i64, i64 {
     guard slots[s].can_donate else { return -1, 0; }
-    let n_have = lcp(slot_cached(s), prompt);
+    let n_have = if lora_eq(lora_of(s), t_lora) { lcp(slot_cached(s), prompt) } else { 0 };
     var best = -1;
     var n_best = 0;
     var n_done_best = 0;
     for o in slots.len {
-        guard o != s && slots[o].busy && slots[o].can_donate else { continue; }
+        guard o != s && slots[o].busy && slots[o].can_donate && lora_eq(lora_of(o), t_lora) else { continue; }
         // what the slot has now, and what it has once its prompt is processed
         let n_done = lcp(slot_cached(o), prompt);
         let n_cur = max(lcp(task_tokens(o), prompt), n_done);
@@ -2859,7 +2960,7 @@ fn start_waiting_slots() {
         var prompt: i32[>..] = [];
         prompt.append(waiting_prompt(s));
         let same_task = slots[d].busy && slots[d].task == slots[s].donor_task;
-        let n_donor = if same_task { lcp(slot_cached(d), prompt) } else { 0 };
+        let n_donor = if same_task && lora_eq(lora_of(d), lora_of(s)) { lcp(slot_cached(d), prompt) } else { 0 };
         if same_task && !slots[d].generating && n_donor < slots[s].n_donor { continue; }
         let n_have = lcp(slot_cached(s), prompt);
         if n_donor > n_have {
@@ -2896,6 +2997,8 @@ fn pick_slot(prompt: const i32[:]) -> i64 {
     pick_update_cache = false;
     for sl, s in slots {
         guard !sl.busy && sl.n > 0 else { continue; }
+        // the task would clear it: its state is of another LoRA config
+        guard lora_eq(prompt_lora_of(s), t_lora) else { continue; }
         let lcp = common_prefix(s, prompt);
         let sim = lcp as f32 / prompt.len;
         if sim > sim_best && sim > sim_min { sim_best = sim; ret = s; }
@@ -2946,6 +3049,7 @@ fn start(prompt: const i32[:]) {
         resp_msg_id.append(str("msg_", random_string()));
     }
 
+    task_lora();
     let s = pick_slot(prompt);
     if pick_update_cache && cache_on { update_prompt_cache(s, prompt); }
     // launch_slot_with_task: the prompt's tokens checked, then the sampler
@@ -3067,6 +3171,12 @@ fn start(prompt: const i32[:]) {
         let d, nd = find_donor(s, prompt);
         donor = d;
         n_donor = nd;
+    }
+    // launch_slot_with_task: a state of another LoRA config cleared, the task's taken
+    if !lora_eq(t_lora, prompt_lora_of(s)) { forget(s); }
+    for v, k in t_lora {
+        slot_lora[s * n_lora() + k] = v;
+        slot_prompt_lora[s * n_lora() + k] = v;
     }
     if donor >= 0 {
         let run = wait_prompts.alloc_copy(prompt);
@@ -3229,12 +3339,13 @@ fn step() {
     // the batch's task (slot_batched): a slot of another waits for a later step
     var has_kind = false;
     var batch_kind = TaskKind.Completion;
-    fn batches_with(s: i64) -> bool { !has_kind || slots[s].kind == batch_kind }
+    var batch_slot = -1;            // and its LoRA config: the same in the whole batch (can_batch_with)
+    fn batches_with(s: i64) -> bool { !has_kind || (slots[s].kind == batch_kind && lora_eq(lora_of(s), lora_of(batch_slot))) }
     // the slots whose tokens in the batch are their prompt's (is_prompt), for the metrics
     var in_prompt: bool[>..] = [];
     in_prompt.resize(slots.len, false);
     fn take_kind(s: i64) {
-        if !has_kind { batch_kind = slots[s].kind; has_kind = true; }
+        if !has_kind { batch_kind = slots[s].kind; batch_slot = s; has_kind = true; }
     }
     for s in slots.len {
         guard slots[s].busy && slots[s].generating && !slots[s].paused && batches_with(s) else { continue; }
@@ -3336,6 +3447,8 @@ fn step() {
     // an embedding task's batch outputs every token's hidden state (llama_set_embeddings)
     let embd_batch = has_kind && (batch_kind == TaskKind.Embedding || batch_kind == TaskKind.Rerank);
     c.embeddings = embd_batch;
+    // the batch's LoRA config, set once (common_set_adapter_lora)
+    if has_kind { apply_lora(lora_of(batch_slot)); }
 
     let n_vocab = vocab::n_tokens();
     var logits: f32[>..] = [];
@@ -4349,6 +4462,43 @@ fn route_slots(id_text: const u8[:], raw: const u8[:]) {
 // GET /slots (SERVER_TASK_TYPE_SLOT_GET, server_slot::to_json with only_metrics,
 // as LLAMA_SERVER_SLOTS_DEBUG is not ported): each slot, with its task's
 // state, or its last task's once it is idle (task_prev, its stats reset).
+// GET /lora-adapters (SERVER_TASK_TYPE_GET_LORA): each adapter with the
+// server's scale; aLoRA's fields are not written, as none is loaded.
+fn route_lora_get() {
+    new_id();
+    var o: u8[>..] = [];
+    o.push('[');
+    for k in n_lora() {
+        if k > 0 { o.push(','); }
+        o.push('{');
+        ki(o, "id", k);
+        ks(o, "path", nth(arg::params.lora_paths, k));
+        kf(o, "scale", lora_global[k]);
+        ks(o, "task_name", nth(lora::task_names, k));
+        ks(o, "prompt_prefix", nth(lora::prompt_prefixes, k));
+        o.push('}');
+    }
+    o.push(']');
+    respond_json(o);
+}
+
+// POST /lora-adapters (SERVER_TASK_TYPE_SET_LORA): the server's config, the
+// adapters the body does not name at 0.
+fn route_lora_post() {
+    let v = body_json();
+    guard jdoc::is_arr(v) else { fail(ErrorKind.InvalidRequest, "Request body must be an array"); }
+    new_id();
+    var ids: i64[>..] = [];
+    var vals: f32[>..] = [];
+    parse_lora(v, ids, vals);
+    for k in n_lora() {
+        var x: f32 = 0.0;
+        for id, j in ids { if id == k { x = vals[j]; } }
+        lora_global[k] = x;
+    }
+    respond_json("{\"success\":true}");
+}
+
 fn route_slots_get() {
     guard arg::params.endpoint_slots else {
         fail(ErrorKind.NotSupported, "This server does not support slots endpoint. Start it with `--slots`");
@@ -4644,7 +4794,8 @@ fn slot_erase(s: i64, id: i64) {
 // together outgrow a data stack, which holds at most 2 GB.
 // n_system and last_user: where its first and last user messages start, -1 if not known
 // dstate: the draft context's (data.drft), empty without one
-struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state: Blob, n_system: i64, last_user: i64, dstate: Blob }
+// lora_at: its LoRA config's scales in cache_loras (prompt.lora)
+struct CacheEntry { id: i64, tok_at: i64, tok_len: i64, state: Blob, n_system: i64, last_user: i64, dstate: Blob, lora_at: i64 = 0 }
 var cache: CacheEntry[>..] = [];
 var cache_tokens = slice_pool<i32> {};
 var cache_next_id = 0;
@@ -4687,6 +4838,7 @@ fn lcp(a: const i32[:], b: const i32[:]) -> i64 {
 fn drop_entry(i: i64) {
     let e = cache[i];
     cache_tokens.free_slice(cache_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
+    lora_free(e);
     blob_free(e.state);
     blob_free(e.dstate);
     drop_checkpoints(entry_owner(e));
@@ -4706,7 +4858,7 @@ fn prompt_save(s: i64) -> bool {
     context::state_seq_get_data(c, m, s, st);
     var dst: u8[>..] = [];
     draft_state_get(s, dst);
-    for e in cache { if lcp(entry_tokens(e), toks) == toks.len { return false; } }
+    for e in cache { if lcp(entry_tokens(e), toks) == toks.len && lora_eq(entry_lora(e), prompt_lora_of(s)) { return false; } }
     let size_new = st.len + dst.len + ckpts_size(s);
     if cache_limit_size > 0 && size_new > cache_limit_size {
         log(str("srv         alloc:  - prompt state size ", mib(size_new), " MiB exceeds cache size limit ", mib(cache_limit_size), " MiB, skipping"));
@@ -4714,7 +4866,7 @@ fn prompt_save(s: i64) -> bool {
     }
     var i = 0;
     while i < cache.len {
-        if lcp(entry_tokens(cache[i]), toks) == cache[i].tok_len { drop_entry(i); } else { i++; }
+        if lcp(entry_tokens(cache[i]), toks) == cache[i].tok_len && lora_eq(entry_lora(cache[i]), prompt_lora_of(s)) { drop_entry(i); } else { i++; }
     }
     if cache_limit_size > 0 {
         while cache.len > 0 && cache_size() + size_new > cache_limit_size { pop_oldest(); }
@@ -4722,7 +4874,7 @@ fn prompt_save(s: i64) -> bool {
     let tr = cache_tokens.alloc_copy(toks);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
                          state: blob_new(st), n_system: slots[s].n_system, last_user: slots[s].last_user,
-                         dstate: blob_new(dst) };
+                         dstate: blob_new(dst), lora_at: lora_keep(prompt_lora_of(s)) };
     cache_next_id++;
     // the slot's checkpoints copied, in their order
     let n_ck = ckpts.len;
@@ -4753,11 +4905,12 @@ fn is_better_match(n: i64, f_keep: f32, n_best: i64, f_keep_best: f32) -> bool {
 // with the new prompt and f_keep its fraction of it (slot s's if none).
 fn find_better(s: i64, toks_new: const i32[:], lcp_best: i64&, f_keep_best: f32&) -> i64 {
     let have = slot_cached(s);
-    let empty = have.len == 0;
+    let empty = have.len == 0 || !lora_eq(prompt_lora_of(s), t_lora);
     lcp_best = if empty { 0 } else { lcp(have, toks_new) };
     f_keep_best = if empty { -1.0 } else { lcp_best as f32 / have.len };
     var best = -1;
     for e, i in cache {
+        guard lora_eq(entry_lora(e), t_lora) else { continue; }
         let l_cur = lcp(entry_tokens(e), toks_new);
         let f_keep_cur: f32 = l_cur as f32 / e.tok_len;
         if is_better_match(l_cur, f_keep_cur, lcp_best, f_keep_best) {
@@ -4775,7 +4928,7 @@ fn has_better(s: i64, toks_new: const i32[:]) -> bool {
     var l = 0;
     var f_keep: f32 = -1.0;
     if find_better(s, toks_new, l, f_keep) >= 0 { return true; }
-    return disk_on && disk_find(toks_new, l, n_ctx_slot(), f_keep) >= 0;
+    return disk_on && lora_eq(lora_disk, t_lora) && disk_find(toks_new, l, n_ctx_slot(), f_keep) >= 0;
 }
 
 // server_prompt_cache::load: the better entry's state, tokens and
@@ -4785,7 +4938,7 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     var l = 0;
     var f_keep: f32 = -1.0;
     var i = find_better(s, toks_new, l, f_keep);
-    if disk_on && disk_load(toks_new, l, n_ctx_slot(), f_keep) { i = cache.len - 1; }
+    if disk_on && lora_eq(lora_disk, t_lora) && disk_load(toks_new, l, n_ctx_slot(), f_keep) { i = cache.len - 1; }
     guard i >= 0 else { return true; }
     let e = cache[i];
     // a file saved with a draft context or without one, the other way round now
@@ -4813,6 +4966,7 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     for t, k in entry_tokens(e) { slot_tokens[s * c.n_ctx_seq + k] = t; }
     slots[s].n = e.tok_len;
     slots[s].n_kv = e.tok_len;
+    for v, k in entry_lora(e) { slot_prompt_lora[s * n_lora() + k] = v; }
     for k in ckpts.len { if ckpts[k].slot == entry_owner(e) { ckpts[k].slot = s; } }
     drop_entry(i);
     return true;
@@ -5144,6 +5298,7 @@ fn disk_save(i: i64) {
     let e = cache[i];
     let toks = entry_tokens(e);
     guard toks.len > 0 && e.state.len > 0 else { return; }
+    guard lora_eq(entry_lora(e), lora_disk) else { disk_stats.n_skips_lora++; return; }
     guard toks.len >= disk_min_tokens else { disk_stats.n_skips_min_tokens++; return; }
     let t0 = now_us();
     var cks: i64[>..] = [];
@@ -5345,7 +5500,7 @@ fn disk_read(i: i64) -> bool {
     disk_touch(i);
     let tr = cache_tokens.alloc_copy(toks);
     let e = CacheEntry { id: cache_next_id, tok_at: cache_tokens.items.range_index(tr), tok_len: toks.len,
-                         state: blob_new(st), n_system: -1, last_user: -1, dstate: blob_new(dst) };
+                         state: blob_new(st), n_system: -1, last_user: -1, dstate: blob_new(dst), lora_at: lora_keep(lora_disk) };
     cache_next_id++;
     for ck in cks {
         ckpts.push(Checkpoint { slot: entry_owner(e), task: -1, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
@@ -5383,9 +5538,19 @@ fn disk_compat_of() -> u8[>..] {
         put_u(b, arg::spec.types.len, 8);
         for t in arg::spec.types { put_u(b, speculative::type_number(t), 4); }
     }
-    // the control vectors' files and strengths, then their layer range
+    // the LoRA adapters' files and scales (those of the start)
     var start = 0;
     var k = 0;
+    for ch, i in arg::params.lora_paths {
+        guard ch == 0 else { continue; }
+        add_file(arg::params.lora_paths[start..i]);
+        put_u(b, binary::bits_of_f32(arg::params.lora_scales[k]), 4);
+        start = i + 1;
+        k++;
+    }
+    // the control vectors' files and strengths, then their layer range
+    start = 0;
+    k = 0;
     for ch, i in arg::params.control_vectors {
         guard ch == 0 else { continue; }
         add_file(arg::params.control_vectors[start..i]);
@@ -5433,9 +5598,9 @@ fn route_props() {
     ks(o, "model_path", model_path);
     kraw(o, "modalities", if mm { "{\"vision\":true,\"video\":false,\"audio\":false}" } else { "{\"vision\":false,\"video\":false,\"audio\":false}" });
     ks(o, "media_marker", media_marker);
-    kb(o, "endpoint_slots", false);
-    kb(o, "endpoint_props", false);
-    kb(o, "endpoint_metrics", false);
+    kb(o, "endpoint_slots", arg::params.endpoint_slots);
+    kb(o, "endpoint_props", arg::params.endpoint_props);
+    kb(o, "endpoint_metrics", arg::params.endpoint_metrics);
     kb(o, "ui", static_dir.len > 0);
     kraw(o, "ui_settings", "{}");
     ks(o, "chat_template", tmpl_src);
@@ -7535,6 +7700,8 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/tokenize" { route_tokenize(); }
         else if post && path == "/detokenize" { route_detokenize(); }
         else if get && path == "/slots" { route_slots_get(); }
+        else if get && path == "/lora-adapters" { route_lora_get(); }
+        else if post && path == "/lora-adapters" { route_lora_post(); }
         else if post && starts_with(path, "/slots/") { route_slots(path[7..], raw); }
         else if get && static_dir.len > 0 && serve_file(path) {}
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
@@ -7895,11 +8062,24 @@ fn setup() {
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        write_stderr(str("srv    load_model: failed to create_context with model '", model_path, "'\n"));
+        write_stderr("srv          main: exiting due to model loading error\n");
+        exit(1);
+    }
+    for k in lora::n_adapters() { if lora::alora_n[k] > 0 { die("aLoRA adapters (adapter.alora.invocation_tokens): not ported yet"); } }
+    lora_global.append(arg::params.lora_scales);
+    lora_disk.append(lora_global);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
     context::init(c, m, n_ctx_fit);
     // the control vectors (common_init_from_params); when they cannot be set, it returns with the
-    // context as it is, before its warmup, and the server goes on without them
-    if cvec::apply(m) && p.warmup { warmup(); }
+    // context as it is, before the adapters are applied and its warmup, and the server goes on without them
+    if cvec::apply(m) {
+        adapters::apply();
+        if p.warmup { warmup(); }
+    }
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
@@ -7951,6 +8131,8 @@ fn setup() {
         }
     }
     for s in n_slots { slots.push(Slot { .. }); }
+    // each slot's LoRA config and its state's: the server's
+    for s in n_slots { slot_lora.append(lora_global); slot_prompt_lora.append(lora_global); }
     slot_acc_pos.resize(n_slots * speculative::n_max(arg::spec), 0);
     metrics.t_start = now_us();
     let spec_err = speculative::init(arg::spec, n_slots, has_draft);

@@ -31,8 +31,10 @@ fn no_context() {
     write_stderr(str("cmn  common_init_: failed to create context with model '", arg::params.model_path, "'\n"));
 }
 
-// common_set_adapter_lora: every adapter loaded, with its scale.
+// common_set_adapter_lora: every adapter loaded, with its scale; not with
+// --lora-init-without-apply (the server's).
 fn apply() {
+    guard !arg::params.lora_init_without_apply else { return; }
     var ads: i64[>..] = [];
     for k in lora::n_adapters() { ads.push(k); }
     context::set_loras(ads, arg::params.lora_scales);

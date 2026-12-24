@@ -150,6 +150,7 @@ root struct Params {
     control_vector_layer_end: i64 = -1,
     lora_paths: u8[>..] = [],           // the LoRA adapters (lora_adapters), each ended by a NUL,
     lora_scales: f32[>..] = [],         // and their scales
+    lora_init_without_apply: bool = false,
     verbosity: i64 = 3,                 // LOG_LEVEL_INFO
     cvector_positive_file: u8[>..] = "tools/cvector-generator/positive.txt",
     cvector_negative_file: u8[>..] = "tools/cvector-generator/negative.txt",
@@ -888,9 +889,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         ShowStatistics => { params.show_statistics = true; },
         ParseSpecial => { params.parse_special = true; },
         // the LoRA adapters: every program takes them, those that call common_init_from_params
-        // apply them, but the server so far; the verbosity only in export-lora and fit-params
+        // apply them; the verbosity only in export-lora and fit-params so far
         Lora => {
-            if ex_cur == Example.Server { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;
@@ -902,8 +902,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 start = k + 1;
             }
         },
+        LoraInitWithoutApply => { params.lora_init_without_apply = true; },
         LoraScaled => {
-            if ex_cur == Example.Server { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;

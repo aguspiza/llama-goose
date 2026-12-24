@@ -1248,9 +1248,8 @@ them, as llama.cpp's.
 ## LoRA adapters (--lora)
 
 `--lora FNAME` and `--lora-scaled FNAME:SCALE` (comma lists), taken by
-every program but the server (and `cli`, which passes them to it), where
-they fail as not ported yet, and applied by those that call
-`common_init_from_params` in llama.cpp (`tools/completion`,
+every program and applied by those that call `common_init_from_params` in
+llama.cpp (the server and `cli` through it, `tools/completion`,
 `perplexity`, `embedding`, `parallel`, `imatrix`, `mtmd_cli`, `tts`,
 `results`, `cvector_generator`). `llama/lora.goose` is
 `llama_adapter_lora_init`: the file's `general.type`, architecture and
@@ -1288,6 +1287,32 @@ own directory, with an adapter, one scaled and a broken one: `perplexity`
 WAV): the same, but that with a broken adapter llama.cpp's `embedding`,
 `parallel`, `results` and `cvector_generator` go on with no context and
 crash, where the port's exit with 1 after the same errors.
+
+The server (`server-context.cpp`'s adapters): the server's scales, which
+`POST /lora-adapters` sets (the adapters it does not name at 0) and
+`GET /lora-adapters` lists, with each adapter's path, task name and
+prompt prefix; a request's own `lora` (`[{id, scale}]`, the others at 0;
+shown in its `generation_settings` and `/slots`), else the server's; a
+slot of one config never in a batch with another's, the batch's applied
+before it is decoded; a slot's state, a RAM cache entry and the disk
+cache kept with the config they were made with, and not reused by a task
+of another (the slot's state cleared, an entry skipped, a save to the disk
+skipped and counted when its config is not the start's); the disk cache's
+file names with the adapters' files and scales; `--lora-init-without-apply`
+(the warmup without them, the first batch with the server's). aLoRA
+adapters (with `adapter.alora.invocation_tokens`) are refused at the start
+as not ported yet. `scripts/compare-lora.py` against llama-server, Qwen3
+0.6B with two adapters, `-np 2 --slots`: 30 requests (the default config,
+a request's own, empty, with an unknown id, malformed entries, not an
+array, streamed, chat and OpenAI completions, the server's scales changed
+and listed, a body not an array), each followed by `GET /slots`, and two
+requests of other configs at once, twice: the same (with
+`--lora-init-without-apply` too); its `disk` mode, 11 requests of five
+configs through a RAM cache of 30 MiB to the disk, the server's scales
+changed halfway: the same responses and counters, and the three files and
+their names byte for byte. `compare-embeddings.py` with an adapter: the
+same. A broken adapter or none at the path: the same errors and exit
+status.
 
 ## tools/cvector_generator
 
