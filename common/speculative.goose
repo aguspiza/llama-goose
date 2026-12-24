@@ -27,6 +27,12 @@ let TYPES = [
     Type.NgramCache,
 ];
 
+// the type's number in enum common_speculative_type
+fn type_number(t: Type) -> i64 {
+    for x, i in TYPES { if x == t { return i; } }
+    return -1;
+}
+
 // common_speculative_type_to_str
 fn type_to_str(t: Type) -> const u8[:] {
     return match t {

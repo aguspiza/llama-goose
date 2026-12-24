@@ -829,6 +829,29 @@ Compared with `scripts/compare-spec.sh` (the 12 requests, `-t 4 -c 4096
 - Qwen3-VL 2B with Qwen3 0.6B as the draft (1710, 1268);
 - `ngram-mod,draft-simple` with `--spec-draft-n-max 8` (2559, 1863).
 
+The draft context's state goes with the target's wherever llama-server
+keeps a prompt: in the RAM prompt cache (`data.drft`, counted in an entry's
+size), in its disk files (`size_drft`, and the draft context's
+`llama_state_seq_compat_id` and the speculative types in the file names'
+hash), and in slot files, as the `SDFT` block after the checkpoints (no
+speculative state: only EAGLE-3 and MTP keep one). The worker gets and sets
+it; the bytes go through its queue eight to an `i64`. The draft model now
+loads before the prompt cache, as in `load_model`, whose disk files need
+it. With Qwen3 0.6B as its own draft: `compare-spec.sh` with the RAM cache
+on (1509 drafted, 1440 accepted, the same), `compare-server.py` 31/31 and
+`compare-reuse.py` the same; the disk cache (`compare-metrics.py disk`,
+`--cache-ram 60`) saves the same four files byte for byte and loads the same
+one; `compare-slots.sh` the same, files included; and a slot file saved
+with a draft model restored without one (its draft state dropped, as
+llama-server logs it) and one saved without restored with one (the draft
+empty), the same responses and log lines. Not yet: a target or a draft
+with checkpoints (a sliding window, a recurrent state), an image projector,
+an encoder.
+
+The slot log lines name their function in 12 characters, as `SLT_INF`
+does (`load_slot_ch`, `launch_slot_`), and a save logs the checkpoints it
+appends.
+
 The flat globals the worker needs (the vocabulary's hash tables, deepseek4's
 plans) and the thread pool and graph memory of each model left the other
 programs as they were: on GitHub, completion (`-p Hello`) and the server
