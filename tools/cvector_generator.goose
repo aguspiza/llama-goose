@@ -27,6 +27,7 @@ import common.download;
 import common.console;
 import common.arg;
 import common.cvec;
+import common.adapters;
 import common.fit;
 import common.number;
 import eval_hook from "./eval_hook";
@@ -360,8 +361,15 @@ fn main() {
     c.cpu_sched = true;
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        // (llama.cpp's program goes on with no context and crashes)
+        exit(1);
+    }
     context::init(c, m, n_ctx);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
     // pass the callback to the backend scheduler
     eval_hook::set(c.sched);
 

@@ -7,7 +7,7 @@
 // src/models/<arch>.cpp operation by operation.
 // port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
 // port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
-// port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; not the LoRA adapters)
+// port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; the LoRA adapters' products)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
 // port-of: src/models/phi2.cpp src/models/phi3.cpp src/models/stablelm.cpp src/models/smollm3.cpp src/models/granite.cpp
 // port-of: src/models/mistral3.cpp src/models/granite-moe.cpp src/models/smallthinker.cpp
@@ -33,9 +33,13 @@ import ffi;
 import ggml from "../ggml";
 import .model;
 import .backend;
+import .lora;
 namespace context;
 
 let MAX_NODES = 8192;
+
+// The graph's nodes: the LoRA adapters' products added (graph_max_nodes).
+fn max_nodes() -> i64 { MAX_NODES + lora::n_nodes() }
 
 struct Context {
     n_ctx: i64,                  // the cells of all the streams (llama_n_ctx)
@@ -365,7 +369,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
             ggml::backend_buffer_clear(c.kv_buf_cpu, 0);
         }
         let cpu_buft = if m.host_buft.p != 0 { m.host_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
-        c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, MAX_NODES);
+        c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, max_nodes());
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
         // (any layer on the GPU then decides it)
@@ -383,7 +387,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         }
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
-        if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, MAX_NODES); } else { c.galloc = ggml::gallocr_new(m.backend); }
+        if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, max_nodes()); } else { c.galloc = ggml::gallocr_new(m.backend); }
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     // attention over the cache's rows is flash attention's
@@ -556,7 +560,7 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     if m.gpu >= 0 {
         if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
         if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
-        t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, MAX_NODES);
+        t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, max_nodes());
         let fa_auto = t.flash_attn_auto;
         resolve_fused_attn(t, m, true);
         if fa_auto && !t.flash_attn && !t.v_trans {
@@ -871,6 +875,12 @@ fn set_cvec(m: model::Model&, data: const f32[:], n_embd: i64, il_start: i64, il
     return true;
 }
 
+// llama_set_adapters_lora: the adapters a context applies, by number, with
+// their scales; the graph kept is not the one to run when they change.
+fn set_loras(ads: const i64[:], scales: const f32[:]) {
+    if lora::set_active(ads, scales) { drop_graph(); }
+}
+
 fn print_traced(b: Build&) {
     for t in b.traced {
         var vals: f32[>..] = [];
@@ -970,9 +980,17 @@ fn rope_factors(m: model::Model&, c: Context&, ly: model::Layer) -> ggml::Tensor
 // input's scales, when the file has them (model::w_scale, w_input_scale);
 // NVFP4 accumulated in BF16 at least, then the weight's precision policy.
 fn mm(b: Build&, w: ggml::Tensor, cur: ggml::Tensor) -> ggml::Tensor {
-    let res = ggml::mul_mat_ext(b.ctx, w, cur, model::w_scale(w), model::w_input_scale(w));
+    var res = ggml::mul_mat_ext(b.ctx, w, cur, model::w_scale(w), model::w_input_scale(w));
     if ggml::tensor_type(w) == ggml::TYPE_NVFP4 { ggml::prec_set_acc(res, ggml::PREC_BF16); }
     model::apply_prec(res, w);
+    // the LoRA adapters applied: scale * B (A cur) added for each with a pair for w
+    for ad, i in lora::active {
+        let k = lora::find(ad, w);
+        if k < 0 { continue; }
+        let p = lora::pairs[k];
+        let ab_cur = ggml::mul_mat(b.ctx, p.b, ggml::mul_mat(b.ctx, p.a, cur));
+        res = ggml::add(b.ctx, res, ggml::scale(b.ctx, ab_cur, lora::scale_of(ad, p, lora::active_scale[i])));
+    }
     return res;
 }
 
@@ -1045,9 +1063,17 @@ enum Ffn { Silu, Gelu, Relu, SwigluOai, Situ, ReluSqr }
 
 // The experts' product (build_lora_mm_id), with the scales as mm.
 fn mm_id(b: Build&, w: ggml::Tensor, cur: ggml::Tensor, ids: ggml::Tensor) -> ggml::Tensor {
-    let res = ggml::mul_mat_id_ext(b.ctx, w, cur, ids, model::w_scale(w), model::w_input_scale(w));
+    var res = ggml::mul_mat_id_ext(b.ctx, w, cur, ids, model::w_scale(w), model::w_input_scale(w));
     if ggml::tensor_type(w) == ggml::TYPE_NVFP4 { ggml::prec_set_acc(res, ggml::PREC_BF16); }
     model::apply_prec(res, w);
+    // the LoRA adapters, their experts picked by the same ids
+    for ad, i in lora::active {
+        let k = lora::find(ad, w);
+        if k < 0 { continue; }
+        let p = lora::pairs[k];
+        let ab_cur = ggml::mul_mat_id(b.ctx, p.b, ggml::mul_mat_id(b.ctx, p.a, cur, ids), ids);
+        res = ggml::add(b.ctx, res, ggml::scale(b.ctx, ab_cur, lora::scale_of(ad, p, lora::active_scale[i])));
+    }
     return res;
 }
 
@@ -1585,10 +1611,10 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     }
     let n_kv = pad_to(n_tokens, 256);
     drop_graph();
-    let gctx = ggml::init_graph(MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(MAX_NODES, false));
+    let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
     var b = Build {
         ctx: gctx,
-        gf: ggml::new_graph_custom(gctx, MAX_NODES, false),
+        gf: ggml::new_graph_custom(gctx, max_nodes(), false),
         n_tokens: n_tokens,
         n_kv: n_kv,
         n_kv_swa: n_kv,
@@ -1676,12 +1702,22 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
         embd2 = ggml::get_rows(ctx, m.tok_embd, mixed_tokens);
         ggml::build_forward_order(b.gf, embd2);
     }
-    fn build_tok(cur: ggml::Tensor) -> ggml::Tensor {
+    fn build_tok(tok: ggml::Tensor, ids: ggml::Tensor) -> ggml::Tensor {
+        var cur = tok;
+        // the LoRA adapters of the embeddings: B (not transposed) times A's rows
+        for ad, i in lora::active {
+            let k = lora::find(ad, m.tok_embd);
+            if k < 0 { continue; }
+            let p = lora::pairs[k];
+            let delta = ggml::scale(ctx, ggml::mul_mat(ctx, p.b, ggml::get_rows(ctx, p.a, ids)),
+                                    lora::scale_of(ad, p, lora::active_scale[i]));
+            cur = ggml::add(ctx, cur, delta);
+        }
         if n_embd_inp != n_embd { return ggml::pad_ext(ctx, cur, (n_embd_inp - n_embd) as i32, 0, 0, 0); }
         return cur;
     }
     var inps: ggml::Tensor[..3] = [];
-    inps.push(build_tok(embd0));
+    inps.push(build_tok(embd0, b.inp.tokens));
     inps.push(b.inp.embd);
     if has_mixed {
         let slots = ggml::new_tensor_1d(ctx, ggml::TYPE_I64, n_tokens);
@@ -1689,7 +1725,7 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
         let membd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd_inp, n_tokens);
         ggml::set_input(membd);
         // set_rows writes into its destination: a copy of the input
-        let tok = build_tok(embd2);
+        let tok = build_tok(embd2, mixed_tokens);
         inps.push(ggml::set_rows(ctx, ggml::dup(ctx, membd), tok, slots));
     }
     var cur = ggml::build_forward_select(b.gf, inps, if b.embd_in { 1 } else { 0 });
@@ -10839,8 +10875,8 @@ fn apply_shift(c: Context&, m: model::Model&) {
     guard can_shift(c, m) else { abort("decode: this model's cache cannot shift its positions (K-shift)"); }
     if m.hp.rope_type != ggml::ROPE_TYPE_NONE {
         drop_graph();
-        let gctx = ggml::init_graph(MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(MAX_NODES, false));
-        let gf = ggml::new_graph_custom(gctx, MAX_NODES, false);
+        let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
+        let gf = ggml::new_graph_custom(gctx, max_nodes(), false);
         // one input for the base caches' cells, one for the sliding-window layers', all their streams'
         var shifts: ggml::Tensor[..2] = [];
         shifts.push(ggml::new_tensor_1d(gctx, ggml::TYPE_I32, c.n_ctx));
@@ -11379,10 +11415,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     if measure || split_only || reserve { ds_reserve_plans(c, m, sh.n_tokens); }
     let n_tokens = sh.n_tokens;
     let n_outputs = sh.n_outputs;
-    let gctx = ggml::init_graph(MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(MAX_NODES, false));
+    let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
     var b = Build {
         ctx: gctx,
-        gf: ggml::new_graph_custom(gctx, MAX_NODES, false),
+        gf: ggml::new_graph_custom(gctx, max_nodes(), false),
         n_tokens: n_tokens,
         n_kv: sh.n_kv,
         n_kv_swa: sh.n_kv_swa,

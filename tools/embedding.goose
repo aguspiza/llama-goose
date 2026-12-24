@@ -24,6 +24,7 @@ import common.console;
 import common.download;
 import common.arg;
 import common.cvec;
+import common.adapters;
 import common.embd;
 import common.number;
 import llama.sampler;
@@ -82,6 +83,12 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, p.model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        // (llama.cpp's program goes on with no context and crashes)
+        exit(1);
+    }
 
     var c = context::Context { .. };
     arg::context_flash_attn(c);
@@ -101,7 +108,8 @@ fn main() {
     let n_ctx_req = if p.n_ctx > 0 { p.n_ctx } else { m.hp.n_ctx_train as i64 };
     c.n_ubatch = min(min(n_ctx_req, n_batch), n_ubatch);
     context::init(c, m, n_ctx_req);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
     let pooling = c.pooling;
     if model::has_encoder(m) { abort("encoder models: not ported here"); }
     if c.n_ctx > m.hp.n_ctx_train {

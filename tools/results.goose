@@ -21,6 +21,7 @@ import common.number;
 import common.fit;
 import common.arg;
 import common.cvec;
+import common.adapters;
 
 // mse(a, b) / mse(a, 0), each term as C computes it: the floats' products,
 // summed in double
@@ -65,8 +66,15 @@ fn main() {
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        // (llama.cpp's program goes on with no context and crashes)
+        exit(1);
+    }
     context::init(c, m, n_ctx);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
     let n_vocab = vocab::n_tokens();
 
     // get_logits: the prompt with BOS as the vocab adds it, every token an output

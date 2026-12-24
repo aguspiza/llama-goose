@@ -30,6 +30,7 @@ import common.download;
 import common.fit;
 import common.arg;
 import common.cvec;
+import common.adapters;
 
 fn fail(msg: const u8[:]) {
     write_stderr(str("error: ", msg, "\n"));
@@ -114,10 +115,16 @@ fn main() {
     arg::context_flash_attn(c);
     n_ctx = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        write_stderr("llama_completion: error: unable to create context\n");
+        exit(1);
+    }
     context::init(c, m, n_ctx);
     // the control vectors, as common_init_from_params sets them; when they cannot be, it
-    // returns with the context as it is, and the program goes on without them
-    cvec::apply(m);
+    // returns with the context as it is, and the program goes on without them (nor the adapters)
+    if cvec::apply(m) { adapters::apply(); }
     n_ctx = c.n_ctx;
     if ctx_shift && !context::can_shift(c, m) {
         write_stderr("common_init_from_params: KV cache shifting is not supported for this context, disabling KV cache shifting\n");

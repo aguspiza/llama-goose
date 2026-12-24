@@ -26,6 +26,7 @@ import common.fit;
 import common.console;
 import common.arg;
 import common.cvec;
+import common.adapters;
 import mtmd from "../mtmd";
 
 fn fail(msg: const u8[:]) {
@@ -73,8 +74,15 @@ fn main() {
     arg::context_flash_attn(c);
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        // (llama.cpp's program goes on with no context and crashes)
+        exit(1);
+    }
     context::init(c, m, n_ctx_fit);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
     sampler::apply_model_defaults(sp, m.meta);
     var ch = sampler::Chain { .. };
     sampler::init(ch, sp);

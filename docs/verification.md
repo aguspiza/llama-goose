@@ -79,7 +79,7 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 
 The differences, all known:
 
-- The options of what is not ported (LoRA, speculative
+- The options of what is not ported (speculative
   decoding outside the server, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
@@ -1244,6 +1244,50 @@ byte), `cvector_generator` (`--method mean`, its file byte for byte) and
 `cli` with Qwen3 (the reply the same; the rest as without a vector):
 the same. `tokenize` and `batched` take the options and do nothing with
 them, as llama.cpp's.
+
+## LoRA adapters (--lora)
+
+`--lora FNAME` and `--lora-scaled FNAME:SCALE` (comma lists), taken by
+every program but the server (and `cli`, which passes them to it), where
+they fail as not ported yet, and applied by those that call
+`common_init_from_params` in llama.cpp (`tools/completion`,
+`perplexity`, `embedding`, `parallel`, `imatrix`, `mtmd_cli`, `tts`,
+`results`, `cvector_generator`). `llama/lora.goose` is
+`llama_adapter_lora_init`: the file's `general.type`, architecture and
+`adapter.type`, its `.lora_a` and `.lora_b` pairs (`_norm.weight`
+skipped), each weight's shapes, then A and B in a buffer of the weight's
+type (the CPU's when the weight is in a repacking one, with llama.cpp's
+warning). The adapters are loaded after the model and before the context,
+and applied after the control vectors (not when those fail); one that
+cannot be loaded leaves the program without a context, with llama.cpp's
+errors. The graph adds `scale * B (A x)` to each product of a weight with
+a pair (`mm`, `mm_id`: the experts by the same ids) and, for
+`token_embd`, `B` times A's rows to the embeddings; the scale is
+`scale * alpha / rank`, or the scale with no alpha. Pairs are found by the
+weight's tensor, and two adapters are added in the order given
+([ADR 0023](../decisions/0023-lora-pairs-by-weight-tensor.md)). Not
+written: the INFO lines (the metadata dump, the buffer sizes, the
+tensors loaded), which llama.cpp's programs leave out too.
+
+Compared with `llama-completion`: the 166 tiny models of
+`arch_logits_passing.txt`, each with a random adapter on all of its
+matrices (3982 pairs, `token_embd` too where the output is its own),
+greedy, two prompts: 332 of 332 the same. Qwen3 0.6B (stdout, exit status
+and the adapters' lines of stderr): an adapter on every layer's matrices,
+one on the attention in F16 without alpha, one on the FFN, scaled by 0.5,
+0 and -1.5, two at once (also one of them scaled), one with a norm
+tensor, one with aLoRA tokens, a prompt of 3000 bytes, with a control
+vector and with one of another width (no adapter then), and the errors
+(`general.type`, architecture, `adapter.type`, a suffix, half a pair, a
+weight the model lacks, a shape, B not transposed, no file, `FNAME:SCALE`
+without a scale): the same. Against their llama.cpp programs, each in its
+own directory, with an adapter, one scaled and a broken one: `perplexity`
+(its chunks), `embedding`, `parallel` (`-c 2048`), `imatrix` and
+`results` (their files byte for byte), `cvector_generator` (its file),
+`mtmd_cli` with SmolVLM 256M and an image, `tts` with LFM3-Audio (the
+WAV): the same, but that with a broken adapter llama.cpp's `embedding`,
+`parallel`, `results` and `cvector_generator` go on with no context and
+crash, where the port's exit with 1 after the same errors.
 
 ## tools/cvector_generator
 

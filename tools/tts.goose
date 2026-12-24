@@ -28,6 +28,7 @@ import common.fit;
 import common.console;
 import common.arg;
 import common.cvec;
+import common.adapters;
 import mtmd from "../mtmd";
 import ggml.gguf;
 
@@ -80,8 +81,15 @@ fn main() {
         write_stderr(str("embeddings enabled: setting n_batch = n_ubatch = ", p.n_ubatch, "\n"));
         n_batch = p.n_ubatch;
     }
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        write_stderr("failed to init model/context\n");
+        exit(1);
+    }
     context::init(c, m, n_ctx_fit);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
     n_batch = min(n_batch, c.n_ctx);     // llama_context's n_batch: at most n_ctx
     sampler::apply_model_defaults(sp, m.meta);
     var ch = sampler::Chain { .. };

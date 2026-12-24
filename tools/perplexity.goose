@@ -23,6 +23,7 @@ import common.download;
 import common.console;
 import common.arg;
 import common.cvec;
+import common.adapters;
 
 fn fail(msg: const u8[:]) {
     write_stderr(str("error: ", msg, "\n"));
@@ -68,6 +69,12 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        write_stderr("llama_perplexity: failed to create context\n");
+        exit(1);
+    }
     let add_bos = vocab::add_bos;
     assert(!vocab::add_eos);
 
@@ -83,7 +90,8 @@ fn main() {
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
     arg::context_flash_attn(c);
     context::init(c, m, n_ctx);
-    cvec::apply(m);     // the control vectors (common_init_from_params), without them if they cannot be
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
 
     let n_vocab = vocab::n_tokens();
     let n_chunk_max = tokens.len / n_ctx;

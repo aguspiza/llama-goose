@@ -148,7 +148,7 @@ root struct Params {
     control_strengths: f32[>..] = [],   // and their strengths
     control_vector_layer_start: i64 = -1,
     control_vector_layer_end: i64 = -1,
-    lora_paths: u8[>..] = [],           // export-lora: the adapters, each ended by a NUL,
+    lora_paths: u8[>..] = [],           // the LoRA adapters (lora_adapters), each ended by a NUL,
     lora_scales: f32[>..] = [],         // and their scales
     verbosity: i64 = 3,                 // LOG_LEVEL_INFO
     cvector_positive_file: u8[>..] = "tools/cvector-generator/positive.txt",
@@ -887,9 +887,10 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         FromChunk => { params.i_chunk = n; },
         ShowStatistics => { params.show_statistics = true; },
         ParseSpecial => { params.parse_special = true; },
-        // only export-lora uses LoRA adapters, and it and fit-params the verbosity: elsewhere they are not ported
+        // the LoRA adapters: every program takes them, those that call common_init_from_params
+        // apply them, but the server so far; the verbosity only in export-lora and fit-params
         Lora => {
-            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            if ex_cur == Example.Server { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;
@@ -902,7 +903,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             }
         },
         LoraScaled => {
-            if ex_cur != Example.ExportLora { invalid("not ported"); }
+            if ex_cur == Example.Server { invalid("not ported"); }
             var items: u8[>..] = [];
             add_csv_row(v, items, false);
             var start = 0;
