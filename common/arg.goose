@@ -743,6 +743,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         DrySequenceBreaker => { set_dry_breakers(v); },
         DynatempRange => { params.sampling.dynatemp_range = stof(v); },
+        AdaptiveTarget => { params.sampling.adaptive_target = stof(v); },
+        AdaptiveDecay => { params.sampling.adaptive_decay = stof(v); },
         DynatempExp => { params.sampling.dynatemp_exponent = stof(v); },
         Mirostat => { params.sampling.mirostat = n; params.sampling.user_set |= sampler::USER_MIROSTAT; },
         MirostatLr => { params.sampling.mirostat_eta = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_ETA; },

@@ -16,11 +16,10 @@ has the summary.
 | WPM tokenizer | loads, does not tokenize yet | |
 | model loading, KV cache (unified for several sequences, as `-kvu`, or a stream per sequence), recurrent states, decode; T5's encoder | ported for 65 architectures (see [Architectures](../README.md#architectures)); recurrent models and T5 hold one sequence | `tools/simple`, `tools/perplexity`, `tools/batched`, `tools/parallel` |
 | other architectures | not yet (see [Architectures](../README.md#architectures)) | |
-| sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, greedy, dist; the model's recommended settings | ported | `tools/completion` |
+| sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, adaptive-p, infill, greedy, dist; the model's recommended settings | ported | `tools/completion` |
 | GBNF grammars: the parser, the engine, constrained sampling (rejection sampling, as common_sampler) | ported | `tests/grammar`: the 526 cases of `test-grammar-parser.cpp` and `test-grammar-integration.cpp`; `tools/completion --grammar` |
 | JSON schema to grammar | ported | `tests/json_schema`: the 87 cases of `test-json-schema-to-grammar.cpp`, the same grammar text; `tools/completion -j`/`-jf` |
 | lazy grammars (word, token and regex triggers) | ported | through the tool call grammars below; the regex triggers by `tests/trigger_regex` and `scripts/compare-triggers.py` |
-| sampling: adaptive-p, infill | not yet | |
 | built-in chat templates (`llama_chat_apply_template`, 54 of them, and their detection from a Jinja source) | ported | `tests/chat_template`, `tools/simple_chat` |
 | Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marks as a bitmask, caps) | ported | `tests/jinja`: all 469 cases of `test-jinja.cpp`, and its caps, stats, string-parts, custom-mark and `value_mark_input` checks |
 | Jinja chat templates (`common_chat_templates_init`/`apply`, the prompt) | ported | `tests/chat_template`, `tools/completion --jinja` |
@@ -322,6 +321,22 @@ the three models, in English and Spanish, with and without colors, give
 the same bytes as `llama-completion` fed the same lines.
 `scripts/compare-completion.sh` runs both and compares (llama.cpp writes
 stdout in Windows text mode, `\r\n`, which it reads as `\n`).
+
+`adaptive-p` (`--samplers ...;adaptive_p`, `--adaptive-target`,
+`--adaptive-decay`) takes dist's place at the chain's end: it moves each
+token's logit by how far its probability is from a target that a moving
+average of the tokens drawn adapts, then draws as `std::discrete_distribution`
+does; a negative target draws from the distribution as it is. `infill`
+keeps the end of the text when the other tokens are not three times as
+likely, else merges each token into a likelier one whose text it begins,
+and leaves out those under 0.2 and then under 1/(n + 1). Against
+`llama-completion` with Qwen3 0.6B and a seed: ten runs of adaptive-p
+(targets 0.1 to 0.9, decays 0 to 0.99, a negative target, with penalties,
+top-p, min-p and temperature) and of infill (after top-k and top-p, before
+temperature, DRY, min-p and adaptive-p), the same text; in the server the
+`samplers` list and string, `adaptive_target` and `adaptive_decay` (and
+its 0 to 0.99 hard limits, with llama-server's message), the same
+responses.
 
 A prompt longer than a ubatch (512 tokens) is decoded in ubatches of 512,
 as `llama_decode` splits a batch: one graph over the whole batch gave other

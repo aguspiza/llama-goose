@@ -624,6 +624,25 @@ fn num_f(data: i64, cur: f32, lo: f32, hi: f32, a: const u8[:], b: const u8[:] =
     return max(lo, min(hi, x));
 }
 
+// set_hard_limits: a value out of the limits fails, as std::to_string writes them
+fn num_f_hard(data: i64, cur: f32, lo: f32, hi: f32, a: const u8[:]) -> f32 {
+    let v, name = field(data, a);
+    guard v >= 0 else { return cur; }
+    want_num(v, name);
+    let x: f32 = num_val(v) as f32;
+    if x < lo || x > hi {
+        var m: u8[>..] = [];
+        m.append("Value must be between ");
+        number::fmt_f(m, 0, 6, lo);
+        m.append(" <= value <= ");
+        number::fmt_f(m, 0, 6, hi);
+        m.append(", but got ");
+        number::fmt_f(m, 0, 6, x);
+        field_fail(name, m);
+    }
+    return x;
+}
+
 fn flag(data: i64, cur: bool, a: const u8[:]) -> bool {
     let v, name = field(data, a);
     guard v >= 0 else { return cur; }
@@ -686,6 +705,8 @@ fn eval_params(data: i64, chat_rb: bool = false) {
     t_sp.mirostat = num_i(data, t_sp.mirostat, 0, 2, "mirostat");
     t_sp.mirostat_tau = num_f(data, t_sp.mirostat_tau, -F_MAX, F_MAX, "mirostat_tau");
     t_sp.mirostat_eta = num_f(data, t_sp.mirostat_eta, -F_MAX, F_MAX, "mirostat_eta");
+    t_sp.adaptive_target = num_f(data, t_sp.adaptive_target, -F_MAX, 1.0, "adaptive_target");
+    t_sp.adaptive_decay = num_f_hard(data, t_sp.adaptive_decay, 0.0, 0.99, "adaptive_decay");
     {
         let v, name = field(data, "seed");
         if v >= 0 {
@@ -995,8 +1016,8 @@ fn params_json(o: u8[>..]&, only_metrics: bool) {
     ki(o, "mirostat", t_sp.mirostat);
     kf(o, "mirostat_tau", t_sp.mirostat_tau);
     kf(o, "mirostat_eta", t_sp.mirostat_eta);
-    kf(o, "adaptive_target", -1.0);
-    kf(o, "adaptive_decay", 0.9);
+    kf(o, "adaptive_target", t_sp.adaptive_target);
+    kf(o, "adaptive_decay", t_sp.adaptive_decay);
     if !only_metrics { k(o, "stop"); str_list(o, t_stops); }
     ki(o, "max_tokens", t_n_predict);
     ki(o, "n_predict", t_n_predict);

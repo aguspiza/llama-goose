@@ -456,12 +456,12 @@ fn add_options(ex: Example) {
     }
     if add(Opt.AdaptiveTarget, Kind.Str, "--adaptive-target", "", "N", "", "", EX_COMMON, 0, SAMPLING) {
         h("adaptive-p: select tokens near this probability (valid range 0.0 to 1.0; negative = disabled) (default: ");
-        hf(-1.0, 2);
+        hf(params.sampling.adaptive_target, 2);
         h(")\n[(more info)](https://github.com/ggml-org/llama.cpp/pull/17927)");
     }
     if add(Opt.AdaptiveDecay, Kind.Str, "--adaptive-decay", "", "N", "", "", EX_COMMON, 0, SAMPLING) {
         h("adaptive-p: decay rate for target adaptation over time. lower values are more reactive, higher values are more stable.\n(valid range 0.0 to 0.99) (default: ");
-        hf(0.9, 2);
+        hf(params.sampling.adaptive_decay, 2);
         h(")");
     }
     if add(Opt.DynatempRange, Kind.Str, "--dynatemp-range", "", "N", "", "", EX_COMMON, 0, SAMPLING) {

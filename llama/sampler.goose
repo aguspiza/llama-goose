@@ -1,7 +1,6 @@
 // Sampling: the chain llama.cpp's common_sampler builds, and its grammar.
 // A given seed draws the same tokens as llama.cpp: the RNG is std::mt19937
 // and the uniform draws follow libstdc++'s generate_canonical.
-// Not ported yet: adaptive-p, infill, lazy grammars.
 // Sorting is stable, by logit, but the top-k of 128 or fewer, which is
 // libstdc++'s std::partial_sort: tokens with exactly equal logits come out
 // in its order. Only a full sort's equal logits may come out in another.
@@ -206,7 +205,9 @@ enum Kind {
 
 // One sampler of the chain, with its parameters (a, b, c, k, n by kind), its
 // RNG and mirostat's running target mu.
-struct Sampler { kind: Kind, a: f32, b: f32, c: f32, k: i64, min_keep: i64, rng: Mt19937, seed: u32, n: i64, mu: f32 }
+// adaptive-p: a its target, b its decay, mu and c its weighted sum and total weight, k the token it
+// drew (pending_token_id), pf that token's probability before the transform
+struct Sampler { kind: Kind, a: f32, b: f32, c: f32, k: i64, min_keep: i64, rng: Mt19937, seed: u32, n: i64, mu: f32, pf: f32 }
 
 // The parameters common_params_sampling gives, with its defaults.
 struct Params {
@@ -236,6 +237,8 @@ struct Params {
     mirostat_tau: f32 = 5.0,
     mirostat_eta: f32 = 0.10,
     top_n_sigma: f32 = -1.0,
+    adaptive_target: f32 = -1.0,
+    adaptive_decay: f32 = 0.90,
     // the configurable part of the chain, in order (common_sampler_type)
     order: Kind[..16] = [Kind.Penalties, Kind.Dry, Kind.TopNSigma, Kind.TopK, Kind.Typical,
                         Kind.TopP, Kind.MinP, Kind.Xtc, Kind.TempExt],
@@ -702,6 +705,8 @@ fn init(ch: Chain&, p: Params) {
         return;
     }
     guard p.mirostat == 0 else { abort("unknown mirostat version"); }
+    // adaptive-p draws the token, as dist would: at the chain's end, in its place
+    var use_adaptive_p = false;
     for kind in p.order {
         var s = new_sampler(kind);
         match kind {
@@ -727,9 +732,19 @@ fn init(ch: Chain&, p: Params) {
                 s.a = p.xtc_probability; s.b = p.xtc_threshold; s.min_keep = p.min_keep;
             },
             TempExt => { s.a = p.temp; s.b = p.dynatemp_range; s.c = p.dynatemp_exponent; },
-            _ => { abort("infill and adaptive-p sampling: not ported yet"); },
+            Infill => {},
+            AdaptiveP => { use_adaptive_p = true; continue; },
+            _ => { abort("a sampler that cannot be in the chain's order"); },
         }
         ch.samplers.push(s);
+    }
+    if use_adaptive_p {
+        var s = seeded(Kind.AdaptiveP, p.seed);
+        s.a = p.adaptive_target;
+        s.b = min(max(p.adaptive_decay, 0.0), 0.99);
+        adaptive_p_reset(s);
+        ch.samplers.push(s);
+        return;
     }
     // greedy when the chain ends in temp 0 or top-k 1 (and no probabilities are asked for)
     let greedy = p.n_probs == 0 && p.order.len > 0 && (match p.order[p.order.len - 1] {
@@ -888,6 +903,32 @@ fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
             }
         },
         Dry => { dry_apply(ch, c, s, a); },
+        Infill => { infill_apply(c, a); },
+        AdaptiveP => {
+            softmax_impl(c, a, false);
+            // a negative target: a draw from the distribution as it is
+            if s.a < 0.0 {
+                a.selected = discrete(view(c, a), s.rng);
+                return;
+            }
+            let xs = view(c, a);
+            var orig: f32[>..] = [];
+            for x in xs { orig.push(x.p); }
+            // the target for this step, from the moving average of the tokens drawn
+            let target = min(max(s.a, 0.0), 1.0);
+            let adapted: f32 = min(max(if s.c == 0.0 { target } else { 2.0 * target - (s.mu / s.c) }, 0.0), 1.0);
+            // quadratic near the target, linear in the tails (what is -inf stays so)
+            for &x in xs {
+                guard x.logit != NEG_INF else { continue; }
+                let dist = abs((x.p - adapted) * ADAPTIVE_INV_WIDTH);
+                x.logit = ADAPTIVE_PEAK - ADAPTIVE_SHARPNESS * dist * dist / (1.0 + dist);
+            }
+            softmax_impl(c, a, false);
+            let idx = discrete(view(c, a), s.rng);
+            a.selected = idx;
+            s.k = view(c, a)[idx].id;
+            s.pf = orig[idx];
+        },
         Mirostat => {
             softmax_impl(c, a, true);
             // the exponent of the Zipf law the top m tokens follow
@@ -962,6 +1003,108 @@ fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
             if !found { a.selected = a.size - 1; }
         },
     }
+}
+
+// adaptive-p's transform (llama_sampler_adaptive_p_apply)
+let ADAPTIVE_PEAK: f32 = 5.0;
+let ADAPTIVE_SHARPNESS: f32 = 10.0;
+let ADAPTIVE_INV_WIDTH: f32 = 1.0 / (0.3 as f32);
+
+// llama_sampler_adaptive_p_reset: the moving average back to its start, the RNG seeded again
+fn adaptive_p_reset(s: Sampler&) {
+    s.mu = s.a / (1.0 - s.b);
+    s.c = 1.0 / (1.0 - s.b);
+    s.k = vocab::TOKEN_NULL;
+    mt_seed(s.rng, rng_seed(s.seed));
+}
+
+// llama_sampler_infill_apply: for fill-in-the-middle, the end of the text when its tokens
+// together are not three times as likely as the end-of-generation ones; else the tokens that
+// begin like a likelier one merged into it, and those below a threshold left out, twice.
+fn infill_apply(c: Cand[>..]&, a: Cands&) {
+    softmax_impl(c, a, true);
+    var xs = view(c, a);
+    var p_txt: f32 = 0.0;
+    var p_eog: f32 = 0.0;
+    for x in xs { if vocab::is_eog(x.id) { p_eog += x.p; } else { p_txt += x.p; } }
+    let n_f: f32 = a.size;
+    if 3.0 * p_eog * n_f > p_txt {
+        // the end-of-generation tokens alone
+        var n = 0;
+        var p_sum: f32 = 0.0;
+        for i in xs.len {
+            guard vocab::is_eog(xs[i].id) else { continue; }
+            p_sum += xs[i].p;
+            xs[n] = xs[i];
+            n++;
+        }
+        a.size = n;
+        for &x in view(c, a) { x.p /= p_sum; }
+        return;
+    }
+    // a token whose text begins another's: the likelier of the two takes the other's probability
+    var p0: u8[>..] = [];
+    var p1: u8[>..] = [];
+    for i0 in xs.len {
+        for i1 in xs.len {
+            if xs[i0].logit == NEG_INF { break; }
+            guard i0 != i1 && xs[i1].logit != NEG_INF else { continue; }
+            p0.clear();
+            p1.clear();
+            vocab::token_to_piece(xs[i0].id, p0, 0, false);
+            vocab::token_to_piece(xs[i1].id, p1, 0, false);
+            guard p0.len > 0 && p0.len <= p1.len && p1[..p0.len] == p0[..] else { continue; }
+            var dst = i0;
+            var src = i1;
+            if xs[i1].p > xs[i0].p {
+                dst = i1;
+                src = i0;
+            }
+            xs[dst].p += xs[src].p;
+            xs[src].logit = NEG_INF;
+            xs[src].p = 0.0;
+        }
+    }
+    // those below 0.2 out, the end-of-generation ones kept
+    var n_non_eog = 0;
+    var n = 0;
+    var p_sum: f32 = 0.0;
+    let thold: f32 = 0.2;
+    for i in xs.len {
+        let eog = vocab::is_eog(xs[i].id);
+        guard !(xs[i].p < thold && !eog) else { continue; }
+        if !eog { n_non_eog++; }
+        p_sum += xs[i].p;
+        xs[n] = xs[i];
+        n++;
+    }
+    a.size = n;
+    // nothing but the end of the text: a single end-of-turn token (or end of sequence)
+    if n_non_eog == 0 {
+        a.size = 1;
+        var id = vocab::special_eot_id;
+        if id == vocab::TOKEN_NULL { id = vocab::special_eos_id; }
+        c[a.start].id = id;
+        c[a.start].logit = 1.0;
+        return;
+    }
+    xs = view(c, a);
+    for &x in xs { x.p /= p_sum; }
+    // then those below 1 / (n_non_eog + 1) out
+    // 1.0 / (n_non_eog + 1) in double, as C++ divides it, kept in a float
+    let one: f64 = 1.0;
+    let thold2: f32 = (one / (n_non_eog + 1)) as f32;
+    n = 0;
+    p_sum = 0.0;
+    for i in xs.len {
+        let eog = vocab::is_eog(xs[i].id);
+        guard !(xs[i].p < thold2 && !eog) else { continue; }
+        p_sum += xs[i].p;
+        xs[n] = xs[i];
+        n++;
+    }
+    a.size = n;
+    for &x in view(c, a) { x.p /= p_sum; }
 }
 
 // Mirostat's draw (llama_sample_dist: std::discrete_distribution over the
@@ -1108,12 +1251,22 @@ fn reset(ch: Chain&) {
             mt_seed(s.rng, rng_seed(s.seed));
         }
         if s.kind == Kind.Mirostat || s.kind == Kind.MirostatV2 { s.mu = 2.0 * s.a; }
+        if s.kind == Kind.AdaptiveP { adaptive_p_reset(s); }
     }
 }
 
 // The windows of the penalties and DRY: their accept.
 fn accept(ch: Chain&, token: i32) {
-    for s in ch.samplers {
+    for &s in ch.samplers {
+        // adaptive-p: the probability the token it drew had, into its moving average
+        if s.kind == Kind.AdaptiveP {
+            if s.k == token {
+                s.mu = s.pf + s.b * s.mu;
+                s.c = 1.0 + s.b * s.c;
+            }
+            s.k = vocab::TOKEN_NULL;
+            continue;
+        }
         if s.kind == Kind.Dry {
             if ch.dry_last.len >= s.n {
                 for i in 0..ch.dry_last.len - 1 { ch.dry_last[i] = ch.dry_last[i + 1]; }
