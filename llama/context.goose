@@ -7,6 +7,7 @@
 // src/models/<arch>.cpp operation by operation.
 // port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
 // port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
+// port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; not the LoRA adapters)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
 // port-of: src/models/phi2.cpp src/models/phi3.cpp src/models/stablelm.cpp src/models/smollm3.cpp src/models/granite.cpp
 // port-of: src/models/mistral3.cpp src/models/granite-moe.cpp src/models/smallthinker.cpp
@@ -791,6 +792,7 @@ struct Build {
     // is set on its layer's device (fewer than 32 tokens or all offloaded)
     sched: ggml::Sched = ggml::Sched { p: 0 },
     norm_on_dev: bool = false,
+    no_cvec: bool = false,       // the architecture adds no control vector to its layers' outputs
     rs_z: i64 = -1,              // the recurrent state slot set to zero first, -1 none (get_rs_z)
     // LLAMA_GOOSE_TRACE=1: tensors whose sums decode prints, to compare
     // with llama.cpp's eval callback
@@ -806,10 +808,67 @@ fn trace(b: Build&, name: const u8[:], t: ggml::Tensor) {
 }
 
 // cb(cur, "l_out", il): the layer's output named as llama.cpp names it, for
-// an eval callback that looks for it (llama-cvector-generator's)
+// an eval callback that looks for it (llama-cvector-generator's), the
+// control vector added first (build_cvec), as most architectures do
 fn l_out(b: Build&, t: ggml::Tensor, il: i64) -> ggml::Tensor {
-    ggml::set_name(t, str("l_out-", il));
-    return t;
+    let r = if b.no_cvec { t } else { cvec_apply(b, t, il) };
+    ggml::set_name(r, str("l_out-", il));
+    return r;
+}
+
+//
+// the control vector (llama_adapter_cvec): a direction for each layer but the
+// first, in its layer's buffer, zero where the vectors give none, added to
+// the outputs of the layers from cvec_start to cvec_end
+//
+
+var cvec_t: ggml::Tensor[>..] = [];
+var cvec_ctxs: ggml::Ctx[>..] = [];
+var cvec_bufs: ggml::Buffer[>..] = [];
+var cvec_start = -1;
+var cvec_end = -1;
+
+// llama_adapter_cvec::apply_to
+fn cvec_apply(b: Build&, t: ggml::Tensor, il: i64) -> ggml::Tensor {
+    guard il >= 1 && il >= cvec_start && il <= cvec_end && il < cvec_t.len else { return t; }
+    return ggml::add(b.ctx, t, cvec_t[il]);
+}
+
+// llama_adapter_cvec::apply (llama_set_adapter_cvec): data holds layer 1's
+// direction first; false if its width is not the model's.
+fn set_cvec(m: model::Model&, data: const f32[:], n_embd: i64, il_start: i64, il_end: i64) -> bool {
+    if n_embd != m.hp.n_embd {
+        write_stderr("apply: control vector n_embd does not match model\n");
+        return false;
+    }
+    let n_layer = m.hp.n_layer as i64;
+    if cvec_t.len == 0 {
+        // a context for each buffer type: the CPU's, and the GPU's for the layers offloaded
+        var bufts: ggml::Buft[>..] = [];
+        cvec_t.push(ggml::Tensor { p: 0 });       // never a tensor for layer 0
+        for il in 1..n_layer {
+            let buft = if m.n_gpu_layers > 0 && il >= m.i_gpu_start { m.gpu_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
+            var k = 0;
+            while k < bufts.len && bufts[k].p != buft.p { k++; }
+            if k == bufts.len {
+                bufts.push(buft);
+                cvec_ctxs.push(ggml::init(n_layer * ggml::tensor_overhead(), true));
+            }
+            cvec_t.push(ggml::new_tensor_1d(cvec_ctxs[k], ggml::TYPE_F32, n_embd));
+        }
+        for buft, k in bufts {
+            let buf = ggml::backend_alloc_ctx_tensors_from_buft(cvec_ctxs[k], buft);
+            ggml::backend_buffer_clear(buf, 0);
+            cvec_bufs.push(buf);
+        }
+    }
+    cvec_start = il_start;
+    cvec_end = il_end;
+    for il in 1..n_layer {
+        let off = n_embd * (il - 1);
+        if off + n_embd <= data.len { ggml::backend_set_f32(cvec_t[il], data[off..off + n_embd]); }
+    }
+    return true;
 }
 
 fn print_traced(b: Build&) {
@@ -4859,7 +4918,7 @@ fn build_hy_v4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = ggml::add(ctx, moe_out, build_ffn_swiglu(b, model::Layer { ffn_up: ly.ffn_up_shexp, ffn_gate: ly.ffn_gate_shexp,
                                                                              ffn_down: ly.ffn_down_shexp, .. }, cur));
         }
-        inpL = hy_v4_hc_post(b, m, cur, residual, post_ffn);
+        inpL = cvec_apply(b, hy_v4_hc_post(b, m, cur, residual, post_ffn), il);
     }
     // the outputs' rows, then the streams mixed (build_hc_head)
     var flat = ggml::reshape_2d(ctx, inpL, n_embd * hc, n_tokens);
@@ -6838,7 +6897,7 @@ fn build_qwen4exp(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         } else {
             cur = moe_out;
         }
-        res_hc = q4_hc_combine(b, res_hc, cur, inject);
+        res_hc = cvec_apply(b, q4_hc_combine(b, res_hc, cur, inject), il);
     }
     var none = ggml::NONE;
     let cur = q4_hc_mix(b, m, res_hc, m.hc_head_norm, m.hc_head_down, m.hc_head_up, ggml::NONE, none, -1);
@@ -7949,6 +8008,7 @@ fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Te
 // sublayer's input a softmax mix of the blocks' inputs; routed experts with
 // SiTU, convolved outputs; the logits softcapped, the padded vocabulary cut.
 fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    b.no_cvec = true;           // no build_cvec in its layers
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_layer = hp.n_layer as i64;

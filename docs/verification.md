@@ -79,7 +79,8 @@ llama-perplexity printed 57.4986; it prints 57.4986 now.
 
 The differences, all known:
 
-- The options of what is not ported (LoRA, control vectors, speculative
+- The options of what is not ported (LoRA, control vectors outside
+  `tools/completion` and the server, speculative
   decoding outside the server, devices and RPC, the CPU masks and priorities, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
@@ -1201,6 +1202,34 @@ compared, as for the other programs):
 A perplexity printed with all its digits (MiniCPM 2B's, over 10^100) can
 differ in its last ones: llama.cpp adds its threads' partial sums in the
 order they finish, the port adds the rows in order.
+
+## Control vectors (--control-vector)
+
+`--control-vector FNAME`, `--control-vector-scaled FNAME:SCALE` (comma
+lists) and `--control-vector-layer-range START END`, in `tools/completion`
+and the server: the files' `direction.N` tensors read and summed by their
+strengths (`common_control_vector_load`), then, after the context is made,
+a tensor for each layer but the first in its layer's buffer, zero where the
+files give none, added to that layer's output from START (1) to END (the
+layers) (`llama_adapter_cvec`). A file that is not right, or a width that is
+not the model's, is reported as llama.cpp reports it, and the program goes
+on without the vectors and, the server, without its warmup, as
+`common_init_from_params` returns there with its context. The vector is
+added where the layer's output is named `l_out`
+([ADR 0022](../decisions/0022-control-vector-in-l-out.md)). The server's
+disk cache names its files with the vectors, their strengths and range,
+as llama-server's.
+
+Compared with `llama-completion`: the 166 tiny models of
+`arch_logits_passing.txt` each with a random vector of its width and
+layers, greedy, two prompts: 332 of 332 the same (the loop found that
+lfm2 and hy_v4 add the vector and inkling2 not). Qwen3 0.6B: a vector, two
+with strengths (also 0 and with plain `--control-vector`), two summed, a
+layer range and the `0 0` default, and the errors (another width, layer 0,
+a name not `direction.N`, F16, 2-D, a layer past the model's, no file, two
+widths, `FNAME:SCALE` without a scale): the same text and exit status, and
+the same warnings on stderr. The server with a vector: `compare-server.py`
+31/31, and its disk cache's four files and their names byte for byte.
 
 ## tools/cvector_generator
 

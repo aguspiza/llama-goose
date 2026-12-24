@@ -144,6 +144,10 @@ root struct Params {
     compute_ppl: bool = true,
     i_chunk: i64 = 0,                   // imatrix: the chunks skipped
     show_statistics: bool = false,
+    control_vectors: u8[>..] = [],      // --control-vector(-scaled): the files, each ended by a NUL,
+    control_strengths: f32[>..] = [],   // and their strengths
+    control_vector_layer_start: i64 = -1,
+    control_vector_layer_end: i64 = -1,
     lora_paths: u8[>..] = [],           // export-lora: the adapters, each ended by a NUL,
     lora_scales: f32[>..] = [],         // and their scales
     verbosity: i64 = 3,                 // LOG_LEVEL_INFO
@@ -916,6 +920,44 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 params.lora_paths.push(0);
                 params.lora_scales.push(scale);
             }
+        },
+        // the control vectors: in the programs that apply them (common_init_from_params) so far
+        ControlVector => {
+            if ex_cur != Example.Completion && ex_cur != Example.Server { invalid("not ported"); }
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                if ch != 0 { continue; }
+                params.control_vectors.append(items[start..k]);
+                params.control_vectors.push(0);
+                params.control_strengths.push(1.0);
+                start = k + 1;
+            }
+        },
+        ControlVectorScaled => {
+            if ex_cur != Example.Completion && ex_cur != Example.Server { invalid("not ported"); }
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                if ch != 0 { continue; }
+                let item = items[start..k];
+                start = k + 1;
+                var n_parts = 1;
+                var colon = -1;
+                for c, j in item { if c == ':' { n_parts++; colon = j; } }
+                if n_parts != 2 { invalid("control-vector-scaled format: FNAME:SCALE"); }
+                let scale = stof(item[colon + 1..]);
+                params.control_vectors.append(item[..colon]);
+                params.control_vectors.push(0);
+                params.control_strengths.push(scale);
+            }
+        },
+        ControlVectorLayerRange => {
+            if ex_cur != Example.Completion && ex_cur != Example.Server { invalid("not ported"); }
+            params.control_vector_layer_start = stoi(v);
+            params.control_vector_layer_end = stoi(v2);
         },
         PositiveFile => { params.cvector_positive_file.clear(); params.cvector_positive_file.append(v); },
         NegativeFile => { params.cvector_negative_file.clear(); params.cvector_negative_file.append(v); },

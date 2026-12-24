@@ -51,6 +51,7 @@ import common.json_schema;
 import common.download;
 import common.fit;
 import common.arg;
+import common.cvec;
 import common.embd;
 import common.speculative;
 import common.number;
@@ -5382,8 +5383,18 @@ fn disk_compat_of() -> u8[>..] {
         put_u(b, arg::spec.types.len, 8);
         for t in arg::spec.types { put_u(b, speculative::type_number(t), 4); }
     }
-    put_u(b, -1, 4);            // control_vector_layer_start, _end
-    put_u(b, -1, 4);
+    // the control vectors' files and strengths, then their layer range
+    var start = 0;
+    var k = 0;
+    for ch, i in arg::params.control_vectors {
+        guard ch == 0 else { continue; }
+        add_file(arg::params.control_vectors[start..i]);
+        put_u(b, binary::bits_of_f32(arg::params.control_strengths[k]) as i64, 4);
+        start = i + 1;
+        k++;
+    }
+    put_u(b, arg::params.control_vector_layer_start, 4);
+    put_u(b, arg::params.control_vector_layer_end, 4);
     b.push(0);                  // swa_full
     var h: u8[..32] = [];
     h.resize(32, 0);
@@ -7886,7 +7897,9 @@ fn setup() {
     model::load(m, model_path);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
     context::init(c, m, n_ctx_fit);
-    if p.warmup { warmup(); }
+    // the control vectors (common_init_from_params); when they cannot be set, it returns with the
+    // context as it is, before its warmup, and the server goes on without them
+    if cvec::apply(m) && p.warmup { warmup(); }
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;

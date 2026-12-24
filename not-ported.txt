@@ -8,7 +8,6 @@ include/llama-cpp.h        the C API
 src/llama-ext.h            the C API's staging part
 
 # src/
-src/llama-adapter.cpp      LoRA adapters and control vectors: not ported yet
 src/llama-model-saver.cpp  writing a model: not ported yet
 src/llama-moe-cache.cpp    the experts' cache: not ported yet
 
