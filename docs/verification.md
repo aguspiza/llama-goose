@@ -2986,6 +2986,21 @@ with llama-server, both with `--sleep-idle-seconds 2`:
 - Memory: five cycles keep the same private bytes (Qwen3 0.6B: 74 MiB
   asleep, llama-server 11 MiB).
 
+`/models/sse` of a server with one model (`server_models_sse` with
+`replay_last`): its status changes (loading with the progress, loaded with
+the model's info and memory, sleeping, loaded again on waking), the last
+one first to a new client. The memory is `server_model_memory`: the
+context's size and, for the GPU, the host and the other buffer types, the
+bytes of the weights, the cache and the compute buffers
+(`context::memory_rows`, `common_memory_breakdown_rows`). The same events
+as llama-server's through a sleep and a wake, and the first one a client
+gets after the load the same bytes but for `created`, with Qwen3 0.6B,
+Mamba 130M and Gemma 3 4B (whose sliding-window layers have a cache of
+their own). The port does not answer it yet while the model first loads
+(503, as every route but `/health`), where llama-server streams the
+progress. A router's child now sends that memory with `ready`, and the
+router passes it on in its own `status_change`, as llama-server's does.
+
 ### Images (--mmproj)
 
 With an mmproj the server reads images as llama-server does: a chat

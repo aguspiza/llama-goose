@@ -639,6 +639,62 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     return mem;
 }
 
+// The memory of the context and its model as common_memory_breakdown_rows
+// gives it (llama_context::memory_breakdown): the GPU's row, the host's, and
+// the other buffer types' (CPU_REPACK's weights), with the bytes of the
+// weights, of the cache and of the compute buffers on each.
+enum MemKind { Device, Host, BufferType }
+struct MemRow { kind: MemKind, name: u8[..64], total: i64 = 0, free: i64 = 0, model: i64 = 0, context: i64 = 0, compute: i64 = 0 }
+
+fn memory_rows(c: Context&, m: model::Model&, rows: MemRow[>..]&) {
+    rows.clear();
+    var dev = MemRow { kind: MemKind.Device, name: [] };
+    var host = MemRow { kind: MemKind.Host, name: [] };
+    host.name.append("Host");
+    host.model = m.host_weight_bytes;
+    dev.model = m.gpu_weight_bytes;
+    fn on_gpu(buf: ggml::Buffer) -> bool { m.gpu >= 0 && ggml::backend_buffer_get_type(buf).p == m.gpu_buft.p }
+    for buf in [c.kv_buf, c.kv_buf_cpu] {
+        guard buf.p != 0 else { continue; }
+        if on_gpu(buf) { dev.context += ggml::backend_buffer_get_size(buf); } else { host.context += ggml::backend_buffer_get_size(buf); }
+    }
+    if c.sched.p != 0 {
+        dev.compute = ggml::sched_get_buffer_size(c.sched, m.gpu_backend);
+        host.compute = ggml::sched_get_buffer_size(c.sched, m.backend);
+    } else if c.galloc.p != 0 {
+        host.compute = ggml::gallocr_get_buffer_size(c.galloc, 0);
+    }
+    if m.gpu >= 0 {
+        let gd = ggml::dev_get(m.gpu);
+        dev.name.append(ffi::cstr(ggml::dev_name(gd)));
+        ggml::dev_memory(gd, dev.free, dev.total);
+        rows.push(dev);
+    }
+    rows.push(host);
+    // the weights in the other buffer types, by the buffer type's address (a std::map)
+    var others: MemRow[>..] = [];
+    var keys: i64[>..] = [];
+    for buf, k in m.bufs {
+        guard buf.p != 0 else { break; }
+        let bt = ggml::backend_buffer_get_type(buf);
+        guard !ggml::buft_is_host(bt) && !on_gpu(buf) else { continue; }
+        var at = -1;
+        for key, j in keys { if key == bt.p { at = j; } }
+        if at < 0 {
+            var r = MemRow { kind: MemKind.BufferType, name: [] };
+            r.name.append(ffi::cstr(ggml::buft_name(bt)));
+            others.push(r);
+            keys.push(bt.p);
+            at = others.len - 1;
+        }
+        others[at].model += m.buf_sizes[k];
+    }
+    var order: i64[>..] = [];
+    for k in keys.len { order.push(k); }
+    stable_sort(order) { a, b => keys[a] < keys[b] };
+    for k in order { rows.push(others[k]); }
+}
+
 // The worst case's shape (sched_reserve's graph_reserve over the whole
 // cache, init_full): a ubatch of n_ubatch tokens over every sequence, its
 // outputs n_outputs_max's; with tg, one token per sequence, each an output.

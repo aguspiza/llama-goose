@@ -51,7 +51,7 @@ arguments and environment. The child side of the protocol is ported:
 
 Not ported yet:
 
-- the router's downloads, and `/models/sse` of a server with one model;
+- the router's downloads;
 - `POST` and `DELETE /models`;
 - sleeping, and the memory accounting of `--models-memory-margin`;
 - the service socket and the stream routes;

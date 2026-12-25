@@ -252,6 +252,7 @@ extern fn sched_graph_compute(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_g
 extern fn sched_graph_compute_async(s: Sched, g: Graph) -> i32 = "ggml_backend_sched_graph_compute_async";
 extern fn sched_synchronize(s: Sched) = "ggml_backend_sched_synchronize";
 extern fn sched_free(s: Sched) = "ggml_backend_sched_free";
+extern fn sched_get_buffer_size(s: Sched, b: Backend) -> i64 = "ggml_backend_sched_get_buffer_size";
 extern fn sched_set_tensor_backend(s: Sched, t: Tensor, b: Backend) = "ggml_backend_sched_set_tensor_backend";
 extern fn sched_get_tensor_backend(s: Sched, t: Tensor) -> Backend = "ggml_backend_sched_get_tensor_backend";
 extern fn sched_split_graph(s: Sched, g: Graph) = "ggml_backend_sched_split_graph";
@@ -269,5 +270,6 @@ extern fn backend_graph_compute(b: Backend, g: Graph) -> i32 = "ggml_backend_gra
 extern fn gallocr_free(g: Gallocr) = "ggml_gallocr_free";
 extern fn gallocr_alloc_graph(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_alloc_graph";
 extern fn gallocr_reserve(g: Gallocr, graph: Graph) -> bool = "ggml_gallocr_reserve";
+extern fn gallocr_get_buffer_size(g: Gallocr, buffer_id: i32) -> i64 = "ggml_gallocr_get_buffer_size";
 
 

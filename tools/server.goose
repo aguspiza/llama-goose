@@ -8214,6 +8214,7 @@ fn handle(raw: const u8[:]) {
         else if post && path == "/props" { route_props_post(); }
         else if get && path == "/metrics" { route_metrics(); }
         else if get && (path == "/models" || path == "/v1/models") { route_models(); }
+        else if get && path == "/models/sse" && !managed { route_models_sse_single(); }
         else if post && (path == "/completion" || path == "/completions") { route_completion(ResponseKind.None); }
         else if post && path == "/v1/completions" { route_completion(ResponseKind.OaiCmpl); }
         else if post && path == "/infill" { route_infill(); }
@@ -8386,6 +8387,7 @@ fn engine(box: http::Box) {
         }
         if may_sleep() && time_ms() - t_last_task >= arg::params.sleep_idle_seconds * 1000 { go_to_sleep(); }
     }
+    end_sse();      // the /models/sse clients let go as the server stops
     http::mail_close(box);
 }
 
@@ -8434,6 +8436,7 @@ fn go_to_sleep() {
     cached_models.clear();
     models_json(cached_models);
     if managed { notify_to_router("sleeping", ""); }
+    notify_status("sleeping", "");
     log("srv  handle_sleep: server is entering sleeping state");
     unload_target();
     trim_memory();      // the pages the loading used, given back as the freed buffers are
@@ -8444,6 +8447,7 @@ fn wake() {
     log("srv  handle_sleep: server is exiting sleeping state");
     load_target(true);
     if managed { notify_to_router("ready", ""); }
+    notify_status("loaded", "");
     sleeping = false;
     t_last_task = time_ms();
 }
@@ -9349,18 +9353,24 @@ fn load_model(i: i64) -> u8[>..] {
     return "";
 }
 
-// GET /models/sse's clients (server_models_sse, without a replay in router
-// mode): each event {"model":...,"event":...,"data":...} sent to them all
+// GET /models/sse's clients (server_models_sse): each event
+// {"model":...,"event":...,"data":...} sent to them all; a server with one
+// model sends a new client the last one first (replay_last), the router not
 var sse_subs: Waiting[>..] = [];
+var sse_last: u8[>..] = [];
 
 fn notify_sse(event: const u8[:], model: const u8[:], data: const u8[:]) {
-    guard sse_subs.len > 0 else { return; }
     var o: u8[>..] = [];
     o.append("data: {");
     ks(o, "model", model);
     ks(o, "event", event);
     if data.len > 0 { kraw(o, "data", data); }
     o.append("}\n\n");
+    if !router_mode {
+        sse_last.clear();
+        sse_last.append(o);
+    }
+    guard sse_subs.len > 0 else { return; }
     // the reply of the request being served, put back after
     let saved_to = reply_to;
     let saved_piece = reply_piece;
@@ -9374,7 +9384,8 @@ fn notify_sse(event: const u8[:], model: const u8[:], data: const u8[:]) {
         reply_job = sse_subs[k].job;
         begun = true;
         if reply_part(o, false) { k++; continue; }
-        http::shared_release(blob_of(sse_subs[k].job));
+        // a server with one model let the request go when it began serving it
+        if router_mode { http::shared_release(blob_of(sse_subs[k].job)); }
         sse_subs[k] = sse_subs[sse_subs.len - 1];
         sse_subs.pop();
     }
@@ -9401,9 +9412,58 @@ fn end_sse() {
         reply_job = w.job;
         begun = true;
         reply_part("", true);
-        http::shared_release(blob_of(w.job));
+        if router_mode { http::shared_release(blob_of(w.job)); }
     }
     sse_subs.clear();
+}
+
+// A server with one model: its GET /models/sse, the last event first
+fn route_models_sse_single() {
+    reply_head(200, "text/event-stream", -1);
+    guard reply_part(sse_last, false) else { return; }
+    sse_subs.push(Waiting { reply: reply_to, piece: reply_piece, job: reply_job });
+}
+
+// notify_status: a status change of the server's model to its /models/sse
+// clients; members, if any, the data's before its status
+fn notify_status(status: const u8[:], members: const u8[:]) {
+    guard !managed && !router_mode else { return; }
+    var d: u8[>..] = [];
+    d.push('{');
+    if members.len > 0 {
+        d.append(members);
+        d.push(',');
+    }
+    d.append("\"status\":");
+    jdoc::put_str(d, status);
+    d.push('}');
+    notify_sse("status_change", model_name, d);
+}
+
+// server_model_memory::to_json: the context's size and the memory of each
+// device, the host and the other buffer types (common_memory_breakdown_rows)
+fn memory_json(o: u8[>..]&) {
+    var rows: context::MemRow[>..] = [];
+    context::memory_rows(c, m, rows);
+    o.push('{');
+    ki(o, "n_ctx", c.n_ctx);
+    k(o, "devices");
+    o.push('[');
+    for r, i in rows {
+        if i > 0 { o.push(','); }
+        o.push('{');
+        ks(o, "kind", match r.kind { Device => "device", Host => "host", BufferType => "buffer_type" });
+        ks(o, "name", r.name);
+        ki(o, "model", r.model);
+        ki(o, "context", r.context);
+        ki(o, "compute", r.compute);
+        if r.kind == context::MemKind.Device {
+            ki(o, "total", r.total);
+            ki(o, "free", r.free);
+        }
+        o.push('}');
+    }
+    o.append("]}");
 }
 
 // The queue of the models requests wait for (server_models_sched's queue).
@@ -9570,7 +9630,14 @@ fn child_line(i: i64, line: const u8[:]) {
             }
             o.push('}');
             rset(rmodels[i].info, o);
-            notify_sse("status_change", rname(i), str("{\"status\":\"loaded\",\"info\":", o, "}"));
+            // the child's memory report, given on to the clients (server_model_memory)
+            var mem: u8[>..] = [];
+            let mv = jdoc::get(payload, "memory");
+            if mv >= 0 && jdoc::is_obj(mv) {
+                mem.append(",\"memory\":");
+                jdoc::dump(mem, mv);
+            }
+            notify_sse("status_change", rname(i), str("{\"status\":\"loaded\",\"info\":", o, mem, "}"));
         } else {
             notify_sse("status_change", rname(i), "{\"status\":\"loaded\"}");
         }
@@ -10005,7 +10072,7 @@ fn set_load_stages(has_spec: bool, has_mmproj: bool) {
 }
 
 fn load_progress(stage: LoadStage, v: f32) {
-    guard managed else { return; }
+    guard managed || !router_mode else { return; }
     let k = match stage { Text => 0, Spec => 1, Mmproj => 2 };
     let t_now = ggml::time_us() / 1000;             // ggml_time_ms
     let first = load_t_last[k] == 0;
@@ -10019,7 +10086,7 @@ fn load_progress(stage: LoadStage, v: f32) {
     o.append(",\"value\":");
     jdoc::put_f32(o, v);
     o.push('}');
-    notify_to_router("loading", o);
+    if managed { notify_to_router("loading", o); } else { notify_status("loading", str("\"progress\":", o)); }
 }
 fn text_progress(v: f32) { load_progress(LoadStage.Text, v); }
 fn spec_progress(v: f32) { load_progress(LoadStage.Spec, v); }
@@ -10070,14 +10137,21 @@ fn main() {
     }
     let http_thread = thread_spawn(http_main, cfg, app);
     log(str("main: server is listening on http://", cfg.address, ":", cfg.port));
+    notify_status("loading", "");
     setup();
     net::set_ready();
     log("main: model loaded");
+    var info: u8[>..] = [];
+    model_info(info);
+    var memory: u8[>..] = [];
+    memory_json(memory);
+    notify_status("loaded", str("\"info\":", info, ",\"memory\":", memory));
     if managed {
         // its thread is not joined: it may still wait on stdin when the server stops another way
         let router_thread = thread_spawn(watch_router_stdin);
-        var info: u8[>..] = [];
-        model_info(info);
+        // the router tracks the memory from this report
+        info.pop();
+        info.append(str(",\"memory\":", memory, "}"));
         notify_to_router("ready", info);
     }
     engine(box);
