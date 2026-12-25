@@ -56,7 +56,8 @@ enum Opt {
     SpecNgramSimpleSizeN, SpecNgramSimpleSizeM, SpecNgramSimpleMinHits, SpecNgramMapKSizeN,
     SpecNgramMapKSizeM, SpecNgramMapKMinHits, SpecNgramMapK4vSizeN, SpecNgramMapK4vSizeM,
     SpecNgramMapK4vMinHits, Draft, DraftMin, SpecNgramSizeN, SpecNgramSizeM, SpecNgramMinHits,
-    TtsLang, TtsVoice, TtsSpeakerFile, TtsSpeakerText, EmbdGemmaDefault, FimQwen15bDefault, FimQwen3bDefault, FimQwen7bDefault,
+    TtsLang, TtsVoice, TtsSpeakerFile, TtsSpeakerText, DiffusionSteps, DiffusionVisual, DiffusionEps,
+    DiffusionAlgorithm, DiffusionAlgTemp, DiffusionBlockLength, DiffusionCfgScale, DiffusionAddGumbelNoise, EmbdGemmaDefault, FimQwen15bDefault, FimQwen3bDefault, FimQwen7bDefault,
     FimQwen7bSpec, FimQwen14bSpec, FimQwen30bDefault, GptOss20bDefault, GptOss120bDefault,
     VisionGemma4bDefault, VisionGemma12bDefault, SpecDefault,
 }
@@ -1455,6 +1456,38 @@ fn add_options(ex: Example) {
     }
     if add(Opt.TtsSpeakerText, Kind.Str, "--tts-speaker-text", "", "TEXT", "", "", EX_TTS, 0, 0) {
         h("transcript of --tts-speaker-file, for models that need it to clone the voice\nsee docs/multimodal/tts.md for per-model usage notes");
+    }
+    if add(Opt.DiffusionSteps, Kind.Int, "--diffusion-steps", "", "N", "", "", EX_DIFFUSION, 0, 0) {
+        h(str("number of diffusion steps (default: ", params.diffusion_steps, ")"));
+    }
+    if add(Opt.DiffusionVisual, Kind.Void, "--diffusion-visual", "", "", "", "", EX_DIFFUSION, 0, 0) {
+        h("enable visual diffusion mode (show progressive generation) (default: false)");
+    }
+    if add(Opt.DiffusionEps, Kind.Str, "--diffusion-eps", "", "F", "", "", EX_DIFFUSION, 0, 0) {
+        h("epsilon for timesteps (default: ");
+        hf(params.diffusion_eps, 6);
+        h(")");
+    }
+    if add(Opt.DiffusionAlgorithm, Kind.Int, "--diffusion-algorithm", "", "N", "", "", EX_DIFFUSION, 0, 0) {
+        h("diffusion algorithm: 0=DIFFUSION_ALGORITHM_ORIGIN, 1=DIFFUSION_ALGORITHM_ENTROPY_BASED, ");
+        h("2=DIFFUSION_ALGORITHM_MARGIN_BASED, 3=DIFFUSION_ALGORITHM_RANDOM, ");
+        h(str("4=DIFFUSION_ALGORITHM_CONFIDENCE_BASED (default: ", params.diffusion_algorithm, ")"));
+    }
+    if add(Opt.DiffusionAlgTemp, Kind.Str, "--diffusion-alg-temp", "", "F", "", "", EX_DIFFUSION, 0, 0) {
+        h("dream algorithm temperature (default: ");
+        hf(params.diffusion_alg_temp, 3);
+        h(")");
+    }
+    if add(Opt.DiffusionBlockLength, Kind.Int, "--diffusion-block-length", "", "N", "", "", EX_DIFFUSION, 0, 0) {
+        h(str("llada block length for generation (default: ", params.diffusion_block_length, ")"));
+    }
+    if add(Opt.DiffusionCfgScale, Kind.Str, "--diffusion-cfg-scale", "", "F", "", "", EX_DIFFUSION, 0, 0) {
+        h("llada classifier-free guidance scale (default: ");
+        hf(params.diffusion_cfg_scale, 3);
+        h(")");
+    }
+    if add(Opt.DiffusionAddGumbelNoise, Kind.Str, "--diffusion-add-gumbel-noise", "", "F", "", "", EX_DIFFUSION, 0, 0) {
+        h("add gumbel noise to the logits if temp > 0.0 (default: false)");
     }
     if add(Opt.Check, Kind.Void, "--check", "", "", "", "", EX_RESULTS, 0, 0) {
         h("check rather than generate results (default: ");

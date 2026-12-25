@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp
 import std;
 import math;
 import os;
@@ -835,6 +835,7 @@ struct Build {
     kp_n_group: i64 = 0,         // qwen4exp: tokens per list of QSA's cells, 0 for the mask
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
+    no_cache: bool = false,      // no memory: the attention reads the batch's own keys and values
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
     t_inp_embd: ggml::Tensor = ggml::NONE,   // the input's rows before any scale (res->t_inp_embd)
     t_embd: ggml::Tensor = ggml::NONE,       // the output rows' hidden state before the head (res->t_embd)
@@ -1336,6 +1337,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              v_mla: ggml::Tensor = ggml::NONE, mask_in: ggml::Tensor = ggml::NONE,
              n_kv_max: i64 = -1, bias: ggml::Tensor = ggml::NONE, bias_idxs: ggml::Tensor = ggml::NONE,
              rows_in: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+    if b.no_cache { return build_kqv_no_cache(b, m, c, il, q, k_cur, v_cur, kq_scale, kq_b, sinks, v_mla); }
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -1437,6 +1439,44 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     }
     cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
     if il == 0 { trace(b, "kqv_out-0", cur); if v_cur.p != 0 { trace(b, "Vcur-0", v_cur); } }
+    ggml::build_forward_expand(b.gf, cur);
+    return cur;
+}
+
+// build_attn of llm_graph_input_attn_no_cache: no cache, the batch's keys
+// and values, padded with zeros to the mask's width (TAG_NO_CACHE_PAD);
+// with flash attention cast to F16, as build_attn_mha casts them.
+fn build_kqv_no_cache(b: Build&, m: model::Model&, c: Context&, il: i64, q: ggml::Tensor, k_cur: ggml::Tensor,
+                      v_cur: ggml::Tensor, kq_scale: f32, kq_b: ggml::Tensor, sinks: ggml::Tensor,
+                      v_mla: ggml::Tensor) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    ggml::build_forward_expand(b.gf, q);
+    ggml::build_forward_expand(b.gf, k_cur);
+    ggml::build_forward_expand(b.gf, v_cur);
+    let mask = if hp.is_swa[il] { b.inp.mask_swa } else { b.inp.mask };
+    let n_kv_pad = ggml::ne(mask, 0) - ggml::ne(k_cur, 2);
+    let k = ggml::pad_ext(ctx, k_cur, 0, 0, n_kv_pad as i32, 0);
+    let v = ggml::pad_ext(ctx, v_cur, 0, 0, n_kv_pad as i32, 0);
+    let bias = if kq_b.p != 0 { ggml::pad_ext(ctx, kq_b, n_kv_pad as i32, 0, 0, 0) } else { kq_b };
+    let qp = ggml::permute(ctx, q, 0, 2, 1, 3);
+    var kp = ggml::permute(ctx, k, 0, 2, 1, 3);
+    var vp = ggml::permute(ctx, v, 0, 2, 1, 3);
+    guard c.flash_attn && bias.p == 0 && v_mla.p == 0 else {
+        let out = build_attn_mha_no_fa(b, m, qp, kp, vp, bias, mask, kq_scale, sinks, v_mla);
+        ggml::build_forward_expand(b.gf, out);
+        return out;
+    }
+    kp = ggml::cast(ctx, kp, ggml::TYPE_F16);
+    vp = ggml::cast(ctx, vp, ggml::TYPE_F16);
+    let softcap: f32 = if hp.attn_soft_cap { hp.f_attn_logit_softcapping } else { 0.0 };
+    var cur = ggml::flash_attn_ext(ctx, qp, kp, vp, mask, kq_scale, hp.f_max_alibi_bias, softcap);
+    fa_nodes.push(cur);
+    fa_layers.push(il);
+    fa_rows.push(false);
+    if sinks.p != 0 { ggml::flash_attn_ext_add_sinks(cur, sinks); }
+    ggml::prec_set_acc(cur, ggml::PREC_F32);
+    cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
     ggml::build_forward_expand(b.gf, cur);
     return cur;
 }
@@ -3353,7 +3393,7 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             // normalized, dots1's as its settings say), and qwen2moe's
             // shared expert times a sigmoid gate, dots1's as it is
             let dots1 = hp.arch == model::Arch.Dots1 || hp.arch == model::Arch.Bailingmoe2;
-            let norm_w = if dots1 { hp.expert_weights_norm } else { hp.arch != model::Arch.Qwen2moe };
+            let norm_w = if dots1 { hp.expert_weights_norm } else { hp.arch != model::Arch.Qwen2moe && hp.arch != model::Arch.LladaMoe };
             var moe_out = build_moe_ffn(b, m, ly, cur, Ffn.Silu, norm_w, hp.expert_weights_scale,
                                         if dots1 { hp.expert_gating_func } else { model::Gating.Softmax });
             if dots1 {
@@ -11602,7 +11642,8 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                // the persisted rows, the written blocks and the cells the mask spans, of csa, hca and lid
                ds_csa_np: i64 = 0, ds_csa_nw: i64 = 0, ds_csa_nkv: i64 = 0,
                ds_hca_np: i64 = 0, ds_hca_nw: i64 = 0, ds_hca_nkv: i64 = 0,
-               ds_lid_np: i64 = 0, ds_lid_nw: i64 = 0, ds_lid_nkv: i64 = 0 }
+               ds_lid_np: i64 = 0, ds_lid_nw: i64 = 0, ds_lid_nkv: i64 = 0,
+               no_cache: bool = false } // a model without memory (decode_no_cache)
 
 // The graph of the last ubatch (llama.cpp's gf_res_prev), kept: a ubatch of
 // the same shape runs it again (llm_graph_result::can_reuse), and so is
@@ -11696,6 +11737,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         tracing: tracing,
         traced: [],
     };
+    b.no_cache = sh.no_cache;
     on_sched(b, c, m);
     fa_nodes.clear();
     fa_layers.clear();
@@ -11864,6 +11906,8 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Glm4 => build_glm4(b, m, c),
         Glm4moe => build_glm4moe(b, m, c),
         Qwen3moe, Qwen2moe => build_qwen(b, m, c),
+        Dream, LladaMoe, Rnd1 => build_qwen(b, m, c),
+        Llada => build_llama(b, m, c),
         Olmoe, MinimaxM2 => build_olmoe(b, m, c),
         Internlm2, Exaone, Ernie4_5, Mistral3 => build_llama(b, m, c),
         Arcee => build_arcee(b, m, c),
@@ -11943,6 +11987,11 @@ fn set_mask(t: ggml::Tensor, vals: const f32[:]) {
 // One ubatch: its tokens placed in free cells, then run.
 fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                  outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal: bool = true) {
+    if model::is_diffusion(m) {
+        guard embd.len == 0 else { abort("decode: embeddings into a model without memory: not ported yet"); }
+        decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits);
+        return;
+    }
     let n_tokens = pos.len;
     let n_outputs = outputs.len;
     apply_shift(c, m);
@@ -12279,6 +12328,52 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         embd_out.resize(ggml::nelements(b.t_embd), 0.0);
         ggml::backend_get_f32(b.t_embd, embd_out, 0);
     }
+}
+
+// llama_decode of a model without memory (the diffusion models, for which
+// llama.cpp's create_memory makes none): the tokens at positions 0.. in one
+// ubatch, each seeing every other one, and the logits of each.
+fn decode_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], logits: f32[>..]&) {
+    var pos: i64[>..] = [];
+    var seqs: u64[>..] = [];
+    var outputs: i32[>..] = [];
+    for t in tokens.len {
+        pos.push(t);
+        seqs.push(1);
+        outputs.push(t as! i32);
+    }
+    decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits);
+}
+
+// A ubatch of a model without memory (llm_graph_input_attn_no_cache): each
+// token sees those of its sequence in the ubatch, and nothing else; the
+// future too, as these models' attention is not causal.
+fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
+                          outputs: const i32[:], logits: f32[>..]&) {
+    let n_tokens = tokens.len;
+    guard m.hp.swa_type == model::Swa.None else { abort("decode: a sliding window without memory is not ported yet"); }
+    let n_kv = pad_to(n_tokens, 256);
+    let sh = Shape { n_tokens: n_tokens, n_outputs: outputs.len, n_kv: n_kv, n_kv_swa: n_kv, n_slices: 1, n_rows: 0,
+                     n_rows_swa: 0, n_enc: 0, n_stream: 1, s0: 0, n_slice_outputs: 0, embd: false, no_cache: true };
+    if !kept.live || kept.shape != sh { build_graph(c, m, sh, false); }
+    let b = kept.b;
+    let out = kept.out;
+    var pos32: i32[>..] = [];
+    for p in pos { pos32.push(p as! i32); }
+    ggml::backend_set_i32(b.inp.tokens, tokens);
+    if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }
+    if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }
+    // a token sees the batch's tokens of its first sequence (seq_id[i][0]), none of the padding
+    var mask: f32[>..] = [];
+    for i1 in n_tokens {
+        let s1 = ctz(seqs[i1]);
+        for i0 in n_kv { mask.push(if i0 < n_tokens && ctz(seqs[i0]) == s1 { 0.0 } else { NEG_INF }); }
+    }
+    set_mask(b.inp.mask, mask);
+    guard compute_graph(c, m, b.gf) else { abort("decode: graph compute failed"); }
+    logits.clear();
+    logits.resize(n_logits_read(c, out, outputs.len), 0.0);
+    ggml::backend_get_f32(out, logits, 0);
 }
 
 // The pooling's inputs (llm_graph_input_mean, llm_graph_input_cls) for a

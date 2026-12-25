@@ -1700,7 +1700,7 @@ Compared on the 30 recurrent tiny models of test-llama-archs:
   cache unified there, with a warning ("needs a unified KV cache"), and now
   the port does too. Both now give llama-parallel's responses and lines.
   Besides kimi-linear, the rest that differ are dream, llada and rnd1
-  (diffusion, not ported); gpt2, mpt and starcoder, where both sides fail
+  (diffusion models, which only `tools/diffusion_cli` runs); gpt2, mpt and starcoder, where both sides fail
   the same assertion; and deepseek4 and deepseek41 with `-kvu` (their
   compressed caches with several sequences in one cache, not ported).
 - moshi with `-np 4` differed at first. Every layer of it has a window, and
@@ -1949,6 +1949,33 @@ too, with llama.cpp's flash attention turned off ([below](#flash-attention)),
 and the same two warnings that pinned memory could not be allocated: both
 reserve the worst-case compute buffer when they make the context (8 GiB of
 host memory without flash attention at the trained context; below).
+
+## tools/diffusion_cli
+
+`tools/diffusion_cli` is llama-diffusion-cli: the prompt (through the
+model's chat template) and mask tokens up to `-ub` decoded together, without a cache, each token seeing every other one
+(`context::decode_no_cache`, llama.cpp's `build_attn_inp_no_cache`: the
+keys and values of the batch padded to 256, cast to F16 for flash
+attention); at each step every masked place sampled (top-k, top-p, the
+temperature, a draw) and the most confident ones, or those the RNG picks
+(`std::mt19937` from the seed), take their token. As llama.cpp's program
+it does not pass `--diffusion-alg-temp` or `--diffusion-cfg-scale` on, so
+they change nothing.
+
+The tiny models of test-llama-archs for dream, llada, llada-moe and rnd1
+have no mask token; a copy of each with `tokenizer.ggml.mask_token_id = 5`
+added runs on both programs. On those four, with `-p hello
+--diffusion-steps 8 -ub 32 -t 4 -s 42`, 16 sets of arguments: the five
+algorithms with `--diffusion-eps 0.001`, `--diffusion-block-length` 8 and
+16 (with the entropy and the original algorithm too), `-fa off` and `-fa
+on`, `--temp 0`, `--top-p 0.5 --top-k 0`, `--diffusion-add-gumbel-noise 1`,
+`--diffusion-visual`, a system prompt, and `-ub 64 --diffusion-steps 16`:
+the parameters printed, the progress and the text are the same in all 64
+runs (stderr but for llama.cpp's log prefixes, the timings and the
+loader's lines). `-h` is llama-diffusion-cli's, byte for byte. The other
+programs decode these models the same way, each ubatch on its own
+([ADR 0028](../decisions/0028-diffusion-models-without-memory.md)):
+`tools/simple` gives llama-simple's text on the four.
 
 ## Flash attention
 

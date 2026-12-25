@@ -114,6 +114,15 @@ root struct Params {
     cache_disk_min_tokens: i64 = 1024,  // shorter prompts are not saved to disk
     cache_idle_slots: bool = true,
     sleep_idle_seconds: i64 = -1,       // --sleep-idle-seconds: the server sleeps after so long idle, -1 never
+    // llama-diffusion-cli (common_params_diffusion)
+    diffusion_steps: i64 = 128,
+    diffusion_visual: bool = false,
+    diffusion_eps: f32 = 0.0,           // the timesteps' epsilon
+    diffusion_block_length: i64 = 0,
+    diffusion_algorithm: i64 = 4,       // low confidence first
+    diffusion_alg_temp: f32 = 0.0,
+    diffusion_cfg_scale: f32 = 0.0,     // classifier-free guidance
+    diffusion_add_gumbel_noise: bool = false,
     kv_unified_preempt: bool = true,  // pause and recompute a request when the unified KV cache is full
     warmup: bool = true,
     input_prefix_bos: bool = false,
@@ -887,6 +896,14 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         TtsSpeakerFile => { params.tts_speaker_file.clear(); params.tts_speaker_file.append(v); },
         TtsSpeakerText => { params.tts_speaker_text.clear(); params.tts_speaker_text.append(v); },
+        DiffusionSteps => { params.diffusion_steps = n; },
+        DiffusionVisual => { params.diffusion_visual = true; },
+        DiffusionEps => { params.diffusion_eps = stof(v); },
+        DiffusionAlgorithm => { params.diffusion_algorithm = n; },
+        DiffusionAlgTemp => { params.diffusion_alg_temp = stof(v); },
+        DiffusionBlockLength => { params.diffusion_block_length = n; },
+        DiffusionCfgScale => { params.diffusion_cfg_scale = stof(v); },
+        DiffusionAddGumbelNoise => { params.diffusion_add_gumbel_noise = stof(v) != 0.0; },
         OutputFrequency => { params.n_out_freq = n; },
         ImatOutputFormat => {
             if v == "gguf" { params.imat_dat = -1; }

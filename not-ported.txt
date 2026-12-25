@@ -57,7 +57,6 @@ src/models/clip.cpp                  not ported yet
 src/models/deepseek2ocr.cpp          not ported yet
 src/models/dflash.cpp                not ported yet
 src/models/dflash2.cpp               not ported yet
-src/models/dream.cpp                 not ported yet
 src/models/dspark.cpp                not ported yet
 src/models/eagle3.cpp                not ported yet
 src/models/eurobert.cpp              not ported yet
@@ -70,15 +69,12 @@ src/models/jina-bert-v2.cpp          not ported yet
 src/models/jina-bert-v3.cpp          not ported yet
 src/models/kokoro.cpp                not ported yet
 src/models/lilicorr.cpp              not ported yet
-src/models/llada-moe.cpp             not ported yet
-src/models/llada.cpp                 not ported yet
 src/models/llama-embed.cpp           not ported yet
 src/models/modern-bert.cpp           not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
 src/models/nomic-bert.cpp            not ported yet
 src/models/plm.cpp                   not ported yet
-src/models/rnd1.cpp                  not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
 src/models/sensenova-u1.cpp          not ported yet
 src/models/step35.cpp                not ported yet
