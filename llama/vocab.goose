@@ -89,11 +89,8 @@ var normalizer_strip_accents = true;
 var metaspace_prepend_scheme = Metaspace.Never;
 
 // The tokens: token i's text is text_buf[text_end[i - 1]..text_end[i]],
-// token 0's from text_base. A vocabulary loaded after another (a second
-// model) is appended: the tables' keys point into the first's texts, which
-// the buffer therefore keeps (as merges_buf keeps earlier merges).
+// token 0's from the start.
 var text_buf: u8[>..];
-var text_base = 0;
 var text_end: i64[>..];
 var scores: f32[>..];
 var attrs: i32[>..];
@@ -146,7 +143,7 @@ var bpe_byte_encode = true;
 fn n_tokens() -> i64 { text_end.len }
 
 fn token_text(id: i64) -> const u8[:] {
-    let start = if id == 0 { text_base } else { text_end[id - 1] };
+    let start = if id == 0 { 0 } else { text_end[id - 1] };
     return text_buf[start..text_end[id]];
 }
 
@@ -392,7 +389,8 @@ fn reset() {
     merge_at.clear();
     merge_len.clear();
     merge_slots.clear();
-    text_base = text_buf.len;
+    text_buf.clear();
+    merges_buf.clear();
     text_end.clear();
     scores.clear();
     attrs.clear();

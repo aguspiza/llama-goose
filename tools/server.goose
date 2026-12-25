@@ -3968,7 +3968,7 @@ fn step() {
 // model, context and vocabulary (ADR 0020); the server asks and waits
 //
 
-enum DraftOp { Decode, DecodeEmbd, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, StateGet, StateSet, CompatId, Quit }
+enum DraftOp { Decode, DecodeEmbd, Draft, KeepFirst, SeqRm, SeqCp, SeqAdd, StateGet, StateSet, CompatId, Unload, Quit }
 // Decode: (token, position, sequences) triples; Draft: (slot, last token, its position, longest draft)
 // for each slot; StateGet: the sequence a's state, partial (PARTIAL_ONLY) if b; StateSet: the
 // sequence a's state, b bytes packed in data, partial if c; the others: their arguments in a, b, c, d
@@ -4081,7 +4081,18 @@ fn vocab_texts(n: i64) -> u64 {
 }
 
 thread_fn draft_worker() {
-    let init = qget<DraftInit>();
+    loop {
+        let init = qget<DraftInit>();
+        guard init.path.len > 0 else { return; }        // the server stops while it sleeps
+        if draft_serve(init) { return; }
+        trim_memory();
+    }
+}
+
+// The draft model of init and its context, serving the server's commands
+// until it quits (true) or the server goes to sleep (Unload: false, the
+// worker then waits for the next DraftInit).
+fn draft_serve(init: DraftInit) -> bool {
     var dm = model::Model { .. };
     model::n_gpu_layers = init.ngl;
     load_stages = init.stages;
@@ -4215,7 +4226,12 @@ thread_fn draft_worker() {
                 done.data.push(context::state_seq_set_data(dc, dm, cmd.a, st, cmd.c != 0));
             },
             CompatId => { done.data.push(context::state_seq_compat_id(dc, dm) as! i64); },
-            Quit => { return; },
+            Quit, Unload => {
+                // its model and context freed, as the server's destroy() frees them
+                context::free(dc);
+                model::free(dm);
+                return cmd.op == DraftOp.Quit;
+            },
         }
         qput(done);
     }
@@ -4260,10 +4276,14 @@ fn start_draft(n_slots: i64) {
         write_stderr("spec common_specu: the target and draft vocabs are not compatible\n");
         log("srv    load_model: failed to initialize speculative decoding context: draft model vocab type must match target model to use speculation");
         qput(DraftCmd { op: DraftOp.Quit, .. });
+        thread_wait(draft_thread);
+        draft_thread = -1;
         has_draft = false;
     }
 }
 var draft_thread = -1;
+
+fn wants_draft() -> bool { arg::spec.draft_model.len > 0 && contains(arg::spec.types, speculative::Type.DraftSimple) }
 
 // Slot s starts to generate after the tokens in the cache (common_speculative_begin).
 fn begin_drafts(s: i64) {
@@ -6069,9 +6089,16 @@ fn flush_prompt_cache() {
 }
 
 fn route_props() {
+    if sleeping { respond_json(cached_props); return; }
+    var o: u8[>..] = [];
+    props_json(o, false);
+    respond_json(o);
+}
+
+// get_res_props
+fn props_json(o: u8[>..]&, asleep: bool) {
     reset_task(ResponseKind.None);
     t_reasoning_format = chat_render::ReasoningFormat.None;
-    var o: u8[>..] = [];
     o.push('{');
     k(o, "default_generation_settings");
     o.push('{');
@@ -6096,11 +6123,10 @@ fn route_props() {
     ks(o, "bos_token", bos_text);
     ks(o, "eos_token", eos_text);
     ks(o, "build_info", BUILD_INFO);
-    kb(o, "is_sleeping", false);
+    kb(o, "is_sleeping", asleep);
     kb(o, "cors_proxy_enabled", false);
     if use_jinja && tmpl_tool_src.len > 0 { ks(o, "chat_template_tool_use", tmpl_tool_src); }
     o.push('}');
-    respond_json(o);
 }
 
 // common_chat_templates_get_caps: the caps' map (sorted by name) and the effort levels.
@@ -6128,7 +6154,14 @@ fn caps_json(o: u8[>..]&) {
 }
 
 fn route_models() {
+    if sleeping { respond_json(cached_models); return; }
     var o: u8[>..] = [];
+    models_json(o);
+    respond_json(o);
+}
+
+// get_res_models
+fn models_json(o: u8[>..]&) {
     o.push('{');
     k(o, "models");
     o.append("[{");
@@ -6149,7 +6182,6 @@ fn route_models() {
     o.push('[');
     model_info(o);
     o.append("]}");
-    respond_json(o);
 }
 
 // get_res_model_info: the model's entry of /v1/models, which a child gives
@@ -8172,6 +8204,10 @@ fn handle(raw: const u8[:]) {
     let get = method == "GET";
     let post = method == "POST";
     let del = method == "DELETE";
+    if uses_model(method, path) {
+        if sleeping { wake(); }
+        t_last_task = time_ms();
+    }
     fn body() {
         if get && (path == "/health" || path == "/v1/health") { respond_json("{\"status\":\"ok\"}"); }
         else if get && path == "/props" { route_props(); }
@@ -8315,11 +8351,16 @@ fn serve(w: Waiting) {
 // the slots at work. With none at work it waits for a job.
 fn engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
+    t_last_task = time_ms();
     while !http::mail_stopped(box) {
-        // nothing at work: a job to wait for, unless tasks wait for a slot
+        // nothing at work: a job to wait for, unless tasks wait for a slot; or until it is time to sleep
         if !any_busy() && embd_tasks.len == 0 {
-            let ms: i32 = if sessions.len > 0 { (max(1, sess_gc_at - unix_time()) * 1000) as! i32 } else { -1 };
-            http::mail_wait(box, ms);
+            var ms: i64 = if sessions.len > 0 { max(1, sess_gc_at - unix_time()) * 1000 } else { -1 };
+            if may_sleep() {
+                let left = max(0, t_last_task + arg::params.sleep_idle_seconds * 1000 - time_ms());
+                ms = if ms < 0 { left } else { min(ms, left) };
+            }
+            http::mail_wait(box, ms as! i32);
         }
         sess_gc();
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => run(u, a); }; };
@@ -8330,14 +8371,117 @@ fn engine(box: http::Box) {
             n_tasks += t_n_posted;
             send_error(f.kind, fail_msg);
         };
+        // a request for a slot wakes the server: it has none while it sleeps
+        if sleeping && waiting.len > 0 { wake(); }
         var served = 0;
         while served < waiting.len && any_free() && !any_paused() { serve(waiting[served]); served++; }
         for i in waiting.len - served { waiting[i] = waiting[i + served]; }
         waiting.resize(waiting.len - served);
         serve_deferred();
-        if any_busy() { step(); } else { metrics_flush_prompt(); }     // metrics_flush_idle
+        if any_busy() {
+            step();
+            t_last_task = time_ms();     // the time at work is not idle
+        } else {
+            metrics_flush_prompt();     // metrics_flush_idle
+        }
+        if may_sleep() && time_ms() - t_last_task >= arg::params.sleep_idle_seconds * 1000 { go_to_sleep(); }
     }
     http::mail_close(box);
+}
+
+//
+// sleeping (--sleep-idle-seconds): after so long with nothing to do the
+// server frees the model and all that goes with it (server_queue's
+// start_loop, handle_sleeping_state); /health, /props, /metrics and /models
+// answer meanwhile, /props and /models as they were then, and any other
+// request that uses the model loads it again first
+//
+
+var sleeping = false;
+var t_last_task = 0;            // ms: when the last request came or the last step ended
+var cached_props: u8[>..] = [];
+var cached_models: u8[>..] = [];
+
+fn time_ms() -> i64 { ggml::time_us() / 1000 }     // ggml_time_ms
+
+fn may_sleep() -> bool {
+    return arg::params.sleep_idle_seconds > 0 && !sleeping && !any_busy() && waiting.len == 0 &&
+           deferred.len == 0 && embd_tasks.len == 0;
+}
+
+// the routes that use the model (create_response() without bypass_sleep): a request for one wakes the server
+fn uses_model(method: const u8[:], path: const u8[:]) -> bool {
+    if method == "GET" { return path == "/slots" || path == "/lora-adapters"; }
+    guard method == "POST" else { return false; }
+    if starts_with(path, "/slots/") { return true; }
+    for r in ["/props", "/completion", "/completions", "/v1/completions", "/infill", "/embedding", "/embeddings",
+              "/v1/embeddings", "/rerank", "/reranking", "/v1/rerank", "/v1/reranking", "/chat/completions",
+              "/v1/chat/completions", "/v1/chat/completions/control", "/v1/messages", "/responses", "/v1/responses",
+              "/v1/messages/count_tokens", "/responses/input_tokens", "/v1/responses/input_tokens",
+              "/chat/completions/input_tokens", "/v1/chat/completions/input_tokens", "/apply-template", "/tokenize",
+              "/detokenize", "/lora-adapters"] {
+        if path == r { return true; }
+    }
+    return false;
+}
+
+fn go_to_sleep() {
+    log("que    start_loop: entering sleeping state");
+    sleeping = true;
+    // update_cached_responses, then handle_sleeping_state
+    cached_props.clear();
+    props_json(cached_props, true);
+    cached_models.clear();
+    models_json(cached_models);
+    if managed { notify_to_router("sleeping", ""); }
+    log("srv  handle_sleep: server is entering sleeping state");
+    unload_target();
+    trim_memory();      // the pages the loading used, given back as the freed buffers are
+}
+
+fn wake() {
+    log("que    start_loop: exiting sleeping state");
+    log("srv  handle_sleep: server is exiting sleeping state");
+    load_target(true);
+    if managed { notify_to_router("ready", ""); }
+    sleeping = false;
+    t_last_task = time_ms();
+}
+
+// destroy: what load_target made, the idle slots' prompts saved first
+// (flush_prompt_cache), freed as llama-server frees them
+fn unload_target() {
+    flush_prompt_cache();
+    for s in slots.len {
+        forget(s);
+        if slots[s].state_len > 0 { states.free_slice(state_of(s)); }
+        if slots[s].params_len > 0 { slot_params.free_slice(slot_params.items[slots[s].params_at..slots[s].params_at + slots[s].params_len]); }
+    }
+    loaded = -1;
+    while cache.len > 0 { drop_entry(cache.len - 1); }
+    for b in spec_state { blob_free(b); }
+    for b in spec_dstate { blob_free(b); }
+    spec_state.clear();
+    spec_dstate.clear();
+    slots.clear();
+    slot_lora.clear();
+    slot_prompt_lora.clear();
+    slot_acc_pos.clear();
+    slot_tokens.clear();
+    user_starts.clear();
+    lora_global.clear();
+    lora_disk.clear();
+    disk_dir.clear();
+    speculative::finish();
+    if has_draft { qput(DraftCmd { op: DraftOp.Unload, .. }); }
+    has_draft = false;
+    if mm {
+        mtmd::free_clip(clip);
+        mm = false;
+    }
+    context::free(c);
+    lora::free_all();
+    model::free(m);
 }
 
 // A whole response from a worker, with the fields every response has.
@@ -8472,9 +8616,7 @@ fn ftype_of(ft: i64) -> const u8[:] {
 // The engine's startup: the arguments, the model, its context and templates.
 fn setup() {
     // the draft model's worker, started before anything is loaded: it copies the globals as they are now
-    if arg::spec.draft_model.len > 0 && contains(arg::spec.types, speculative::Type.DraftSimple) {
-        draft_thread = thread_spawn(draft_worker);
-    }
+    if wants_draft() { draft_thread = thread_spawn(draft_worker); }
     let p = arg::params;
     var n_ctx = p.n_ctx;
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
@@ -8522,8 +8664,6 @@ fn setup() {
     // the server downloads the model (common_params_handle_models) itself
     download::resolve(model_path, mmproj_path, !p.no_mmproj);
     if model_path.len == 0 { die("--model is required"); }
-    set_load_stages(draft_thread >= 0, mmproj_path.len > 0);
-    text_progress(0.0);
     model_name.append(if alias.len > 0 { alias[..] } else { model_path[..] });
     rng_state ^= time_ns() as! u64;
     // get_media_marker: random, so that no text is taken for one, unless LLAMA_MEDIA_MARKER pins it
@@ -8533,9 +8673,6 @@ fn setup() {
     }
 
     model::n_gpu_layers = p.n_gpu_layers;
-    c.n_threads = n_threads;
-    c.n_ubatch = min(n_batch, p.n_ubatch);
-    arg::context_flash_attn(c);
     // the slots: llama-server's 4 by default, in one cache unified for them; those
     // of -np, a stream of the cache each unless -kvu (the model measured,
     // before the context is fitted to it)
@@ -8555,103 +8692,11 @@ fn setup() {
         kv_unified = true;
     }
     if n_slots > 64 { die("at most 64 slots"); }
-    c.unified = kv_unified && n_slots > 1;
     unified_kv = kv_unified;
-    c.n_seq_max = n_slots;
-    // a token of each slot, and its draft (server_output_limits)
-    c.n_outputs_max = min(n_slots * (1 + speculative::n_max(arg::spec)), n_batch);
-    // embeddings: every token of a batch is output; the context's pooling, and its rows for the slots
-    if arg::params.embedding { c.n_outputs_max = n_batch; }
-    c.n_pool = max(64, n_slots);
-    // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
-    let n_ctx_fit = fit::apply(c, model_path, n_ctx);
-    model::load_reporting(m, model_path, text_progress);
-    // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
-        adapters::no_context();
-        write_stderr(str("srv    load_model: failed to create_context with model '", model_path, "'\n"));
-        write_stderr("srv          main: exiting due to model loading error\n");
-        exit(1);
-    }
-    lora_global.append(arg::params.lora_scales);
-    lora_disk.append(lora_global);
-    c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
-    context::init(c, m, n_ctx_fit);
-    // the control vectors (common_init_from_params); when they cannot be set, it returns with the
-    // context as it is, before the adapters are applied and its warmup, and the server goes on without them
-    if cvec::apply(m) {
-        adapters::apply();
-        if p.warmup { warmup(); }
-    }
-    cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
-    // the draft model, before the mmproj and the prompt cache, whose files name its context
-    start_draft(n_slots);
-    if mmproj_path.len > 0 {
-        clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
-        mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
-        if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
-            write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
-            write_stderr("hint: you may be using wrong mmproj\n");
-            die(str("failed to load multimodal model, '", mmproj_path, "'"));
-        }
-        log(str("loaded multimodal model, '", mmproj_path, "'"));
-        mm = true;
-        // its prompt's parts tokenized one by one through mtmd (tokenize_chat_prompt's media path)
-        if !chat_input_special { die("--no-chat-input-special with a multimodal model: not ported yet"); }
-        if ctx_shift {
-            ctx_shift = false;
-            write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");
-        }
-    }
-    if ctx_shift && !context::can_shift(c, m) {
-        write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
-        ctx_shift = false;
-    }
-    // prompt sharing: the copy shares cells between two slots, which a shift would move for both
-    {
-        let reason: const u8[:] = if n_slots < 2 { "single slot" }
-            else if !kv_unified { "it needs --kv-unified" }
-            else if ctx_shift { "not compatible with --context-shift" }
-            else if m.hp.n_swa > 0 { "not supported with a sliding window, it needs --swa-full" }
-            else if !context::uses_kv_rows(c, m) { "the model does not use KV rows" }
-            else if has_draft && !draft_kv_rows { "the draft model does not use KV rows" }
-            else { "" };
-        can_share_prompt = reason.len == 0;
-        // a part of a sequence can be copied only if all of its cells are kept
-        share_prompt_exact = context::any_recurrent(m) || (has_draft && draft_recurrent);
-        if can_share_prompt {
-            log(str("srv    load_model: prompt sharing between slots is enabled", if share_prompt_exact { " (copy at the end of the shared tokens only)" } else { "" }));
-        }
-        else { log(str("srv    load_model: prompt sharing between slots is disabled: ", reason)); }
-    }
-    if p.cache_disk_path.len > 0 {
-        if cache_on {
-            log("srv    load_model: --cache-disk is experimental, its behavior and file format can change in the future");
-            disk_on = true;
-            disk_dir.append(p.cache_disk_path);
-            disk_limit = if p.cache_disk_max_size_mib < 0 { 0 } else { p.cache_disk_max_size_mib * 1024 * 1024 };
-            disk_min_tokens = p.cache_disk_min_tokens;
-            disk_compat = disk_compat_of();
-            disk_open();
-        } else {
-            log("srv    load_model: --cache-disk needs the prompt cache, it is ignored");
-        }
-    }
-    for s in n_slots {
-        slots.push(Slot { .. });
-        spec_state.push(blob_alloc(0));
-        spec_dstate.push(blob_alloc(0));
-    }
-    // each slot's LoRA config and its state's: the server's
-    for s in n_slots { slot_lora.append(lora_global); slot_prompt_lora.append(lora_global); }
-    slot_acc_pos.resize(n_slots * speculative::n_max(arg::spec), 0);
-    metrics.t_start = now_us();
-    let spec_err = speculative::init(arg::spec, n_slots, has_draft);
-    if spec_err.len > 0 { log(str("srv    load_model: failed to initialize speculative decoding context: ", spec_err)); }
-    if speculative::impls.len > 0 && !context::state_supported(m) {
-        die("--spec-type with this model's memory: not ported yet");
-    }
-    slot_tokens.resize(n_slots * c.n_ctx_seq, 0);
+    n_slots_cfg = n_slots;
+    n_threads_cfg = n_threads;
+    n_ctx_cfg = n_ctx;
+    load_target(false);
     sampler::apply_model_defaults(sp, m.meta);
     base_sp = sp;
 
@@ -8699,6 +8744,124 @@ fn setup() {
     // the sources as the templates keep them: Jinja drops one newline at the end
     if ends_with(tmpl_src, "\n") { tmpl_src.pop(); }
     if ends_with(tmpl_tool_src, "\n") { tmpl_tool_src.pop(); }
+}
+
+// load_target (server_context's load_model): the model and its context, the
+// draft model, the mmproj, the slots and the prompt cache; again when the
+// server wakes up (resume), with what the first load settled (the context's
+// size, ctx_shift), as llama-server's load_model is given the params it
+// propagated back.
+var n_slots_cfg = 0;
+var n_threads_cfg: i32 = 0;
+var n_ctx_cfg = 0;
+fn load_target(resume: bool) {
+    let p = arg::params;
+    let n_slots = n_slots_cfg;
+    // the draft worker waits for its model again, unless it quit (vocabs not compatible)
+    if resume && wants_draft() && draft_thread < 0 { draft_thread = thread_spawn(draft_worker); }
+    set_load_stages(draft_thread >= 0, mmproj_path.len > 0);
+    for k in 3 { load_t_last[k] = 0; }
+    text_progress(0.0);
+    c.n_threads = n_threads_cfg;
+    c.n_ubatch = min(n_batch, p.n_ubatch);
+    arg::context_flash_attn(c);
+    c.unified = unified_kv && n_slots > 1;
+    c.n_seq_max = n_slots;
+    // a token of each slot, and its draft (server_output_limits)
+    c.n_outputs_max = min(n_slots * (1 + speculative::n_max(arg::spec)), n_batch);
+    // embeddings: every token of a batch is output; the context's pooling, and its rows for the slots
+    if arg::params.embedding { c.n_outputs_max = n_batch; }
+    c.n_pool = max(64, n_slots);
+    // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
+    let n_ctx_fit = fit::apply(c, model_path, n_ctx_cfg);
+    n_ctx_cfg = n_ctx_fit;
+    model::load_reporting(m, model_path, text_progress);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    if !adapters::load(m) {
+        adapters::no_context();
+        write_stderr(str("srv    load_model: failed to create_context with model '", model_path, "'\n"));
+        write_stderr("srv          main: exiting due to model loading error\n");
+        exit(1);
+    }
+    lora_global.append(arg::params.lora_scales);
+    lora_disk.append(lora_global);
+    c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
+    context::init(c, m, n_ctx_fit);
+    // the control vectors (common_init_from_params); when they cannot be set, it returns with the
+    // context as it is, before the adapters are applied and its warmup, and the server goes on without them
+    if cvec::apply(m) {
+        adapters::apply();
+        if p.warmup { warmup(); }
+    }
+    cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
+    // the draft model, before the mmproj and the prompt cache, whose files name its context
+    start_draft(n_slots);
+    if mmproj_path.len > 0 {
+        clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
+        mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
+        if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
+            write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
+            write_stderr("hint: you may be using wrong mmproj\n");
+            die(str("failed to load multimodal model, '", mmproj_path, "'"));
+        }
+        log(str("loaded multimodal model, '", mmproj_path, "'"));
+        mm = true;
+        // its prompt's parts tokenized one by one through mtmd (tokenize_chat_prompt's media path)
+        if !chat_input_special { die("--no-chat-input-special with a multimodal model: not ported yet"); }
+        if ctx_shift {
+            ctx_shift = false;
+            write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");
+        }
+    }
+    if ctx_shift && !context::can_shift(c, m) {
+        write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
+        ctx_shift = false;
+    }
+    // prompt sharing: the copy shares cells between two slots, which a shift would move for both
+    {
+        let reason: const u8[:] = if n_slots < 2 { "single slot" }
+            else if !unified_kv { "it needs --kv-unified" }
+            else if ctx_shift { "not compatible with --context-shift" }
+            else if m.hp.n_swa > 0 { "not supported with a sliding window, it needs --swa-full" }
+            else if !context::uses_kv_rows(c, m) { "the model does not use KV rows" }
+            else if has_draft && !draft_kv_rows { "the draft model does not use KV rows" }
+            else { "" };
+        can_share_prompt = reason.len == 0;
+        // a part of a sequence can be copied only if all of its cells are kept
+        share_prompt_exact = context::any_recurrent(m) || (has_draft && draft_recurrent);
+        if can_share_prompt {
+            log(str("srv    load_model: prompt sharing between slots is enabled", if share_prompt_exact { " (copy at the end of the shared tokens only)" } else { "" }));
+        }
+        else { log(str("srv    load_model: prompt sharing between slots is disabled: ", reason)); }
+    }
+    if p.cache_disk_path.len > 0 {
+        if cache_on {
+            log("srv    load_model: --cache-disk is experimental, its behavior and file format can change in the future");
+            disk_on = true;
+            disk_dir.append(p.cache_disk_path);
+            disk_limit = if p.cache_disk_max_size_mib < 0 { 0 } else { p.cache_disk_max_size_mib * 1024 * 1024 };
+            disk_min_tokens = p.cache_disk_min_tokens;
+            disk_compat = disk_compat_of();
+            disk_open();
+        } else {
+            log("srv    load_model: --cache-disk needs the prompt cache, it is ignored");
+        }
+    }
+    for s in n_slots {
+        slots.push(Slot { .. });
+        spec_state.push(blob_alloc(0));
+        spec_dstate.push(blob_alloc(0));
+    }
+    // each slot's LoRA config and its state's: the server's
+    for s in n_slots { slot_lora.append(lora_global); slot_prompt_lora.append(lora_global); }
+    slot_acc_pos.resize(n_slots * speculative::n_max(arg::spec), 0);
+    if !resume { metrics.t_start = now_us(); }
+    let spec_err = speculative::init(arg::spec, n_slots, has_draft);
+    if spec_err.len > 0 { log(str("srv    load_model: failed to initialize speculative decoding context: ", spec_err)); }
+    if speculative::impls.len > 0 && !context::state_supported(m) {
+        die("--spec-type with this model's memory: not ported yet");
+    }
+    slot_tokens.resize(n_slots * c.n_ctx_seq, 0);
 }
 
 // The HTTP threads, started first, so that /health answers while the model
@@ -9918,8 +10081,15 @@ fn main() {
         notify_to_router("ready", info);
     }
     engine(box);
-    flush_prompt_cache();
-    speculative::finish();
+    // destroy(), unless it was done when the server went to sleep
+    if !sleeping {
+        flush_prompt_cache();
+        speculative::finish();
+    }
+    if sleeping && draft_thread >= 0 {
+        qput(DraftInit { .. });
+        thread_wait(draft_thread);
+    }
     if has_draft {
         qput(DraftCmd { op: DraftOp.Quit, .. });
         thread_wait(draft_thread);

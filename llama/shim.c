@@ -56,6 +56,13 @@ void lg_set_quiet(int q) {
     ggml_log_set(q ? lg_log_errors : lg_log_info, NULL);
 }
 
+// stderr written as it comes, as common_log flushes each message: the C
+// runtime buffers it when it is a pipe (a router's child), which held the
+// log back until the program ended.
+void lg_stderr_unbuffered(void) {
+    setvbuf(stderr, NULL, _IONBF, 0);
+}
+
 typedef struct { struct ggml_tensor ** data; int64_t len; } lg_tensors;
 typedef struct { ggml_backend_buffer_type_t * data; int64_t len; } lg_bufts;
 typedef struct { void * data; int64_t len; } lg_bytes;

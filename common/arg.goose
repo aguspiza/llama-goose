@@ -113,6 +113,7 @@ root struct Params {
     cache_disk_max_size_mib: i64 = -1,  // -1 = no limit
     cache_disk_min_tokens: i64 = 1024,  // shorter prompts are not saved to disk
     cache_idle_slots: bool = true,
+    sleep_idle_seconds: i64 = -1,       // --sleep-idle-seconds: the server sleeps after so long idle, -1 never
     kv_unified_preempt: bool = true,  // pause and recompute a request when the unified KV cache is full
     warmup: bool = true,
     input_prefix_bos: bool = false,
@@ -651,6 +652,10 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CtxCheckpoints => { params.n_ctx_checkpoints = n; },
         KvUnified => { params.kv_unified = b; },
         CacheRam => { params.cache_ram_mib = n; },
+        SleepIdleSeconds => {
+            if n == 0 || n < -1 { invalid("invalid value: cannot be 0 or less than -1"); }
+            params.sleep_idle_seconds = n;
+        },
         UiAgent => { write_stderr("DEPRECATED: --ui-agent is ignored, Llama Chat no longer needs it\n"); },
         ServiceSock => {
             guard v.len >= 5 && v[v.len - 5..] == ".sock" else { invalid("--service-sock path must end with .sock"); }
@@ -1233,7 +1238,8 @@ fn init_options(ex: Example) {
 
 fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     // common_init: ggml's messages as common_log shows them, before the
-    // options (-ngl asks for the devices)
+    // options (-ngl asks for the devices), and each as it comes
+    llama::stderr_unbuffered();
     llama::set_quiet(if llama::quiet { 1 } else { 0 });
     // per-example defaults
     match ex {

@@ -2924,9 +2924,40 @@ file (Mamba 130M) and a directory (Qwen3 0.6B), plus the download cache's
   same lines but for the samples in between, whose number and values
   depend on the time the reads take.
 
+A child's log reaches the router as it is written: every program now
+writes stderr unbuffered, as llama.cpp's logger flushes each message, where
+the C runtime had held it back until the program ended when stderr is a
+pipe.
+
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,
 as `httplib` replaces any 404's body.
+
+### Sleeping (--sleep-idle-seconds)
+
+After `--sleep-idle-seconds` with nothing to do, the server frees the
+model, its context, the draft model, the mmproj, the adapters and the
+slots, and loads them again for the next request that uses the model
+([ADR 0027](../decisions/0027-server-sleep-frees-and-reloads.md)).
+`/health`, `/props`, `/metrics` and `/models` answer meanwhile. Compared
+with llama-server, both with `--sleep-idle-seconds 2`:
+
+- Qwen3 0.6B, 11 requests with sleeps between them: a completion before,
+  after waking and again; `/props` (`is_sleeping` false, true, false),
+  `/models` and `/health` while asleep; `/slots`; a chat and `/tokenize`
+  after waking. The responses are the same but for the times, and `/slots`'
+  task ids, which follow the requests each server had served before.
+- The same completion across sleeps, with the same text: with a LoRA
+  adapter and `--cache-disk` (the same file, byte for byte, and the same
+  log lines of the disk cache at each load); with a control vector
+  (SmolVLM 256M); with SmolVLM as its own draft model (`--spec-type
+  draft-simple`) and its mmproj, where a chat with an image gives the same
+  answer before and after.
+- Router mode, its child given `--sleep-idle-seconds 2`: the same
+  `/models/sse` events (loaded, sleeping, the loading progress of the
+  wake, loaded without info), `sleeping` in `/models`, the same answer.
+- Memory: five cycles keep the same private bytes (Qwen3 0.6B: 74 MiB
+  asleep, llama-server 11 MiB).
 
 ### Images (--mmproj)
 

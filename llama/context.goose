@@ -542,10 +542,18 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
     return !mismatch;
 }
 
-// llama_free: the cache's buffers and the graphs' allocator, so that the
-// program can make another context (a new Context: init fills its arrays).
+// llama_free: the cache's buffers, the graphs' allocator and the control
+// vector, so that the program can make another context (a new Context: init
+// fills its arrays).
 fn free(c: Context&) {
     drop_graph();
+    for b in cvec_bufs { ggml::backend_buffer_free(b); }
+    for x in cvec_ctxs { ggml::free(x); }
+    cvec_bufs.clear();
+    cvec_ctxs.clear();
+    cvec_t.clear();
+    cvec_start = -1;
+    cvec_end = -1;
     if c.sched.p != 0 { ggml::sched_free(c.sched); }
     if c.galloc.p != 0 { ggml::gallocr_free(c.galloc); }
     if c.kv_buf.p != 0 { ggml::backend_buffer_free(c.kv_buf); }

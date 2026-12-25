@@ -33,6 +33,26 @@ var active_scale: f32[>..] = [];
 
 fn n_adapters() -> i64 { alpha.len }
 
+// The adapters' buffers and tensors, forgotten with them, so that another
+// model can be loaded (llama.cpp frees them with their model).
+fn free_all() {
+    for b in bufs { ggml::backend_buffer_free(b); }
+    for x in ctxs { ggml::free(x); }
+    bufs.clear();
+    ctxs.clear();
+    pairs.clear();
+    by_weight.clear();
+    alpha.clear();
+    n_pairs.clear();
+    task_names.clear();
+    prompt_prefixes.clear();
+    alora_at.clear();
+    alora_n.clear();
+    alora_tokens.clear();
+    active.clear();
+    active_scale.clear();
+}
+
 // The nodes their products add to a graph (llama_adapter_lora::get_n_nodes):
 // every pair of every adapter, a and b, the scale, the add, two products.
 fn n_nodes() -> i64 { pairs.len * 6 }

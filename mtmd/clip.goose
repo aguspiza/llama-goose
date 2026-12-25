@@ -207,6 +207,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
 }
 
 // mtmd_select_device: the first GPU, else the first integrated one; -1 for none.
+// mtmd_free: the weights, the graphs' allocator or scheduler, the backends
+// and the metadata, so that another mmproj can be loaded (into a new Clip).
+fn free_clip(c: Clip&) {
+    if c.sched.p != 0 { ggml::sched_free(c.sched); }
+    if c.galloc.p != 0 { ggml::gallocr_free(c.galloc); }
+    if c.buf.p != 0 { ggml::backend_buffer_free(c.buf); }
+    if c.gpu_backend.p != 0 { ggml::backend_free(c.gpu_backend); }
+    if c.backend.p != 0 { ggml::backend_free(c.backend); }
+    ggml::free(c.ctx);
+    gguf::free(c.meta);
+    c = Clip { .. };
+}
+
 fn gpu_device() -> i64 {
     var igpu = -1;
     for i in ggml::dev_count() {
