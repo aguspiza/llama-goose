@@ -1702,11 +1702,19 @@ Compared on the 30 recurrent tiny models of test-llama-archs:
   Besides kimi-linear, the rest that differ are dream, llada and rnd1
   (diffusion, not ported); gpt2, mpt and starcoder, where both sides fail
   the same assertion; and deepseek4 and deepseek41 with `-kvu` (their
-  compressed caches with several sequences in one cache, not ported). With
-  `-np 4`, moshi differs: every layer of it has a window, and the port's
-  check that a batch fits does not count the cells the window hides, as
-  llama.cpp's does. Its streams of 256 cells then seem too small for the
-  prompts, and the port retries with smaller batches until it fails.
+  compressed caches with several sequences in one cache, not ported).
+- moshi with `-np 4` differed at first. Every layer of it has a window, and
+  the port's check that a batch fits did not count the cells the window
+  hides. Its streams of 256 cells then seemed too small for the prompts,
+  and the port retried with smaller batches until it failed. Now, with
+  such a cache, the check places the batch's ubatches in their cells and
+  takes them back, as `llama_kv_cache::prepare` does: 169/170 with `-np 4`
+  (kimi-linear is the other).
+- With a context smaller than a batch (`-c 256` or `-c 512`, `-np 4`),
+  llama-parallel stops in `common_batch::get_sub_batch`. Its batch holds the
+  context's `n_batch`, at most the `n_ctx` given, so the parallel's batch
+  of 972 tokens does not fit in it. The port stops with the same message
+  and exit status (on Qwen2 and moshi's tiny models).
 - `tools/batched -np 2 -kvu` on minimax-01: llama-batched fails an
   assertion (`set_rows`, an index out of range) and the port answers. On
   mamba and mamba2, both fail (coupled sequences need the non-sequential

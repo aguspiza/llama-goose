@@ -11064,9 +11064,11 @@ fn v_trans_at(t: ggml::Tensor, k: i64, j: i64, idx: i64) -> i64 {
 // Whether a batch of tokens of these sequences fits in the cells no sequence
 // holds, of each one's stream. Those of the base caches: the sliding-window
 // layers' own free the cells out of the window.
-fn fits(seqs: const u64[:]) -> bool {
+fn fits(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:]) -> bool {
     // a recurrent model without attention: a cell of its own for each sequence
     guard kv_on else { return true; }
+    // a base cache with a window (moshi): the cells it hides count too
+    if caches[base_cache(0)].swa > 0 { return fits_placed(c, m, pos, seqs); }
     var need: i64[..64] = [];
     for _ in n_stream { need.push(0); }
     for bits in seqs { need[stream_of(ctz(bits))]++; }
@@ -11076,16 +11078,77 @@ fn fits(seqs: const u64[:]) -> bool {
     return true;
 }
 
+// fits for a cache whose free cells depend on the positions (llama_kv_cache::prepare):
+// the batch's ubatches, as decode_seqs makes them, each placed in its cells
+// (find_slot, apply_ubatch), then the cells as they were.
+fn fits_placed(c: Context&, m: model::Model&, pos: const i64[:], seqs: const u64[:]) -> bool {
+    var ubs: i64[>..] = [];
+    var ub_len: i64[>..] = [];
+    if n_stream > 1 || rec_on {
+        let sequential = n_stream > 1 || !(has_attn_cache(c, m) && c.unified);
+        // coupled sequences: decode_seqs stops
+        if sequential { for bits in seqs { guard popcount(bits) == 1 else { return true; } } }
+        split_equal_plan(seqs, c.n_ubatch, sequential, ubs, ub_len);
+    } else {
+        for i in seqs.len { ubs.push(i); }
+        var start = 0;
+        while start < seqs.len {
+            ub_len.push(min(c.n_ubatch, seqs.len - start));
+            start += c.n_ubatch;
+        }
+    }
+    let saved_pos = copy(cell_pos);
+    let saved_seqs = copy(cell_seqs);
+    let saved_shift = copy(cell_shift);
+    let saved_caches = copy(caches);
+    var ok = true;
+    var at = 0;
+    var ub_pos: i64[>..] = [];
+    var ub_seqs: u64[>..] = [];
+    var cells: i64[>..] = [];
+    for len in ub_len {
+        ub_pos.clear();
+        ub_seqs.clear();
+        for i in ubs[at..at + len] { ub_pos.push(pos[i]); ub_seqs.push(seqs[i]); }
+        at += len;
+        // the streams of the ubatch, a slice of n_tps tokens each (decode_ubatch)
+        let n_ub_streams = if n_stream > 1 { popcount(seqs_all(ub_seqs)) } else { 1 };
+        let n_tps = len / n_ub_streams;
+        for sl in n_ub_streams {
+            let a = sl * n_tps;
+            let st = stream_of(ctz(ub_seqs[a]));
+            for kind in 2 {
+                guard kind == 0 || c.n_swa_cells > 0 else { continue; }
+                let k = if kind == 0 { base_cache(st) } else { swa_cache(st) };
+                if !find_slot_try(k, n_tps, cells) { ok = false; break; }
+                apply_slot(k, cells, ub_pos[a..a + n_tps], ub_seqs[a..a + n_tps]);
+            }
+            guard ok else { break; }
+        }
+        guard ok else { break; }
+    }
+    for v, i in saved_pos { cell_pos[i] = v; }
+    for v, i in saved_seqs { cell_seqs[i] = v; }
+    for v, i in saved_shift { cell_shift[i] = v; }
+    for v, i in saved_caches { caches[i] = v; }
+    return ok;
+}
+
 // The cells of cache k for n tokens (find_slot, not contiguous), counted from
 // its first: free cells from the head on, or from the start when enough
 // cells before the head are free. With a window, a cell the next token of
 // each of its sequences cannot see is free too (one shared by several after
 // a seq_cp in a unified cache, once out of the window for all of them).
 fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
+    guard find_slot_try(k, n, idxs) else { abort("decode: the context is full"); }
+}
+
+// find_slot, false when the cells are not there
+fn find_slot_try(k: i64, n: i64, idxs: i64[>..]&) -> bool {
     let lo = caches[k].lo;
     let size = caches[k].size;
     let swa = caches[k].swa;
-    guard n <= size else { abort("decode: the context is full"); }
+    guard n <= size else { return false; }
     // the next position of each sequence in the cache
     var next: i64[..64] = [];
     if swa > 0 { for s in 64 { next.push(cache_pos_max(k, s) + 1); } }
@@ -11112,8 +11175,9 @@ fn find_slot(k: i64, n: i64, idxs: i64[>..]&) {
         }
         if can_use { idxs.push(idx); }
         if idxs.len == n { break; }
-        guard n_tested < size else { abort("decode: the context is full"); }
+        guard n_tested < size else { return false; }
     }
+    return true;
 }
 
 // Places the tokens of a ubatch in the cells idxs of cache k (apply_ubatch).
@@ -11392,15 +11456,51 @@ fn decode_split_equal(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
     if outputs.len == 0 { out_of[n - 1] = 0; }
     let n_out = max(outputs.len, 1);
     var rows: f32[>..] = [];
-    var used: bool[>..] = [];
-    used.resize(n, false);
-    var n_used = 0;
+    var ubs: i64[>..] = [];
+    var ub_len: i64[>..] = [];
+    split_equal_plan(seqs, n_ubatch, sequential, ubs, ub_len);
     var ub_tokens: i32[>..] = [];
     var ub_pos: i64[>..] = [];
     var ub_seqs: u64[>..] = [];
     var outs: i32[>..] = [];
     var whose: i64[>..] = [];
     var row: f32[>..] = [];
+    var at = 0;
+    for len in ub_len {
+        ub_tokens.clear();
+        ub_pos.clear();
+        ub_seqs.clear();
+        outs.clear();
+        whose.clear();
+        for i in ubs[at..at + len] {
+            if out_of[i] >= 0 { outs.push(ub_tokens.len as i32); whose.push(out_of[i]); }
+            ub_tokens.push(tokens[i]);
+            ub_pos.push(pos[i]);
+            ub_seqs.push(seqs[i]);
+        }
+        at += len;
+        // a ubatch whose logits are not asked for: those of its last token, dropped
+        let wanted = outs.len > 0;   // a ubatch with no output computes none
+        decode_ubatch(c, m, ub_tokens, ub_pos, ub_seqs, outs, row);
+        guard wanted else { continue; }
+        let n_vocab = row.len / outs.len;
+        if rows.len == 0 { rows.resize(n_out * n_vocab, 0.0); }
+        for k, j in whose {
+            for x in n_vocab { rows[k * n_vocab + x] = row[j * n_vocab + x]; }
+        }
+    }
+    logits.clear();
+    logits.append(rows);
+    c.n_past = seq_pos_max(0) + 1;
+}
+
+// split_equal's ubatches: the batch's tokens of each, one ubatch after
+// another in ubs, each ubatch's count in ub_len.
+fn split_equal_plan(seqs: const u64[:], n_ubatch: i64, sequential: bool, ubs: i64[>..]&, ub_len: i64[>..]&) {
+    let n = seqs.len;
+    var used: bool[>..] = [];
+    used.resize(n, false);
+    var n_used = 0;
     while n_used < n {
         // the sequence sets: that of the first token not used, then the next ones
         var set: u64[..64] = [];
@@ -11431,33 +11531,11 @@ fn decode_split_equal(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
             n_tps++;
             if (n_tps + 1) * set.len > n_ubatch { break; }
         }
-        ub_tokens.clear();
-        ub_pos.clear();
-        ub_seqs.clear();
-        outs.clear();
-        whose.clear();
         for j in set.len {
-            for t in n_tps {
-                let i = per[t * set.len + j];
-                if out_of[i] >= 0 { outs.push(ub_tokens.len as i32); whose.push(out_of[i]); }
-                ub_tokens.push(tokens[i]);
-                ub_pos.push(pos[i]);
-                ub_seqs.push(seqs[i]);
-            }
+            for t in n_tps { ubs.push(per[t * set.len + j]); }
         }
-        // a ubatch whose logits are not asked for: those of its last token, dropped
-        let wanted = outs.len > 0;   // a ubatch with no output computes none
-        decode_ubatch(c, m, ub_tokens, ub_pos, ub_seqs, outs, row);
-        guard wanted else { continue; }
-        let n_vocab = row.len / outs.len;
-        if rows.len == 0 { rows.resize(n_out * n_vocab, 0.0); }
-        for k, j in whose {
-            for x in n_vocab { rows[k * n_vocab + x] = row[j * n_vocab + x]; }
-        }
+        ub_len.push(n_tps * set.len);
     }
-    logits.clear();
-    logits.append(rows);
-    c.n_past = seq_pos_max(0) + 1;
 }
 
 // Runs embeddings in place of tokens (llama_decode of a batch of

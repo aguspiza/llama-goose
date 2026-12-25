@@ -3816,7 +3816,7 @@ fn step() {
                 var mpos: i64[>..] = [];
                 var mseqs: u64[>..] = [];
                 for k in md.n { mpos.push(md.at + k); mseqs.push(bit); }
-                if !context::fits(mseqs) {
+                if !context::fits(c, m, mpos, mseqs) {
                     load(s);
                     send_error(ErrorKind.Server, "failed to process mtmd chunk");
                     finish(s);
@@ -3895,7 +3895,7 @@ fn step() {
     var i = 0;
     while i < tokens.len {
         let n = min(nb, tokens.len - i);
-        if !context::fits(seqs[i..i + n]) {
+        if !context::fits(c, m, pos[i..i + n], seqs[i..i + n]) {
             // llama_decode's 1: no room. With one token, a unified cache: a slot not at work gives up its
             // cells, else a request is paused; then the error. A slot not at work gives up its cells; else a smaller part is tried
             if nb == 1 && kv_preempt && unified_kv && (purge_idle_slot() || preempt_slot(i, tokens, pos, seqs, want)) { continue; }
@@ -4116,7 +4116,7 @@ thread_fn draft_worker() {
                     pos.push(cmd.data[3 * j + 1]);
                     seqs.push(cmd.data[3 * j + 2] as! u64);
                 }
-                if context::fits(seqs) {
+                if context::fits(dc, dm, pos, seqs) {
                     var logits: f32[>..] = [];
                     context::decode_seqs(dc, dm, toks, pos, seqs, logits, [(toks.len - 1) as! i32]);
                 } else {

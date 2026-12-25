@@ -180,6 +180,8 @@ fn main() {
         exit(1);
     }
     context::init(c, m, n_ctx_fit);
+    // the tokens a llama_batch_ext holds: the context's n_batch, at most its n_ctx as given
+    let n_batch_ctx = min(if n_ctx_fit > 0 { n_ctx_fit } else { m.hp.n_ctx_train as i64 }, n_batch);
     // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
     if cvec::apply(m) { adapters::apply(); }
     sampler::apply_model_defaults(sp, m.meta);
@@ -310,7 +312,12 @@ fn main() {
         var start = 0;
         while start < batch.len {
             let n_tokens = min(nb, batch.len - start);
-            if !context::fits(seqs[start..start + n_tokens]) {
+            // common_batch::get_sub_batch: no more tokens than the llama_batch_ext holds
+            if n_tokens > n_batch_ctx {
+                ggml::abort_at("common/common.cpp", 2771, str("get_sub_batch: failed to add token ", batch[start + n_batch_ctx], " at index ",
+                                                            start + n_batch_ctx, " (error -1, n = ", n_tokens, ")\n"));
+            }
+            if !context::fits(c, m, pos[start..start + n_tokens], seqs[start..start + n_tokens]) {
                 if nb == 1 {
                     log(str("main : failed to decode the batch, n_batch = ", nb, ", ret = 1\n"));
                     exit(1);
