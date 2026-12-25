@@ -111,6 +111,12 @@ fn layer_tensor(c: Clip&, il: i64, name: const u8[:], suffix: const u8[:], requi
 // (--mmproj-offload), on the first GPU or, with none, integrated GPU, as
 // mtmd_select_device picks it (mtmd_backends).
 fn load_clip(c: Clip&, path: const u8[:], n_threads: i32, use_gpu: bool) {
+    load_clip_reporting(c, path, n_threads, use_gpu, gguf::no_progress);
+}
+
+// As load_clip, with Progress(the share of the weights read) as they are
+// read (mtmd_context_params' progress_callback).
+fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads: i32, use_gpu: bool) {
     c.ctx = ggml::Ctx { p: 0 };
     c.meta = gguf::init_with_tensors(path, true, c.ctx);
     guard c.meta.p != 0 else { abort(str("failed to load the mmproj ", path)); }
@@ -196,7 +202,7 @@ fn load_clip(c: Clip&, path: const u8[:], n_threads: i32, use_gpu: bool) {
         c.buf = ggml::backend_alloc_ctx_tensors(c.ctx, c.backend);
         c.galloc = ggml::gallocr_new(c.backend);
     }
-    guard gguf::load_tensor_data(c.meta, c.ctx, path) else { abort(str("failed to read the tensors of ", path)); }
+    guard gguf::load_tensor_data_reporting(c.meta, c.ctx, path, Progress) else { abort(str("failed to read the tensors of ", path)); }
     c.n_threads = n_threads;
 }
 

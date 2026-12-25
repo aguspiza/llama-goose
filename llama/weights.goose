@@ -294,7 +294,7 @@ fn place(t: ggml::Tensor, data: u64) {
 // the GPU that its layers read too (the rope factors of a layer 0 left on
 // the CPU): a copy of each in the GPU's buffer, read from the same data,
 // into gpu_copies (llama.cpp's TENSOR_DUPLICATED, one per buffer type).
-fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOps, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
+fn load_weights<Progress: fn(f32)>(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOps, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                 unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
                 no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&,
                 gpu_dups: const ggml::Tensor[:], gpu_copies: ggml::Tensor[>..]&) -> bool {
@@ -587,7 +587,16 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
         }
     }
 
-    // the data
+    // the data, with Progress(the share read) before each tensor and 1 at the end
+    // (load_all_data's progress_callback)
+    var size_data: i64 = 0;
+    for t, i in ts { if pick[i] != GROUP_UNUSED { size_data += ggml::nbytes(t); } }
+    for d in dups { size_data += ggml::nbytes(d); }
+    var size_done: i64 = 0;
+    fn step(t: ggml::Tensor) {
+        Progress((size_done as f32) / (size_data as f32));
+        size_done += ggml::nbytes(t);
+    }
     if ok && use_mmap {
         var used_first: i64 = -1;
         var used_last: i64 = 0;
@@ -595,6 +604,7 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
             let nt = ggml::nbytes(t);
             let data = map_addr + offs[i] as u64;
             guard pick[i] != GROUP_UNUSED else { continue; }
+            step(t);
             if pick[i] != cpu {
                 ggml::backend_tensor_set_ptr(t, data, 0, nt);
                 continue;
@@ -605,7 +615,10 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
             if used_first < 0 || offs[i] < used_first { used_first = offs[i]; }
             if offs[i] + nt > used_last { used_last = offs[i] + nt; }
         }
-        for d, k in dups { ggml::backend_tensor_set_ptr(d, map_addr + dup_offs[k] as u64, 0, ggml::nbytes(d)); }
+        for d, k in dups {
+            step(d);
+            ggml::backend_tensor_set_ptr(d, map_addr + dup_offs[k] as u64, 0, ggml::nbytes(d));
+        }
         // the pages the weights in place do not use: the metadata, and those copied out
         unmap_fragment(map_addr, map_size, 0, if used_first < 0 { 0 } else { used_first });
         if used_last != 0 { unmap_fragment(map_addr, map_size, used_last, map_size); }
@@ -617,6 +630,7 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
         var at: i64[>..] = [];
         for t, i in ts {
             if i == lazy_i {
+                step(t);
                 place(t, map_addr + offs[i] as u64);
                 continue;
             }
@@ -630,11 +644,13 @@ fn load_weights(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOp
         }
         for t, r in reads {
             guard ok else { break; }
+            step(t);
             ok = if dio != 0 { dio_read_tensor(dio, t, at[r], dio_align) } else { gguf::file_read_tensor(f, t, at[r]) };
         }
         if f != 0 { gguf::file_close(f); }
     }
     if dio != 0 { dio_close(dio); }
+    if ok { Progress(1.0); }
     return ok;
 }
 

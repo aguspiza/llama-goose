@@ -7702,7 +7702,12 @@ fn free(m: Model&) {
 }
 
 // Loads a model, and its vocabulary into the vocab module.
-fn load(m: Model&, path: const u8[:]) {
+fn load(m: Model&, path: const u8[:]) { load_reporting(m, path, no_progress); }
+fn no_progress(v: f32) {}
+
+// As load, with Progress(the share of the weights read) before each tensor
+// and 1 at the end (llama_model_params' progress_callback).
+fn load_reporting<Progress: fn(f32)>(m: Model&, path: const u8[:]) {
     used_tensors.clear();
     m.ctx = ggml::Ctx { p: 0 };
     m.meta = gguf::init_with_tensors(path, true, m.ctx);
@@ -7860,7 +7865,7 @@ fn load(m: Model&, path: const u8[:]) {
     var copies: ggml::Tensor[>..] = [];
     guard llama::load_weights(m.meta, m.ctx, path, weight_ops(m), mode_number(mode),
                              repack, overridden, tied, lazy, unused, m.gpu, gpu_tensors, output_gpu,
-                             no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output, dup_src, copies) else { abort(str("failed to load the tensors of ", path)); }
+                             no_alloc, m.bufs, m.buf_sizes, m.host_weight_bytes, output, dup_src, copies, Progress) else { abort(str("failed to load the tensors of ", path)); }
     for d, k in copies {
         guard d.p != 0 else { continue; }
         let src = dup_src[k];

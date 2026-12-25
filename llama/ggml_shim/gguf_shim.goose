@@ -51,17 +51,34 @@ extern fn file_close(f: u64) = "lg_weights_close";
 // backend buffer) that the file has, from the file's data offset plus the
 // tensor's own; false if it cannot be read.
 fn load_tensor_data(meta: Ctx, ctx: ggml::Ctx, path: const u8[:]) -> bool {
+    return load_tensor_data_reporting(meta, ctx, path, no_progress);
+}
+fn no_progress(v: f32) {}
+
+// As load_tensor_data, with Progress(0) first and Progress(the share read)
+// after each tensor (clip_model_loader's progress_callback).
+fn load_tensor_data_reporting<Progress: fn(f32)>(meta: Ctx, ctx: ggml::Ctx, path: const u8[:]) -> bool {
+    Progress(0.0);
     let f = file_open(path);
     guard f != 0 else { return false; }
     let data_offset = get_data_offset(meta);
+    var total: i64 = 0;
+    var t = ggml::get_first_tensor(ctx);
+    while t.p != 0 {
+        total += ggml::nbytes(t);
+        t = ggml::get_next_tensor(ctx, t);
+    }
+    var done: i64 = 0;
     var ok = true;
     var name: u8[>..] = [];
-    var t = ggml::get_first_tensor(ctx);
+    t = ggml::get_first_tensor(ctx);
     while t.p != 0 && ok {
         name.clear();
         ggml::tensor_name(t, name);
         let id = find_tensor(meta, name);
         if id >= 0 { ok = file_read_tensor(f, t, data_offset + get_tensor_offset(meta, id)); }
+        done += ggml::nbytes(t);
+        if total > 0 { Progress((done as f32) / (total as f32)); }
         t = ggml::get_next_tensor(ctx, t);
     }
     file_close(f);

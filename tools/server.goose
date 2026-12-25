@@ -3994,6 +3994,7 @@ fn unpack_bytes(w: const i64[:], n: i64, out: u8[>..]&) {
 struct DraftInit {
     path: u8[..1024], n_ctx: i64, n_seq: i64, unified: bool, n_ubatch: i64, n_threads: i32, ngl: i64,
     flash_attn: bool, flash_attn_auto: bool, v_trans: bool, n_max: i64, n_min: i64, p_min: f32, n_vocab_tgt: i64,
+    stages: u8[..64],
 }
 // what the server checks the draft model with
 struct DraftInfo {
@@ -4083,7 +4084,8 @@ thread_fn draft_worker() {
     let init = qget<DraftInit>();
     var dm = model::Model { .. };
     model::n_gpu_layers = init.ngl;
-    model::load(dm, init.path);
+    load_stages = init.stages;
+    model::load_reporting(dm, init.path, spec_progress);
     var dc = context::Context { n_ubatch: init.n_ubatch, .. };
     dc.n_threads = init.n_threads;
     dc.unified = init.unified;
@@ -4235,9 +4237,12 @@ fn start_draft(n_slots: i64) {
         n_threads: if p.draft_threads > 0 { p.draft_threads as! i32 } else { c.n_threads }, ngl: p.draft_ngl,
         flash_attn: c.flash_attn, flash_attn_auto: c.flash_attn_auto, v_trans: c.v_trans,
         n_max: max(0, p.draft_n_max), n_min: p.draft_n_min, p_min: p.draft_p_min, n_vocab_tgt: vocab::n_tokens(),
+        stages: load_stages,
     };
+    spec_progress(0.0);
     qput(dl);
     let d = qget<DraftInfo>();
+    spec_progress(1.0);
     has_draft = true;
     draft_kv_rows = d.kv_rows;
     draft_n_embd = d.n_embd;
@@ -8517,6 +8522,8 @@ fn setup() {
     // the server downloads the model (common_params_handle_models) itself
     download::resolve(model_path, mmproj_path, !p.no_mmproj);
     if model_path.len == 0 { die("--model is required"); }
+    set_load_stages(draft_thread >= 0, mmproj_path.len > 0);
+    text_progress(0.0);
     model_name.append(if alias.len > 0 { alias[..] } else { model_path[..] });
     rng_state ^= time_ns() as! u64;
     // get_media_marker: random, so that no text is taken for one, unless LLAMA_MEDIA_MARKER pins it
@@ -8558,7 +8565,7 @@ fn setup() {
     c.n_pool = max(64, n_slots);
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx);
-    model::load(m, model_path);
+    model::load_reporting(m, model_path, text_progress);
     // the LoRA adapters, before the context (common_init_result): without them, no context
     if !adapters::load(m) {
         adapters::no_context();
@@ -8577,9 +8584,11 @@ fn setup() {
         if p.warmup { warmup(); }
     }
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
+    // the draft model, before the mmproj and the prompt cache, whose files name its context
+    start_draft(n_slots);
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
-        mtmd::load_clip(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu);
+        mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
         if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
             write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
             write_stderr("hint: you may be using wrong mmproj\n");
@@ -8598,8 +8607,6 @@ fn setup() {
         write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
         ctx_shift = false;
     }
-    // the draft model, before the prompt cache, whose files name its context
-    start_draft(n_slots);
     // prompt sharing: the copy shares cells between two slots, which a shift would move for both
     {
         let reason: const u8[:] = if n_slots < 2 { "single slot" }
@@ -9818,6 +9825,42 @@ fn notify_to_router(state: const u8[:], payload: const u8[:]) {
     o.append("}\n");
     proc::cmd_write(o);
 }
+
+// The stages of loading (load_model's load_progress_data): the router hears
+// of the first and the last sample of each, and of one every 200 ms of the
+// others (load_progress_callback). load_stages: their names as a JSON array.
+enum LoadStage { Text, Spec, Mmproj }
+var load_stages: u8[..64] = [];
+var load_t_last: i64[3] = [0; 3];
+
+fn set_load_stages(has_spec: bool, has_mmproj: bool) {
+    load_stages.clear();
+    load_stages.append("[\"text_model\"");
+    if has_spec { load_stages.append(",\"spec_model\""); }
+    if has_mmproj { load_stages.append(",\"mmproj_model\""); }
+    load_stages.push(']');
+}
+
+fn load_progress(stage: LoadStage, v: f32) {
+    guard managed else { return; }
+    let k = match stage { Text => 0, Spec => 1, Mmproj => 2 };
+    let t_now = ggml::time_us() / 1000;             // ggml_time_ms
+    let first = load_t_last[k] == 0;
+    guard first || v >= 1.0 || t_now - load_t_last[k] >= 200 else { return; }
+    load_t_last[k] = t_now;
+    var o: u8[>..] = [];
+    o.append("{\"stages\":");
+    o.append(load_stages);
+    o.append(",\"current\":");
+    jdoc::put_str(o, match stage { Text => "text_model", Spec => "spec_model", Mmproj => "mmproj_model" });
+    o.append(",\"value\":");
+    jdoc::put_f32(o, v);
+    o.push('}');
+    notify_to_router("loading", o);
+}
+fn text_progress(v: f32) { load_progress(LoadStage.Text, v); }
+fn spec_progress(v: f32) { load_progress(LoadStage.Spec, v); }
+fn mmproj_progress(v: f32) { load_progress(LoadStage.Mmproj, v); }
 
 // server_role::setup's thread: the router's exit command stops the server, the end of stdin ends it
 thread_fn watch_router_stdin() {

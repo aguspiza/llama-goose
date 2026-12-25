@@ -2914,6 +2914,15 @@ file (Mamba 130M) and a directory (Qwen3 0.6B), plus the download cache's
 - `GET /models/sse` while a model is loaded and unloaded: the same events
   (`model_status`, then `status_change` loaded with the child's info, and
   unloaded with its exit code), but for the info's `created`.
+- The loading progress each child reports (`status_change` loading with
+  `progress`: the stages, the current one and its share read), from the
+  text model, the draft model and the mmproj, the first and last sample of
+  each stage and one every 200 ms of the others, as llama-server's
+  `load_progress_callback`: with SmolVLM 256M, itself as the draft
+  (`--spec-type draft-simple`) and its mmproj, the same 9 lines on the
+  child's stdout; with Gemma 3 4B read without a mapping (`-lm none`), the
+  same lines but for the samples in between, whose number and values
+  depend on the time the reads take.
 
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,

@@ -55,5 +55,4 @@ Not ported yet:
 - `POST` and `DELETE /models`;
 - sleeping, and the memory accounting of `--models-memory-margin`;
 - the service socket and the stream routes;
-- the capabilities read from a model's mmproj;
-- the loading progress a child reports.
+- the capabilities read from a model's mmproj.
