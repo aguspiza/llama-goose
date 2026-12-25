@@ -9,7 +9,7 @@
 // stream of the cache to itself, as llama-server without -kvu). The cache keeps each slot's
 // last prompt, so that a request that starts as one of them reuses it. A
 // client that goes away stops its generation. A model whose cache holds one
-// sequence (a recurrent one, T5) has one slot.
+// sequence (T5) has one slot.
 //   server -m model.gguf [--host 127.0.0.1] [--port 9931] [-c n_ctx] [-np slots] [-kvu] ...
 // The arguments are llama-server's (common/arg; -h lists them).
 // Images: --mmproj file (-hf finds one beside the model, unless --no-mmproj), [--media-path dir] for file:// URLs.
@@ -20,7 +20,7 @@
 // are images in the prompt (data: and base64; not http URLs yet).
 // port-of: tools/server/server.cpp tools/server/server-context.cpp tools/server/server-task.cpp
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
-// port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, the slot's choice)
+// port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, get_shareable_prefix, the slot's choice, select_donor)
 // port-of: tools/server/server-stream.cpp
 // port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
@@ -312,6 +312,7 @@ struct Slot {
     alora_start: i64 = -1,          // aLoRA: where its invocation starts in the prompt (alora_invocation_start)
     sess: i64 = -1,                 // its stream's session (the uid), -1 none
     donor: i64 = -1,
+    n_split: i64 = -1,              // exact prompt sharing: its prompt stops there, for a waiting slot to copy the state (n_tokens_split)
     donor_task: i64 = -1,
     n_donor: i64 = 0,
     wait_at: i64 = 0,
@@ -3246,10 +3247,13 @@ fn find_user_starts(s: i64, prompt: const i32[:]) {
 // slot has processed the start they share, then takes it: its sequence gets
 // the same cells. Only with a unified cache whose attention reads each
 // sequence's cells as rows, so that the cells can be shared; not across
-// images, nor with a checkpointed model (a sliding window, a recurrent
-// state), whose memory llama-server copies whole at a split.
+// images, nor with a sliding window. A memory that cannot forget a
+// sequence's last tokens (a recurrent state, in the model or the draft) is
+// shared exactly: the donor stops its prompt where the shared tokens end, and
+// the waiting slot copies the whole sequence and its checkpoints from there.
 //
 var can_share_prompt = false;
+var share_prompt_exact = false;
 let N_DONOR_MIN = 256;              // the fewest tokens a donor must give past those the slot has
 var wait_prompts = slice_pool<i32> {};
 
@@ -3262,17 +3266,48 @@ fn task_tokens(o: i64) -> const i32[:] {
 
 // find_donor: the busy slot with the longest start of prompt in common, past
 // the tokens slot s has by N_DONOR_MIN (the furthest along of two); -1 none.
+// server_prompt::get_shareable_prefix: the start of prompt slot o's cache
+// has in common with it; shared exactly, the part of it a state can be had
+// for: all of it when the state is there (its last token, the prompt going
+// on), else that of its newest checkpoint that ends before the split
+// (get_reuse, with no state of use).
+fn shareable_prefix(o: i64, prompt: const i32[:]) -> i64 {
+    let n = lcp(slot_cached(o), prompt);
+    let has_new = n < prompt.len;
+    guard share_prompt_exact && n > 0 && !(n == slots[o].n_kv && has_new) else { return n; }
+    let thold = max(0, n - (if has_new { 0 } else { 1 }));
+    var i = ckpts.len - 1;
+    while i >= 0 {
+        let ck = ckpts[i];
+        if ck.slot == o && ck.pos_max <= n && (ck.pos_min < thold || ck.pos_min == 0) {
+            return min(min(n, max(ck.pos_min + 1, ck.pos_max)), ck.n_tokens);
+        }
+        i--;
+    }
+    return 0;
+}
+
 fn find_donor(s: i64, prompt: const i32[:], lora_kept: bool) -> i64, i64 {
     guard slots[s].can_donate && !lora_all_alora(t_lora) else { return -1, 0; }
-    let n_have = if lora_kept { lcp(slot_cached(s), prompt) } else { 0 };
+    let n_have = if lora_kept { shareable_prefix(s, prompt) } else { 0 };
     var best = -1;
     var n_best = 0;
     var n_done_best = 0;
     for o in slots.len {
         guard o != s && slots[o].busy && slots[o].can_donate && lora_eq(lora_of(o), t_lora) else { continue; }
         // what the slot has now, and what it has once its prompt is processed
-        let n_done = lcp(slot_cached(o), prompt);
-        let n_cur = max(lcp(task_tokens(o), prompt), n_done);
+        let n_done = shareable_prefix(o, prompt);
+        var n_cur = lcp(task_tokens(o), prompt);
+        if share_prompt_exact {
+            // the request needs a token of its own to evaluate, not in an image
+            if n_cur > 0 && n_cur == prompt.len {
+                n_cur--;
+                if prompt[n_cur] == vocab::TOKEN_NULL { n_cur = 0; }
+            }
+            // the slot is already past the shared tokens (n_task_done: none before its prompt starts)
+            if slots[o].donor < 0 && slots[o].n_kv > n_cur { n_cur = 0; }
+        }
+        n_cur = max(n_cur, n_done);
         guard n_cur >= n_have + N_DONOR_MIN else { continue; }
         if n_cur > n_best || (n_cur == n_best && n_done > n_done_best) {
             best = o;
@@ -3287,25 +3322,44 @@ fn find_donor(s: i64, prompt: const i32[:], lora_kept: bool) -> i64, i64 {
 // for, or no longer works on that request, copies what the donor has of its
 // prompt, if more than its own, and starts.
 fn start_waiting_slots() {
+    for s in slots.len { slots[s].n_split = -1; }
     for s in slots.len {
         guard slots[s].busy && slots[s].donor >= 0 else { continue; }
         let d = slots[s].donor;
         var prompt: i32[>..] = [];
         prompt.append(waiting_prompt(s));
         let same_task = slots[d].busy && slots[d].task == slots[s].donor_task;
-        let n_donor = if same_task && lora_eq(lora_of(d), lora_of(s)) { lcp(slot_cached(d), prompt) } else { 0 };
-        if same_task && !slots[d].generating && n_donor < slots[s].n_donor { continue; }
-        let n_have = lcp(slot_cached(s), prompt);
+        let n_donor = if same_task && lora_eq(lora_of(d), lora_of(s)) { shareable_prefix(d, prompt) } else { 0 };
+        // the donor processing its prompt past the tokens waited for: nothing more to wait for
+        let past_split = slots[d].donor < 0 && !slots[d].generating && slots[d].n_kv > slots[s].n_donor;
+        if same_task && !slots[d].generating && n_donor < slots[s].n_donor && !past_split {
+            // the nearest split first, the donor goes on to the next one after the copy
+            if share_prompt_exact && (slots[d].n_split == -1 || slots[d].n_split > slots[s].n_donor) { slots[d].n_split = slots[s].n_donor; }
+            continue;
+        }
+        let n_have = shareable_prefix(s, prompt);
         if n_donor > n_have {
             log(str("slot start_waitin: id  ", s, " | task ", slots[s].task, " | copying the first ", n_donor, " tokens of the prompt from slot ",
                     d, " (n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
-            // copy_prefix_to: the donor's tokens and cells, no data copied
+            // copy_prefix_to: the donor's tokens and cells, no data copied; exactly, all of
+            // them and its checkpoints, from which the slot's prompt goes on
             forget(s);
             let n_all = slots[d].n_kv;
-            for k in n_donor { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
-            if n_donor == n_all { seq_cp(d, s, -1, -1); } else { seq_cp(d, s, 0, n_donor); }
-            slots[s].n = n_donor;
-            slots[s].n_kv = n_donor;
+            let n_copy = if share_prompt_exact { n_all } else { n_donor };
+            for k in n_copy { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
+            if share_prompt_exact || n_donor == n_all { seq_cp(d, s, -1, -1); } else { seq_cp(d, s, 0, n_donor); }
+            if share_prompt_exact {
+                for i in ckpts.len {
+                    guard ckpts[i].slot == d else { continue; }
+                    var ck = ckpts[i];
+                    ck.slot = s;
+                    ck.data = blob_copy(ck.data);
+                    ck.dft = blob_copy(ck.dft);
+                    ckpts.push(ck);
+                }
+            }
+            slots[s].n = n_copy;
+            slots[s].n_kv = n_copy;
         } else {
             log(str("slot start_waitin: id  ", s, " | task ", slots[s].task, " | nothing to copy from slot ", d, " (n_donor = ", n_donor,
                     ", n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
@@ -3755,7 +3809,8 @@ fn step() {
             var do_checkpoint = checkpointing() && slots[s].kind == TaskKind.Completion;
             // the images where the slot is, each decoded on its own first (process_mtmd_chunk)
             var has_mtmd = false;
-            while slots[s].n_kv < slots[s].n && slot_tokens[s * c.n_ctx_seq + slots[s].n_kv] == vocab::TOKEN_NULL {
+            while slots[s].n_kv < slots[s].n && slot_tokens[s * c.n_ctx_seq + slots[s].n_kv] == vocab::TOKEN_NULL &&
+                  slots[s].n_kv != slots[s].n_split {
                 let j = media_at(medias, s, slots[s].n_kv);
                 let md = medias[j];
                 var mpos: i64[>..] = [];
@@ -3783,6 +3838,8 @@ fn step() {
             while slots[s].n_kv < n_prompt_s && tokens.len < n_batch {
                 // the end of a text chunk: the image after it, in the next step
                 guard slot_tokens[s * c.n_ctx_seq + slots[s].n_kv] != vocab::TOKEN_NULL else { break; }
+                // a waiting slot copies the state from here in the next step
+                if slots[s].n_kv == slots[s].n_split { break; }
                 // the tokens before an aLoRA's invocation end the batch
                 if alora_scale > 0.0 && slots[s].n_kv == slots[s].alora_start - 1 { break; }
                 tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
@@ -4229,9 +4286,11 @@ fn make_drafts() {
     // a recurrent draft model's state before it drafts (the speculative checkpoint's data_dft):
     // drafting moves it on, and seq_rm cannot take it back
     if has_draft && draft_recurrent {
+        var st: u8[>..] = [];
         for s in drafting {
-            spec_dstate.clear();
-            draft_state_get(s, spec_dstate, true);
+            st.clear();
+            draft_state_get(s, st, true);
+            blob_put(spec_dstate, s, st);
         }
     }
     for i in speculative::impls.len {
@@ -4250,15 +4309,12 @@ fn make_drafts() {
             slots[s].n_draft = draft.len;
             slots[s].n_drafted += draft.len;
             // the state to go back to if the draft is not all right (common_prompt_checkpoint)
-            if context::any_recurrent(m) && draft.len > 0 {
-                spec_state.clear();
-                context::state_seq_get_data(c, m, s, spec_state, true);
-            }
+            if context::any_recurrent(m) && draft.len > 0 { keep_spec_state(s); }
         }
     }
     // the draft model forgets what it drafted: it decodes the batch of the draft with the model's
     for s in drafting {
-        if has_draft && draft_recurrent { draft_state_set(s, spec_dstate, true); }
+        if has_draft && draft_recurrent { restore_spec_dstate(s); }
         draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
     }
 }
@@ -4283,17 +4339,42 @@ fn draft_with_model(i: i64, drafting: const i64[:], n_max: const i64[:]) {
         slots[s].n_drafted += n;
         if n > 0 { speculative::last_impl[s] = i; }
         // the state to go back to if the draft is not all right (common_prompt_checkpoint)
-        if context::any_recurrent(m) && n > 0 {
-            spec_state.clear();
-            context::state_seq_get_data(c, m, s, spec_state, true);
-        }
+        if context::any_recurrent(m) && n > 0 { keep_spec_state(s); }
     }
 }
 
-// The recurrent state before the draft: such a model has one slot. spec_dstate: the draft
-// model's, when it is recurrent too (refused otherwise).
-var spec_state: u8[>..] = [];
-var spec_dstate: u8[>..] = [];
+// Each slot's recurrent state before its draft; spec_dstate: the draft model's, when it
+// is recurrent too (refused otherwise). Empty until the slot drafts.
+var spec_state: Blob[>..] = [];
+var spec_dstate: Blob[>..] = [];
+
+// data into bs[s], whose buffer is kept while its size is the same
+fn blob_put(bs: Blob[>..]&, s: i64, data: const u8[:]) {
+    if bs[s].len != data.len {
+        blob_free(bs[s]);
+        bs[s] = blob_alloc(data.len);
+    }
+    if data.len > 0 { ggml::backend_set_bytes(bs[s].t, data, 0); }
+}
+
+fn keep_spec_state(s: i64) {
+    var st: u8[>..] = [];
+    context::state_seq_get_data(c, m, s, st, true);
+    blob_put(spec_state, s, st);
+}
+
+// false if the state does not go back
+fn restore_spec_state(s: i64) -> bool {
+    var st: u8[>..] = [];
+    blob_get(spec_state[s], st);
+    return context::state_seq_set_data(c, m, s, st, true) != 0;
+}
+
+fn restore_spec_dstate(s: i64) -> bool {
+    var st: u8[>..] = [];
+    blob_get(spec_dstate[s], st);
+    return draft_state_set(s, st, true) != 0;
+}
 
 // populate_token_probs: the probability of token tok and the n_probs most
 // likely, in cur_prob: those of the model's logits row (get_token_probabilities),
@@ -4454,11 +4535,11 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         after.bytes.append(before.bytes);
         sampler_state(after);
         slots[s].n_kv = slots[s].n - 1;
-        if context::state_seq_set_data(c, m, s, spec_state, true) == 0 { abort("failed to restore the state before a draft"); }
+        if !restore_spec_state(s) { abort("failed to restore the state before a draft"); }
         context::keep_first(c, m, s, slots[s].n_kv);
         // the draft model's too (load_dft, then the memory's seq_rm of both)
         if has_draft {
-            if draft_recurrent && draft_state_set(s, spec_dstate, true) == 0 { abort("failed to restore the state before a draft"); }
+            if draft_recurrent && !restore_spec_dstate(s) { abort("failed to restore the state before a draft"); }
             draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
         }
         for tok, i in ids { slot_tokens[at + i] = tok; }
@@ -8440,7 +8521,7 @@ fn setup() {
     {
         var peek = model::Model { .. };
         fit::load_measured(peek, model_path);
-        one_seq = context::any_recurrent(peek) || peek.hp.arch == model::Arch.T5;
+        one_seq = peek.hp.arch == model::Arch.T5;
         model::free(peek);
     }
     if one_seq {
@@ -8514,7 +8595,11 @@ fn setup() {
             else if has_draft && !draft_kv_rows { "the draft model does not use KV rows" }
             else { "" };
         can_share_prompt = reason.len == 0;
-        if can_share_prompt { log("srv    load_model: prompt sharing between slots is enabled"); }
+        // a part of a sequence can be copied only if all of its cells are kept
+        share_prompt_exact = context::any_recurrent(m) || (has_draft && draft_recurrent);
+        if can_share_prompt {
+            log(str("srv    load_model: prompt sharing between slots is enabled", if share_prompt_exact { " (copy at the end of the shared tokens only)" } else { "" }));
+        }
         else { log(str("srv    load_model: prompt sharing between slots is disabled: ", reason)); }
     }
     if p.cache_disk_path.len > 0 {
@@ -8530,7 +8615,11 @@ fn setup() {
             log("srv    load_model: --cache-disk needs the prompt cache, it is ignored");
         }
     }
-    for s in n_slots { slots.push(Slot { .. }); }
+    for s in n_slots {
+        slots.push(Slot { .. });
+        spec_state.push(blob_alloc(0));
+        spec_dstate.push(blob_alloc(0));
+    }
     // each slot's LoRA config and its state's: the server's
     for s in n_slots { slot_lora.append(lora_global); slot_prompt_lora.append(lora_global); }
     slot_acc_pos.resize(n_slots * speculative::n_max(arg::spec), 0);

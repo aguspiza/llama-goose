@@ -14,7 +14,7 @@ has the summary.
 | SPM and BPE tokenizers | ported | all 15 SPM/BPE test vocabs give identical tokens (`tests/tokenizer_0`); `tools/tokenize` on the 68 models of the regression list |
 | UGM, RWKV, PLaMo2 and PLaMo3 tokenizers | ported | through `tools/simple` with T5, RWKV and PLaMo 2 and 3 models |
 | WPM tokenizer | loads, does not tokenize yet | |
-| model loading, KV cache (unified for several sequences, as `-kvu`, or a stream per sequence), recurrent states, decode; T5's encoder | ported for 65 architectures (see [Architectures](../README.md#architectures)); recurrent models and T5 hold one sequence | `tools/simple`, `tools/perplexity`, `tools/batched`, `tools/parallel` |
+| model loading, KV cache (unified for several sequences, as `-kvu`, or a stream per sequence), recurrent states, decode; T5's encoder | ported for 65 architectures (see [Architectures](../README.md#architectures)); a recurrent state per sequence; T5 holds one sequence | `tools/simple`, `tools/perplexity`, `tools/batched`, `tools/parallel` |
 | other architectures | not yet (see [Architectures](../README.md#architectures)) | |
 | sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, adaptive-p, infill, greedy, dist; the model's recommended settings | ported | `tools/completion` |
 | GBNF grammars: the parser, the engine, constrained sampling (rejection sampling, as common_sampler) | ported | `tests/grammar`: the 526 cases of `test-grammar-parser.cpp` and `test-grammar-integration.cpp`; `tools/completion --grammar` |
@@ -27,7 +27,7 @@ has the summary.
 | tool call and reasoning parsers: the differential autoparser, the 24 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 87 templates of `models/templates`; `tests/chat_peg`: all 648 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt and the mark of each of its parts, grammar, triggers, and the messages of whole and cut outputs), and its `test_inkling2_media_blocks` and `test_media_marker_marks` |
 | `llama-completion`: text, conversation (`-cnv`, the default with a chat template), interactive, reverse prompts, the console's colors, session files (`--prompt-cache`, `--prompt-cache-all`, `--prompt-cache-ro`) | ported | `tools/completion`; the session files with `scripts/compare-prompt-cache.sh` ([below](#session-files---prompt-cache)) |
 | a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp) | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)), through `--prompt-cache` and through the server's slot files ([below](#slot-files---slot-save-path)) |
-| `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number; one for a recurrent model): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.sh`: 31 requests and ten chats through the prompt cache, the same responses, slots included, on 67 of the 68 models of the regression list (PLM is the other) |
+| `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.sh`: 31 requests and ten chats through the prompt cache, the same responses, slots included, on 67 of the 68 models of the regression list (PLM is the other) |
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
 | images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
@@ -453,10 +453,13 @@ than the request's slot already has.
 It is on, as in llama-server, with two slots or more on a unified KV cache
 whose attention reads each sequence's cells as rows. The reasons for which
 it is off are llama-server's, printed the same: a single slot, no
-`--kv-unified`, `--context-shift`, a sliding window. llama-server also
-shares a recurrent or hybrid model's prompt, copying the whole memory at a
-split of the busy slot's prompt. Here such a model has one slot, so it is
-off.
+`--kv-unified`, `--context-shift`, a sliding window. A model whose memory cannot forget a
+sequence's last tokens (a recurrent state, in the model or the draft) shares
+exactly, as llama-server does ("enabled (copy at the end of the shared tokens
+only)"): the busy slot stops its prompt where the shared tokens end, and the
+waiting slot copies its whole sequence and its checkpoints from there; the
+shareable start of a slot whose state is past it is that of its newest
+checkpoint before it (`get_shareable_prefix`).
 
 Compared with `llama-server` on Qwen3 0.6B, requests sent while another
 processes a 1000 or 1500 token prompt that starts as theirs, the same
@@ -1199,8 +1202,8 @@ through a scheduler over the CPU alone, so that the callback is called.
 The sums are kept in the order of libstdc++'s `std::unordered_map`, whose
 walk sets the order of the warnings ([ADR 0008](../decisions/0008-imatrix-collector-in-goose.md)).
 Several chunks go in one batch, one sequence each, as llama.cpp packs them
-(`-b` over `-c`); a recurrent model or T5 holds one sequence in the port,
-so for them it stops and asks for `-b` at most `-c`. The NextN layers
+(`-b` over `-c`); T5 holds one sequence in the port, so for it it stops
+and asks for `-b` at most `-c`. The NextN layers
 (`--nextn` on a model with them, `--model-draft`) are not ported.
 
 Against the workflow's `llama-imatrix`, the same arguments, each in its own
@@ -1587,9 +1590,8 @@ above 4); `-t` sets it. Its stdout is llama-perplexity's but for the ETA's
 time (the ETA after the first chunk, the chunks, the blank lines), and
 "Final estimate" goes to stderr, as `LOG_INF`. `n_batch / n_ctx` chunks go
 in one batch, a sequence each in a context of that many times `n_ctx`, as
-llama.cpp packs them; a recurrent model or T5 holds one sequence in the
-port, so for them it stops and asks for `-b` at most `-c`, as imatrix
-does. Against llama-perplexity, Qwen3 0.6B and gemma-3-270m on llama.cpp's
+llama.cpp packs them; T5 holds one sequence in the port, so for it it
+stops and asks for `-b` at most `-c`, as imatrix does. Against llama-perplexity, Qwen3 0.6B and gemma-3-270m on llama.cpp's
 README: `-c 128` (16 chunks a batch), `-c 512` (4), `-b 512` (1), `-b 128`
 (4 batches a chunk), `-c 256 -b 1024 -t 4`: every chunk's perplexity and
 the final estimate the same, and the line that states `n_ctx`,
@@ -1643,6 +1645,82 @@ then matched with `GGML_VK_DISABLE_GRAPH_OPTIMIZE` only). `tools/parallel`
 without `-kvu` (3 clients, 5 requests, greedy) then logs the same requests
 and responses as llama-parallel on Qwen3, gemma-3 4B, gemma-3n, gemma-4,
 Trinity Nano and tiny-aya.
+
+### Recurrent models with several sequences
+
+A recurrent model keeps a state per sequence, as `llama_memory_recurrent`
+([ADR 0024](../decisions/0024-recurrent-state-per-sequence.md)). Each
+sequence has a cell, and `find_slot` puts each ubatch's sequence sets in
+consecutive cells from the head. The graph copies the states each set
+starts from (`s_copy`), zeroes a new one, and reads and writes `n_seqs`
+states from the head on. Each recurrent builder works on `[.., n_seq_tokens,
+n_seqs]`: lfm2's short convolution, mamba and mamba2 (with falcon-h1,
+granite-hybrid, jamba and nemotron-h), the gated delta nets (qwen35,
+qwen3next, zonos3, clover), KDA (kimi, bailingmoe3), plamo2, raon1, zaya1,
+qwen4exp's PLE convolution, and rwkv6 and rwkv7. A batch splits as
+llama.cpp splits it: `split_equal`, sequential for a pure recurrent memory
+and for a hybrid with a stream per sequence, not for a hybrid's unified
+cache; `split_seq` with embeddings. A model without attention layers has no
+KV cells: its positions are its states'. A state saved or loaded
+(`llama_state_*`, slot files) holds the cells of its sequence.
+
+The two fixes this needed outside the recurrent code:
+
+- On the CPU alone, attention over the cache's rows (`fused_kv_rows`) is
+  now resolved as llama.cpp's probe resolves it there: on with a unified
+  cache, or with QSA and one sequence. Before, it was left on, and qwen4exp
+  with several streams asserted.
+- A model whose attention layers all have a sliding window (the tiny
+  lfm2) reads only the window cache's rows. With `-kvu`, the port then
+  wrote the dense mask in place of those rows.
+
+Compared on the 30 recurrent tiny models of test-llama-archs:
+
+- One sequence, against llama-completion (two prompt lengths): 60/60.
+- `tools/parallel -np 2 -ns 4` and `-np 4`, the responses (llama-parallel
+  writes them to stderr): 29/30. kimi-linear is the other, where
+  llama-parallel fails an assertion (`ggml_can_repeat`) and the port answers.
+- With `-kvu`, np 2 and 4: 26/30. kimi-k31 (also topk8) and mistral-large4
+  (also topk8) fail on the port's main branch too. Their DSA indexer with
+  several sequences in one unified cache is not ported, and mistral-large4
+  is not recurrent at all.
+- `tools/batched -np 2 -kvu`: 24/30. Besides those four, qwen4exp (also
+  topk8): llama.cpp fails an assertion there (its PLE n-gram embeddings do
+  not take tokens shared by several sequences), and the port stops with
+  the same message.
+
+On real models, against llama.cpp's programs:
+
+- `tools/parallel -np 1` and `-np 2`: the same responses with RWKV-6 1.6B
+  and RWKV-7 1.5B.
+- `tools/perplexity -c 128 -b 512` (four chunks a batch): every chunk's
+  perplexity and the final estimate are the same, on LFM2.5 230M, Mamba
+  130M, granite-4.0-h 350M, RWKV-6 and RWKV-7.
+- `tools/imatrix`, the same arguments: the GGUF files are identical byte
+  for byte, on LFM2.5, Mamba and granite-4.0-h.
+- The server (`scripts/compare-server.sh`, 31 requests and ten chats
+  through the prompt cache): the same on LFM2.5 with 4 slots in one cache
+  and with `-np 4`, and on granite-4.0-h and Mamba 130M with 4 slots.
+- `scripts/compare-slots.sh` on LFM2.5, with 1 and 2 slots: the same,
+  each server restoring the other's files.
+- `scripts/compare-spec.sh` on LFM2.5 with 4 slots: 0 different in the 9
+  runs.
+- Prompt sharing, exact (a 4400-token prompt and one to three requests
+  sent while it is processed): the same waits, copies, replies, cached and
+  evaluated tokens on LFM2.5 and granite-4.0-h. Qwen3 0.6B, not exact,
+  stays the same.
+
+Over the 68 models of the regression list on GitHub, this branch gives
+the same as before. The server's requests (`-np 1`, and its 4 slots) and
+the slot files: 66/68. completion's `--prompt-cache`: 67/68. PLM differs
+as always. gemma-3n differs on Intel Xeon runners (6975P-C, 6973P-C, and
+now also a Platinum 8573C), as on the main branch, and is the same when
+run again on an AMD EPYC 9V45.
+
+Four requests at once differ from the same four served one after another
+on both servers, since which tokens share a ubatch changes the states' last
+bits. The port's replies are among the ones llama-server gives from run to
+run.
 
 ## tools/embedding
 
@@ -2725,8 +2803,8 @@ list both writes them and reads them back). Requests beyond the slots wait
 in their order; the others (`/props`, `/tokenize`, ...) are served between
 steps. At each step the main thread checks whether each client is still
 there, and frees the slot of one that is not. When the cache is full, a slot
-not at work gives up its cells, as in llama-server. A recurrent model's
-cache holds one sequence, so it has one slot.
+not at work gives up its cells, as in llama-server. A recurrent model
+has a state per slot (see tools/batched and tools/parallel).
 
 `scripts/compare-server.py` sends 29 requests to it and to llama.cpp's
 `llama-server`, both with their 4 slots, and compares the responses, less

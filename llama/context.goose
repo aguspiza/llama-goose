@@ -34,6 +34,7 @@ import ggml from "../ggml";
 import .model;
 import .backend;
 import .lora;
+import .memory_recurrent;
 namespace context;
 
 let MAX_NODES = 8192;
@@ -47,7 +48,6 @@ struct Context {
     n_threads: i32 = 0,          // 0: llama::default_threads()
     kv_ctx: ggml::Ctx,
     kv_buf: ggml::Buffer,
-    rs_has_state: bool = false,  // the recurrent state written by a ubatch since it was cleared
     kv_ctx_cpu: ggml::Ctx,       // with the model offloaded in part: the cache of the layers left on the CPU
     kv_buf_cpu: ggml::Buffer,
     k: ggml::Tensor[..512],      // per attention layer: [n_embd_k_gqa, n_ctx], f16, stream after stream
@@ -163,6 +163,9 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.n_ctx = c.n_ctx_seq * n_stream;
     }
     let n_layer = m.hp.n_layer as i64;
+    // the recurrent memory: a cell per sequence (llama_memory_recurrent's mem_size)
+    rec_on = any_recurrent(m);
+    rec::init(if rec_on { c.n_seq_max } else { 1 });
     c.kv_ctx = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
     c.kv_ctx_cpu = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
     // llama_kv_cache_iswa: the sliding-window layers keep their own cache, of the
@@ -194,10 +197,11 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             }
         }
         if m.hp.is_recr[il] {
-            r = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_r(m.hp), 1);
+            // a state per cell of the recurrent memory: one per sequence
+            r = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_r(m.hp), rec::size);
             ggml::set_name(r, str("cache_r_l", il));
             if model::n_embd_s(m.hp) > 0 {
-                s = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_s(m.hp), 1);
+                s = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::n_embd_s(m.hp), rec::size);
                 ggml::set_name(s, str("cache_s_l", il));
             }
         }
@@ -207,7 +211,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.s.push(s);
         var p = ggml::NONE;
         if m.hp.is_recr[il] && model::ple_conv_state(m.hp) > 0 && m.hp.is_ple[il] {
-            p = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::ple_conv_state(m.hp), 1);
+            p = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, model::ple_conv_state(m.hp), rec::size);
             ggml::set_name(p, str("cache_ple_r_l", il));
         }
         c.p.push(p);
@@ -272,6 +276,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         c.lid_rot = ggml::new_tensor_2d(c.kv_ctx, ggml::TYPE_F32, n, n);
         ggml::set_name(c.lid_rot, "cache_k_rot_l0");
     }
+    kv_on = has_attn_cache(c, m);
 }
 
 // The indexer keys' rotation into its tensor (after the cache's buffers are cleared).
@@ -387,6 +392,8 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         }
     } else {
         c.kv_buf = ggml::backend_alloc_ctx_tensors(c.kv_ctx, m.backend);
+        // the CPU alone: the probe of attention over rows passes
+        c.fused_kv_rows = auto_fkvr(c, m);
         if c.cpu_sched { c.sched = llama::sched_new_cpu(m.backend, max_nodes()); } else { c.galloc = ggml::gallocr_new(m.backend); }
     }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
@@ -394,8 +401,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     if !c.flash_attn { c.fused_kv_rows = false; }
     set_lid_rot(c);
     c.n_past = 0;
-    c.rs_has_state = false;
-    rs_pos = -1;
+    rec::clear();
     cell_pos.clear();
     let n_cells = c.n_ctx + n_stream * c.n_swa_cells;
     cell_pos.resize(n_cells, -1);
@@ -434,14 +440,19 @@ fn resolve_fused_attn(c: Context&, m: model::Model&, quiet: bool) {
         c.flash_attn = resolve_probe(c, m, quiet, Probe.Fa);
         c.flash_attn_auto = false;
     }
-    // a unified cache attends to the cells of each sequence only; the k-pool (QSA) selection
-    // attends through row lists whenever the cache has a single stream
-    if c.unified || (m.hp.indexer_kpool > 0 && c.n_seq_max == 1) {
+    if auto_fkvr(c, m) {
         c.fused_kv_rows = c.flash_attn;
         if c.fused_kv_rows { c.fused_kv_rows = resolve_probe(c, m, quiet, Probe.FaRows); }
     }
     // only the PLE conv uses the direct depthwise conv; without it, im2col and a product
     if m.hp.ple_conv_kernel > 0 { c.fused_conv_2d_dw = resolve_probe(c, m, quiet, Probe.ConvDw); }
+}
+
+// cparams.auto_fkvr: a unified cache attends to the cells of each sequence
+// only; the k-pool (QSA) selection attends through row lists whenever the
+// cache has a single stream
+fn auto_fkvr(c: Context&, m: model::Model&) -> bool {
+    return c.unified || (m.hp.indexer_kpool > 0 && c.n_seq_max == 1);
 }
 
 // llama_uses_kv_rows: whether the attention of a unified cache reads the
@@ -481,6 +492,8 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
         n_slice_outputs: if prune_shared(m.hp) { 1 } else { 0 },
         embd: false,
         rs_z: 0,
+        rs_n: rec::size,
+        n_seqs: if rec_on { n_seqs } else { 1 },
         msa_n_ps: msa_positions(c, m),
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
@@ -573,6 +586,7 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     } else {
         dummy = llama::dummy_alloc(t.kv_ctx, cpu_buft, mem.host_context);
         t.galloc = ggml::gallocr_new(m.backend);
+        t.fused_kv_rows = t.flash_attn && auto_fkvr(t, m);
     }
     let sh = worst_shape(t, m, false);
     kept_slice_outputs = sh.n_slice_outputs;
@@ -618,6 +632,8 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
         n_slice_outputs: if prune_shared(m.hp) { (n_outputs + n_slices - 1) / n_slices } else { 0 },
         embd: false,
         rs_z: 0,
+        rs_n: rec::size,
+        n_seqs: if rec_on { n_seqs } else { 1 },
         // minimax-m3: the positions of the cache as it is (get_n_pos, at least 256)
         msa_n_ps: msa_positions(t, m),
         // the k-pool's largest: every pool the cache can hold
@@ -668,7 +684,8 @@ var cell_seqs: u64[>..] = [];
 var cell_shift: i64[>..] = [];
 var has_shift = false;
 // The recurrent state's cell: the last position written to it (its pos), -1 empty.
-var rs_pos = -1;
+var rec_on = false;      // the model has recurrent layers: rec's cells are in use
+var kv_on = true;        // and attention layers: the cache's cells are
 
 // A cache: its cells, cell_pos[lo..lo + size]. With a window (swa > 0), the
 // cells a sequence's next token cannot see are free to overwrite.
@@ -798,6 +815,10 @@ struct Build {
     norm_on_dev: bool = false,
     no_cvec: bool = false,       // the architecture adds no control vector to its layers' outputs
     rs_z: i64 = -1,              // the recurrent state slot set to zero first, -1 none (get_rs_z)
+    rs_n: i64 = 1,               // the recurrent memory's cells the ubatch touches (get_n_rs), from rs_head
+    rs_head: i64 = 0,
+    n_seqs: i64 = 1,             // the ubatch's sequences, n_tokens / n_seqs tokens each (ubatch.n_seqs)
+    rs_in_place: bool = false,   // their states are in their cells already (get_rs_in_place)
     // LLAMA_GOOSE_TRACE=1: tensors whose sums decode prints, to compare
     // with llama.cpp's eval callback
     tracing: bool,
@@ -895,11 +916,10 @@ fn print_traced(b: Build&) {
     }
 }
 
-// llm_graph_context::build_rs for the one sequence in the one state slot (n_rs
-// and n_seqs 1, head 0): the state at rs_z set to zero first (a view of no
-// size when none is), then read through s_copy, and the extra states (none)
-// copied back. Nothing more for one sequence, but the scheduler places the
-// nodes around them as llama.cpp's.
+// llm_graph_context::build_rs: the state at rs_z set to zero first (a view
+// of no size when none is), then the ubatch's n_seqs states read through
+// s_copy into their cells from rs_head, and the extra states (those of
+// rs_head + n_seqs on) copied back.
 fn rs_states(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
     let states = ggml::reshape_2d(b.ctx, s, state_size, ggml::ne(s, 1));
     let z = if b.rs_z >= 0 { 1 } else { 0 };
@@ -911,8 +931,10 @@ fn rs_states(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
 // The extra states copied: states_all read from the first i0 = n_rs - its rows.
 fn rs_copy_extra(b: Build&, s: ggml::Tensor, states_all: ggml::Tensor, state_size: i64, i0: i64) {
     let ctx = b.ctx;
-    let extra = ggml::view_2d(ctx, states_all, state_size, 0, ggml::nb(states_all, 1), (1 - i0) * ggml::nb(states_all, 1));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, extra, ggml::view_2d(ctx, s, state_size, 0, ggml::nb(s, 1), ggml::nb(s, 1))));
+    let n_extra = b.rs_n - b.n_seqs;
+    let extra = ggml::view_2d(ctx, states_all, state_size, n_extra, ggml::nb(states_all, 1), (b.n_seqs - i0) * ggml::nb(states_all, 1));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, extra,
+        ggml::view_2d(ctx, s, state_size, n_extra, ggml::nb(s, 1), (b.rs_head + b.n_seqs) * ggml::nb(s, 1))));
 }
 
 // build_rs without a getter of its own: the state gathered and moved into
@@ -924,12 +946,14 @@ fn build_rs(b: Build&, s: ggml::Tensor, state_size: i64) -> ggml::Tensor {
     let states = rs_states(b, s, state_size);
     let n_rows = ggml::ne(b.inp.s_copy_rows, 0);
     let states_all = ggml::get_rows(ctx, states, b.inp.s_copy_rows);
+    let n_move = if b.rs_in_place { 0 } else { b.n_seqs };
+    let at = b.rs_head * ggml::nb(states, 1);
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
-        ggml::view_2d(ctx, states_all, state_size, n_rows, ggml::nb(states_all, 1), 0),
-        ggml::view_2d(ctx, states, state_size, n_rows, ggml::nb(states, 1), 0)));
-    let out = ggml::view_2d(ctx, states, state_size, 1, ggml::nb(states, 1), 0);
+        ggml::view_2d(ctx, states_all, state_size, n_move, ggml::nb(states_all, 1), 0),
+        ggml::view_2d(ctx, states, state_size, n_move, ggml::nb(states, 1), at)));
+    let out = ggml::view_2d(ctx, states, state_size, b.n_seqs, ggml::nb(states, 1), at);
     ggml::build_forward_expand(b.gf, out);
-    rs_copy_extra(b, s, states_all, state_size, 1 - n_rows);
+    rs_copy_extra(b, s, states_all, state_size, b.rs_n - n_rows);
     return out;
 }
 
@@ -944,6 +968,21 @@ fn build_rs_scan(b: Build&, s: ggml::Tensor, state_size: i64, d_state: i64, head
     ggml::build_forward_expand(b.gf, y);
     rs_copy_extra(b, s, ggml::get_rows(ctx, states, b.inp.s_copy_tail), state_size, 1);
     return y;
+}
+
+// build_conv_state_store (without rollback snapshots): the last n_cols
+// columns of each sequence's conv_x [n_cols + n_seq_tokens, channels,
+// n_seqs] stored as the states of its cells, from rs_head, at offs in each row.
+fn conv_state_store(b: Build&, s: ggml::Tensor, conv_x: ggml::Tensor, n_cols: i64, offs: i64) {
+    let ctx = b.ctx;
+    let n = ggml::ne(conv_x, 0) - n_cols;
+    let channels = ggml::ne(conv_x, 1);
+    let n_seqs = ggml::ne(conv_x, 2);
+    let row_size = ggml::nb(s, 1);
+    let last = ggml::view_3d(ctx, conv_x, n_cols, channels, n_seqs, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
+                             ggml::row_size(ggml::tensor_type(conv_x), n));
+    let cell = ggml::view_2d(ctx, s, n_cols * channels, n_seqs, row_size, b.rs_head * row_size + offs);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, cell));
 }
 
 // A layer's norm runs on that layer's device, not the one the scheduler
@@ -1914,10 +1953,10 @@ fn build_rda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     } else {
         g1 = ggml::neg(ctx, ggml::softplus(ctx, ggml::neg(ctx, g1)));
     }
-    g1 = ggml::reshape_4d(ctx, g1, head_dim, n_head, n_tokens, 1);
+    g1 = ggml::reshape_4d(ctx, g1, head_dim, n_head, n_tokens / b.n_seqs, b.n_seqs);
     // erase gate sigmoid(beta), write gate sigmoid(beta + delta)
-    var beta = ggml::reshape_4d(ctx, mm(b, ly.ssm_beta, cur), 1, n_head, n_tokens, 1);
-    let delta = ggml::reshape_4d(ctx, mm(b, ly.ssm_rda, cur), 1, n_head, n_tokens, 1);
+    var beta = ggml::reshape_4d(ctx, mm(b, ly.ssm_beta, cur), 1, n_head, n_tokens / b.n_seqs, b.n_seqs);
+    let delta = ggml::reshape_4d(ctx, mm(b, ly.ssm_rda, cur), 1, n_head, n_tokens / b.n_seqs, b.n_seqs);
     let erase = ggml::softplus(ctx, ggml::neg(ctx, beta));
     let write = ggml::softplus(ctx, ggml::neg(ctx, ggml::add(ctx, beta, delta)));
     v = ggml::mul(ctx, v, ggml::exp(ctx, ggml::sub(ctx, erase, write)));
@@ -3323,32 +3362,36 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     let n_head = d_inner;
     let head_dim: i64 = 1;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
+    let kv_head = b.rs_head;
     let conv_states_all = c.r[il];
     let ssm_states_all = c.s[il];
 
     var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
-    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, 1);
-    let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_tokens, 1);
-    let xz = mm(b, ly.ssm_in, x3);       // {2*d_inner, n_tokens, 1}
+    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, n_seqs);
+    let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_seq_tokens, n_seqs);
+    let xz = mm(b, ly.ssm_in, x3);       // {2*d_inner, n_seq_tokens, n_seqs}
     var x = ggml::view_3d(ctx, xz, d_inner, ggml::ne(xz, 1), ggml::ne(xz, 2), ggml::nb(xz, 1), ggml::nb(xz, 2), 0);
     let z = ggml::view_3d(ctx, xz, d_inner, ggml::ne(xz, 1), ggml::ne(xz, 2), ggml::nb(xz, 1), ggml::nb(xz, 2),
                           d_inner * ggml::element_size(xz));
 
     // the convolution; its last d_conv - 1 inputs back into the state
     let conv_x = ggml::concat(ctx, conv, ggml::transpose(ctx, x), 0);
-    let last_conv = ggml::view_3d(ctx, conv_x, d_conv - 1, d_inner, 1, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
-                                  n_tokens * ggml::nb(conv_x, 0));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last_conv, ggml::view_1d(ctx, conv_states_all, (d_conv - 1) * d_inner, 0)));
+    let last_conv = ggml::view_3d(ctx, conv_x, d_conv - 1, d_inner, n_seqs, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
+                                  n_seq_tokens * ggml::nb(conv_x, 0));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last_conv, ggml::view_1d(ctx, conv_states_all, (d_conv - 1) * d_inner * n_seqs,
+                                                                             kv_head * (d_conv - 1) * d_inner * ggml::element_size(conv_states_all))));
     x = ggml::ssm_conv(ctx, conv_x, ly.ssm_conv1d);
     x = ggml::add(ctx, x, ly.ssm_conv1d_b);
     x = ggml::silu(ctx, x);
 
     // the state space model
     let x_db = mm(b, ly.ssm_x, x);
-    var dt = ggml::view_3d(ctx, x_db, dt_rank, n_tokens, 1, ggml::nb(x_db, 1), ggml::nb(x_db, 2), 0);
-    var bm = ggml::view_4d(ctx, x_db, d_state, 1, n_tokens, 1, d_state * ggml::nb(x_db, 0), ggml::nb(x_db, 1), ggml::nb(x_db, 2),
+    var dt = ggml::view_3d(ctx, x_db, dt_rank, n_seq_tokens, n_seqs, ggml::nb(x_db, 1), ggml::nb(x_db, 2), 0);
+    var bm = ggml::view_4d(ctx, x_db, d_state, 1, n_seq_tokens, n_seqs, d_state * ggml::nb(x_db, 0), ggml::nb(x_db, 1), ggml::nb(x_db, 2),
                            ggml::element_size(x_db) * dt_rank);
-    var cm = ggml::view_4d(ctx, x_db, d_state, 1, n_tokens, 1, d_state * ggml::nb(x_db, 0), ggml::nb(x_db, 1), ggml::nb(x_db, 2),
+    var cm = ggml::view_4d(ctx, x_db, d_state, 1, n_seq_tokens, n_seqs, d_state * ggml::nb(x_db, 0), ggml::nb(x_db, 1), ggml::nb(x_db, 2),
                            ggml::element_size(x_db) * (dt_rank + d_state));
     // FalconMamba and jamba norm dt, B and C
     if hp.ssm_dt_b_c_rms || (ly.ssm_dt_norm.p != 0 && ly.ssm_b_norm.p != 0 && ly.ssm_c_norm.p != 0) {
@@ -3361,20 +3404,21 @@ fn build_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     dt = mm(b, ly.ssm_dt, dt);
     dt = ggml::add(ctx, dt, ly.ssm_dt_b);
     let x_in = x;
-    x = ggml::reshape_4d(ctx, x, head_dim, n_head, n_tokens, 1);
+    x = ggml::reshape_4d(ctx, x, head_dim, n_head, n_seq_tokens, n_seqs);
     let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_head, x, dt, ly.ssm_a, bm, cm, 1);
     ggml::build_forward_expand(b.gf, y_ssm);
     // the last state back into the cache
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, y_ssm, d_state * d_inner, ggml::nb(x, 3) * ggml::ne(x, 3)),
-                                               ggml::view_1d(ctx, ssm_states_all, d_state * d_inner, 0)));
-    var y = ggml::view_3d(ctx, y_ssm, d_inner, n_tokens, 1, ggml::nb(x, 2), ggml::nb(x, 3), 0);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, y_ssm, d_state * d_inner * n_seqs, ggml::nb(x, 3) * ggml::ne(x, 3)),
+                                               ggml::view_1d(ctx, ssm_states_all, d_state * d_inner * n_seqs,
+                                                             kv_head * d_state * d_inner * ggml::element_size(ssm_states_all))));
+    var y = ggml::view_3d(ctx, y_ssm, d_inner, n_seq_tokens, n_seqs, ggml::nb(x, 2), ggml::nb(x, 3), 0);
     y = ggml::add(ctx, y, ggml::mul(ctx, x_in, ly.ssm_d));
     y = ggml::swiglu_split(ctx, ggml::cont(ctx, z), y);
     let out = mm(b, ly.ssm_out, y);
     return ggml::reshape_2d(ctx, out, ggml::ne(out, 0), n_tokens);
 }
 
-// A mamba2 layer (build_mamba2_layer, one sequence in the one state slot).
+// A mamba2 layer (build_mamba2_layer).
 fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
@@ -3385,35 +3429,34 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     let head_dim = d_inner / n_head;
     let n_group = hp.ssm_n_group as i64;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let conv_states_all = c.r[il];
     let ssm_states_all = c.s[il];
     let conv_dim = d_inner + 2 * n_group * d_state;
 
     var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
-    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, conv_dim, 1);
+    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, conv_dim, n_seqs);
     var zxBCdt = mm(b, ly.ssm_in, cur);
-    zxBCdt = ggml::reshape_3d(ctx, zxBCdt, ggml::ne(zxBCdt, 0), n_tokens, 1);
+    zxBCdt = ggml::reshape_3d(ctx, zxBCdt, ggml::ne(zxBCdt, 0), n_seq_tokens, n_seqs);
     let es = ggml::element_size(zxBCdt);
-    let z = ggml::view_4d(ctx, zxBCdt, head_dim, n_head, n_tokens, 1, head_dim * ggml::nb(zxBCdt, 0),
+    let z = ggml::view_4d(ctx, zxBCdt, head_dim, n_head, n_seq_tokens, n_seqs, head_dim * ggml::nb(zxBCdt, 0),
                           ggml::nb(zxBCdt, 1), ggml::nb(zxBCdt, 2), 0);
-    var xBC = ggml::view_3d(ctx, zxBCdt, conv_dim, n_tokens, 1, ggml::nb(zxBCdt, 1), ggml::nb(zxBCdt, 2), d_inner * es);
-    var dt = ggml::view_3d(ctx, zxBCdt, n_head, n_tokens, 1, ggml::nb(zxBCdt, 1), ggml::nb(zxBCdt, 2), (2 * d_inner + 2 * n_group * d_state) * es);
+    var xBC = ggml::view_3d(ctx, zxBCdt, conv_dim, n_seq_tokens, n_seqs, ggml::nb(zxBCdt, 1), ggml::nb(zxBCdt, 2), d_inner * es);
+    var dt = ggml::view_3d(ctx, zxBCdt, n_head, n_seq_tokens, n_seqs, ggml::nb(zxBCdt, 1), ggml::nb(zxBCdt, 2), (2 * d_inner + 2 * n_group * d_state) * es);
 
     // the convolution; its last d_conv - 1 inputs back into the state
     let conv_x = ggml::concat(ctx, conv, ggml::transpose(ctx, xBC), 0);
-    let row_count = (d_conv - 1) * conv_dim;
-    let last_conv = ggml::view_3d(ctx, conv_x, d_conv - 1, conv_dim, 1, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
-                                  n_tokens * ggml::nb(conv_x, 0));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last_conv, ggml::view_2d(ctx, conv_states_all, row_count, 1, ggml::nb(conv_states_all, 1), 0)));
+    conv_state_store(b, conv_states_all, conv_x, d_conv - 1, 0);
     xBC = ggml::ssm_conv(ctx, conv_x, ly.ssm_conv1d);
     xBC = ggml::add(ctx, xBC, ly.ssm_conv1d_b);
     xBC = ggml::silu(ctx, xBC);
 
     // the state space model: x, B and C are V, K and Q
     let ex = ggml::element_size(xBC);
-    let x = ggml::view_4d(ctx, xBC, head_dim, n_head, n_tokens, 1, head_dim * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2), 0);
-    let bm = ggml::view_4d(ctx, xBC, d_state, n_group, n_tokens, 1, d_state * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2), d_inner * ex);
-    let cm = ggml::view_4d(ctx, xBC, d_state, n_group, n_tokens, 1, d_state * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2),
+    let x = ggml::view_4d(ctx, xBC, head_dim, n_head, n_seq_tokens, n_seqs, head_dim * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2), 0);
+    let bm = ggml::view_4d(ctx, xBC, d_state, n_group, n_seq_tokens, n_seqs, d_state * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2), d_inner * ex);
+    let cm = ggml::view_4d(ctx, xBC, d_state, n_group, n_seq_tokens, n_seqs, d_state * ggml::nb(xBC, 0), ggml::nb(xBC, 1), ggml::nb(xBC, 2),
                            (d_inner + n_group * d_state) * ex);
     dt = ggml::add(ctx, ggml::cont(ctx, dt), ly.ssm_dt_b);
     let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_head, x, dt, ly.ssm_a, bm, cm, 1);
@@ -3421,16 +3464,17 @@ fn build_mamba2_layer(b: Build&, m: model::Model&, c: Context&, ly: model::Layer
     // the last state back into the cache
     let n_d = d_state * d_inner;
     let y_row = ggml::row_size(ggml::tensor_type(y_ssm), n_d);
+    let row_size = ggml::row_size(ggml::tensor_type(ssm_states_all), n_d);
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
-        ggml::view_3d(ctx, y_ssm, n_d, 1, 1, y_row, y_row, ggml::nelements(x) * ggml::element_size(x)),
-        ggml::view_3d(ctx, ssm_states_all, n_d, 1, 1, ggml::nb(ssm_states_all, 1), ggml::row_size(ggml::tensor_type(ssm_states_all), n_d), 0)));
-    var y = ggml::view_4d(ctx, y_ssm, head_dim, n_head, n_tokens, 1, ggml::nb(x, 1), n_head * ggml::nb(x, 1),
-                          n_tokens * n_head * ggml::nb(x, 1), 0);
+        ggml::view_3d(ctx, y_ssm, n_d, n_seqs, 1, y_row, y_row * n_seqs, ggml::nelements(x) * ggml::element_size(x)),
+        ggml::view_3d(ctx, ssm_states_all, n_d, n_seqs, 1, ggml::nb(ssm_states_all, 1), rec::size * row_size, b.rs_head * row_size)));
+    var y = ggml::view_4d(ctx, y_ssm, head_dim, n_head, n_seq_tokens, n_seqs, ggml::nb(x, 1), n_head * ggml::nb(x, 1),
+                          n_seq_tokens * n_head * ggml::nb(x, 1), 0);
     y = ggml::add(ctx, y, ggml::mul(ctx, x, ly.ssm_d));
     y = ggml::swiglu_split(ctx, ggml::cont(ctx, z), y);
     // grouped RMS norm
     if ly.ssm_norm.p != 0 {
-        y = ggml::reshape_4d(ctx, y, d_inner / n_group, n_group, n_tokens, 1);
+        y = ggml::reshape_4d(ctx, y, d_inner / n_group, n_group, n_seq_tokens, n_seqs);
         if hp.ssm_norm_eps > 0.0 { y = ggml::mul(ctx, ggml::rms_norm(ctx, y, hp.ssm_norm_eps), ly.ssm_norm); }
         else { y = build_norm_rms(b, m, y, ly.ssm_norm, il); }
     }
@@ -3581,11 +3625,13 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return mm(b, m.output, cur);
 }
 
-// rwkv6's attention (build_rwkv6_time_mix, one sequence).
+// rwkv6's attention (build_rwkv6_time_mix).
 fn build_rwkv6_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur_in: ggml::Tensor, x_prev: ggml::Tensor, il: i64) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let n_embd = hp.n_embd as i64;
     let head_size = hp.wkv_head_size as i64;
     let n_head = n_embd / head_size;
@@ -3648,8 +3694,9 @@ fn build_rwkv6_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let wkv_output = if is_qrwkv { ggml::gated_linear_attn(ctx, k, v, r, w, wkv_state, pow(hs, neg_half) as f32) }
                      else { ggml::rwkv_wkv6(ctx, k, v, r, ly.time_mix_first, w, wkv_state) };
     cur = ggml::view_1d(ctx, wkv_output, n_embd * n_tokens, 0);
-    let new_state = ggml::view_1d(ctx, wkv_output, n_embd * head_size, n_embd * n_tokens * f32s);
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state, ggml::view_1d(ctx, states, model::n_embd_s(hp), 0)));
+    let new_state = ggml::view_1d(ctx, wkv_output, n_embd * head_size * n_seqs, n_embd * n_tokens * f32s);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state, ggml::view_1d(ctx, states, model::n_embd_s(hp) * n_seqs,
+                                                                             model::n_embd_s(hp) * b.rs_head * ggml::element_size(states))));
     if !is_qrwkv {
         cur = ggml::reshape_3d(ctx, cur, n_embd / n_head, n_head, n_tokens);
         cur = ggml::norm(ctx, cur, 64e-5);
@@ -3660,16 +3707,18 @@ fn build_rwkv6_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     }
     cur = ggml::mul(ctx, cur, g);
     cur = mm(b, ly.time_mix_output, cur);
-    return ggml::reshape_3d(ctx, cur, n_embd, n_tokens, 1);
+    return ggml::reshape_3d(ctx, cur, n_embd, n_seq_tokens, n_seqs);
 }
 
-// rwkv7's attention (build_rwkv7_time_mix, one sequence); v_first: the
+// rwkv7's attention (build_rwkv7_time_mix); v_first: the
 // first layer's values, which the later layers mix in.
 fn build_rwkv7_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur_in: ggml::Tensor, x_prev: ggml::Tensor,
                         v_first: ggml::Tensor&, il: i64) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let n_embd = hp.n_embd as i64;
     let head_size = hp.wkv_head_size as i64;
     let head_count = n_embd / head_size;
@@ -3677,7 +3726,7 @@ fn build_rwkv7_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let has_gating = ly.time_mix_g1.p != 0 && ly.time_mix_g2.p != 0;
 
     var sx = ggml::sub(ctx, x_prev, cur_in);
-    let dummy = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_embd, n_tokens, 1, if has_gating { 6 } else { 5 });
+    let dummy = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_embd, n_seq_tokens, n_seqs, if has_gating { 6 } else { 5 });
     sx = ggml::repeat(ctx, sx, dummy);
     let xxx = ggml::add(ctx, ggml::mul(ctx, sx, ly.time_mix_lerp_fused), cur_in);
     fn part(i: i64) -> ggml::Tensor { ggml::view_2d(ctx, xxx, n_embd, n_tokens, ggml::nb(xxx, 1), n_embd * n_tokens * i * f32s) }
@@ -3715,8 +3764,9 @@ fn build_rwkv7_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let wkv_state = build_rs(b, states, model::n_embd_s(hp));
     let wkv_output = ggml::rwkv_wkv7(ctx, r, w, k, v, ggml::neg(ctx, kk), ggml::mul(ctx, kk, a), wkv_state);
     var cur = ggml::view_1d(ctx, wkv_output, n_embd * n_tokens, 0);
-    let new_state = ggml::view_1d(ctx, wkv_output, n_embd * head_size, n_embd * n_tokens * f32s);
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state, ggml::view_1d(ctx, states, model::n_embd_s(hp), 0)));
+    let new_state = ggml::view_1d(ctx, wkv_output, n_embd * head_size * n_seqs, n_embd * n_tokens * f32s);
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state, ggml::view_1d(ctx, states, model::n_embd_s(hp) * n_seqs,
+                                                                             model::n_embd_s(hp) * b.rs_head * ggml::element_size(states))));
     if ly.time_mix_ln.p != 0 && ly.time_mix_ln_b.p != 0 {
         cur = ggml::reshape_3d(ctx, cur, n_embd / head_count, head_count, n_tokens);
         cur = ggml::norm(ctx, cur, 64e-5);
@@ -3729,7 +3779,7 @@ fn build_rwkv7_time_mix(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     cur = ggml::add(ctx, cur, ggml::reshape_2d(ctx, ggml::mul(ctx, v, rk), n_embd, n_tokens));
     if has_gating { cur = ggml::mul(ctx, cur, g); }
     cur = mm(b, ly.time_mix_output, cur);
-    return ggml::reshape_3d(ctx, cur, n_embd, n_tokens, 1);
+    return ggml::reshape_3d(ctx, cur, n_embd, n_seq_tokens, n_seqs);
 }
 
 // models/rwkv6.cpp, models/rwkv7.cpp: each layer keeps its last two normed
@@ -3740,6 +3790,8 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_layer = hp.n_layer as i64;
     let n_embd = hp.n_embd as i64;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let rwkv7 = hp.arch == model::Arch.Rwkv7;
     var v_first = ggml::NONE;
 
@@ -3747,31 +3799,32 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b, 0);
     for il in n_layer {
         let ly = m.layers[il];
-        inpL = ggml::reshape_3d(ctx, inpL, n_embd, n_tokens, 1);
+        inpL = ggml::reshape_3d(ctx, inpL, n_embd, n_seq_tokens, n_seqs);
         // build_rwkv_token_shift_load
         var token_shift = build_rs(b, c.r[il], model::n_embd_r(hp));
-        token_shift = ggml::reshape_3d(ctx, token_shift, n_embd, hp.token_shift_count, 1);
-        let att_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2), 0);
-        let ffn_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, 1, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2),
+        token_shift = ggml::reshape_3d(ctx, token_shift, n_embd, hp.token_shift_count, n_seqs);
+        let att_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, n_seqs, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2), 0);
+        let ffn_shift = ggml::view_3d(ctx, token_shift, n_embd, 1, n_seqs, ggml::nb(token_shift, 1), ggml::nb(token_shift, 2),
                                       n_embd * ggml::element_size(token_shift));
         let att_norm = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var x_prev = ggml::concat(ctx, att_shift,
-                                  ggml::view_3d(ctx, att_norm, n_embd, n_tokens - 1, 1, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), 0), 1);
+                                  ggml::view_3d(ctx, att_norm, n_embd, n_seq_tokens - 1, n_seqs, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), 0), 1);
         var cur = if rwkv7 { build_rwkv7_time_mix(b, m, c, ly, att_norm, x_prev, v_first, il) }
                   else { build_rwkv6_time_mix(b, m, c, ly, att_norm, x_prev, il) };
         var ffn_inp = ggml::add(ctx, cur, inpL);
         var ffn_norm = build_norm_ln(b, m, ffn_inp, ly.attn_norm_2, ly.attn_norm_2_b, il);
         x_prev = ggml::concat(ctx, ffn_shift,
-                              ggml::view_3d(ctx, ffn_norm, n_embd, n_tokens - 1, 1, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), 0), 1);
+                              ggml::view_3d(ctx, ffn_norm, n_embd, n_seq_tokens - 1, n_seqs, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), 0), 1);
         token_shift = ggml::concat(ctx,
-            ggml::view_3d(ctx, att_norm, n_embd, 1, 1, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), (n_tokens - 1) * n_embd * ggml::element_size(att_norm)),
-            ggml::view_3d(ctx, ffn_norm, n_embd, 1, 1, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), (n_tokens - 1) * n_embd * ggml::element_size(ffn_norm)),
+            ggml::view_3d(ctx, att_norm, n_embd, 1, n_seqs, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), (n_seq_tokens - 1) * n_embd * ggml::element_size(att_norm)),
+            ggml::view_3d(ctx, ffn_norm, n_embd, 1, n_seqs, ggml::nb(ffn_norm, 1), ggml::nb(ffn_norm, 2), (n_seq_tokens - 1) * n_embd * ggml::element_size(ffn_norm)),
             1);
         // the shift state can be a view of the cache, read it before the store overwrites it
         ggml::build_forward_expand(b.gf, x_prev);
         // build_rwkv_token_shift_store
-        ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, token_shift, n_embd * hp.token_shift_count, 0),
-                                                   ggml::view_1d(ctx, c.r[il], model::n_embd_r(hp), 0)));
+        ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, token_shift, n_embd * n_seqs * hp.token_shift_count, 0),
+                                                   ggml::view_1d(ctx, c.r[il], model::n_embd_r(hp) * n_seqs,
+                                                                 model::n_embd_r(hp) * b.rs_head * ggml::element_size(c.r[il]))));
         ffn_inp = ggml::reshape_2d(ctx, ffn_inp, n_embd, n_tokens);
         ffn_norm = ggml::reshape_2d(ctx, ffn_norm, n_embd, n_tokens);
         x_prev = ggml::reshape_2d(ctx, x_prev, n_embd, n_tokens);
@@ -3813,35 +3866,39 @@ fn build_plamo2_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model:
     let n_heads = hp.ssm_dt_rank as i64;
     let head_dim = d_inner / n_heads;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
+    let kv_head = b.rs_head;
     guard hp.ssm_n_group == 0 else { abort("plamo2: ssm.group_count must be 0"); }
     let conv_states_all = c.r[il];
     let ssm_states_all = c.s[il];
 
     var conv = build_rs(b, conv_states_all, model::n_embd_r(hp));
-    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, 1);
-    let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_tokens, 1);
+    conv = ggml::reshape_3d(ctx, conv, d_conv - 1, d_inner, n_seqs);
+    let x3 = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), n_seq_tokens, n_seqs);
     var zx = mm(b, ly.ssm_in, x3);
     zx = ggml::permute(ctx, zx, 0, 2, 1, 3);
-    zx = ggml::cont_4d(ctx, zx, head_dim * 2, n_heads, n_tokens, 1);
-    var x = ggml::view_4d(ctx, zx, head_dim, n_heads, n_tokens, 1, ggml::nb(zx, 1), ggml::nb(zx, 2), ggml::nb(zx, 3),
+    zx = ggml::cont_4d(ctx, zx, head_dim * 2, n_heads, n_seq_tokens, n_seqs);
+    var x = ggml::view_4d(ctx, zx, head_dim, n_heads, n_seq_tokens, n_seqs, ggml::nb(zx, 1), ggml::nb(zx, 2), ggml::nb(zx, 3),
                           head_dim * ggml::element_size(zx));
-    x = ggml::cont_3d(ctx, x, head_dim * n_heads, n_tokens, 1);
-    let z = ggml::view_4d(ctx, zx, head_dim, n_heads, n_tokens, 1, ggml::nb(zx, 1), ggml::nb(zx, 2), ggml::nb(zx, 3), 0);
+    x = ggml::cont_3d(ctx, x, head_dim * n_heads, n_seq_tokens, n_seqs);
+    let z = ggml::view_4d(ctx, zx, head_dim, n_heads, n_seq_tokens, n_seqs, ggml::nb(zx, 1), ggml::nb(zx, 2), ggml::nb(zx, 3), 0);
 
     // the convolution; its last d_conv - 1 inputs back into the state
     let conv_x = ggml::concat(ctx, conv, ggml::transpose(ctx, x), 0);
-    let last_conv = ggml::view_3d(ctx, conv_x, d_conv - 1, d_inner, 1, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
-                                  n_tokens * ggml::nb(conv_x, 0));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last_conv, ggml::view_1d(ctx, conv_states_all, (d_conv - 1) * d_inner, 0)));
+    let last_conv = ggml::view_3d(ctx, conv_x, d_conv - 1, d_inner, n_seqs, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
+                                  n_seq_tokens * ggml::nb(conv_x, 0));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last_conv, ggml::view_1d(ctx, conv_states_all, (d_conv - 1) * d_inner * n_seqs,
+                                                                             kv_head * (d_conv - 1) * d_inner * ggml::element_size(conv_states_all))));
     x = ggml::ssm_conv(ctx, conv_x, ly.ssm_conv1d);
     x = ggml::silu(ctx, x);
 
     let x_bcdt = mm(b, ly.ssm_x, x);
     let dt_dim = max(64, hp.n_embd as i64 / 16);
     let es = ggml::element_size(x_bcdt);
-    var bm = ggml::view_3d(ctx, x_bcdt, d_state, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), 0);
-    var cm = ggml::view_3d(ctx, x_bcdt, d_state, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * d_state);
-    var dt = ggml::view_3d(ctx, x_bcdt, dt_dim, n_tokens, 1, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * 2 * d_state);
+    var bm = ggml::view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), 0);
+    var cm = ggml::view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * d_state);
+    var dt = ggml::view_3d(ctx, x_bcdt, dt_dim, n_seq_tokens, n_seqs, ggml::nb(x_bcdt, 1), ggml::nb(x_bcdt, 2), es * 2 * d_state);
     bm = build_norm_rms(b, m, bm, ly.ssm_b_norm, il);
     cm = build_norm_rms(b, m, cm, ly.ssm_c_norm, il);
     dt = build_norm_rms(b, m, dt, ly.ssm_dt_norm, il);
@@ -3849,20 +3906,21 @@ fn build_plamo2_mamba_layer(b: Build&, m: model::Model&, c: Context&, ly: model:
     dt = ggml::add(ctx, dt, ly.ssm_dt_b);
     let a = ggml::reshape_2d(ctx, ly.ssm_a, 1, n_heads);
     let ex = ggml::element_size(x);
-    x = ggml::view_4d(ctx, x, head_dim, n_heads, n_tokens, 1, head_dim * ex, head_dim * n_heads * ex, head_dim * n_heads * n_tokens * ex, 0);
-    bm = ggml::view_4d(ctx, bm, d_state, 1, n_tokens, 1, d_state * ggml::nb(bm, 0), ggml::nb(bm, 1), ggml::nb(bm, 2), 0);
-    cm = ggml::view_4d(ctx, cm, d_state, 1, n_tokens, 1, d_state * ggml::nb(cm, 0), ggml::nb(cm, 1), ggml::nb(cm, 2), 0);
+    x = ggml::view_4d(ctx, x, head_dim, n_heads, n_seq_tokens, n_seqs, head_dim * ex, head_dim * n_heads * ex, head_dim * n_heads * n_seq_tokens * ex, 0);
+    bm = ggml::view_4d(ctx, bm, d_state, 1, n_seq_tokens, n_seqs, d_state * ggml::nb(bm, 0), ggml::nb(bm, 1), ggml::nb(bm, 2), 0);
+    cm = ggml::view_4d(ctx, cm, d_state, 1, n_seq_tokens, n_seqs, d_state * ggml::nb(cm, 0), ggml::nb(cm, 1), ggml::nb(cm, 2), 0);
     let y_ssm = build_rs_scan(b, ssm_states_all, model::n_embd_s(hp), d_state, head_dim, n_heads, x, dt, a, bm, cm, 1);
     ggml::build_forward_expand(b.gf, y_ssm);
     let n_s = n_heads * head_dim * d_state;
+    // at kv_head * n_seqs states, as llama.cpp's plamo2 writes them
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
-        ggml::view_1d(ctx, y_ssm, n_s, n_heads * head_dim * n_tokens * ggml::element_size(y_ssm)),
-        ggml::view_1d(ctx, ssm_states_all, n_s, 0)));
-    var y = ggml::view_4d(ctx, y_ssm, head_dim, n_heads, n_tokens, 1, head_dim * ex, head_dim * n_heads * ex, head_dim * n_heads * n_tokens * ex, 0);
+        ggml::view_1d(ctx, y_ssm, n_s * n_seqs, n_heads * head_dim * n_seq_tokens * n_seqs * ggml::element_size(y_ssm)),
+        ggml::view_1d(ctx, ssm_states_all, n_s * n_seqs, kv_head * n_seqs * n_s * ggml::element_size(ssm_states_all))));
+    var y = ggml::view_4d(ctx, y_ssm, head_dim, n_heads, n_seq_tokens, n_seqs, head_dim * ex, head_dim * n_heads * ex, head_dim * n_heads * n_seq_tokens * ex, 0);
     let d = ggml::reshape_2d(ctx, ly.ssm_d, 1, n_heads);
     y = ggml::add(ctx, y, ggml::mul(ctx, x, d));
     y = ggml::swiglu_split(ctx, ggml::cont(ctx, z), y);
-    y = ggml::view_3d(ctx, y, head_dim * n_heads, n_tokens, 1, ggml::nb(y, 2), ggml::nb(y, 3), 0);
+    y = ggml::view_3d(ctx, y, head_dim * n_heads, n_seq_tokens, n_seqs, ggml::nb(y, 2), ggml::nb(y, 3), 0);
     let out = mm(b, ly.ssm_out, y);
     return ggml::reshape_2d(ctx, out, ggml::ne(out, 0), n_tokens);
 }
@@ -5459,31 +5517,28 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 // Kimi delta attention (KDA): Q, K or V (qkv 0, 1, 2) projected without bias
 // or scale (unless already, proj_w NONE) and convolved over the layer's last
 // d_conv - 1 inputs, which its slice of the recurrent state keeps
-// (bailingmoe3's build_causal_conv1d, kimi-linear's causal_conv1d; one sequence).
+// (bailingmoe3's build_causal_conv1d, kimi-linear's causal_conv1d).
 fn kda_causal_conv1d(b: Build&, conv_states_all: ggml::Tensor, conv_state_all: ggml::Tensor, qkv: i64, x: ggml::Tensor,
                      proj_w: ggml::Tensor, conv_w: ggml::Tensor, d_conv: i64, head_dim: i64, n_head: i64) -> ggml::Tensor {
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let d_inner = head_dim * n_head;
     let conv_state_size = (d_conv - 1) * d_inner;
     let total_state_size = 3 * conv_state_size;
     var x_proj = if proj_w.p != 0 { mm(b, proj_w, x) } else { x };
-    x_proj = ggml::reshape_3d(ctx, x_proj, d_inner, n_tokens, 1);
+    x_proj = ggml::reshape_3d(ctx, x_proj, d_inner, n_seq_tokens, n_seqs);
     let es = ggml::element_size(conv_state_all);
-    let conv_state = ggml::view_3d(ctx, conv_state_all, d_conv - 1, d_inner, 1, (d_conv - 1) * es, total_state_size * es,
+    let conv_state = ggml::view_3d(ctx, conv_state_all, d_conv - 1, d_inner, n_seqs, (d_conv - 1) * es, total_state_size * es,
                                    qkv * conv_state_size * es);
     let conv_x = ggml::concat(ctx, conv_state, ggml::transpose(ctx, x_proj), 0);
-    // build_conv_state_store: the last d_conv - 1 columns into the state's slice
-    let n_cols = d_conv - 1;
-    let last = ggml::view_3d(ctx, conv_x, n_cols, d_inner, 1, ggml::nb(conv_x, 1), ggml::nb(conv_x, 2),
-                             ggml::row_size(ggml::tensor_type(conv_x), ggml::ne(conv_x, 0) - n_cols));
-    let cell = ggml::view_2d(ctx, conv_states_all, n_cols * d_inner, 1, ggml::nb(conv_states_all, 1),
-                             ggml::row_size(ggml::tensor_type(conv_states_all), qkv * conv_state_size));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, cell));
+    // build_conv_state_store: the last d_conv - 1 columns into the states' slices
+    conv_state_store(b, conv_states_all, conv_x, d_conv - 1, ggml::row_size(ggml::tensor_type(conv_states_all), qkv * conv_state_size));
     let conv_weight = ggml::reshape_2d(ctx, conv_w, d_conv, d_inner);
     var out = ggml::ssm_conv(ctx, conv_x, conv_weight);
     out = ggml::silu(ctx, ggml::reshape_2d(ctx, out, d_inner, n_tokens));
-    return ggml::reshape_4d(ctx, out, head_dim, n_head, n_tokens, 1);
+    return ggml::reshape_4d(ctx, out, head_dim, n_head, n_seq_tokens, n_seqs);
 }
 
 // The layer's state read, the gated delta net over q, k, v, its new state
@@ -5495,20 +5550,23 @@ fn kda_recurrent(b: Build&, m: model::Model&, c: Context&, il: i64, q: ggml::Ten
     let n_tokens = b.n_tokens;
     let n_head = hp.n_head[0] as i64;
     let head_dim = hp.n_embd_head_kda as i64;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let states_all = c.s[il];
     var state = build_rs(b, states_all, model::n_embd_s(hp));
-    state = ggml::reshape_4d(ctx, state, head_dim, head_dim, n_head, 1);
+    state = ggml::reshape_4d(ctx, state, head_dim, head_dim, n_head, n_seqs);
     let result = ggml::gated_delta_net(ctx, q, k, v, gate, beta, state, 1);
     let rt = ggml::tensor_type(result);
-    let output = ggml::view_4d(ctx, result, head_dim, n_head, n_tokens, 1,
+    let output = ggml::view_4d(ctx, result, head_dim, n_head, n_seq_tokens, n_seqs,
                                ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * n_head),
-                               ggml::row_size(rt, head_dim * n_head * n_tokens), 0);
-    let new_state = ggml::view_4d(ctx, result, head_dim, head_dim, n_head, 1,
+                               ggml::row_size(rt, head_dim * n_head * n_seq_tokens), 0);
+    let new_state = ggml::view_4d(ctx, result, head_dim, head_dim, n_head, n_seqs,
                                   ggml::row_size(rt, head_dim), ggml::row_size(rt, head_dim * head_dim),
                                   ggml::row_size(rt, head_dim * head_dim * n_head),
                                   ggml::row_size(rt, head_dim * n_head * n_tokens));
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state,
-                                               ggml::view_2d(ctx, states_all, model::n_embd_s(hp), 1, ggml::nb(states_all, 1), 0)));
+                                               ggml::view_2d(ctx, states_all, model::n_embd_s(hp), n_seqs, ggml::nb(states_all, 1),
+                                                             b.rs_head * ggml::nb(states_all, 1))));
     return ggml::cont(ctx, output);
 }
 
@@ -5569,9 +5627,9 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
         gate = ggml::reshape_3d(ctx, gate, head_dim, n_head, n_tokens);
         gate = ggml::scale(ctx, ggml::sigmoid(ctx, ggml::mul(ctx, gate, a)), hp.kda_gate_lower_bound);
     }
-    gate = ggml::reshape_4d(ctx, gate, head_dim, n_head, n_tokens, 1);
+    gate = ggml::reshape_4d(ctx, gate, head_dim, n_head, n_tokens / b.n_seqs, b.n_seqs);
     var beta = mm(b, ly.ssm_beta, cur);
-    beta = ggml::sigmoid(ctx, ggml::reshape_4d(ctx, beta, 1, n_head, n_tokens, 1));
+    beta = ggml::sigmoid(ctx, ggml::reshape_4d(ctx, beta, 1, n_head, n_tokens / b.n_seqs, b.n_seqs));
     // build_gdn_l2_norm
     let n_k: f32 = head_dim;
     let eps: f32 = if hp.arch == model::Arch.Glm5Next { 1e-6 } else { hp.f_norm_rms_eps };
@@ -6640,6 +6698,10 @@ fn set_ple_inputs(b: Build&, m: model::Model&, tokens: const i32[:], pos: const 
     let per_gram = hp.ple_heads_per_ngram as i64;
     let eos = hp.ple_eos_token_id as i64;
     let n_prev = n_gram - 1;
+    // the preceding tokens would be ambiguous
+    for bits in seqs {
+        guard popcount(bits) == 1 else { abort("PLE n-gram embeddings do not support tokens shared by multiple sequences"); }
+    }
     var idx: i32[>..] = [];
     for i in pos.len {
         let s = ctz(seqs[i]);
@@ -6808,32 +6870,33 @@ fn build_ple(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, emb: gg
     let dil = hp.ple_ngram_size as i64;
     let hist = (kern - 1) * dil;
     // build_conv_state_at: the history, this ubatch's columns after it, the last hist back
+    // the history is per sequence, so the input carries the sequence axis too
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let states_all = c.p[il];
     var state = build_rs(b, states_all, hist * hc_dim);
-    state = ggml::reshape_3d(ctx, state, hist, hc_dim, 1);
-    let padded = ggml::concat(ctx, state, ggml::transpose(ctx, ggml::reshape_3d(ctx, normalized, hc_dim, n_tokens, 1)), 0);
-    let last = ggml::view_3d(ctx, padded, hist, hc_dim, 1, ggml::nb(padded, 1), ggml::nb(padded, 2),
-                             ggml::row_size(ggml::tensor_type(padded), ggml::ne(padded, 0) - hist));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, ggml::view_2d(ctx, states_all, hist * hc_dim, 1, ggml::nb(states_all, 1), 0)));
+    state = ggml::reshape_3d(ctx, state, hist, hc_dim, n_seqs);
+    let padded = ggml::concat(ctx, state, ggml::transpose(ctx, ggml::reshape_3d(ctx, normalized, hc_dim, n_seq_tokens, n_seqs)), 0);
+    conv_state_store(b, states_all, padded, hist, 0);
     var conv_out = ggml::NONE;
     if c.fused_conv_2d_dw {
         // the direct depthwise conv: each channel an image of one row
-        let img = ggml::reshape_4d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim, 1);
+        let img = ggml::reshape_4d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim, n_seqs);
         let knl = ggml::reshape_4d(ctx, ly.ple_conv1d, kern, 1, 1, hc_dim);
         let y = ggml::conv_2d_dw_direct(ctx, knl, img, 1, 1, 0, 0, dil as i32, 1);
         dw_nodes.push(y);
         dw_layers.push(il);
-        // [n_tokens, hc_dim, 1] -> [hc_dim, n_tokens, 1]
-        conv_out = ggml::cont(ctx, ggml::transpose(ctx, ggml::reshape_3d(ctx, y, n_tokens, hc_dim, 1)));
+        // [n_seq_tokens, hc_dim, n_seqs] -> [hc_dim, n_seq_tokens, n_seqs]
+        conv_out = ggml::cont(ctx, ggml::transpose(ctx, ggml::reshape_3d(ctx, y, n_seq_tokens, hc_dim, n_seqs)));
     } else {
         // a device without the dilated depthwise conv: im2col and a product
-        let padded2 = ggml::reshape_3d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim);
+        let padded2 = ggml::reshape_3d(ctx, padded, ggml::ne(padded, 0), 1, hc_dim * n_seqs);
         let kshape = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, kern, 1);
         let im = ggml::im2col(ctx, kshape, padded2, 1, 0, 0, 0, dil as i32, 0, false, ggml::TYPE_F32);
-        let x = ggml::reshape_4d(ctx, im, kern, n_tokens, hc_dim, 1);
+        let x = ggml::reshape_4d(ctx, im, kern, n_seq_tokens, hc_dim, n_seqs);
         var y = ggml::mul_mat(ctx, ly.ple_conv1d, x);
         y = ggml::cont(ctx, ggml::permute(ctx, y, 2, 1, 0, 3));
-        conv_out = ggml::reshape_3d(ctx, y, hc_dim, n_tokens, 1);
+        conv_out = ggml::reshape_3d(ctx, y, hc_dim, n_seq_tokens, n_seqs);
     }
     conv_out = ggml::silu(ctx, conv_out);
     conv_out = ggml::reshape_3d(ctx, conv_out, n_embd, hc, n_tokens);
@@ -8662,8 +8725,8 @@ fn build_zaya1_cca(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
-    let n_seq_tokens = n_tokens;
-    let n_seqs = 1;
+    let n_seq_tokens = n_tokens / b.n_seqs;
+    let n_seqs = b.n_seqs;
     let n_embd_head = hp.n_embd_head_k as i64;
     let n_head = hp.n_head[il] as i64;
     let n_head_kv = hp.n_head_kv[il] as i64;
@@ -8705,10 +8768,12 @@ fn build_zaya1_cca(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     // the last n_hist columns and the last delayed value become the states
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
         ggml::view_3d(ctx, qk, n_hist, n_qk, n_seqs, ggml::nb(qk, 1), ggml::nb(qk, 2), n_seq_tokens * ggml::element_size(qk)),
-        ggml::view_2d(ctx, conv_state, n_hist * n_qk, n_seqs, ggml::nb(conv_state, 1), 0)));
+        ggml::view_2d(ctx, conv_state, n_hist * n_qk, n_seqs, ggml::nb(conv_state, 1),
+                      b.rs_head * ggml::row_size(ggml::tensor_type(conv_state), n_hist * n_qk))));
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx,
         ggml::view_2d(ctx, v_del_ext, n_v_half, n_seqs, ggml::nb(v_del_ext, 2), n_seq_tokens * ggml::nb(v_del_ext, 1)),
-        ggml::view_2d(ctx, v_state, n_v_half, n_seqs, ggml::nb(v_state, 1), 0)));
+        ggml::view_2d(ctx, v_state, n_v_half, n_seqs, ggml::nb(v_state, 1),
+                      b.rs_head * ggml::row_size(ggml::tensor_type(v_state), n_v_half))));
 
     var qk_conv = ggml::ssm_conv(ctx, qk, ly.ssm_conv1d);              // [n_qk, n_seq_tokens + 1, n_seqs]
     qk_conv = ggml::add(ctx, qk_conv, ly.ssm_conv1d_b);
@@ -10135,9 +10200,11 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     let num_v_heads = hp.ssm_dt_rank as i64;
     let head_v_dim = d_inner / num_v_heads;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
 
     var qkv_mixed = mm(b, ly.wqkv, cur);
-    qkv_mixed = ggml::reshape_3d(ctx, qkv_mixed, ggml::ne(qkv_mixed, 0), n_tokens, 1);
+    qkv_mixed = ggml::reshape_3d(ctx, qkv_mixed, ggml::ne(qkv_mixed, 0), n_seq_tokens, n_seqs);
     let z = mm(b, ly.attn_gate, cur);
 
     var beta = ggml::NONE;
@@ -10146,27 +10213,27 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
         // qwen3next: beta and alpha from one product, per group of key heads
         let mixed_ba = mm(b, ly.ssm_beta_alpha, cur);
         let ba_new_dim = 2 * num_v_heads / num_k_heads;
-        let ba = ggml::reshape_4d(ctx, mixed_ba, ba_new_dim, num_k_heads, n_tokens, 1);
+        let ba = ggml::reshape_4d(ctx, mixed_ba, ba_new_dim, num_k_heads, n_seq_tokens, n_seqs);
         let split = num_v_heads / num_k_heads;
-        let bv = ggml::view_4d(ctx, ba, split, num_k_heads, n_tokens, 1, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3), 0);
-        let av = ggml::view_4d(ctx, ba, split, num_k_heads, n_tokens, 1, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3),
+        let bv = ggml::view_4d(ctx, ba, split, num_k_heads, n_seq_tokens, n_seqs, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3), 0);
+        let av = ggml::view_4d(ctx, ba, split, num_k_heads, n_seq_tokens, n_seqs, ggml::nb(ba, 1), ggml::nb(ba, 2), ggml::nb(ba, 3),
                                split * ggml::element_size(ba));
         beta = ggml::sigmoid(ctx, bv);
-        let alpha = ggml::cont_3d(ctx, av, num_v_heads, n_tokens, 1);
+        let alpha = ggml::cont_3d(ctx, av, num_v_heads, n_seq_tokens, n_seqs);
         let alpha_softplus = ggml::softplus(ctx, ggml::add(ctx, alpha, ly.ssm_dt));
         gate = ggml::mul(ctx, alpha_softplus, ly.ssm_a);    // -A_log.exp() * softplus
-        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_tokens, 1);
-        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_tokens, 1);
+        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
+        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
     } else {
         beta = mm(b, ly.ssm_beta, cur);
-        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_tokens, 1);
+        beta = ggml::reshape_4d(ctx, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
         beta = ggml::sigmoid(ctx, beta);
 
         var alpha = mm(b, ly.ssm_alpha, cur);
-        alpha = ggml::reshape_3d(ctx, alpha, num_v_heads, n_tokens, 1);
+        alpha = ggml::reshape_3d(ctx, alpha, num_v_heads, n_seq_tokens, n_seqs);
         let alpha_softplus = ggml::softplus(ctx, ggml::add(ctx, alpha, ly.ssm_dt));
         gate = ggml::mul(ctx, alpha_softplus, ly.ssm_a);    // -A_log.exp() * softplus
-        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_tokens, 1);
+        gate = ggml::reshape_4d(ctx, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
     }
 
     // the convolution over the layer's last d_conv - 1 inputs and this
@@ -10176,30 +10243,24 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
     let conv_kernel_size = ggml::ne(ly.ssm_conv1d, 0);
     let conv_channels = d_inner + 2 * num_k_heads * head_k_dim;
     var conv_states = build_rs(b, conv_states_all, model::n_embd_r(hp));
-    conv_states = ggml::reshape_3d(ctx, conv_states, conv_kernel_size - 1, conv_channels, 1);
+    conv_states = ggml::reshape_3d(ctx, conv_states, conv_kernel_size - 1, conv_channels, n_seqs);
     let conv_input = ggml::concat(ctx, conv_states, ggml::transpose(ctx, qkv_mixed), 0);
-    let s_idx = ggml::ne(conv_input, 0) - ggml::ne(conv_states, 0);
-    let conv_state_last = ggml::view_3d(ctx, conv_input, conv_kernel_size - 1, conv_channels, 1,
-                                        ggml::nb(conv_input, 1), ggml::nb(conv_input, 2),
-                                        ggml::row_size(ggml::tensor_type(conv_input), s_idx));
-    let row_count = (conv_kernel_size - 1) * conv_channels;
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, conv_state_last,
-                                               ggml::view_2d(ctx, conv_states_all, row_count, 1, ggml::nb(conv_states_all, 1), 0)));
+    conv_state_store(b, conv_states_all, conv_input, conv_kernel_size - 1, 0);
 
     var state = build_rs(b, ssm_states_all, model::n_embd_s(hp));
-    state = ggml::reshape_4d(ctx, state, head_v_dim, head_v_dim, num_v_heads, 1);
+    state = ggml::reshape_4d(ctx, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
 
     let conv_out = ggml::silu(ctx, ggml::ssm_conv(ctx, conv_input, ly.ssm_conv1d));
     let ty = ggml::tensor_type(conv_out);
     let qkv_dim = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
     let nb1_qkv = ggml::row_size(ty, qkv_dim);
-    var q_conv = ggml::view_4d(ctx, conv_out, head_k_dim, num_k_heads, n_tokens, 1,
-                               ggml::row_size(ty, head_k_dim), nb1_qkv, nb1_qkv * n_tokens, 0);
-    var k_conv = ggml::view_4d(ctx, conv_out, head_k_dim, num_k_heads, n_tokens, 1,
-                               ggml::row_size(ty, head_k_dim), nb1_qkv, nb1_qkv * n_tokens,
+    var q_conv = ggml::view_4d(ctx, conv_out, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                               ggml::row_size(ty, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens, 0);
+    var k_conv = ggml::view_4d(ctx, conv_out, head_k_dim, num_k_heads, n_seq_tokens, n_seqs,
+                               ggml::row_size(ty, head_k_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
                                head_k_dim * num_k_heads * ggml::element_size(conv_out));
-    let v_conv = ggml::view_4d(ctx, conv_out, head_v_dim, num_v_heads, n_tokens, 1,
-                               ggml::row_size(ty, head_v_dim), nb1_qkv, nb1_qkv * n_tokens,
+    let v_conv = ggml::view_4d(ctx, conv_out, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
+                               ggml::row_size(ty, head_v_dim), nb1_qkv, nb1_qkv * n_seq_tokens,
                                ggml::row_size(ty, 2 * head_k_dim * num_k_heads));
     // build_gdn_l2_norm
     let eps: f32 = if hp.arch == model::Arch.Zonos3 || hp.arch == model::Arch.CloverMoe { 1e-6 } else { hp.f_norm_rms_eps };
@@ -10213,26 +10274,27 @@ fn build_gated_delta_net(b: Build&, m: model::Model&, c: Context&, ly: model::La
         let qr = ggml::reshape_4d(ctx, q_conv, head_k_dim, 1, num_k_heads, n_tokens);
         let kr = ggml::reshape_4d(ctx, k_conv, head_k_dim, 1, num_k_heads, n_tokens);
         q_conv = ggml::reshape_4d(ctx, ggml::repeat_4d(ctx, qr, head_k_dim, repeat_factor, num_k_heads, n_tokens),
-                                  head_k_dim, num_k_heads * repeat_factor, n_tokens, 1);
+                                  head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
         k_conv = ggml::reshape_4d(ctx, ggml::repeat_4d(ctx, kr, head_k_dim, repeat_factor, num_k_heads, n_tokens),
-                                  head_k_dim, num_k_heads * repeat_factor, n_tokens, 1);
+                                  head_k_dim, num_k_heads * repeat_factor, n_seq_tokens, n_seqs);
     }
 
     // build_delta_net_fused, and the new state into the cache
     let result = ggml::gated_delta_net(ctx, q_conv, k_conv, v_conv, gate, beta, state, 1);
     let rt = ggml::tensor_type(result);
-    let output = ggml::view_4d(ctx, result, head_v_dim, num_v_heads, n_tokens, 1,
+    let output = ggml::view_4d(ctx, result, head_v_dim, num_v_heads, n_seq_tokens, n_seqs,
                                ggml::row_size(rt, head_v_dim), ggml::row_size(rt, head_v_dim * num_v_heads),
-                               ggml::row_size(rt, head_v_dim * num_v_heads * n_tokens), 0);
-    let new_state = ggml::view_4d(ctx, result, head_v_dim, head_v_dim, num_v_heads, 1,
+                               ggml::row_size(rt, head_v_dim * num_v_heads * n_seq_tokens), 0);
+    let new_state = ggml::view_4d(ctx, result, head_v_dim, head_v_dim, num_v_heads, n_seqs,
                                   ggml::row_size(rt, head_v_dim), ggml::row_size(rt, head_v_dim * head_v_dim),
                                   ggml::row_size(rt, head_v_dim * head_v_dim * num_v_heads),
                                   ggml::row_size(rt, head_v_dim * num_v_heads * n_tokens));
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state,
-                                               ggml::view_2d(ctx, ssm_states_all, model::n_embd_s(hp), 1, ggml::nb(ssm_states_all, 1), 0)));
+                                               ggml::view_2d(ctx, ssm_states_all, model::n_embd_s(hp), n_seqs, ggml::nb(ssm_states_all, 1),
+                                                             b.rs_head * ggml::nb(ssm_states_all, 1))));
 
     // the gated norm: norm(output) * silu(z)
-    let z_4d = ggml::reshape_4d(ctx, z, head_v_dim, num_v_heads, n_tokens, 1);
+    let z_4d = ggml::reshape_4d(ctx, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
     let z_act = if hp.arch == model::Arch.Qwen4exp { ggml::sigmoid(ctx, z_4d) } else { ggml::silu(ctx, z_4d) };
     let normed = ggml::mul(ctx, build_norm_rms(b, m, output, ly.ssm_norm, il), z_act);
     let final_output = ggml::reshape_2d(ctx, normed, head_v_dim * num_v_heads, n_tokens);
@@ -10373,37 +10435,37 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 }
 
 // A short convolution over the layer's last l_cache - 1 inputs, which its
-// recurrent state keeps (build_lfm_shortconv, one sequence).
+// recurrent state keeps (build_lfm_shortconv), n_seqs sequences of n_seq_tokens.
 fn build_shortconv(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: ggml::Tensor, il: i64) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let d_conv = hp.n_shortconv_l_cache as i64 - 1;
     let n_embd = hp.n_embd as i64;
 
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = b.n_tokens / n_seqs;
     var bcx = mm(b, ly.shortconv_in_proj, cur);
-    bcx = ggml::reshape_3d(ctx, bcx, ggml::ne(bcx, 0), b.n_tokens, 1);
+    bcx = ggml::reshape_3d(ctx, bcx, ggml::ne(bcx, 0), n_seq_tokens, n_seqs);
     let chunk = ggml::ne(bcx, 0) / 3;
     let es = ggml::element_size(bcx);
     let nb1 = ggml::nb(bcx, 1);
     let nb2 = ggml::nb(bcx, 2);
-    let bb = ggml::view_3d(ctx, bcx, chunk, b.n_tokens, 1, nb1, nb2, 0);
-    let cc = ggml::view_3d(ctx, bcx, chunk, b.n_tokens, 1, nb1, nb2, chunk * es);
-    let xx = ggml::view_3d(ctx, bcx, chunk, b.n_tokens, 1, nb1, nb2, 2 * chunk * es);
+    let bb = ggml::view_3d(ctx, bcx, chunk, n_seq_tokens, n_seqs, nb1, nb2, 0);
+    let cc = ggml::view_3d(ctx, bcx, chunk, n_seq_tokens, n_seqs, nb1, nb2, chunk * es);
+    let xx = ggml::view_3d(ctx, bcx, chunk, n_seq_tokens, n_seqs, nb1, nb2, 2 * chunk * es);
     var bx = ggml::transpose(ctx, ggml::mul(ctx, bb, xx));
 
-    // the state's rows (build_rs), and the inputs it keeps in front of this batch's
+    // the states' rows (build_rs), and the inputs they keep in front of this batch's
     let state = c.r[il];
-    let conv = ggml::reshape_3d(ctx, build_rs(b, state, model::n_embd_r(hp)), d_conv, n_embd, 1);
+    let conv = ggml::reshape_3d(ctx, build_rs(b, state, model::n_embd_r(hp)), d_conv, n_embd, n_seqs);
     bx = ggml::concat(ctx, conv, bx, 0);
 
-    // the last d_conv inputs become the new state
-    let snap = ggml::view_3d(ctx, bx, d_conv, ggml::ne(bx, 1), ggml::ne(bx, 2), ggml::nb(bx, 1), ggml::nb(bx, 2),
-                             (ggml::ne(bx, 0) - d_conv) * ggml::element_size(bx));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, snap, ggml::view_2d(ctx, state, d_conv * n_embd, 1, ggml::nb(state, 1), 0)));
+    // the last d_conv inputs become the new states
+    conv_state_store(b, state, bx, d_conv, 0);
 
     let conv_out = ggml::ssm_conv(ctx, bx, ly.shortconv_conv);
     var y = ggml::mul(ctx, cc, conv_out);
-    y = ggml::reshape_2d(ctx, y, ggml::ne(y, 0), b.n_tokens);
+    y = ggml::reshape_2d(ctx, y, ggml::ne(y, 0), n_seq_tokens * n_seqs);
     return mm(b, ly.shortconv_out_proj, y);
 }
 
@@ -10537,14 +10599,14 @@ fn cache_pos_max(k: i64, s: i64) -> i64 {
 
 // The smallest position of sequence s, -1 if it has none (llama_memory_seq_pos_min):
 // that of the sliding-window layers' cache, which the base one holds too.
-fn seq_pos_min(s: i64) -> i64 { cache_pos_min(swa_cache(s), s) }
+fn seq_pos_min(s: i64) -> i64 { if kv_on { cache_pos_min(swa_cache(s), s) } else { rec::pos_min(s) } }
 
-// The last position of sequence s in the cache, or -1 (llama_memory_seq_pos_max).
-fn seq_pos_max(s: i64) -> i64 { cache_pos_max(swa_cache(s), s) }
+// The last position of sequence s in the cache, or -1 (llama_memory_seq_pos_max);
+// without attention, its recurrent state's.
+fn seq_pos_max(s: i64) -> i64 { if kv_on { cache_pos_max(swa_cache(s), s) } else { rec::pos_max(s) } }
 
-// The recurrent state's position for sequence s (its one cell is sequence
-// 0's), -1 without one.
-fn rs_seq_pos(c: Context&, s: i64) -> i64 { if s == 0 && c.rs_has_state { rs_pos } else { -1 } }
+// The recurrent state's position for sequence s, -1 without one.
+fn rs_seq_pos(c: Context&, s: i64) -> i64 { if rec_on && s >= 0 && s < rec::size { rec::pos_max(s) } else { -1 } }
 
 // llama_memory_seq_pos_min and _max of the whole memory: a hybrid's are the
 // later of the two minimums and the earlier of the two maximums; a
@@ -10603,8 +10665,7 @@ fn any_recurrent(m: model::Model&) -> bool {
 
 // Forgets everything: llama_memory_clear(mem, true).
 fn clear(c: Context&) {
-    c.rs_has_state = false;
-    rs_pos = -1;
+    if rec_on { rec::clear(); }
     if c.kv_buf.p != 0 { ggml::backend_buffer_clear(c.kv_buf, 0); }
     if c.kv_buf_cpu.p != 0 { ggml::backend_buffer_clear(c.kv_buf_cpu, 0); }
     set_lid_rot(c);     // llama.cpp keeps it in a buffer of its own, not cleared
@@ -10639,6 +10700,7 @@ fn cache_rm(k: i64, s: i64, p0: i64, p1: i64) {
 
 // Forgets the positions p0..p1 (p1 < 0: all from p0) of sequence s: llama_memory_seq_rm.
 fn seq_rm(c: Context&, s: i64, p0: i64, p1: i64) {
+    if rec_on { rec::seq_rm(s, p0, p1); }
     kp_mark_stale(s, kp_stale_pos(s, p0));
     for k in caches.len { cache_rm(k, s, p0, p1); }
     if s == 0 { c.n_past = seq_pos_max(0) + 1; }
@@ -10649,6 +10711,7 @@ fn seq_rm(c: Context&, s: i64, p0: i64, p1: i64) {
 // streams, all of src's: dst's stream becomes a copy of src's cells of it,
 // keys and values with them.
 fn seq_cp(c: Context&, src: i64, dst: i64, p0: i64, p1: i64) {
+    if rec_on { rec::seq_cp(src, dst); }
     let from: u64 = 1 << src;
     let to: u64 = 1 << dst;
     kp_mark_stale(dst, 0);
@@ -10706,6 +10769,7 @@ fn can_shift(c: Context&, m: model::Model&) -> bool {
 // starts at the first cell freed, else at the start.
 fn seq_add(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
     guard d != 0 else { return; }
+    if rec_on { rec::seq_add(s, p0, p1, d); }
     kp_mark_stale(s, kp_stale_pos(s, if d < 0 { p0 + d } else { p0 }));
     let bit: u64 = 1 << s;
     let from = max(p0, 0);
@@ -10739,6 +10803,7 @@ fn seq_add(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
 // new one, as llama_kv_cells::pos_div records it.
 fn seq_div(c: Context&, s: i64, p0: i64, p1: i64, d: i64) {
     guard d != 1 else { return; }
+    if rec_on { rec::seq_div(s, p0, p1, d); }
     kp_mark_stale(s, 0);
     let bit: u64 = 1 << s;
     let from = max(p0, 0);
@@ -10920,9 +10985,14 @@ fn keep_first(c: Context&, m: model::Model&, s: i64, n: i64) -> i64 {
     if n >= have { return have; }
     if any_recurrent(m) {
         // a recurrent state is kept whole when it ends before n, else forgotten
-        // whole: from 0, or a cut inside it, which it cannot take back
+        // whole: from 0, or a cut inside it, which it cannot take back; with
+        // one sequence the whole memory, else that sequence's cells and state
         let r = rs_seq_pos(c, s);
-        if n <= 0 || (r >= 0 && n <= r) { clear(c); return 0; }
+        if n <= 0 || (r >= 0 && n <= r) {
+            if rec::size == 1 { clear(c); return 0; }
+            seq_rm(c, s, -1, -1);
+            return 0;
+        }
     }
     seq_rm(c, s, n, -1);
     return n;
@@ -10949,6 +11019,8 @@ fn v_trans_at(t: ggml::Tensor, k: i64, j: i64, idx: i64) -> i64 {
 // holds, of each one's stream. Those of the base caches: the sliding-window
 // layers' own free the cells out of the window.
 fn fits(seqs: const u64[:]) -> bool {
+    // a recurrent model without attention: a cell of its own for each sequence
+    guard kv_on else { return true; }
     var need: i64[..64] = [];
     for _ in n_stream { need.push(0); }
     for bits in seqs { need[stream_of(ctz(bits))]++; }
@@ -11155,15 +11227,21 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
                logits: f32[>..]&, outputs: const i32[:] = [], n_ubatch: i64 = 512) {
     guard tokens.len > 0 else { abort("decode: no tokens"); }
     embd_seq_has = 0;
-    if any_recurrent(m) || m.hp.arch == model::Arch.T5 {
+    if m.hp.arch == model::Arch.T5 {
         for s in seqs { guard s == 1 else { abort("decode: this model's cache holds one sequence"); } }
     }
     if n_stream > 1 {
-        decode_streams(c, m, tokens, pos, seqs, logits, outputs, n_ubatch);
+        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, true);
         return;
     }
     if c.embeddings {
         decode_all_outputs(c, m, tokens, pos, seqs, logits, outputs, n_ubatch);
+        return;
+    }
+    // the recurrent memory's ubatches (init_batch): split_equal, sequential but
+    // for a hybrid's unified cache
+    if rec_on {
+        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, !(has_attn_cache(c, m) && c.unified));
         return;
     }
     logits.clear();
@@ -11205,7 +11283,8 @@ fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
     var start = 0;
     var k0 = 0;
     while start < tokens.len {
-        let end = min(start + n_ubatch, tokens.len);
+        var end = min(start + n_ubatch, tokens.len);
+        if rec_on { end = split_seq_end(seqs, start, end); }
         outs.clear();
         for j in end - start { outs.push(j as i32); }
         decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
@@ -11227,15 +11306,37 @@ fn decode_all_outputs(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
     c.n_past = seq_pos_max(0) + 1;
 }
 
-// decode_seqs with a stream per sequence: ubatches of the same number of
-// tokens of each of consecutive sequences (split_equal, sequential), the
-// tokens of each in the batch's order, one sequence's after another's.
-fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                  logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64) {
+// The end of the recurrent memory's ubatch from start (split_seq): the
+// tokens whose sequences are within the last one's, at most up to end. The
+// batch's tokens of each sequence one after another: a later token that
+// split_seq would gather into the ubatch is not ported.
+fn split_seq_end(seqs: const u64[:], start: i64, end: i64) -> i64 {
+    var cur = seqs[start];
+    var e = start + 1;
+    while e < end && (seqs[e] & cur) == seqs[e] {
+        cur = seqs[e];
+        e++;
+    }
+    if e < end {
+        for k in seqs.len - e {
+            guard (seqs[e + k] & cur) != seqs[e + k] else { abort("decode: embeddings of interleaved sequences in a recurrent model: not ported yet"); }
+        }
+    }
+    return e;
+}
+
+// decode_seqs in ubatches of the same number of tokens of each of their
+// sequence sets (split_equal): the sets of the first tokens not used that
+// do not overlap (sequential: one sequence each, with consecutive ids), the
+// tokens of each in the batch's order, one set's after another's.
+fn decode_split_equal(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
+                      logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64, sequential: bool) {
     let n = tokens.len;
-    for bits in seqs {
-        guard popcount(bits) == 1 else {
-            abort("split_equal: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)");
+    if sequential {
+        for bits in seqs {
+            guard popcount(bits) == 1 else {
+                abort("split_equal: sequential split is not supported when there are coupled sequences in the input batch (you may need to use the -kvu flag)");
+            }
         }
     }
     // the row of logits of each token asked for, in outputs' order
@@ -11255,12 +11356,14 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
     var whose: i64[>..] = [];
     var row: f32[>..] = [];
     while n_used < n {
-        // the sequences: that of the first token not used, then the next one, and so on
-        var set: i64[..64] = [];
+        // the sequence sets: that of the first token not used, then the next ones
+        var set: u64[..64] = [];
+        var taken: u64 = 0;
         for i in n {
-            guard !used[i] else { continue; }
-            let sq = ctz(seqs[i]);
-            if set.len == 0 || sq == set[set.len - 1] + 1 { set.push(sq); }
+            guard !used[i] && (seqs[i] & taken) == 0 else { continue; }
+            guard !sequential || set.len == 0 || ctz(seqs[i]) == ctz(set[set.len - 1]) + 1 else { continue; }
+            set.push(seqs[i]);
+            taken |= seqs[i];
         }
         // the tokens of each not used yet, in order
         var cur: i64[..64] = [];
@@ -11272,7 +11375,7 @@ fn decode_streams(c: Context&, m: model::Model&, tokens: const i32[:], pos: cons
             var next: i64[..64] = [];
             for sl, j in set {
                 var i = cur[j];
-                while i < n && (used[i] || ctz(seqs[i]) != sl) { i++; }
+                while i < n && (used[i] || seqs[i] != sl) { i++; }
                 guard i < n else { break; }
                 next.push(i);
             }
@@ -11355,6 +11458,10 @@ struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices
                pooled: bool = false,    // a row per sequence (pools)
                n_rank: i64 = 0,         // rank pooling: the ubatch's sequences, a row each
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
+               rs_n: i64 = 1,           // the recurrent cells touched, from rs_head; the sequences; in place
+               rs_head: i64 = 0,
+               n_seqs: i64 = 1,
+               rs_in_place: bool = false,
                msa_n_ps: i64 = 0,       // minimax-m3: the positions its sparse attention spans
                kp_n_pool: i64 = 0,      // glm5-next: its k-pool indexer's pools, padded, and new ones
                kp_n_new: i64 = 0,
@@ -11437,7 +11544,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             kv_idxs_swa: ggml::NONE,
             mask: ggml::NONE,
             mask_swa: ggml::NONE,
-            s_copy: ggml::new_tensor_1d(gctx, ggml::TYPE_I32, 1),
+            s_copy: ggml::new_tensor_1d(gctx, ggml::TYPE_I32, sh.rs_n),
             attn_scale: ggml::NONE,
             pos_bucket: ggml::NONE,
             cross_embd: ggml::NONE,
@@ -11450,6 +11557,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             out_mask_swa: ggml::NONE,
         },
         rs_z: sh.rs_z,
+        rs_n: sh.rs_n,
+        rs_head: sh.rs_head,
+        n_seqs: sh.n_seqs,
+        rs_in_place: sh.rs_in_place,
         tracing: tracing,
         traced: [],
     };
@@ -11502,10 +11613,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     ggml::set_input(b.inp.mask);
     if has_swa { ggml::set_input(b.inp.mask_swa); }
     ggml::set_input(b.inp.s_copy);
-    b.inp.s_copy_main = ggml::view_1d(gctx, b.inp.s_copy, 1, 0);
-    b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, 0, ggml::nb(b.inp.s_copy, 0));
-    // get_rs_in_place: the one state is in its cell unless it is set to zero first (or reserved)
-    b.inp.s_copy_rows = ggml::view_1d(gctx, b.inp.s_copy, if b.rs_z < 0 { 0 } else { 1 }, 0);
+    b.inp.s_copy_main = ggml::view_1d(gctx, b.inp.s_copy, b.n_seqs, 0);
+    b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, b.rs_n - 1, ggml::nb(b.inp.s_copy, 0));
+    // get_rs_in_place: the gather and the move have no rows when the states are in their cells
+    b.inp.s_copy_rows = ggml::view_1d(gctx, b.inp.s_copy, if b.rs_in_place { 0 } else { b.rs_n }, 0);
     if m.hp.arch == model::Arch.T5 {
         // before an encode (a graph measured, reserved or probed) the
         // encoder's output as long as the training context, as llama.cpp's
@@ -11718,7 +11829,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     var idxs: i64[>..] = [];
     var idxs_swa: i64[>..] = [];
     var cells: i64[>..] = [];
-    for sl in n_ub_streams {
+    // a recurrent model without attention has no cells but its states'
+    for sl in if kv_on { n_ub_streams } else { 0 } {
         let a = sl * n_tps;
         let st = stream_of(ctz(seqs[a]));
         for kind in 2 {
@@ -11758,11 +11870,38 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     let has_swa = m.hp.swa_type != model::Swa.None;
     // unified: each slice of tokens attends to the rows of its sequences' cells
     // DSA's attention reads the cells with a mask, inkling2's with a bias per cell
-    let use_rows = c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 &&
+    let use_rows = kv_on && c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 &&
                    m.hp.arch != model::Arch.Inkling2;
     let n_slices = if use_rows { n_slices_of(seqs) } else { n_ub_streams };
     var rows: i32[>..] = [];
     var rows_swa: i32[>..] = [];
+    // the recurrent memory's cells for the ubatch's sequence sets, n_seq_tokens tokens each (find_slot)
+    var rs_z = -1;
+    var rs_n = 1;
+    var rs_head = 0;
+    var n_seqs = 1;
+    var rs_in_place = false;
+    if rec_on {
+        var set_bits: u64[..64] = [];
+        var set_first: i64[..64] = [];
+        var last_pos: i64[..64] = [];
+        var i = 0;
+        while i < n_tokens {
+            set_bits.push(seqs[i]);
+            set_first.push(ctz(seqs[i]));
+            var e = i;
+            // embeddings: one set, the first token's (split_seq)
+            while e < n_tokens && (seqs[e] == seqs[i] || c.embeddings) { e++; }
+            last_pos.push(pos[e - 1]);
+            i = e;
+        }
+        n_seqs = set_bits.len;
+        if !rec::find_slot(set_bits, set_first, last_pos, n_tokens / n_seqs) { abort("decode: failed to find a memory slot"); }
+        rs_z = rec::rs_z;
+        rs_n = rec::n;
+        rs_head = rec::head;
+        rs_in_place = rec::in_place(n_seqs);
+    }
     var sh = Shape {
         n_tokens: n_tokens,
         n_outputs: n_outputs,
@@ -11778,8 +11917,11 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         embd: embd.len > 0,
         pooled: pools(c),
         n_rank: if pools(c) && c.pooling == Pooling.Rank { popcount(seqs_all(seqs)) } else { 0 },
-        // the one recurrent state is set to zero before its first ubatch (find_slot's rs_z)
-        rs_z: if c.rs_has_state { -1 } else { 0 },
+        rs_z: rs_z,
+        rs_n: rs_n,
+        rs_head: rs_head,
+        n_seqs: n_seqs,
+        rs_in_place: rs_in_place,
         msa_n_ps: msa_positions(c, m),
         kp_n_pool: kp_n_pool,
         kp_n_new: kp_n_new,
@@ -11788,8 +11930,6 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         ds_hca_np: ds_hca.len[5], ds_hca_nw: ds_hca.len[2], ds_hca_nkv: ds_hca.n_kv,
         ds_lid_np: ds_lid.len[5], ds_lid_nw: ds_lid.len[2], ds_lid_nkv: ds_lid.n_kv,
     };
-    c.rs_has_state = true;
-    for q in pos { rs_pos = max(rs_pos, q); }
     if prune_shared(m.hp) {
         let n_slice_tokens = n_tokens / n_slices;
         for sl in n_slices {
@@ -11847,7 +11987,12 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             ggml::backend_set_i64(b.inp.v_idxs_swa, idxs_swa);
         }
     }
-    if any_recurrent(m) { ggml::backend_set_i32(b.inp.s_copy, [0]); }
+    if any_recurrent(m) {
+        // s_copy(i): the cell each state is read from
+        var sc: i32[>..] = [];
+        for i in b.rs_n { sc.push(rec::s_copy(i) as! i32); }
+        ggml::backend_set_i32(b.inp.s_copy, sc);
+    }
     if b.inp.pos_bucket.p != 0 {
         // a cell's position, or -1 where it is empty, seen from each token
         var buckets: i32[>..] = [];
@@ -11897,17 +12042,20 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if keep.len > 0 { ggml::backend_set_i32(b.inp.prune_keep, keep); }
     }
     var cut: f32[>..] = [];
-    // a model without attention layers (mamba, rwkv) has no rows in its graph
-    if use_rows && ggml::allocated(b.inp.rows) {
-        ggml::backend_set_i32(b.inp.rows, rows);
-        mask.clear();
-        fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal);
-        if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
-        if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
-            take_mask_rows(mask, ggml::ne(b.inp.rows, 0), take, cut);
-            set_mask(b.inp.out_mask, cut);
+    // a model without attention layers (mamba, rwkv) has no rows in its graph, one with
+    // sliding-window layers only (a tiny lfm2) those of the window's cache alone
+    if use_rows && (ggml::allocated(b.inp.rows) || (has_swa && ggml::allocated(b.inp.rows_swa))) {
+        if ggml::allocated(b.inp.rows) {
+            ggml::backend_set_i32(b.inp.rows, rows);
+            mask.clear();
+            fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal);
+            if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
+            if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
+                take_mask_rows(mask, ggml::ne(b.inp.rows, 0), take, cut);
+                set_mask(b.inp.out_mask, cut);
+            }
         }
-        if has_swa {
+        if has_swa && ggml::allocated(b.inp.rows_swa) {
             ggml::backend_set_i32(b.inp.rows_swa, rows_swa);
             mask.clear();
             fill_mask(mask, swa_cache(0), ggml::ne(b.inp.rows_swa, 0), pos, seqs, rows_swa, n_slices, false, causal);
@@ -12225,15 +12373,26 @@ fn kv_state_write(c: Context&, m: model::Model&, kind: i64, s: i64, partial: boo
     }
 }
 
-// llama_memory_recurrent::state_write: the one cell (sequence 0's), when
-// it holds a state of s (or with s < 0, any), then each layer's states.
+// llama_memory_recurrent::state_write: the cells of s (with s < 0, every
+// cell in use) and their positions and sequences, then each layer's states
+// of those cells.
 fn rs_state_write(c: Context&, m: model::Model&, s: i64, out: u8[>..]&) {
-    let held = c.rs_has_state && rs_pos >= 0 && s <= 0;
-    put_le(out, if held { 1 } else { 0 }, 4);
-    if held {
-        put_le(out, rs_pos, 4);
-        put_le(out, if s < 0 { 1 } else { 0 }, 4);
-        if s < 0 { put_le(out, 0, 4); }
+    var held: i64[>..] = [];     // the cells written, and the rows their states are in
+    var rows: i64[>..] = [];
+    for cell, i in rec::cells {
+        guard (s < 0 && !rec::is_empty(cell)) || (s >= 0 && rec::has_seq(cell, s)) else { continue; }
+        held.push(i);
+        rows.push(if cell.src >= 0 { cell.src } else { i });
+    }
+    put_le(out, held.len, 4);
+    for i in held {
+        let cell = rec::cells[i];
+        put_le(out, cell.pos, 4);
+        put_le(out, if s < 0 { popcount(cell.seqs) } else { 0 }, 4);
+        if s < 0 {
+            var b = cell.seqs;
+            while b != 0 { put_le(out, ctz(b), 4); b &= b - 1; }
+        }
     }
     put_le(out, 0, 4);   // s_trans
     put_le(out, m.hp.n_layer, 4);
@@ -12243,12 +12402,12 @@ fn rs_state_write(c: Context&, m: model::Model&, s: i64, out: u8[>..]&) {
         let row = ggml::row_size(ggml::tensor_type(r), ggml::ne(r, 0));
         put_le(out, ggml::tensor_type(r), 4);
         put_le(out, row, 8);
-        if held { put_tensor(out, r, 0, row); }
+        for k in rows { put_tensor(out, r, k * row, row); }
         let p = c.p[il];
         if p.p != 0 {
             let prow = ggml::row_size(ggml::tensor_type(p), ggml::ne(p, 0));
             put_le(out, prow, 8);
-            if held { put_tensor(out, p, 0, prow); }
+            for k in rows { put_tensor(out, p, k * prow, prow); }
         }
     }
     // every recurrent layer has its s, empty when n_embd_s is 0 (lfm2's
@@ -12259,7 +12418,7 @@ fn rs_state_write(c: Context&, m: model::Model&, s: i64, out: u8[>..]&) {
         let row = ggml::row_size(ggml::TYPE_F32, model::n_embd_s(m.hp));
         put_le(out, ggml::TYPE_F32, 4);
         put_le(out, row, 8);
-        if held && t.p != 0 { put_tensor(out, t, 0, row); }
+        if t.p != 0 { for k in rows { put_tensor(out, t, k * row, row); } }
     }
 }
 
@@ -12411,27 +12570,62 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
     return true;
 }
 
-// llama_memory_recurrent::state_read: the one cell, and each layer's states.
+// llama_memory_recurrent::state_read: the cells (for s, its cell found as
+// a ubatch's of its positions would be; for all, from cell 0 with their
+// sequences), then each layer's states into them.
 fn rs_state_read(c: Context&, m: model::Model&, s: i64, data: const u8[:], at: i64&) -> bool {
     var n_cells: i64 = 0;
     guard get_le(data, at, 4, n_cells) else { return false; }
-    guard n_cells <= 1 else {
+    guard n_cells <= rec::size else {
         write_stderr("state_read_meta: not enough cells in kv cache\n");
         return false;
     }
-    var p: i64 = -1;
-    if n_cells == 1 {
-        var n_ids: i64 = 0;
-        guard get_le(data, at, 4, p) && get_le(data, at, 4, n_ids) else { return false; }
-        if s >= 0 && n_ids != 0 {
-            write_stderr("state_read_meta: invalid seq_id-agnostic kv cell\n");
-            return false;
+    if s >= 0 {
+        rec::seq_rm(s, -1, -1);
+        if n_cells > 0 {
+            var last: i64 = -1;
+            for _ in n_cells {
+                var p: i64 = 0;
+                var n_ids: i64 = 0;
+                guard get_le(data, at, 4, p) && get_le(data, at, 4, n_ids) else { return false; }
+                if n_ids != 0 {
+                    write_stderr("state_read_meta: invalid seq_id-agnostic kv cell\n");
+                    return false;
+                }
+                last = p;
+            }
+            guard rec::find_slot([(1 as u64) << s], [s], [last], n_cells) else {
+                write_stderr("state_read_meta: failed to find available cells in kv cache\n");
+                return false;
+            }
         }
-        for _ in n_ids {
-            var q: i64 = 0;
-            guard get_le(data, at, 4, q) else { return false; }
+    } else {
+        rec::clear();
+        for i in n_cells {
+            var p: i64 = 0;
+            var n_ids: i64 = 0;
+            guard get_le(data, at, 4, p) && get_le(data, at, 4, n_ids) else { return false; }
+            rec::cells[i].pos = p;
+            for _ in n_ids {
+                var q: i64 = 0;
+                guard get_le(data, at, 4, q) else { return false; }
+                if q < 0 || q >= rec::n_seq_max {
+                    write_stderr(str("state_read_meta: invalid seq_id, ", q, " is out of range [0, ", rec::n_seq_max, ")\n"));
+                    return false;
+                }
+                rec::cells[i].seqs |= (1 as u64) << q;
+                if rec::cells[q].tail != -1 {
+                    write_stderr(str("state_read_meta: duplicate tail for seq_id ", q, " in cell ", i, " and ", rec::cells[q].tail, "\n"));
+                    return false;
+                }
+                rec::cells[q].tail = i;
+            }
         }
+        rec::head = 0;
+        rec::used = n_cells;
     }
+    for i in n_cells { rec::cells[rec::head + i].src = rec::head + i; }
+    let head = rec::head;
     var v: i64 = 0;
     var n_layer: i64 = 0;
     guard get_le(data, at, 4, v) && v == 0 && get_le(data, at, 4, n_layer) && n_layer == m.hp.n_layer else {
@@ -12450,25 +12644,25 @@ fn rs_state_read(c: Context&, m: model::Model&, s: i64, data: const u8[:], at: i
                 write_stderr(str("state_read_data: mismatched ", if pass == 0 { "r" } else { "s" }, " type or row size (layer ", il, ")\n"));
                 return false;
             }
-            if n_cells == 1 && t.p != 0 {
-                guard at + row <= data.len else { return false; }
-                ggml::backend_set_bytes(t, data[at..at + row], 0);
-                at += row;
+            if n_cells > 0 && t.p != 0 {
+                let n = n_cells * row;
+                guard at + n <= data.len else { return false; }
+                ggml::backend_set_bytes(t, data[at..at + n], head * row);
+                at += n;
             }
             let q = c.p[il];
             if pass == 0 && q.p != 0 {
                 let prow = ggml::row_size(ggml::tensor_type(q), ggml::ne(q, 0));
                 guard get_le(data, at, 8, row_ref) && row_ref == prow else { return false; }
-                if n_cells == 1 {
-                    guard at + prow <= data.len else { return false; }
-                    ggml::backend_set_bytes(q, data[at..at + prow], 0);
-                    at += prow;
+                if n_cells > 0 {
+                    let n = n_cells * prow;
+                    guard at + n <= data.len else { return false; }
+                    ggml::backend_set_bytes(q, data[at..at + n], head * prow);
+                    at += n;
                 }
             }
         }
     }
-    c.rs_has_state = n_cells == 1;
-    rs_pos = p;
     return true;
 }
 
@@ -12485,7 +12679,7 @@ fn memory_state_read(c: Context&, m: model::Model&, s: i64, partial: bool, data:
         if s < 0 { clear(c); } else { seq_rm(c, s, -1, -1); }
         return false;
     }
-    if s <= 0 { c.n_past = if has_attn_cache(c, m) { seq_pos_max(0) + 1 } else { rs_pos + 1 }; }
+    if s <= 0 { c.n_past = if has_attn_cache(c, m) { seq_pos_max(0) + 1 } else { rs_seq_pos(c, 0) + 1 }; }
     return true;
 }
 

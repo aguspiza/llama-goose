@@ -1827,12 +1827,12 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    // the port keeps one sequence in a recurrent model's cache, and in T5's
+    // the port keeps one sequence in T5's cache
     // (the model measured, before the context is fitted to it)
     if p.n_parallel > 1 {
         var peek = model::Model { .. };
         fit::load_measured(peek, p.model_path);
-        let one_seq = context::any_recurrent(peek) || peek.hp.arch == model::Arch.T5;
+        let one_seq = peek.hp.arch == model::Arch.T5;
         model::free(peek);
         if one_seq {
             log_err(str("main: this model's cache holds one sequence here: set '--batch-size' to at most '--ctx-size' (", n_ctx, ")\n"));

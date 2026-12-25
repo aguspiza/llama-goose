@@ -3,7 +3,7 @@
 //   perplexity -m model.gguf -f text.txt [-c n_ctx] [-b n_batch] [--chunks n]
 // The arguments are llama-perplexity's (common/arg; -h lists them).
 // n_batch / n_ctx chunks in a batch, a sequence each, as llama.cpp packs
-// them (one for a recurrent model or T5, whose cache holds one here).
+// them (one for T5, whose cache holds one here).
 // port-of: tools/perplexity/perplexity.cpp
 // port-of: tools/perplexity/main.cpp
 import std;
@@ -72,11 +72,11 @@ fn main() {
 
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
-    // the port keeps one sequence in a recurrent model's cache, and in T5's
+    // the port keeps one sequence in T5's cache
     if n_seq > 1 {
         var peek = model::Model { .. };
         fit::load_measured(peek, model_path);
-        let one_seq = context::any_recurrent(peek) || peek.hp.arch == model::Arch.T5;
+        let one_seq = peek.hp.arch == model::Arch.T5;
         model::free(peek);
         if one_seq { fail(str("this model's cache holds one sequence here: set '--batch-size' to at most '--ctx-size' (", n_ctx, ")")); }
     }
