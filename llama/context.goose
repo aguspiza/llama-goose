@@ -350,8 +350,17 @@ fn warn_v_padding(c: Context&, m: model::Model&) {
     }
 }
 
+fn hy4_needs_unified(c: Context&, m: model::Model&) -> bool {
+    return m.hp.arch == model::Arch.HyV4Flash && !c.unified && c.n_seq_max > 1;
+}
+
 // n_ctx 0: the model's trained context (llama_context's default).
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
+    // llama_context: the Hy4 flash pools gather their members from a single KV stream
+    if hy4_needs_unified(c, m) {
+        write_stderr("llama_context: hy_v4_flash needs a unified KV cache, the sequences share n_ctx\n");
+        c.unified = true;
+    }
     // llama_init_from_model
     if m.hp.arch == model::Arch.Grok && (c.flash_attn || c.flash_attn_auto) {
         write_stderr("llama_init_from_model: flash_attn is not compatible with Grok - forcing off\n");
@@ -459,8 +468,14 @@ fn auto_fkvr(c: Context&, m: model::Model&) -> bool {
 // rows of each sequence's cells (kv_rows_active: its graph's flash
 // attention is the fused one over rows), so that sequences can share cells.
 fn uses_kv_rows(c: Context&, m: model::Model&) -> bool {
-    return c.unified && c.fused_kv_rows && c.flash_attn && has_attn_cache(c, m) && m.hp.arch != model::Arch.T5 &&
-           m.hp.indexer_top_k == 0 && m.hp.arch != model::Arch.Inkling2;
+    return c.unified && c.fused_kv_rows && c.flash_attn && has_attn_cache(c, m) && reads_rows(m);
+}
+
+// Whether a model's attention reads a unified cache's rows: not T5's, nor
+// DSA's (a mask over the cells, llm_graph_input_attn_k_dsa), nor inkling2's
+// (a bias per cell), in every graph, the reserved ones too.
+fn reads_rows(m: model::Model&) -> bool {
+    return m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 && m.hp.arch != model::Arch.Inkling2;
 }
 
 // The fused ops resolve_probe checks: flash attention over the whole
@@ -476,7 +491,7 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
     let n_seqs = c.n_seq_max;
     let rows = op == Probe.FaRows;
     // the probe of an op other than flash attention: with flash attention over rows as resolved
-    let use_rows = if op == Probe.ConvDw { c.fused_kv_rows } else { rows };
+    let use_rows = (if op == Probe.ConvDw { c.fused_kv_rows } else { rows }) && reads_rows(m);
     let sh = Shape {
         n_tokens: n_seqs,
         n_outputs: n_seqs,
@@ -564,6 +579,14 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max,
                      embeddings: like.embeddings, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
                      v_trans: like.v_trans, .. };
+    // llama_context and llama_init_from_model (init writes their warnings): one stream for
+    // hy_v4_flash, no flash attention for Grok
+    if hy4_needs_unified(t, m) { t.unified = true; }
+    if m.hp.arch == model::Arch.Grok {
+        t.flash_attn = false;
+        t.flash_attn_auto = false;
+        t.v_trans = true;
+    }
     make_cache(t, m, n_ctx);
     var mem = Memory { gpu_model: m.gpu_weight_bytes, host_model: m.host_weight_bytes };
     let n_layer = m.hp.n_layer as i64;
@@ -613,7 +636,7 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
 // outputs n_outputs_max's; with tg, one token per sequence, each an output.
 fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
     let n_seqs = t.n_seq_max;
-    let use_rows = t.unified && t.fused_kv_rows && t.flash_attn;
+    let use_rows = t.unified && t.fused_kv_rows && t.flash_attn && reads_rows(m);
     let n_tokens = if tg { n_seqs } else { pad_to(min(t.n_ctx, t.n_ubatch), n_seqs) };
     let n_outputs = if tg { n_seqs } else if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
     // a slice for each sequence: of the rows, or a stream each
@@ -8068,17 +8091,16 @@ fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Te
                 history: ggml::Tensor, offset: i64) -> ggml::Tensor {
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
     let n_conv = m.hp.n_shortconv_l_cache as i64;
     let n_channels = ggml::ne(cur, 0);
     if dynamic_in.p != 0 { ggml::build_forward_expand(b.gf, dynamic_in); }
-    let past = ggml::view_3d(ctx, history, n_conv - 1, n_channels, 1, ggml::nb(history, 1), ggml::nb(history, 2), offset * ggml::nb(history, 1));
-    var x = ggml::transpose(ctx, ggml::reshape_3d(ctx, cur, n_channels, n_tokens, 1));
+    let past = ggml::view_3d(ctx, history, n_conv - 1, n_channels, n_seqs, ggml::nb(history, 1), ggml::nb(history, 2), offset * ggml::nb(history, 1));
+    var x = ggml::transpose(ctx, ggml::reshape_3d(ctx, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml::concat(ctx, past, x, 0);
-    // build_conv_state_store: the last l_cache - 1 columns into the state's slice
-    let n_cols = n_conv - 1;
-    let last = ggml::view_3d(ctx, x, n_cols, n_channels, 1, ggml::nb(x, 1), ggml::nb(x, 2), ggml::row_size(ggml::tensor_type(x), ggml::ne(x, 0) - n_cols));
-    let cell = ggml::view_2d(ctx, state, n_cols * n_channels, 1, ggml::nb(state, 1), offset * n_cols * ggml::element_size(state));
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, last, cell));
+    // the last l_cache - 1 columns into the state's slice
+    conv_state_store(b, state, x, n_conv - 1, offset * (n_conv - 1) * ggml::element_size(state));
     var out = ggml::ssm_conv(ctx, x, weight);
     out = ggml::reshape_2d(ctx, out, n_channels, n_tokens);
     if dynamic_in.p != 0 {
@@ -8086,7 +8108,7 @@ fn ink_convolve(b: Build&, m: model::Model&, cur: ggml::Tensor, weight: ggml::Te
         let dynamic = ggml::reshape_3d(ctx, dynamic_in, n_conv, n_heads, n_tokens);
         for lag in n_conv {
             let tap = ggml::view_3d(ctx, dynamic, 1, n_heads, n_tokens, ggml::nb(dynamic, 1), ggml::nb(dynamic, 2), lag * ggml::nb(dynamic, 0));
-            var window = ggml::view_3d(ctx, x, n_tokens, n_channels, 1, ggml::nb(x, 1), ggml::nb(x, 2), (n_conv - 1 - lag) * ggml::nb(x, 0));
+            var window = ggml::view_3d(ctx, x, n_seq_tokens, n_channels, n_seqs, ggml::nb(x, 1), ggml::nb(x, 2), (n_conv - 1 - lag) * ggml::nb(x, 0));
             window = ggml::cont(ctx, ggml::transpose(ctx, window));
             window = ggml::reshape_3d(ctx, window, n_channels / n_heads, n_heads, n_tokens);
             let term = ggml::reshape_2d(ctx, ggml::mul(ctx, window, tap), n_channels, n_tokens);
@@ -8145,7 +8167,7 @@ fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let n_embd_k_gqa = n_embd_head * n_head_kv;
         let state = c.r[il];
         var history = build_rs(b, state, model::n_embd_r(hp));
-        history = ggml::reshape_3d(ctx, history, hp.n_shortconv_l_cache as i64 - 1, hp.n_sconv_channels, 1);
+        history = ggml::reshape_3d(ctx, history, hp.n_shortconv_l_cache as i64 - 1, hp.n_sconv_channels, b.n_seqs);
         let inpSA = cur;
         var in0 = cur;
         var in1 = cur;
@@ -8227,11 +8249,17 @@ fn build_inkling2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 // llm_graph_input_la::set_input (one sequence): the ALiBi-like slope of each
 // head, and the decays as exponents, from the positions relative to the
 // ubatch's first.
-fn set_la_inputs(b: Build&, m: model::Model&, pos: const i64[:]) {
+fn set_la_inputs(b: Build&, m: model::Model&, pos: const i64[:], seqs: const u64[:]) {
     let n_head = m.hp.n_head[0] as i64;
     let n_tokens = pos.len;
-    var p0 = pos[0];
-    for p in pos { p0 = min(p0, p); }
+    let n_seqs = b.n_seqs;
+    let nst = n_tokens / n_seqs;
+    // each token's sequence by its index among the ubatch's (seq_idx, the ids in order), its lowest position
+    let all = seqs_all(seqs);
+    fn seq_idx(t: i64) -> i64 { popcount(all & (((1 as u64) << ctz(seqs[t])) - 1)) }
+    var p0: i64[..64] = [];
+    for _ in popcount(all) { p0.push(rec::POS_MAX); }
+    for t in n_tokens { p0[seq_idx(t)] = min(p0[seq_idx(t)], pos[t]); }
     var slopes: f32[>..] = [];
     let nh: f32 = n_head;
     let two: f32 = 2.0;
@@ -8242,30 +8270,43 @@ fn set_la_inputs(b: Build&, m: model::Model&, pos: const i64[:]) {
         slopes.push(start * pow(ratio, hf));
     }
     if ggml::allocated(b.inp.la_slopes) { ggml::backend_set_f32(b.inp.la_slopes, slopes); }
+    // written at each token's sequence index, as llama.cpp's llm_graph_input_la
     var q_decay: f32[>..] = [];
     var k_decay: f32[>..] = [];
-    for i in n_tokens {
-        let pos_rel = pos[i] - p0;
-        for h in n_head {
-            q_decay.push(-slopes[h] * (pos_rel + 1));
-            k_decay.push(-slopes[h] * (n_tokens - pos_rel - 1));
+    q_decay.resize(n_tokens * n_head, 0.0);
+    k_decay.resize(n_tokens * n_head, 0.0);
+    for sq in n_seqs {
+        for i in nst {
+            let t = sq * nst + i;
+            let pos_rel = pos[t] - p0[seq_idx(t)];
+            for h in n_head {
+                let at = seq_idx(t) * n_head * nst + i * n_head + h;
+                q_decay[at] = -slopes[h] * (pos_rel + 1);
+                k_decay[at] = -slopes[h] * (nst - pos_rel - 1);
+            }
         }
     }
     if ggml::allocated(b.inp.la_q_decay) { ggml::backend_set_f32(b.inp.la_q_decay, q_decay); }
     if ggml::allocated(b.inp.la_k_decay) { ggml::backend_set_f32(b.inp.la_k_decay, k_decay); }
     var diag: f32[>..] = [];
-    for h in n_head {
-        for j in n_tokens {
-            for i in n_tokens {
-                let index = (pos[j] - p0) - (pos[i] - p0);
-                diag.push(if index >= 0 { -slopes[h] * index } else { NEG_INF });
+    diag.resize(n_seqs * n_head * nst * nst, 0.0);
+    for sq in n_seqs {
+        for h in n_head {
+            for j in nst {
+                let tj = sq * nst + j;
+                let rel_j = pos[tj] - p0[seq_idx(tj)];
+                for i in nst {
+                    let ti = sq * nst + i;
+                    let index = rel_j - (pos[ti] - p0[seq_idx(tj)]);
+                    diag[seq_idx(tj) * n_head * nst * nst + h * nst * nst + j * nst + i] = if index >= 0 { -slopes[h] * index } else { NEG_INF };
+                }
             }
         }
     }
     if ggml::allocated(b.inp.la_diag_decay) { ggml::backend_set_f32(b.inp.la_diag_decay, diag); }
 }
 
-// minimax-01's lightning attention layer (one sequence): Q, K and V from one
+// minimax-01's lightning attention layer: Q, K and V from one
 // product through SiLU; the state's contribution decayed, the batch's own
 // causal part with decays per pair of tokens, the new state the old one
 // decayed plus the batch's keys and values; then a norm and a sigmoid gate.
@@ -8273,6 +8314,8 @@ fn build_lightning_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let nst = n_tokens / n_seqs;
     let n_head = hp.n_head[0] as i64;
     let n_embd_head = hp.n_embd_head_v as i64;
     let n_layer = hp.n_layer as i64;
@@ -8281,17 +8324,17 @@ fn build_lightning_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     ggml::build_forward_expand(b.gf, conv_state_all);
     let slope_scale = (1.0 - 1.0 * il / (n_layer - 1) + 1e-5) as f32;
     let slope_rate = ggml::scale(ctx, b.inp.la_slopes, slope_scale);
-    let cur = ggml::reshape_4d(ctx, cur_in, ggml::ne(cur_in, 0), n_tokens, 1, 1);
+    let cur = ggml::reshape_4d(ctx, cur_in, ggml::ne(cur_in, 0), nst, 1, n_seqs);
     var qkv_all = mm(b, ly.wqkv, cur);
     qkv_all = ggml::silu(ctx, qkv_all);
-    qkv_all = ggml::reshape_4d(ctx, qkv_all, n_embd_head * 3, n_head, n_tokens, 1);
+    qkv_all = ggml::reshape_4d(ctx, qkv_all, n_embd_head * 3, n_head, nst, n_seqs);
     let es = ggml::element_size(qkv_all);
-    let q = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 0);
-    let k = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), es * n_embd_head);
-    let v = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, n_tokens, 1, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 2 * es * n_embd_head);
+    let q = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, nst, n_seqs, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 0);
+    let k = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, nst, n_seqs, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), es * n_embd_head);
+    let v = ggml::view_4d(ctx, qkv_all, n_embd_head, n_head, nst, n_seqs, ggml::nb(qkv_all, 1), ggml::nb(qkv_all, 2), ggml::nb(qkv_all, 3), 2 * es * n_embd_head);
     let la_states_all = c.s[il];
     let state = build_rs(b, la_states_all, model::n_embd_s(hp));
-    let kv_old = ggml::reshape_4d(ctx, state, n_embd_head, n_embd_head, n_head, 1);
+    let kv_old = ggml::reshape_4d(ctx, state, n_embd_head, n_embd_head, n_head, n_seqs);
     let q_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_q_decay, slope_scale));
     let k_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_k_decay, slope_scale));
     let diag_decay = ggml::exp(ctx, ggml::scale(ctx, b.inp.la_diag_decay, slope_scale));
@@ -8306,7 +8349,7 @@ fn build_lightning_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let qkv_diag = ggml::mul_mat(ctx, v_trans, qk);
     var qkv = ggml::add(ctx, qkv_none_diag, qkv_diag);
     ggml::build_forward_expand(b.gf, qkv);
-    let slopes_neg = ggml::scale(ctx, slope_rate, -1.0 * n_tokens);
+    let slopes_neg = ggml::scale(ctx, slope_rate, -1.0 * nst);
     let block_decay = ggml::exp(ctx, slopes_neg);
     let block_decay_3d = ggml::reshape_3d(ctx, block_decay, 1, 1, n_head);
     let kv_old_s = ggml::mul(ctx, kv_old, block_decay_3d);
@@ -8314,7 +8357,8 @@ fn build_lightning_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let k_after_decay_trans = ggml::cont(ctx, ggml::permute(ctx, k_after_decay, 1, 2, 0, 3));
     let kv_cur = ggml::mul_mat(ctx, k_after_decay_trans, v_trans);
     let kv_new = ggml::add(ctx, kv_old_s, kv_cur);
-    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, kv_new, ggml::view_1d(ctx, la_states_all, model::n_embd_s(hp), 0)));
+    ggml::build_forward_expand(b.gf, ggml::cpy(ctx, kv_new, ggml::view_1d(ctx, la_states_all, model::n_embd_s(hp) * n_seqs,
+                                                                         b.rs_head * model::n_embd_s(hp) * ggml::element_size(la_states_all))));
     qkv = ggml::cont(ctx, ggml::permute(ctx, qkv, 0, 2, 1, 3));
     qkv = ggml::reshape_4d(ctx, qkv, ggml::ne(qkv, 0) * ggml::ne(qkv, 1), ggml::ne(qkv, 2), 1, ggml::ne(qkv, 3));
     let qkv_norm = build_norm_rms(b, m, qkv, ly.attn_norm_2, il);
@@ -8336,11 +8380,13 @@ fn build_minimax_01(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     var inpL = inp_embd(b, m);
     b.inp.la_slopes = ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_head);
     ggml::set_input(b.inp.la_slopes);
-    b.inp.la_q_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, n_tokens, 1);
+    let n_seqs = b.n_seqs;
+    let nst = n_tokens / n_seqs;
+    b.inp.la_q_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, nst, n_seqs);
     ggml::set_input(b.inp.la_q_decay);
-    b.inp.la_k_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, n_tokens, 1);
+    b.inp.la_k_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, 1, n_head, nst, n_seqs);
     ggml::set_input(b.inp.la_k_decay);
-    b.inp.la_diag_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_tokens, n_tokens, n_head, 1);
+    b.inp.la_diag_decay = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, nst, nst, n_head, n_seqs);
     ggml::set_input(b.inp.la_diag_decay);
     for il in n_layer {
         let ly = m.layers[il];
@@ -11869,9 +11915,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     let has_swa = m.hp.swa_type != model::Swa.None;
     // unified: each slice of tokens attends to the rows of its sequences' cells
-    // DSA's attention reads the cells with a mask, inkling2's with a bias per cell
-    let use_rows = kv_on && c.unified && c.fused_kv_rows && m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 &&
-                   m.hp.arch != model::Arch.Inkling2;
+    let use_rows = kv_on && c.unified && c.fused_kv_rows && reads_rows(m);
     let n_slices = if use_rows { n_slices_of(seqs) } else { n_ub_streams };
     var rows: i32[>..] = [];
     var rows_swa: i32[>..] = [];
@@ -12030,7 +12074,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
         ggml::backend_set_f32(b.inp.attn_scale, scales);
     }
-    if b.inp.la_slopes.p != 0 { set_la_inputs(b, m, pos); }
+    if b.inp.la_slopes.p != 0 { set_la_inputs(b, m, pos, seqs); }
     var mask: f32[>..] = [];
     let alibi = m.hp.f_max_alibi_bias > 0.0;
     let pruned = b.inp.prune_ids.p != 0;

@@ -1657,7 +1657,9 @@ states from the head on. Each recurrent builder works on `[.., n_seq_tokens,
 n_seqs]`: lfm2's short convolution, mamba and mamba2 (with falcon-h1,
 granite-hybrid, jamba and nemotron-h), the gated delta nets (qwen35,
 qwen3next, zonos3, clover), KDA (kimi, bailingmoe3), plamo2, raon1, zaya1,
-qwen4exp's PLE convolution, and rwkv6 and rwkv7. A batch splits as
+qwen4exp's PLE convolution, inkling2's convolutions, minimax-01's lightning
+attention (its decays per sequence, written at each sequence's index in
+the ubatch as llama.cpp writes them), and rwkv6 and rwkv7. A batch splits as
 llama.cpp splits it: `split_equal`, sequential for a pure recurrent memory
 and for a hybrid with a stream per sequence, not for a hybrid's unified
 cache; `split_seq` with embeddings. A model without attention layers has no
@@ -1680,14 +1682,40 @@ Compared on the 30 recurrent tiny models of test-llama-archs:
 - `tools/parallel -np 2 -ns 4` and `-np 4`, the responses (llama-parallel
   writes them to stderr): 29/30. kimi-linear is the other, where
   llama-parallel fails an assertion (`ggml_can_repeat`) and the port answers.
-- With `-kvu`, np 2 and 4: 26/30. kimi-k31 (also topk8) and mistral-large4
-  (also topk8) fail on the port's main branch too. Their DSA indexer with
-  several sequences in one unified cache is not ported, and mistral-large4
-  is not recurrent at all.
-- `tools/batched -np 2 -kvu`: 24/30. Besides those four, qwen4exp (also
-  topk8): llama.cpp fails an assertion there (its PLE n-gram embeddings do
-  not take tokens shared by several sequences), and the port stops with
-  the same message.
+- With `-kvu`, np 2 and 4: 26/30 at first. kimi-k31 (also topk8) and
+  mistral-large4 (also topk8) failed on the port's main branch too, recurrent
+  or not. The DSA attention reads a dense mask over the cells, in every
+  graph (`llm_graph_input_attn_k_dsa`). The port's decoding did, but its
+  reserved graphs gave those models the rows of a unified cache. Now one
+  test (`reads_rows`) decides for every graph. deepseek32, dots3note,
+  glm-dsa, mistral-large4, kimi-k31, glm5-next and xing4_0 (with and
+  without topk8) then give llama-parallel's responses with and without
+  `-kvu`.
+- inkling2 and minimax-01, recurrent too, were not in the first list:
+  np 1, 2 and 4 and `-kvu`, the same.
+- Over all 170 tiny models, two more were found, neither of them recurrent.
+  grok with `-kvu` stopped: the context measured for the fit kept flash
+  attention, which `llama_init_from_model` turns off for Grok. hy_v4_flash
+  with a stream per sequence failed an assertion: llama.cpp makes its
+  cache unified there, with a warning ("needs a unified KV cache"), and now
+  the port does too. Both now give llama-parallel's responses and lines.
+  Besides kimi-linear, the rest that differ are dream, llada and rnd1
+  (diffusion, not ported); gpt2, mpt and starcoder, where both sides fail
+  the same assertion; and deepseek4 and deepseek41 with `-kvu` (their
+  compressed caches with several sequences in one cache, not ported). With
+  `-np 4`, moshi differs: every layer of it has a window, and the port's
+  check that a batch fits does not count the cells the window hides, as
+  llama.cpp's does. Its streams of 256 cells then seem too small for the
+  prompts, and the port retries with smaller batches until it fails.
+- `tools/batched -np 2 -kvu` on minimax-01: llama-batched fails an
+  assertion (`set_rows`, an index out of range) and the port answers. On
+  mamba and mamba2, both fail (coupled sequences need the non-sequential
+  split a pure recurrent memory does not make); only how much of stdout
+  llama.cpp writes first changes from run to run.
+- `tools/batched -np 2 -kvu`: qwen4exp (also topk8) is the exception.
+  llama.cpp fails an assertion there (its PLE n-gram embeddings do not take
+  tokens shared by several sequences), and the port stops with the same
+  message.
 
 On real models, against llama.cpp's programs:
 
