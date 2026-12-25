@@ -2911,6 +2911,9 @@ file (Mamba 130M) and a directory (Qwen3 0.6B), plus the download cache's
   makes room. The statuses after each step are the same, and so are the
   router's 16 log lines (but for the ports).
 - `GET /props` without `?model=`: the same but for `build_info`.
+- `GET /models/sse` while a model is loaded and unloaded: the same events
+  (`model_status`, then `status_change` loaded with the child's info, and
+  unloaded with its exit code), but for the info's `created`.
 
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,

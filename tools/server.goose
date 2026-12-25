@@ -22,7 +22,7 @@
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
 // port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, get_shareable_prefix, the slot's choice, select_donor)
 // port-of: tools/server/server-stream.cpp
-// port-of: tools/server/server-models.cpp (the router: its models, load, unload, the proxy, the children's monitor; not downloads, /models/sse, spawn or remove) tools/server/server-models-sched.cpp (--models-max, without memory accounting)
+// port-of: tools/server/server-models.cpp (the router: its models, load, unload, the proxy, the children's monitor, /models/sse; not downloads, spawn or remove) tools/server/server-models-sched.cpp (--models-max, without memory accounting)
 // port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
 import os;
@@ -9175,7 +9175,65 @@ fn load_model(i: i64) -> u8[>..] {
     }
     rmodels[i].child = child;
     rmodels[i].stopping = false;
+    notify_sse("model_status", rname(i), "{\"status\":\"loading\"}");
     return "";
+}
+
+// GET /models/sse's clients (server_models_sse, without a replay in router
+// mode): each event {"model":...,"event":...,"data":...} sent to them all
+var sse_subs: Waiting[>..] = [];
+
+fn notify_sse(event: const u8[:], model: const u8[:], data: const u8[:]) {
+    guard sse_subs.len > 0 else { return; }
+    var o: u8[>..] = [];
+    o.append("data: {");
+    ks(o, "model", model);
+    ks(o, "event", event);
+    if data.len > 0 { kraw(o, "data", data); }
+    o.append("}\n\n");
+    // the reply of the request being served, put back after
+    let saved_to = reply_to;
+    let saved_piece = reply_piece;
+    let saved_job = reply_job;
+    let saved_begun = begun;
+    let saved_head = copy(head_msg);
+    var k = 0;
+    while k < sse_subs.len {
+        reply_to = sse_subs[k].reply;
+        reply_piece = sse_subs[k].piece;
+        reply_job = sse_subs[k].job;
+        begun = true;
+        if reply_part(o, false) { k++; continue; }
+        http::shared_release(blob_of(sse_subs[k].job));
+        sse_subs[k] = sse_subs[sse_subs.len - 1];
+        sse_subs.pop();
+    }
+    reply_to = saved_to;
+    reply_piece = saved_piece;
+    reply_job = saved_job;
+    begun = saved_begun;
+    head_msg = copy(saved_head);
+}
+
+// GET /models/sse: the stream begun, the client kept for the events to come
+fn route_models_sse(w: Waiting) -> bool {
+    reply_head(200, "text/event-stream", -1);
+    guard reply_part("", false) else { return false; }
+    sse_subs.push(w);
+    return true;
+}
+
+// the clients' streams ended (the router stops)
+fn end_sse() {
+    for w in sse_subs {
+        reply_to = w.reply;
+        reply_piece = w.piece;
+        reply_job = w.job;
+        begun = true;
+        reply_part("", true);
+        http::shared_release(blob_of(w.job));
+    }
+    sse_subs.clear();
 }
 
 // The queue of the models requests wait for (server_models_sched's queue).
@@ -9301,8 +9359,9 @@ fn poll_children() -> bool {
         srv_log("run", str("instance name=", rname(i), " exited with status ", code));
         rmodels[i].child = -1;
         rmodels[i].status = RStatus.Unloaded;
-        rmodels[i].exit_code = if rmodels[i].stopping { 0 } else { code };
+        rmodels[i].exit_code = code;
         rmodels[i].stopping = false;
+        notify_sse("status_change", rname(i), str("{\"status\":\"unloaded\",\"exit_code\":", code, "}"));
         rfree(rmodels[i].info);
         rmodels[i].info = Run {};
         rset(rmodels[i].out, "");
@@ -9341,11 +9400,20 @@ fn child_line(i: i64, line: const u8[:]) {
             }
             o.push('}');
             rset(rmodels[i].info, o);
+            notify_sse("status_change", rname(i), str("{\"status\":\"loaded\",\"info\":", o, "}"));
+        } else {
+            notify_sse("status_change", rname(i), "{\"status\":\"loaded\"}");
         }
     } else if state == "loading" {
         rmodels[i].status = RStatus.Loading;
+        var d: u8[>..] = [];
+        d.append("{\"status\":\"loading\"");
+        if payload >= 0 && !jdoc::is_null(payload) { d.append(",\"progress\":"); jdoc::dump(d, payload); }
+        d.push('}');
+        notify_sse("status_change", rname(i), d);
     } else if state == "sleeping" {
         rmodels[i].status = RStatus.Sleeping;
+        notify_sse("status_change", rname(i), "{\"status\":\"sleeping\"}");
     }
 }
 
@@ -9446,6 +9514,7 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     fn body() {
         if get && (path == "/models" || path == "/v1/models") { route_router_models(); }
         else if get && path == "/props" && query_param("model").len == 0 { route_router_props(); }
+        else if get && path == "/models/sse" { keep = route_models_sse(w); }
         else if post && path == "/models/load" { route_models_load(); }
         else if post && path == "/models/unload" { route_models_unload(); }
         else if is_proxied(method, path) { keep = route_proxy(w, post); }
@@ -9533,6 +9602,7 @@ fn router_engine(box: http::Box) {
         serve_rwaits();
         reap_proxies();
     }
+    end_sse();
     // unload_all: every child asked to exit, then waited for
     for i in rmodels.len { if rmodels[i].child >= 0 { unload_model(i); } }
     while any_child() { poll_children(); sleep_ms(10); }
