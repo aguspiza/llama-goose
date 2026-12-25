@@ -2996,9 +2996,12 @@ bytes of the weights, the cache and the compute buffers
 as llama-server's through a sleep and a wake, and the first one a client
 gets after the load the same bytes but for `created`, with Qwen3 0.6B,
 Mamba 130M and Gemma 3 4B (whose sliding-window layers have a cache of
-their own). The port does not answer it yet while the model first loads
-(503, as every route but `/health`), where llama-server streams the
-progress. A router's child now sends that memory with `ready`, and the
+their own). While the model first loads the workers let `/models/sse`
+through (every other route but `/health` answers 503, as llama-server's
+middleware does), and the clients that come are taken at each progress
+report: a client from the start, through the load, a sleep and a wake,
+gets the same 10 events as llama-server's, byte for byte but for
+`created`. A router's child now sends that memory with `ready`, and the
 router passes it on in its own `status_change`, as llama-server's does.
 
 ### Images (--mmproj)

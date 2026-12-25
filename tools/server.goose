@@ -4081,6 +4081,7 @@ fn vocab_texts(n: i64) -> u64 {
 }
 
 thread_fn draft_worker() {
+    loading_poll = false;       // the engine's box is the main thread's
     loop {
         let init = qget<DraftInit>();
         guard init.path.len > 0 else { return; }        // the server stops while it sleeps
@@ -8514,7 +8515,8 @@ fn route(cx) {
         http::end(cx.out);
         return;
     }
-    if net::ready() == 0 {
+    // while the model loads only /models/sse goes on, for its progress
+    if net::ready() == 0 && !(method == "GET" && path == "/models/sse") {
         answer(cx.out, 503, JSON_TYPE, "{\"error\":{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\"}}");
         return;
     }
@@ -10087,7 +10089,32 @@ fn load_progress(stage: LoadStage, v: f32) {
     jdoc::put_f32(o, v);
     o.push('}');
     if managed { notify_to_router("loading", o); } else { notify_status("loading", str("\"progress\":", o)); }
+    poll_loading_clients();
 }
+// While the model first loads, the engine's box: the /models/sse clients that
+// come meanwhile (the workers let them through) are served at each report,
+// as llama-server streams them the loading.
+var loading_box = http::Box { .. };
+var loading_jobs = plod::Jobs<Job> { .. };
+var loading_poll = false;
+
+fn poll_loading_clients() {
+    guard loading_poll else { return; }
+    http::mail_take(loading_box) { key, tag, bytes => plod::lane_job(loading_jobs, bytes) { u, a => subscribe_loading(u, a); }; };
+}
+
+// a /models/sse client while the model loads (the only request the workers send then)
+fn subscribe_loading(u: Job.Request, a: plod::Asked<Job>&) {
+    a.replied = true;
+    http::shared_release(u.req);
+    guard http::mail_live(a.reply) else { return; }
+    reply_to = a.reply;
+    reply_piece = a.piece;
+    reply_job = a.job;
+    begun = false;
+    route_models_sse_single();
+}
+
 fn text_progress(v: f32) { load_progress(LoadStage.Text, v); }
 fn spec_progress(v: f32) { load_progress(LoadStage.Spec, v); }
 fn mmproj_progress(v: f32) { load_progress(LoadStage.Mmproj, v); }
@@ -10138,7 +10165,10 @@ fn main() {
     let http_thread = thread_spawn(http_main, cfg, app);
     log(str("main: server is listening on http://", cfg.address, ":", cfg.port));
     notify_status("loading", "");
+    loading_box = box;
+    loading_poll = !managed;
     setup();
+    loading_poll = false;
     net::set_ready();
     log("main: model loaded");
     var info: u8[>..] = [];
