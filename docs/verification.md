@@ -2872,6 +2872,50 @@ last bits of its logits; in a test build that decoded one slot per batch,
 four requests at once gave the responses of the same four served one after
 another.
 
+### Router mode (no model given)
+
+A server given no model is a router ([ADR 0025](../decisions/0025-router-proxies-in-threads.md)).
+It lists the models of the download cache, of `--models-dir` and of
+`--models-preset`: each is a preset (`common/preset.goose`, ported from
+`common/preset.cpp`), with the router's own options over it. Each model's
+command line comes from its preset: its options in the order of their
+first names, each under its last one, with `--host`, `--port`, `--alias`
+and `--log-colors` set. A model is loaded on `POST /models/load`, or when a
+request names it (unless `--no-models-autoload` or `?autoload=false`).
+Loading starts the port's own server as a child, which:
+
+- reports `ready` on its stdout;
+- writes its log to stderr, which the router prints after `[port]`;
+- exits on the router's command or when its stdin closes.
+
+The requests that name a model pass on to its child, the response coming
+back as it is made. With `--models-max`, the queue and the eviction of the
+idle model used longest ago are llama-server's.
+
+Compared with llama-server's router, on a `--models-dir` holding a single
+file (Mamba 130M) and a directory (Qwen3 0.6B), plus the download cache's
+7 models, with `-t 4 -c 2048`:
+
+- `GET /models`: the same entries (ids, statuses, arguments, presets,
+  sources, `context_length`), but for the times, the program's path and
+  the ports.
+- 18 requests, the same responses:
+  - the errors: a model not named, not found, not loaded with
+    `autoload=false`, already running, not running;
+  - `/models/load`, a chat, a streamed completion, `/tokenize`, `/props`
+    of a model;
+  - a model loaded by the request that names it;
+  - `/models/unload`, and each model's entry after each step.
+- With `--models-max 1`: a request for a second model queues, the first is
+  evicted, the second loads and answers, and a load of the first then
+  makes room. The statuses after each step are the same, and so are the
+  router's 16 log lines (but for the ports).
+- `GET /props` without `?model=`: the same but for `build_info`.
+
+Every 404 now has the body of llama-server's error handler,
+`{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,
+as `httplib` replaces any 404's body.
+
 ### Images (--mmproj)
 
 With an mmproj the server reads images as llama-server does: a chat

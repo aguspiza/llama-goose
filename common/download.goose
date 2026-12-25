@@ -10,7 +10,7 @@
 // Not ported: the cache's lock files (two programs downloading the same
 // file at once), downloads from a plain URL (-mu), Docker registries, the
 // repository's preset.ini and the speculative-decoding sidecars.
-// port-of: common/download.cpp (common_download_get_hf_plan, find_best_model, find_best_sibling, get_gguf_split_info, common_download_file_single_online), common/hf-cache.cpp, common/arg.cpp (common_models_handler_apply), common/common.cpp (common_get_model_endpoint)
+// port-of: common/download.cpp (common_download_get_hf_plan, find_best_model, find_best_sibling, get_gguf_split_info, common_download_file_single_online, common_list_cached_models, common_download_resolve_path), common/hf-cache.cpp, common/arg.cpp (common_models_handler_apply), common/common.cpp (common_get_model_endpoint)
 import std;
 import os;
 import .jdoc;
@@ -299,6 +299,74 @@ fn cached_files(repo_path: const u8[:]) {
             }
         };
     }
+}
+
+// is_valid_repo_id: owner/name of [A-Za-z0-9_], a [/.-] between two of them, one '/'
+fn is_valid_repo_id(r: const u8[:]) -> bool {
+    guard r.len > 0 && r.len <= 256 else { return false; }
+    var slash = 0;
+    var special = true;
+    for c in r {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { special = false; }
+        else if c == '/' || c == '.' || c == '-' {
+            guard !special else { return false; }
+            if c == '/' { slash++; }
+            special = true;
+        } else { return false; }
+    }
+    return !special && slash == 1;
+}
+
+// common_list_cached_models: each cached repository's models (a file that
+// is the first of its split, with a tag, not a sidecar), "repo:tag" a line
+// each, once, in the cache's order.
+fn cached_models(out: u8[>..]&) {
+    let cache = cache_dir();
+    var repos: u8[>..] = [];
+    guard is_dir(cache) && list_dir(cache, repos) else { return; }
+    each_split(repos, '\n') { if it.len > 0 { cached_repo_models(cache, it, out); } };
+    files.clear();
+}
+
+// A cache folder's models into out, those not there yet.
+fn cached_repo_models(cache: const u8[:], folder: const u8[:], out: u8[>..]&) {
+    guard starts_with(folder, "models--") && is_dir(str(cache, "/", folder, "/snapshots")) else { return; }
+    var repo: u8[>..] = [];
+    var i = "models--".len;
+    while i < folder.len {
+        if i + 1 < folder.len && folder[i] == '-' && folder[i + 1] == '-' { repo.push('/'); i += 2; } else { repo.push(folder[i]); i++; }
+    }
+    guard is_valid_repo_id(repo) else { return; }
+    files.clear();
+    cached_files(str(cache, "/", folder));
+    for f in files {
+        let sp = split_info(get(f.path));
+        let prefix = get(sp.prefix);
+        guard sp.index == 1 && sp.tag.n > 0 else { continue; }
+        guard find(prefix, "mmproj") < 0 && find(prefix, "mtp-") < 0 && find(prefix, "dflash-") < 0 &&
+              find(prefix, "eagle3-") < 0 && find(prefix, "dspark-") < 0 else { continue; }
+        let line = str(repo, ":", get(sp.tag));
+        var dup = false;
+        each_split(out, '\n') { if it == line { dup = true; } };
+        guard !dup else { continue; }
+        out.append(line);
+        out.push('\n');
+    }
+}
+
+// common_download_resolve_path: the cached file of a model (repo[:tag]) the
+// way -hf picks it, without the network; "" if it is not in the cache.
+fn cached_path(repo_tag: const u8[:]) -> u8[>..] {
+    var repo = str(repo_tag);
+    var tag: u8[>..] = [];
+    let c = rfind(repo_tag, ":");
+    if c >= 0 { repo.resize(c, 0); tag.append(repo_tag[c + 1..]); }
+    files.clear();
+    cached_files(str(cache_dir(), "/", repo_folder(repo)));
+    let i = best_model(tag);
+    let path = if i >= 0 { str(get(files[i].local)) } else { str("") };
+    files.clear();
+    return path;
 }
 
 // A GGUF file name's split parts and quant: llama.cpp's gguf_split_info.

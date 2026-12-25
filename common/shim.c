@@ -194,3 +194,12 @@ int64_t arg_dir_sep(void) { return '\\'; }
 int64_t arg_hardware_concurrency(void) { return (int64_t) sysconf(_SC_NPROCESSORS_ONLN); }
 int64_t arg_dir_sep(void) { return '/'; }
 #endif
+
+// std::filesystem's preferred separator: what joining a directory and a name puts between them.
+int64_t lg_path_sep(void) {
+#ifdef _WIN32
+    return '\\';
+#else
+    return '/';
+#endif
+}

@@ -185,6 +185,13 @@ root struct Params {
     endpoint_props: bool = false,       // only POST /props, not GET
     media_path: u8[>..] = [],
     slot_save_path: u8[>..] = [],       // --slot-save-path, ending with a separator
+    kv_unified_per_slot: i64 = 0,       // max context per parallel slot; 0 = unset
+    models_dir: u8[>..] = [],           // the router's: a directory of models,
+    models_preset: u8[>..] = [],        // an INI file of presets,
+    models_max: i64 = 4,                // the most models loaded at once (0: no limit),
+    models_memory_margin: i64 = 0,      // MiB kept free per device (0: no memory accounting),
+    models_autoload: bool = true,       // a model a request names loaded for it
+    log_colors: i64 = -1,               // --log-colors: 1 on, 0 off, -1 auto (the port's logs have no colors)
 }
 
 var params = Params { .. };
@@ -1152,6 +1159,17 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         SpecNgramSizeN => { invalid("the argument has been removed. use the respective --spec-ngram-*-size-n"); },
         SpecNgramSizeM => { invalid("the argument has been removed. use the respective --spec-ngram-*-size-m"); },
         SpecNgramMinHits => { invalid("the argument has been removed. use the respective --spec-ngram-*-min-hits"); },
+        ModelsDir => { params.models_dir.clear(); params.models_dir.append(v); },
+        LogColors => {
+            if is_truthy(v) { params.log_colors = 1; }
+            else if is_falsey(v) { params.log_colors = 0; }
+            else if is_autoy(v) { params.log_colors = -1; }
+            else { invalid(str("error: unknown value for --log-colors: '", v, "'\n")); }
+        },
+        ModelsPreset => { params.models_preset.clear(); params.models_preset.append(v); },
+        ModelsMax => { params.models_max = n; },
+        ModelsMemoryMargin => { params.models_memory_margin = n; },
+        ModelsAutoload => { params.models_autoload = b; },
         _ => { invalid("not ported"); },
     }
 }
@@ -1205,6 +1223,14 @@ var usage_text: u8[>..] = [];
 
 // common_params_parse: false after printing why the arguments are invalid.
 // Before calling it a program may change params' defaults, which -h shows.
+// common_params_parser_init: the options of a program, without parsing
+fn init_options(ex: Example) {
+    ex_cur = ex;
+    text.clear();
+    opts.clear();
+    add_options(ex);
+}
+
 fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
     // common_init: ggml's messages as common_log shows them, before the
     // options (-ngl asks for the devices)
@@ -1225,10 +1251,7 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
         _ => {},
     }
     params.use_color = console::tty_can_use_colors();
-    ex_cur = ex;
-    text.clear();
-    opts.clear();
-    add_options(ex);
+    init_options(ex);
 
     var failed = false;
     var exit_code = 0;

@@ -22,6 +22,7 @@
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
 // port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, get_shareable_prefix, the slot's choice, select_donor)
 // port-of: tools/server/server-stream.cpp
+// port-of: tools/server/server-models.cpp (the router: its models, load, unload, the proxy, the children's monitor; not downloads, /models/sse, spawn or remove) tools/server/server-models-sched.cpp (--models-max, without memory accounting)
 // port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
 import os;
@@ -61,12 +62,14 @@ import common.number;
 import common.chat_render;
 import common.chat_peg;
 import common.chat_apply;
+import common.preset;
 import mtmd from "../mtmd";
 import net from "./net";
 import stash from "./stash";
 import http from "github.com/kaitk/goose-http@v0.5.16";
 import http.shared;
 import plod from "github.com/kaitk/plod@067b57c804435ea9479d58ba55e3cc103788a151";
+import proc from "./proc";
 
 let BUILD_INFO = "b0-goose";
 
@@ -4765,6 +4768,11 @@ fn send_final() {
 fn respond_json(data: const u8[:]) { respond_with(200, "application/json; charset=utf-8", data); }
 
 fn respond_error(kind: ErrorKind, msg: const u8[:]) {
+    // httplib's error handler: every 404's body replaced by this one
+    if error_code(kind) == 404 {
+        respond_with(404, "application/json; charset=utf-8", "{\"error\":{\"message\":\"File Not Found\",\"type\":\"not_found_error\",\"code\":404}}");
+        return;
+    }
     var o: u8[>..] = [];
     o.append("{\"error\":");
     error_json(o, kind, msg);
@@ -6133,7 +6141,16 @@ fn route_models() {
     o.append("}]");
     ks(o, "object", "list");
     k(o, "data");
-    o.append("[{");
+    o.push('[');
+    model_info(o);
+    o.append("]}");
+    respond_json(o);
+}
+
+// get_res_model_info: the model's entry of /v1/models, which a child gives
+// the router when it is ready.
+fn model_info(o: u8[>..]&) {
+    o.push('{');
     ks(o, "id", model_name);
     k(o, "aliases");
     o.push('[');
@@ -6156,9 +6173,7 @@ fn route_models() {
     ki(o, "size", model_size);
     ks(o, "ftype", ftype_name);
     o.push('}');
-    o.append("}]");
     o.push('}');
-    respond_json(o);
 }
 
 fn route_tokenize() {
@@ -8684,7 +8699,1074 @@ fn setup() {
 // thread may hold the model's, vocab's and templates' references (spec
 // §11.2): it loads them and serves the requests the workers send its box.
 // The arguments (common/arg); only --host and --port matter to the workers.
+//
+// router mode (server_models, server_models_routes): a server given no
+// model lists the models of the download cache, of --models-dir and of
+// --models-preset, starts a child server for one when a request names it
+// (or POST /models/load), and passes the request on to it, its response
+// back as it comes.
+//
+
+enum RStatus { Unloaded, Loading, Loaded, Sleeping }
+enum RSource { Preset, ModelsDir, Cache, Spawned }
+let DEFAULT_STOP_TIMEOUT = 10;
+let CHILD_ADDR = "127.0.0.1";
+
+// A run of bytes in rpool.
+struct Run { at: i64 = 0, len: i64 = 0 }
+var rpool = slice_pool<u8> {};
+fn rkeep(s: const u8[:]) -> Run {
+    guard s.len > 0 else { return Run {}; }
+    let r = rpool.alloc_copy(s);
+    return Run { at: rpool.items.range_index(r), len: r.len };
+}
+fn rget(r: Run) -> const u8[:] { rpool.items[r.at..r.at + r.len] }
+fn rfree(r: Run) { if r.len > 0 { rpool.free_slice(rpool.items[r.at..r.at + r.len]); } }
+fn rset(r: Run&, s: const u8[:]) { rfree(r); r = rkeep(s); }
+
+struct RModel {
+    p: preset::Preset,              // its preset, as update_args leaves it
+    source: RSource,
+    status: RStatus = RStatus.Unloaded,
+    port: i64 = 0,
+    child: i64 = -1,                // its process (proc's number), -1 none
+    last_used: i64 = 0,
+    exit_code: i64 = 0,
+    stop_timeout: i64 = 10,
+    stopping: bool = false,
+    stop_at: i64 = 0,               // when it was asked to exit (ms)
+    hidden: bool = false,
+    n_ctx_train: i64 = 0,
+    req_count: i64 = 0,             // its proxied requests at work
+    args: Run = Run {},             // its command line, each argument NUL-ended
+    info: Run = Run {},             // what it gave when it was ready (loaded_info), a JSON object
+    aliases: Run = Run {},          // its --alias names, sorted, each NUL-ended
+    tags: Run = Run {},
+    out: Run = Run {},              // the child's output not yet a whole line
+    err: Run = Run {},
+}
+var rmodels: RModel[>..] = [];
+var router_mode = false;
+var base_preset = preset::Preset { name: preset::keep("") };
+var bin_path: u8[>..] = [];
+var base_env: u8[>..] = [];
+var router_port = 0;
+
+fn rname(i: i64) -> const u8[:] { preset::name_of(rmodels[i].p) }
+
+// SRV_INF's "srv  <func>: " with the function's name in 12 columns
+fn srv_log(func: const u8[:], msg: const u8[:]) {
+    var f: u8[>..] = [];
+    let name = if func.len > 12 { func[..12] } else { func };
+    for _ in 12 - name.len { f.push(' '); }
+    f.append(name);
+    log(str("srv  ", f, ": ", msg));
+}
+
+// the options a child never takes from the router (ROUTER_RESERVED_ARGS)
+fn unset_reserved(p: preset::Preset, model_args: bool) -> preset::Preset {
+    var q = p;
+    for env in ["LLAMA_ARG_SSL_KEY_FILE", "LLAMA_ARG_SSL_CERT_FILE", "LLAMA_API_KEY", "LLAMA_ARG_API_KEY_FILE",
+                "LLAMA_ARG_MODELS_DIR", "LLAMA_ARG_MODELS_MAX", "LLAMA_ARG_MODELS_MEMORY_MARGIN", "LLAMA_ARG_MODELS_PRESET",
+                "LLAMA_ARG_MODELS_AUTOLOAD", "LLAMA_ARG_CONNECT", "LLAMA_ARG_CONNECT_CODE", "LLAMA_ARG_MCP_SERVERS_CONFIG",
+                "LLAMA_ARG_MCP_SERVERS_JSON", "LLAMA_ARG_SERVICE_SOCK"] {
+        q = preset::unset_option(q, env);
+    }
+    if model_args {
+        for env in ["LLAMA_ARG_MODEL", "LLAMA_ARG_SHARD", "LLAMA_ARG_MMPROJ", "LLAMA_ARG_ALIAS", "LLAMA_ARG_HF_REPO"] {
+            q = preset::unset_option(q, env);
+        }
+    }
+    return q;
+}
+
+fn set_opt(p: preset::Preset, env: const u8[:], v: const u8[:]) -> preset::Preset {
+    let q, ok = preset::set_option(p, env, v);
+    return q;
+}
+
+// update_args: the host, port, name and colors set, the command line rendered
+fn update_args(i: i64) {
+    var p = unset_reserved(rmodels[i].p, false);
+    p = set_opt(p, "LLAMA_ARG_HOST", CHILD_ADDR);
+    p = set_opt(p, "LLAMA_ARG_PORT", str(rmodels[i].port));
+    p = set_opt(p, "LLAMA_ARG_ALIAS", rname(i));
+    // common_log_get_colors: as set, else whether stderr is a terminal
+    let colors = if arg::params.log_colors >= 0 { arg::params.log_colors == 1 } else { arg::params.use_color };
+    p = set_opt(p, "LLAMA_ARG_LOG_COLORS", if colors { "on" } else { "off" });
+    rmodels[i].p = p;
+    var a: u8[>..] = [];
+    let ok = preset::to_args(p, bin_path, a);
+    rset(rmodels[i].args, a);
+}
+
+// The comma-separated names of an option, stripped, sorted, once each (std::set), NUL-ended.
+fn name_set(p: preset::Preset, env: const u8[:]) -> u8[>..] {
+    var v: u8[>..] = [];
+    var out: u8[>..] = [];
+    guard preset::get_option(p, env, v) else { return out; }
+    var names: u8[>..] = [];
+    each_split(v, ',') {
+        let t = trim(it);
+        if t.len > 0 { names.append(t); names.push(0); }
+    };
+    // insertion by bytes, the duplicates dropped
+    var sorted: u8[>..] = [];
+    each_split(names, 0) {
+        if it.len > 0 {
+            var merged: u8[>..] = [];
+            var placed = false;
+            var dup = false;
+            each_split(sorted, 0) { s =>
+                if s.len > 0 {
+                    if s == it { dup = true; }
+                    if !placed && !dup && preset::less(it, s) { merged.append(it); merged.push(0); placed = true; }
+                    merged.append(s);
+                    merged.push(0);
+                }
+            };
+            if !dup {
+                if !placed { merged.append(it); merged.push(0); }
+                sorted = copy(merged);
+            }
+        }
+    };
+    return sorted;
+}
+
+// The model's file without downloading: --model, or the cached file of --hf-repo.
+fn model_file(p: preset::Preset) -> u8[>..] {
+    var v: u8[>..] = [];
+    if preset::get_option(p, "LLAMA_ARG_MODEL", v) { return v; }
+    var repo: u8[>..] = [];
+    guard preset::get_option(p, "LLAMA_ARG_HF_REPO", repo) else { return v; }
+    return download::cached_path(repo);
+}
+
+// update_caps: the trained context from the model file's metadata
+fn update_caps(i: i64) {
+    rmodels[i].n_ctx_train = 0;
+    let path = model_file(rmodels[i].p);
+    guard path.len > 0 else { return; }
+    let g = gguf::init_from_file(path);
+    guard g.p != 0 else { return; }
+    let a = gguf::find_key(g, "general.architecture");
+    if a >= 0 && gguf::get_kv_type(g, a) == gguf::STRING {
+        var arch: u8[>..] = [];
+        gguf::get_val_str(g, a, arch);
+        let k = gguf::find_key(g, str(arch, ".context_length"));
+        if k >= 0 && gguf::get_kv_type(g, k) == gguf::UINT32 { rmodels[i].n_ctx_train = gguf::get_val_u32(g, k); }
+    }
+    gguf::free(g);
+}
+
+fn add_model(p: preset::Preset, source: RSource) {
+    rmodels.push(RModel { p: p, source: source, .. });
+    let i = rmodels.len - 1;
+    rmodels[i].aliases = rkeep(name_set(p, "LLAMA_ARG_ALIAS"));
+    rmodels[i].tags = rkeep(name_set(p, "LLAMA_ARG_TAGS"));
+    update_args(i);
+    update_caps(i);
+}
+
+// load_models: the presets of every source, the router's own options over each
+fn load_models() -> u8[>..] {
+    var cached: preset::Preset[>..] = [];
+    preset::load_from_cache(cached);
+    var local: preset::Preset[>..] = [];
+    if arg::params.models_dir.len > 0 {
+        let e = preset::load_from_models_dir(arg::params.models_dir, local);
+        guard e.len == 0 else { return e; }
+    }
+    var global = preset::Preset { name: preset::keep("") };
+    var custom: preset::Preset[>..] = [];
+    if arg::params.models_preset.len > 0 {
+        let e = preset::load_from_ini(arg::params.models_preset, custom, global);
+        guard e.len == 0 else { return e; }
+    }
+    let c1 = preset::cascade_over(global, cached);
+    let c2 = preset::cascade_over(global, local);
+    let c3 = preset::cascade_over(global, custom);
+    var final_list: preset::Preset[>..] = [];
+    var sources: RSource[>..] = [];
+    fn put_src(p: preset::Preset, src: RSource) {
+        let k = preset::index_of(final_list, preset::name_of(p));
+        if k >= 0 { final_list[k] = p; sources[k] = src; return; }
+        preset::put(final_list, p);
+        let at = preset::index_of(final_list, preset::name_of(p));
+        sources.push(src);
+        var j = sources.len - 1;
+        while j > at { sources[j] = sources[j - 1]; j--; }
+        sources[at] = src;
+    }
+    for p in c1 { put_src(p, RSource.Cache); }
+    for p in c2 { put_src(p, RSource.ModelsDir); }
+    for p in c3 {
+        let k = preset::index_of(final_list, preset::name_of(p));
+        if k >= 0 { final_list[k] = preset::merge(final_list[k], p); sources[k] = RSource.Preset; }
+        else { put_src(p, RSource.Preset); }
+    }
+    for p, k in final_list {
+        add_model(preset::merge(p, base_preset), sources[k]);
+    }
+    for i in rmodels.len {
+        var v: u8[>..] = [];
+        if preset::get_option(rmodels[i].p, preset::STOP_TIMEOUT, v) {
+            let n, ok = stoi(v);
+            if ok { rmodels[i].stop_timeout = n; }
+            else {
+                srv_log("operator()", str("invalid stop-timeout value '", v, "' for model '", rname(i), "', using default ", DEFAULT_STOP_TIMEOUT, " seconds"));
+                rmodels[i].stop_timeout = DEFAULT_STOP_TIMEOUT;
+            }
+        }
+    }
+    srv_log("operator()", str("Available models (", rmodels.len, "):"));
+    if rmodels.len == 0 {
+        srv_log("operator()", "  no models found on the system (visit https://llama.app/models for suggestions)");
+    }
+    for i in rmodels.len {
+        let src = source_name(rmodels[i].source);
+        var info: u8[>..] = [];
+        if rmodels[i].aliases.len > 0 { info.append(str(" (aliases: ", joined(rget(rmodels[i].aliases)), ")")); }
+        if rmodels[i].tags.len > 0 { info.append(str(" [tags: ", joined(rget(rmodels[i].tags)), "]")); }
+        var padded: u8[>..] = [];
+        for _ in max(0, 10 - src.len) { padded.push(' '); }
+        padded.append(src);
+        srv_log("operator()", str("  [", padded, "] ", rname(i), info));
+    }
+    return "";
+}
+
+fn joined(names: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    each_split(names, 0) { if it.len > 0 { if out.len > 0 { out.append(", "); } out.append(it); } };
+    return out;
+}
+
+fn source_name(s: RSource) -> const u8[:] {
+    return match s { Preset => "preset", ModelsDir => "models_dir", Cache => "cache", Spawned => "spawned" };
+}
+
+fn status_name(s: RStatus) -> const u8[:] {
+    return match s { Unloaded => "unloaded", Loading => "loading", Loaded => "loaded", Sleeping => "sleeping" };
+}
+
+fn is_running(i: i64) -> bool { rmodels[i].status != RStatus.Unloaded }
+fn is_failed(i: i64) -> bool { rmodels[i].status == RStatus.Unloaded && rmodels[i].exit_code != 0 }
+
+// get_meta: a model by its name or one of its aliases
+fn find_model(name: const u8[:]) -> i64 {
+    guard name.len > 0 else { return -1; }
+    for i in rmodels.len { if rname(i) == name { return i; } }
+    for i in rmodels.len {
+        var hit = false;
+        each_split(rget(rmodels[i].aliases), 0) { if it == name { hit = true; } };
+        if hit { return i; }
+    }
+    return -1;
+}
+
+// resolve_slot_context_length: the context a request gets once the model runs
+fn slot_context_length(i: i64) -> i64 {
+    let n_ctx_train = rmodels[i].n_ctx_train;
+    guard n_ctx_train > 0 else { return 0; }
+    var n_ctx = arg::params.n_ctx;
+    var n_parallel = arg::params.n_parallel;
+    var per_slot = arg::params.kv_unified_per_slot;
+    var v: u8[>..] = [];
+    fn read_int(env: const u8[:], lo: i64, out: i64&) -> bool {
+        guard preset::get_option(rmodels[i].p, env, v) else { return true; }
+        let n, ok = stoi(v);
+        guard ok && n >= lo && n <= 2147483647 else { return false; }
+        out = n;
+        return true;
+    }
+    guard read_int("LLAMA_ARG_CTX_SIZE", 0, n_ctx) && read_int("LLAMA_ARG_N_PARALLEL", -1, n_parallel) && n_parallel != 0 &&
+          read_int("LLAMA_ARG_KV_UNIFIED_PER_SLOT", 0, per_slot) else { return 0; }
+    let ctx_size_set = preset::get_option(rmodels[i].p, "LLAMA_ARG_CTX_SIZE", v);
+    if n_ctx < 0 { n_ctx = 0; }
+    var kv_unified = arg::params.kv_unified;
+    if preset::get_option(rmodels[i].p, "LLAMA_ARG_KV_UNIFIED", v) { kv_unified = arg::is_truthy(v); }
+    if n_parallel < 0 { n_parallel = 4; kv_unified = true; }
+    if per_slot > 0 && n_ctx == 0 && !ctx_size_set { n_ctx = n_parallel * per_slot; }
+    guard n_ctx <= 2147483647 else { return 0; }
+    let total = pad_to(if n_ctx == 0 { n_ctx_train } else { n_ctx }, 256);
+    var slot = if kv_unified { total } else { pad_to(total / max(1, n_parallel), 256) };
+    if per_slot > 0 { slot = min(slot, per_slot); }
+    return min(slot, n_ctx_train);
+}
+
+fn pad_to(v: i64, n: i64) -> i64 { (v + n - 1) / n * n }
+
+fn names_json(o: u8[>..]&, names: const u8[:]) {
+    o.push('[');
+    var first = true;
+    each_split(names, 0) { if it.len > 0 { if !first { o.push(','); } first = false; jdoc::put_str(o, it); } };
+    o.push(']');
+}
+
+// GET /models in router mode
+fn route_router_models() {
+    if query_param("reload").len > 0 { reload_models(); }
+    let t = unix_time();
+    var o: u8[>..] = [];
+    o.append("{\"data\":[");
+    var first = true;
+    for i in rmodels.len {
+        guard !rmodels[i].hidden else { continue; }
+        if !first { o.push(','); }
+        first = false;
+        o.push('{');
+        ks(o, "id", rname(i));
+        k(o, "aliases");
+        names_json(o, rget(rmodels[i].aliases));
+        k(o, "tags");
+        names_json(o, rget(rmodels[i].tags));
+        ks(o, "object", "model");
+        ks(o, "owned_by", "llamacpp");
+        ki(o, "created", t);
+        k(o, "status");
+        o.push('{');
+        ks(o, "value", status_name(rmodels[i].status));
+        k(o, "args");
+        names_json(o, rget(rmodels[i].args));
+        var shown = unset_reserved(rmodels[i].p, false);
+        for env in ["LLAMA_ARG_HOST", "LLAMA_ARG_PORT", "LLAMA_ARG_ALIAS", "LLAMA_ARG_TAGS"] { shown = preset::unset_option(shown, env); }
+        var ini: u8[>..] = [];
+        preset::to_ini(shown, ini);
+        ks(o, "preset", ini);
+        if is_failed(i) { ki(o, "exit_code", rmodels[i].exit_code); kb(o, "failed", true); }
+        o.push('}');
+        kraw(o, "architecture", "{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}");
+        ks(o, "source", source_name(rmodels[i].source));
+        kb(o, "can_remove", rmodels[i].source == RSource.Cache);
+        let ctx_len = if is_running(i) && rmodels[i].info.len > 0 { info_n_ctx(i) } else { 0 };
+        let cl = if ctx_len > 0 { ctx_len } else { slot_context_length(i) };
+        if cl > 0 { ki(o, "context_length", cl); }
+        if rmodels[i].source == RSource.Cache { kraw(o, "sidecars", "[]"); }
+        // the child's own fields, those not there yet
+        if is_running(i) && rmodels[i].info.len > 0 { merge_info(o, rget(rmodels[i].info)); }
+        o.push('}');
+    }
+    o.append("],\"object\":\"list\"}");
+    respond_json(o);
+}
+
+// loaded_info's meta.n_ctx
+fn info_n_ctx(i: i64) -> i64 {
+    jdoc::reset();
+    let v = jdoc::parse(rget(rmodels[i].info));
+    let meta = jdoc::get(v, "meta");
+    guard meta >= 0 else { return 0; }
+    return jdoc::get_int(meta, "n_ctx", 0);
+}
+
+// the keys of a child's info that model_info has not, after its own
+fn merge_info(o: u8[>..]&, info: const u8[:]) {
+    let have = ["id", "aliases", "tags", "object", "owned_by", "created", "status", "architecture", "source", "can_remove",
+                "context_length", "sidecars"];
+    jdoc::reset();
+    let v = jdoc::parse(info);
+    guard jdoc::is_obj(v) else { return; }
+    for j in jdoc::len(v) {
+        let key = jdoc::key(v, j);
+        guard !contains(have, key) else { continue; }
+        k(o, key);
+        jdoc::dump(o, jdoc::at(v, j));
+    }
+}
+
+fn reload_models() {}
+
+// GET /props in router mode, without ?model=
+fn route_router_props() {
+    var o: u8[>..] = [];
+    o.push('{');
+    ks(o, "role", "router");
+    ki(o, "max_instances", arg::params.models_max);
+    kb(o, "models_autoload", arg::params.models_autoload);
+    ks(o, "model_alias", "llama-server");
+    ks(o, "model_path", "none");
+    kraw(o, "default_generation_settings", "{\"params\":null,\"n_ctx\":0}");
+    kraw(o, "ui_settings", "{}");
+    ks(o, "build_info", BUILD_INFO);
+    kb(o, "cors_proxy_enabled", false);
+    o.push('}');
+    respond_json(o);
+}
+
+// common_http_get_free_port
+fn free_port() -> i64 {
+    let fd = net::listen(CHILD_ADDR, 0);
+    guard fd >= 0 else { return 0; }
+    let p = net::port_of(fd);
+    net::close(fd);
+    return p;
+}
+
+fn set_child_env(env: u8[>..]&, key: const u8[:], value: const u8[:]) {
+    var out: u8[>..] = [];
+    let prefix = str(key, "=");
+    each_split(env, 0) { if it.len > 0 && !starts_with(it, prefix) { out.append(it); out.push(0); } };
+    out.append(str(key, "=", value));
+    out.push(0);
+    env = copy(out);
+}
+
+// server_models_sched without memory accounting: the running models over
+// --models-max, the idle one used longest ago unloaded until there is room
+fn count_running() -> i64 {
+    var n = 0;
+    for i in rmodels.len { if is_running(i) { n++; } }
+    return n;
+}
+fn has_capacity() -> bool { arg::params.models_max <= 0 || count_running() < arg::params.models_max }
+
+fn pick_victim() -> i64 {
+    var victim = -1;
+    for i in rmodels.len {
+        let st = rmodels[i].status;
+        guard rmodels[i].req_count == 0 && (st == RStatus.Loaded || st == RStatus.Sleeping) && !rmodels[i].stopping else { continue; }
+        // a queued request wants it
+        guard q_find(i) < 0 else { continue; }
+        if victim < 0 || rmodels[i].last_used < rmodels[victim].last_used { victim = i; }
+    }
+    return victim;
+}
+
+fn make_room() {
+    while !has_capacity() {
+        let v = pick_victim();
+        guard v >= 0 else { return; }
+        srv_log("make_room", str("limits reached, removing LRU name=", rname(v)));
+        unload_model(v);
+        while rmodels[v].status != RStatus.Unloaded {
+            poll_children();
+            sleep_ms(10);
+        }
+    }
+}
+
+// server_models::load: a child started for the model; "" or why it is not
+fn load_model(i: i64) -> u8[>..] {
+    guard rmodels[i].status == RStatus.Unloaded else {
+        srv_log("load", str("model ", rname(i), " is not ready"));
+        return "";
+    }
+    make_room();
+    guard has_capacity() else { return "model limit reached, try again later"; }
+    rmodels[i].port = free_port();
+    guard rmodels[i].port > 0 else { return "failed to get a port number"; }
+    rmodels[i].status = RStatus.Loading;
+    rfree(rmodels[i].info);
+    rmodels[i].info = Run {};
+    rmodels[i].last_used = time_ns() / 1000000;
+    rmodels[i].exit_code = 0;
+    srv_log("load", str("spawning server instance with name=", rname(i), " on port ", rmodels[i].port));
+    update_args(i);
+    var env = copy(base_env);
+    set_child_env(env, ENV_ROUTER_PORT, str(router_port));
+    srv_log("load", "spawning server instance with args:");
+    each_split(rget(rmodels[i].args), 0) { if it.len > 0 { srv_log("load", str("  ", it)); } };
+    let child = proc::child_spawn(rget(rmodels[i].args), env, "");
+    guard child >= 0 else {
+        rmodels[i].status = RStatus.Unloaded;
+        return "failed to spawn server instance";
+    }
+    rmodels[i].child = child;
+    rmodels[i].stopping = false;
+    return "";
+}
+
+// The queue of the models requests wait for (server_models_sched's queue).
+struct RQueue { model: i64, n_waiters: i64 = 1, loading: bool = false }
+var rqueue: RQueue[>..] = [];
+
+fn q_find(i: i64) -> i64 {
+    for e, k in rqueue { if e.model == i { return k; } }
+    return -1;
+}
+
+fn q_join(i: i64) {
+    let k = q_find(i);
+    if k >= 0 {
+        rqueue[k].n_waiters++;
+        srv_log("join", str("request for name=", rname(i), " joined the queue, ", rqueue[k].n_waiters, " waiting"));
+        return;
+    }
+    rqueue.push(RQueue { model: i });
+    srv_log("join", str("request for name=", rname(i), " queued at position ", rqueue.len));
+}
+
+fn q_leave(i: i64) {
+    let k = q_find(i);
+    guard k >= 0 else { return; }
+    rqueue[k].n_waiters--;
+    if rqueue[k].n_waiters <= 0 {
+        for j in k..rqueue.len - 1 { rqueue[j] = rqueue[j + 1]; }
+        rqueue.pop();
+    }
+}
+
+fn q_try_claim(i: i64) -> bool {
+    guard rqueue.len > 0 && rqueue[0].model == i && !rqueue[0].loading && has_capacity() else { return false; }
+    rqueue[0].loading = true;
+    return true;
+}
+
+fn q_claim_done(i: i64, ok: bool) {
+    guard !ok else { return; }
+    let k = q_find(i);
+    if k >= 0 { rqueue[k].loading = false; }
+}
+
+// tick: idle models stopped for the queued requests that need a place
+fn q_tick() {
+    guard arg::params.models_max > 0 && rqueue.len > 0 else { return; }
+    var n_running = 0;
+    var n_stopping = 0;
+    for i in rmodels.len {
+        if is_running(i) { n_running++; if rmodels[i].stopping { n_stopping++; } }
+    }
+    var n_needed = 0;
+    var n_claimed = 0;
+    for e in rqueue {
+        if !e.loading { n_needed++; } else if !is_running(e.model) { n_claimed++; }
+    }
+    var n_free = arg::params.models_max - n_running + n_stopping - n_claimed;
+    while n_free < n_needed {
+        let v = pick_victim();
+        guard v >= 0 else { return; }
+        srv_log("tick", str("evicting idle LRU name=", rname(v), " for a queued request"));
+        request_stop(v);
+        n_free++;
+    }
+}
+
+// server_models::unload: the child asked to exit
+fn unload_model(i: i64) {
+    guard rmodels[i].child >= 0 && !rmodels[i].stopping else { return; }
+    srv_log("unload", str("stopping model instance name=", rname(i)));
+    request_stop(i);
+}
+
+// request_stop: the exit command, and a forced end after its stop timeout
+fn request_stop(i: i64) {
+    guard rmodels[i].child >= 0 && !rmodels[i].stopping else { return; }
+    rmodels[i].stopping = true;
+    rmodels[i].stop_at = time_ns() / 1000000;
+    if !proc::child_write(rmodels[i].child, str(CMD_ROUTER_TO_CHILD_EXIT, "\n")) { proc::child_terminate(rmodels[i].child); }
+}
+
+// The children's output: their states, their logs (with their port), their exit.
+fn poll_children() -> bool {
+    var any = false;
+    var buf: u8[>..] = [];
+    buf.resize(16384, 0);
+    for i in rmodels.len {
+        guard rmodels[i].child >= 0 else { continue; }
+        any = true;
+        let c = rmodels[i].child;
+        var closed = 0;
+        for stream in 2 {
+            loop {
+                let n = proc::child_read(c, stream, buf);
+                var pending = str(rget(if stream == 0 { rmodels[i].out } else { rmodels[i].err }));
+                if n < 0 {
+                    // the rest of a pipe that closed
+                    if pending.len > 0 { on_child_line(i, stream, pending); }
+                    if stream == 0 { rset(rmodels[i].out, ""); } else { rset(rmodels[i].err, ""); }
+                    closed++;
+                    break;
+                }
+                guard n > 0 else { break; }
+                pending.append(buf[..n]);
+                var start = 0;
+                for j in pending.len {
+                    guard pending[j] == '\n' else { continue; }
+                    on_child_line(i, stream, pending[start..j]);
+                    start = j + 1;
+                }
+                if stream == 0 { rset(rmodels[i].out, pending[start..]); } else { rset(rmodels[i].err, pending[start..]); }
+            }
+        }
+        // force-killed once its stop timeout passed
+        if rmodels[i].stopping && time_ns() / 1000000 - rmodels[i].stop_at > rmodels[i].stop_timeout * 1000 {
+            proc::child_terminate(c);
+        }
+        guard closed == 2 || !proc::child_alive(c) else { continue; }
+        // what it wrote before it ended, then its end
+        if closed < 2 { continue; }
+        let code = proc::child_join(c);
+        srv_log("run", str("instance name=", rname(i), " exited with status ", code));
+        rmodels[i].child = -1;
+        rmodels[i].status = RStatus.Unloaded;
+        rmodels[i].exit_code = if rmodels[i].stopping { 0 } else { code };
+        rmodels[i].stopping = false;
+        rfree(rmodels[i].info);
+        rmodels[i].info = Run {};
+        rset(rmodels[i].out, "");
+        rset(rmodels[i].err, "");
+    }
+    return any;
+}
+
+// server_monitor's on_line: a log line forwarded with the child's port, a command handled
+fn on_child_line(i: i64, stream: i64, text: const u8[:]) {
+    let line = if text.len > 0 && text[text.len - 1] == '\r' { text[..text.len - 1] } else { text };
+    var port: u8[>..] = [];
+    let digits = str(rmodels[i].port);
+    for _ in max(0, 5 - digits.len) { port.push(' '); }
+    port.append(digits);
+    if stream == 1 { log(str("[", port, "] ", line)); }
+    else if starts_with(line, CMD_CHILD_TO_ROUTER_STATE) { child_line(i, line); }
+    else { srv_log("on_line", str("[", port, "] unexpected output on the command pipe: ", line)); }
+}
+
+// handle_child_state: a command on the child's stdout
+fn child_line(i: i64, line: const u8[:]) {
+    jdoc::reset();
+    let v = jdoc::parse(line[CMD_CHILD_TO_ROUTER_STATE.len..]);
+    let state = jdoc::get_str(v, "state", "");
+    let payload = jdoc::get(v, "payload");
+    if state == "ready" {
+        rmodels[i].status = RStatus.Loaded;
+        if payload >= 0 && jdoc::is_obj(payload) && jdoc::len(payload) > 0 {
+            var o: u8[>..] = [];
+            o.push('{');
+            for j in jdoc::len(payload) {
+                guard jdoc::key(payload, j) != "memory" else { continue; }
+                k(o, jdoc::key(payload, j));
+                jdoc::dump(o, jdoc::at(payload, j));
+            }
+            o.push('}');
+            rset(rmodels[i].info, o);
+        }
+    } else if state == "loading" {
+        rmodels[i].status = RStatus.Loading;
+    } else if state == "sleeping" {
+        rmodels[i].status = RStatus.Sleeping;
+    }
+}
+
+// A request waiting for its model to be ready, and one passed on to a child.
+struct RWait { w: Waiting, model: i64, queued: bool = false, saw_loading: bool = false }
+var rwaits: RWait[>..] = [];
+struct RProxy { model: i64, flag: i64, thread: i64 }
+var rproxies: RProxy[>..] = [];
+
+// proxy_request: a thread passes the request on to the child and its response back
+fn start_proxy(w: Waiting, i: i64, post: bool) {
+    if post { rmodels[i].last_used = time_ns() / 1000000; }
+    rmodels[i].req_count++;
+    let flag = proc::flag_new();
+    let th = thread_spawn(proxy_main, rmodels[i].port, w.reply, w.piece, w.job, flag);
+    rproxies.push(RProxy { model: i, flag: flag, thread: th });
+}
+
+// the proxies done: their threads joined
+fn reap_proxies() {
+    var k = 0;
+    while k < rproxies.len {
+        if proc::flag_is_done(rproxies[k].flag) {
+            thread_wait(rproxies[k].thread);
+            proc::flag_free(rproxies[k].flag);
+            let i = rproxies[k].model;
+            if rmodels[i].req_count > 0 {
+                rmodels[i].req_count--;
+                if rmodels[i].req_count == 0 { q_tick(); }
+            }
+            rproxies[k] = rproxies[rproxies.len - 1];
+            rproxies.pop();
+        } else {
+            k++;
+        }
+    }
+}
+
+// ensure_model_ready's wait: the requests on their way once their model is
+// ready; the head of the queue loads its model once there is room; an error
+// if the model came up and went down
+fn serve_rwaits() {
+    var k = 0;
+    while k < rwaits.len {
+        let i = rwaits[k].model;
+        let st = rmodels[i].status;
+        var done = false;
+        if st == RStatus.Loaded || st == RStatus.Sleeping {
+            if rwaits[k].queued { q_leave(i); }
+            start_proxy(rwaits[k].w, i, true);
+            done = true;
+        } else if st == RStatus.Loading {
+            rwaits[k].saw_loading = true;
+        } else if rwaits[k].saw_loading || !rwaits[k].queued {
+            if rwaits[k].queued { q_leave(i); q_tick(); }
+            reply_to = rwaits[k].w.reply;
+            reply_piece = rwaits[k].w.piece;
+            reply_job = rwaits[k].w.job;
+            if is_failed(i) { respond_error(ErrorKind.Server, str("model name=", rname(i), " failed to load")); }
+            else { respond_error(ErrorKind.InvalidRequest, str("model name=", rname(i), " is not running")); }
+            http::shared_release(blob_of(rwaits[k].w.job));
+            done = true;
+        } else if q_try_claim(i) {
+            srv_log("ensure_model_ready", str("slot available, loading queued model name=", rname(i)));
+            let e = load_model(i);
+            if e.len > 0 { srv_log("ensure_model_ready", str("queued load of name=", rname(i), " did not go through: ", e)); }
+            q_claim_done(i, e.len == 0);
+            q_tick();
+        }
+        if done {
+            rwaits[k] = rwaits[rwaits.len - 1];
+            rwaits.pop();
+        } else {
+            k++;
+        }
+    }
+}
+
+// is_autoload: ?autoload= or --models-autoload
+fn autoload_of() -> bool {
+    let a = query_param("autoload");
+    guard a.len > 0 else { return arg::params.models_autoload; }
+    return a == "true" || a == "1";
+}
+
+// A request to the router: its own routes, or passed on to the model it names.
+fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
+    streaming = false;
+    client_gone = false;
+    let st = net::take_request(raw);
+    if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return false; }
+    let method = net::method();
+    let path = str(net::path());
+    if !authorized() { respond_error(ErrorKind.Authentication, "Invalid API Key"); return false; }
+    let get = method == "GET";
+    let post = method == "POST";
+    var keep = false;
+    fn body() {
+        if get && (path == "/models" || path == "/v1/models") { route_router_models(); }
+        else if get && path == "/props" && query_param("model").len == 0 { route_router_props(); }
+        else if post && path == "/models/load" { route_models_load(); }
+        else if post && path == "/models/unload" { route_models_unload(); }
+        else if is_proxied(method, path) { keep = route_proxy(w, post); }
+        else { respond_error(ErrorKind.NotFound, "File Not Found"); }
+    }
+    exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); };
+    return keep;
+}
+
+// server.cpp's routes a router passes on to the model's child
+fn is_proxied(method: const u8[:], path: const u8[:]) -> bool {
+    if method == "GET" {
+        return path == "/metrics" || path == "/props" || path == "/slots" || path == "/lora-adapters";
+    }
+    guard method == "POST" else { return false; }
+    return path == "/props" || path == "/completion" || path == "/completions" || path == "/v1/completions" ||
+           path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/chat/completions/control" ||
+           path == "/responses" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+           path == "/infill" || path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
+           path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
+           path == "/tokenize" || path == "/detokenize" || path == "/apply-template" ||
+           path == "/chat/completions/input_tokens" || path == "/v1/chat/completions/input_tokens" ||
+           path == "/responses/input_tokens" || path == "/v1/responses/input_tokens" ||
+           path == "/lora-adapters" || starts_with(path, "/slots/");
+}
+
+// proxy_get, proxy_post: the model validated (router_validate_model), loaded if
+// autoload, the request passed on now or once it is ready; true when it is kept
+fn route_proxy(w: Waiting, post: bool) -> bool {
+    var name: u8[>..] = [];
+    if post {
+        let b = body_json();
+        name.append(jdoc::get_str(b, "model", ""));
+    } else {
+        name.append(url_decode(query_param("model")));
+    }
+    let autoload = autoload_of();
+    guard name.len > 0 else { fail(ErrorKind.InvalidRequest, "model name is missing from the request"); return false; }
+    let i = find_model(name);
+    guard i >= 0 else { fail(ErrorKind.InvalidRequest, str("model '", name, "' not found")); return false; }
+    if !autoload && !is_running(i) { fail(ErrorKind.InvalidRequest, "model is not loaded"); return false; }
+    let st = rmodels[i].status;
+    if autoload && st != RStatus.Loaded && st != RStatus.Sleeping {
+        // ensure_model_ready: an unloaded model queued, its requests waiting for it
+        let queued = st == RStatus.Unloaded;
+        if queued { q_join(i); q_tick(); }
+        srv_log("ensure_model_ready", str("waiting until model name=", rname(i), " is fully loaded..."));
+        rwaits.push(RWait { w: w, model: i, queued: queued });
+        return true;
+    }
+    guard is_running(i) else { fail(ErrorKind.InvalidRequest, str("model name=", rname(i), " is not running")); return false; }
+    start_proxy(w, i, post);
+    return true;
+}
+
+// POST /models/load
+fn route_models_load() {
+    let b = body_json();
+    let i = find_model(jdoc::get_str(b, "model", ""));
+    guard i >= 0 else { fail(ErrorKind.NotFound, "model is not found"); return; }
+    guard !is_running(i) else { fail(ErrorKind.InvalidRequest, "model is already running"); return; }
+    let e = load_model(i);
+    guard e.len == 0 else { fail(ErrorKind.Server, e); return; }
+    respond_json("{\"success\":true}");
+}
+
+// POST /models/unload
+fn route_models_unload() {
+    let b = body_json();
+    let i = find_model(jdoc::get_str(b, "model", ""));
+    guard i >= 0 else { fail(ErrorKind.InvalidRequest, "model is not found"); return; }
+    guard is_running(i) else { fail(ErrorKind.InvalidRequest, "model is not running"); return; }
+    unload_model(i);
+    respond_json("{\"success\":true}");
+}
+
+// The engine's loop in router mode.
+fn router_engine(box: http::Box) {
+    let jobs = plod::Jobs<Job> { .. };
+    while !http::mail_stopped(box) {
+        let busy = rwaits.len > 0 || rproxies.len > 0 || any_child();
+        http::mail_wait(box, if busy { 20 } else { -1 });
+        http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => router_run(u, a); }; };
+        poll_children();
+        serve_rwaits();
+        reap_proxies();
+    }
+    // unload_all: every child asked to exit, then waited for
+    for i in rmodels.len { if rmodels[i].child >= 0 { unload_model(i); } }
+    while any_child() { poll_children(); sleep_ms(10); }
+    http::mail_close(box);
+}
+
+fn any_child() -> bool {
+    for r in rmodels { if r.child >= 0 { return true; } }
+    return false;
+}
+
+fn router_run(u: Job.Request, a: plod::Asked<Job>&) {
+    a.replied = true;
+    let w = Waiting { reply: a.reply, piece: a.piece, job: a.job };
+    let req = blob_of(w.job);
+    var raw: u8[>..] = [];
+    http::shared_append(req, 0, http::shared_len(req), raw);
+    guard http::mail_live(w.reply) else { http::shared_release(req); return; }
+    reply_to = w.reply;
+    reply_piece = w.piece;
+    reply_job = w.job;
+    // a request passed on keeps its blob until its proxy has sent it
+    if !router_handle(w, raw) { http::shared_release(req); }
+}
+
+// should_strip_proxy_header
+fn strip_response_field(name: const u8[:]) -> bool {
+    let l = lower_ascii(name);
+    return l == "server" || l == "transfer-encoding" || l == "content-length" || l == "keep-alive" || starts_with(l, "access-control-");
+}
+
+fn lower_ascii(s: const u8[:]) -> u8[>..] {
+    var o: u8[>..] = [];
+    for c in s { o.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); }
+    return o;
+}
+
+// A proxied request's thread: the request to the child (without the
+// browser's origin fields), the child's response to the worker as it comes.
+thread_fn proxy_main(port: i64, reply: http::MailAddress, piece: i64, job: Job, flag: i64) {
+    let req = blob_of(job);
+    var raw: u8[>..] = [];
+    http::shared_append(req, 0, http::shared_len(req), raw);
+    http::shared_release(req);
+    reply_to = reply;
+    reply_piece = piece;
+    reply_job = job;
+    proxy_to(port, raw);
+    proc::flag_done(flag);
+}
+
+fn proxy_to(port: i64, raw: const u8[:]) {
+    let end = find(raw, "\r\n\r\n");
+    guard end > 0 else { respond_error(ErrorKind.Server, "bad request"); return; }
+    let head = raw[..end];
+    let body = raw[end + 4..];
+    let le = find(head, "\r\n");
+    let first = if le >= 0 { head[..le] } else { head };
+    var out: u8[>..] = [];
+    out.append(first);
+    format(out, "\r\nHost: ", CHILD_ADDR, ":", port, "\r\nConnection: close\r\n");
+    if le >= 0 {
+        let lines = split_lines(head[le + 2..]);
+        each_split(lines, 0) {
+            let colon = find(it, ":");
+            if colon > 0 {
+                let name = lower_ascii(it[..colon]);
+                if name != "origin" && !starts_with(name, "sec-fetch-") && name != "host" && name != "connection" &&
+                   name != "content-length" && name != "transfer-encoding" {
+                    out.append(it);
+                    out.append("\r\n");
+                }
+            }
+        };
+    }
+    format(out, "Content-Length: ", body.len, "\r\n\r\n");
+    out.append(body);
+    let fd = net::connect(CHILD_ADDR, port);
+    guard fd >= 0 && net::send(fd, out) else {
+        if fd >= 0 { net::close(fd); }
+        respond_error(ErrorKind.Server, "failed to connect to the model instance");
+        return;
+    }
+    // its head
+    var got: u8[>..] = [];
+    var buf: u8[>..] = [];
+    buf.resize(16384, 0);
+    var hend = -1;
+    while hend < 0 {
+        let n = net::recv(fd, buf);
+        guard n > 0 else { net::close(fd); respond_error(ErrorKind.Server, "the model instance did not answer"); return; }
+        got.append(buf[..n]);
+        hend = find(got, "\r\n\r\n");
+    }
+    let rhead = got[..hend];
+    var rest = str(got[hend + 4..]);
+    let sl = find(rhead, "\r\n");
+    let status_line = if sl >= 0 { rhead[..sl] } else { rhead };
+    let sp = find(status_line, " ");
+    let status, ok = parse_int(status_line[sp + 1..min(sp + 4, status_line.len)]);
+    var content_type: u8[>..] = [];
+    var fields: u8[>..] = [];
+    var length = -1;
+    var chunked = false;
+    if sl >= 0 {
+        let lines = split_lines(rhead[sl + 2..]);
+        each_split(lines, 0) {
+            let colon = find(it, ":");
+            if colon > 0 {
+                let name = it[..colon];
+                let value = trim(it[colon + 1..]);
+                let l = lower_ascii(name);
+                if l == "content-length" { let v, vok = parse_int(value); if vok { length = v; } }
+                if l == "transfer-encoding" && find(value, "chunked") >= 0 { chunked = true; }
+                if l == "content-type" { content_type.clear(); content_type.append(value); }
+                else if !strip_response_field(name) { fields.append(str("\t", name, ": ", value)); }
+            }
+        };
+    }
+    reply_head(status, str(content_type, fields), if chunked { -1 } else { length });
+    // the body, its chunks undone
+    var left = if chunked { -1 } else { length };
+    var chunk_left = 0;
+    var sent_end = false;
+    loop {
+        var data: u8[>..] = [];
+        if chunked {
+            var at = 0;
+            loop {
+                if chunk_left > 0 {
+                    let n = min(chunk_left, rest.len - at);
+                    guard n > 0 else { break; }
+                    data.append(rest[at..at + n]);
+                    at += n;
+                    chunk_left -= n;
+                    if chunk_left == 0 { chunk_left = -2; }
+                    continue;
+                }
+                let e = find(rest[at..], "\r\n");
+                guard e >= 0 else { break; }
+                if chunk_left == -2 { at += e + 2; chunk_left = 0; continue; }
+                var size_text = rest[at..at + e];
+                let semi = find(size_text, ";");
+                if semi >= 0 { size_text = size_text[..semi]; }
+                let size, sok = parse_int(trim(size_text), 16);
+                at += e + 2;
+                if !sok || size == 0 { sent_end = true; break; }
+                chunk_left = size;
+            }
+            let tail = str(rest[at..]);
+            rest = copy(tail);
+        } else {
+            data.append(rest);
+            rest.clear();
+            if left >= 0 { left -= data.len; if left <= 0 { sent_end = true; } }
+        }
+        if data.len > 0 || sent_end {
+            if !reply_part(data, sent_end) { break; }
+        }
+        guard !sent_end else { break; }
+        let n = net::recv(fd, buf);
+        if n <= 0 { reply_part("", true); break; }
+        rest.append(buf[..n]);
+    }
+    net::close(fd);
+}
+
+// the lines of a head, without their CR, each NUL-ended
+fn split_lines(s: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    each_split(s, '\n') {
+        let line = if it.len > 0 && it[it.len - 1] == '\r' { it[..it.len - 1] } else { it };
+        if line.len > 0 { out.append(line); out.push(0); }
+    };
+    return out;
+}
+
+// server_models_routes: the router's state
+fn router_main() -> u8[>..] {
+    srv_log("server_run_router", "starting server in router mode. models will be automatically loaded on-demand");
+    var argv = console::utf8_args();
+    let e = preset::load_from_args(argv, base_preset);
+    guard e.len == 0 else { return e; }
+    base_preset = unset_reserved(base_preset, true);
+    base_preset = preset::unset_option(base_preset, "LLAMA_ARG_LOG_FILE");
+    bin_path = proc::exe_path();
+    base_env = proc::environment();
+    router_port = arg::params.port;
+    return load_models();
+}
+
+// server_role: a child of a router (LLAMA_SERVER_ROUTER_PORT set) writes its
+// states to stdout, its logs go to stderr, and it ends on the router's
+// command or when its stdin closes.
+let ENV_ROUTER_PORT = "LLAMA_SERVER_ROUTER_PORT";
+let CMD_ROUTER_TO_CHILD_EXIT = "cmd_router_to_child:exit";
+let CMD_CHILD_TO_ROUTER_STATE = "cmd_child_to_router:state:";
+var managed = false;
+
+fn is_managed_by_router() -> bool {
+    var v: u8[>..] = [];
+    return env(ENV_ROUTER_PORT, v);
+}
+
+// notify_to_router: {"state":...,"payload":...}
+fn notify_to_router(state: const u8[:], payload: const u8[:]) {
+    var o: u8[>..] = [];
+    o.append(CMD_CHILD_TO_ROUTER_STATE);
+    o.append("{\"state\":");
+    jdoc::put_str(o, state);
+    o.append(",\"payload\":");
+    o.append(if payload.len > 0 { payload } else { "null" });
+    o.append("}\n");
+    proc::cmd_write(o);
+}
+
+// server_role::setup's thread: the router's exit command stops the server, the end of stdin ends it
+thread_fn watch_router_stdin() {
+    log("srv    operator(): child server monitoring thread started, waiting for EOF on stdin...");
+    var line: u8[>..] = [];
+    while read_line(line) {
+        if find(line, CMD_ROUTER_TO_CHILD_EXIT) >= 0 {
+            log("srv    operator(): exit command received, exiting...");
+            http::stop();
+            return;
+        }
+    }
+    log("srv    operator(): EOF on stdin detected, forcing shutdown...");
+    exit(1);
+}
+
 fn main() {
+    managed = is_managed_by_router();
+    if managed && !proc::reserve_stdout() { die("failed to reserve stdout for the router"); }
     let args = console::utf8_args();
     var cfg = http::Config { workers: 2, mail_slots: 64, mail_size: 16384, max_waiting: 1024,
                              max_body: MAX_BODY, max_drain: MAX_BODY, .. };
@@ -8697,11 +9779,31 @@ fn main() {
     let box, e = http::mail_open(64, 256);
     http::exit_on_error(e);
     let app = App { engine: plod::lane_of<Job>(box, Use.Engine) };
+    // a server given no model is a router (server_role_detect)
+    router_mode = !managed && arg::params.model_path.len == 0 && download::hf_repo.len == 0;
+    if router_mode {
+        let e = router_main();
+        if e.len > 0 { srv_log("server_run_router", str("failed to initialize router models: ", e)); exit(1); }
+        srv_log("server_setup", "security: router mode enabled - do not expose to untrusted environments");
+        let http_thread = thread_spawn(http_main, cfg, app);
+        log(str("main: server is listening on http://", cfg.address, ":", cfg.port));
+        net::set_ready();
+        router_engine(box);
+        thread_wait(http_thread);
+        return;
+    }
     let http_thread = thread_spawn(http_main, cfg, app);
     log(str("main: server is listening on http://", cfg.address, ":", cfg.port));
     setup();
     net::set_ready();
     log("main: model loaded");
+    if managed {
+        // its thread is not joined: it may still wait on stdin when the server stops another way
+        let router_thread = thread_spawn(watch_router_stdin);
+        var info: u8[>..] = [];
+        model_info(info);
+        notify_to_router("ready", info);
+    }
     engine(box);
     flush_prompt_cache();
     speculative::finish();
@@ -8710,4 +9812,5 @@ fn main() {
         thread_wait(draft_thread);
     }
     thread_wait(http_thread);
+    if managed { exit(0); }
 }
