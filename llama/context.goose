@@ -702,7 +702,9 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
     let n_seqs = t.n_seq_max;
     let use_rows = t.unified && t.fused_kv_rows && t.flash_attn && reads_rows(m);
     let n_tokens = if tg { n_seqs } else { pad_to(min(t.n_ctx, t.n_ubatch), n_seqs) };
-    let n_outputs = if tg { n_seqs } else if t.n_outputs_max > 0 { min(n_tokens, t.n_outputs_max) } else { n_tokens };
+    // the outputs of the tokens before they are rounded to a multiple of the sequences (n_outputs_pp)
+    let n_outputs_pp = min(t.n_ctx, t.n_ubatch);
+    let n_outputs = if tg { n_seqs } else if t.n_outputs_max > 0 { min(n_outputs_pp, t.n_outputs_max) } else { n_outputs_pp };
     // a slice for each sequence: of the rows, or a stream each
     let n_slices = if use_rows || !t.unified { n_seqs } else { 1 };
     return Shape {

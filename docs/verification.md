@@ -2956,6 +2956,37 @@ writes stderr unbuffered, as llama.cpp's logger flushes each message, where
 the C runtime had held it back until the program ended when stderr is a
 pipe.
 
+`--models-memory-margin` (server_models_sched's memory accounting): a
+child measures each model at the smallest context --fit may pick and at
+the one it picks (`common_measure_memory`, `fit::measure_rows`), one at a
+time. Its report (`measuring`) gives the min and max of the model's memory
+in `/models` and in a `model_memory` event; the running instance's report
+replaces the estimate (`effective`). A model loads only where its min fits
+on each device beside what the running ones hold, the margin kept free;
+the idle ones used longest ago are unloaded first. Compared with
+llama-server's router (`--models-dir` with Qwen3 0.6B and Mamba 130M, the
+download cache's 7 models, `-c 2048 --models-memory-margin 512`):
+
+- the measure child's report, byte for byte but for the line end, on 9
+  sets of arguments (Qwen3 0.6B, Mamba 130M, Gemma 3 4B, Granite 4.0-H;
+  `-np 2` and `-np 3` with and without `-kvu`, `-c 8192`, `-c 0`, `-fit
+  off`);
+- the router's lines about the measures, the `model_memory` events and
+  `/models`' `memory` through a load and an unload, for all the models but
+  Ling-3.0-tiny (bailingmoe3), whose real model the port cannot run yet
+  (`ggml_can_mul_mat` asserts; its tiny model is right).
+
+The reference here is built for the CPU, where only the host's memory is
+reported and nothing limits a load. On the iGPU (Vulkan) the port alone
+was checked: the models' needs on `Vulkan0` logged, and with a margin too
+large for two models a second load unloads the first, then loads anyway
+with a warning, as llama-server's `make_room` does.
+
+Fixed on the way: the worst-case graph of a context with several streams
+counted one output per token rounded to a multiple of the streams, where
+llama.cpp counts the tokens before rounding (a compute buffer 0.6 MiB too
+large with `-np 3`).
+
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,
 as `httplib` replaces any 404's body.

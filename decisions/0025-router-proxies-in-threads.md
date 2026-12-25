@@ -49,10 +49,15 @@ arguments and environment. The child side of the protocol is ported:
 - the child reports `ready` with its model's info;
 - it exits on the router's command, or when its stdin closes.
 
+With `--models-memory-margin`, a child of its own measures each model
+(`LLAMA_SERVER_CHILD_ROLE=measure`), one at a time. A load that waits for
+its model's measure, or for an idle model to unload, waits in the engine,
+which polls the children meanwhile: the other requests wait with it, where
+llama-server blocks only the request's thread.
+
 Not ported yet:
 
 - the router's downloads;
 - `POST` and `DELETE /models`;
-- sleeping, and the memory accounting of `--models-memory-margin`;
 - the service socket and the stream routes;
 - the capabilities read from a model's mmproj.

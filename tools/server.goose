@@ -22,7 +22,7 @@
 // port-of: tools/server/server-common.cpp tools/server/server-schema.cpp tools/server/server-chat.cpp
 // port-of: tools/server/main.cpp tools/server/server-slot-sched.cpp (get_reuse, get_shareable_prefix, the slot's choice, select_donor)
 // port-of: tools/server/server-stream.cpp
-// port-of: tools/server/server-models.cpp (the router: its models, load, unload, the proxy, the children's monitor, /models/sse; not downloads, spawn or remove) tools/server/server-models-sched.cpp (--models-max, without memory accounting)
+// port-of: tools/server/server-models.cpp (the router: its models, load, unload, the proxy, the children's monitor, /models/sse; not downloads, spawn or remove) tools/server/server-models-sched.cpp
 // port-of: common/common.cpp (common_init_from_params' warmup)
 import std;
 import os;
@@ -8920,6 +8920,13 @@ struct RModel {
     tags: Run = Run {},
     out: Run = Run {},              // the child's output not yet a whole line
     err: Run = Run {},
+    // --models-memory-margin (server_model_memory_info): the measure's state, its tries, the memory at
+    // the smallest and the largest context (server_model_memory's JSON) and what the running instance took
+    mem_status: MemStatus = MemStatus.Unmeasured,
+    mem_attempts: i64 = 0,
+    mem_min: Run = Run {},
+    mem_max: Run = Run {},
+    mem_eff: Run = Run {},
 }
 var rmodels: RModel[>..] = [];
 var router_mode = false;
@@ -9110,6 +9117,7 @@ fn load_models() -> u8[>..] {
         padded.append(src);
         srv_log("operator()", str("  [", padded, "] ", rname(i), info));
     }
+    measure_unmeasured();
     return "";
 }
 
@@ -9219,6 +9227,7 @@ fn route_router_models() {
         let ctx_len = if is_running(i) && rmodels[i].info.len > 0 { info_n_ctx(i) } else { 0 };
         let cl = if ctx_len > 0 { ctx_len } else { slot_context_length(i) };
         if cl > 0 { ki(o, "context_length", cl); }
+        if memory_enabled() { kraw(o, "memory", mem_info_json(i)); }
         if rmodels[i].source == RSource.Cache { kraw(o, "sidecars", "[]"); }
         // the child's own fields, those not there yet
         if is_running(i) && rmodels[i].info.len > 0 { merge_info(o, rget(rmodels[i].info)); }
@@ -9310,8 +9319,20 @@ fn pick_victim() -> i64 {
     return victim;
 }
 
-fn make_room() {
-    while !has_capacity() {
+fn make_room(i: i64) {
+    if memory_enabled() {
+        // the measure decides what to unload
+        enqueue_measure(i, true);
+        fn settled() -> bool { rmodels[i].mem_status == MemStatus.Measured || rmodels[i].mem_status == MemStatus.Failed }
+        if !settled() {
+            srv_log("make_room", str("waiting for the memory measurement of model name=", rname(i)));
+            while !settled() {
+                poll_children();
+                sleep_ms(10);
+            }
+        }
+    }
+    while limits_exceeded(i, true) {
         let v = pick_victim();
         guard v >= 0 else { return; }
         srv_log("make_room", str("limits reached, removing LRU name=", rname(v)));
@@ -9329,8 +9350,8 @@ fn load_model(i: i64) -> u8[>..] {
         srv_log("load", str("model ", rname(i), " is not ready"));
         return "";
     }
-    make_room();
-    guard has_capacity() else { return "model limit reached, try again later"; }
+    make_room(i);
+    guard !limits_exceeded(i, false) else { return "model limit reached, try again later"; }
     rmodels[i].port = free_port();
     guard rmodels[i].port > 0 else { return "failed to get a port number"; }
     rmodels[i].status = RStatus.Loading;
@@ -9352,7 +9373,338 @@ fn load_model(i: i64) -> u8[>..] {
     rmodels[i].child = child;
     rmodels[i].stopping = false;
     notify_sse("model_status", rname(i), "{\"status\":\"loading\"}");
+    mem_reserve(i);     // on_spawned
     return "";
+}
+
+//
+// the memory accounting of --models-memory-margin (server_models_sched): each
+// model measured by a child of its own, one at a time, at the smallest and
+// the largest context --fit may give it; a model loads where its smallest
+// fits beside what the others hold, the idle ones used longest ago unloaded
+// first. Only the devices' memory counts, the host's is not limited (as
+// --fit does not limit it)
+//
+
+enum MemStatus { Unmeasured, Measuring, Measured, Failed }
+
+fn mem_status_name(s: MemStatus) -> const u8[:] {
+    return match s { Unmeasured => "unmeasured", Measuring => "measuring", Measured => "measured", Failed => "failed" };
+}
+
+let MEASURE_TIMEOUT = 300;      // seconds, then the measure child is killed
+
+struct Held { model: i64, dev: u8[..64], bytes: i64 }
+struct DevMem { name: u8[..64], total: i64, external: i64 }
+struct DevRow { name: u8[..64], total: i64, free: i64, self_: i64 }
+var held: Held[>..] = [];           // what each running model holds on each device
+var devmem: DevMem[>..] = [];       // each device's total and what is not the models' (device_memory)
+var meas_queue: i64[>..] = [];
+var meas_model = -1;                // the model being measured, -1 none
+var meas_child = -1;
+var meas_started = 0;               // ms
+var meas_out = Run {};
+var meas_err = Run {};
+
+fn memory_enabled() -> bool { arg::params.models_memory_margin > 0 }
+
+// server_model_memory_info::to_json
+fn mem_info_json(i: i64) -> u8[>..] {
+    var o: u8[>..] = [];
+    o.push('{');
+    ks(o, "status", mem_status_name(rmodels[i].mem_status));
+    kraw(o, "min", if rmodels[i].mem_min.len > 0 { rget(rmodels[i].mem_min) } else { "null" });
+    kraw(o, "max", if rmodels[i].mem_max.len > 0 { rget(rmodels[i].mem_max) } else { "null" });
+    kraw(o, "effective", if rmodels[i].mem_eff.len > 0 { rget(rmodels[i].mem_eff) } else { "null" });
+    o.push('}');
+    return o;
+}
+
+// the devices of a memory report (server_model_memory), the GPUs': their name, total, free and self
+fn device_rows(mem: const u8[:], out: DevRow[>..]&) {
+    out.clear();
+    guard mem.len > 0 else { return; }
+    jdoc::reset();
+    let v = jdoc::parse(mem);
+    let devs = jdoc::get(v, "devices");
+    guard devs >= 0 && jdoc::is_arr(devs) else { return; }
+    for k in jdoc::len(devs) {
+        let d = jdoc::at(devs, k);
+        guard jdoc::get_str(d, "kind", "") == "device" else { continue; }
+        var r = DevRow { name: [], total: jdoc::get_int(d, "total", 0), free: jdoc::get_int(d, "free", 0),
+                         self_: jdoc::get_int(d, "model", 0) + jdoc::get_int(d, "context", 0) + jdoc::get_int(d, "compute", 0) };
+        r.name.append(jdoc::get_str(d, "name", ""));
+        out.push(r);
+    }
+}
+
+fn mem_n_ctx(mem: const u8[:]) -> i64 {
+    jdoc::reset();
+    return jdoc::get_int(jdoc::parse(mem), "n_ctx", 0);
+}
+
+fn held_on(dev: const u8[:], except: i64) -> i64 {
+    var n = 0;
+    for h in held { if h.dev == dev && h.model != except { n += h.bytes; } }
+    return n;
+}
+
+fn devmem_find(dev: const u8[:]) -> i64 {
+    for d, k in devmem { if d.name == dev { return k; } }
+    return -1;
+}
+
+// calibrate: each device's memory not the models', from a report (the reporter's own, if any, not counted)
+fn mem_calibrate(mem: const u8[:], reporter: i64) {
+    var rows: DevRow[>..] = [];
+    device_rows(mem, rows);
+    for d in rows {
+        guard d.total > 0 else { continue; }
+        // a measure child allocates nothing, its free does not include self
+        let own = if reporter < 0 { 0 } else { d.self_ };
+        var k = devmem_find(d.name);
+        if k < 0 {
+            devmem.push(DevMem { name: d.name, total: 0, external: 0 });
+            k = devmem.len - 1;
+        }
+        devmem[k].total = d.total;
+        devmem[k].external = max(0, d.total - d.free - own - held_on(d.name, reporter));
+    }
+}
+
+// reserve: what a model holds, its real use or else its smallest estimate
+fn mem_reserve(i: i64) {
+    for h in held { if h.model == i { return; } }
+    let mem = if rmodels[i].mem_eff.len > 0 { rget(rmodels[i].mem_eff) } else { rget(rmodels[i].mem_min) };
+    var rows: DevRow[>..] = [];
+    device_rows(mem, rows);
+    for d in rows { if d.total > 0 { held.push(Held { model: i, dev: d.name, bytes: d.self_ }); } }
+}
+
+fn mem_release(i: i64) {
+    var k = 0;
+    while k < held.len {
+        if held[k].model == i { held[k] = held[held.len - 1]; held.pop(); } else { k++; }
+    }
+}
+
+fn mem_available(dev: const u8[:]) -> i64 {
+    let k = devmem_find(dev);
+    guard k >= 0 else { return rec::POS_MAX; }   // never reported: nothing to check against
+    return devmem[k].total - devmem[k].external - held_on(dev, -1);
+}
+
+// deficit: the bytes a model's smallest estimate lacks on each device, the margin kept free
+fn mem_deficit(i: i64, names: u8[>..]&, bytes: i64[>..]&) {
+    names.clear();
+    bytes.clear();
+    var rows: DevRow[>..] = [];
+    device_rows(rget(rmodels[i].mem_min), rows);
+    let margin = arg::params.models_memory_margin * 1024 * 1024;
+    for d in rows {
+        guard d.total > 0 && devmem_find(d.name) >= 0 else { continue; }
+        let avail = mem_available(d.name) - margin;
+        if d.self_ > avail {
+            names.append(d.name);
+            names.push(0);
+            bytes.push(d.self_ - avail);
+        }
+    }
+}
+
+fn limits_exceeded(i: i64, verbose: bool) -> bool {
+    guard has_capacity() else { return true; }
+    guard memory_enabled() else { return false; }
+    var names: u8[>..] = [];
+    var missing: i64[>..] = [];
+    mem_deficit(i, names, missing);
+    guard missing.len > 0 else { return false; }
+    var any_running = false;
+    for r in rmodels.len { if is_running(r) { any_running = true; } }
+    if verbose && !any_running {
+        // nothing to unload: min is pessimistic, let --fit in the instance try
+        var k = 0;
+        each_split(names, 0) {
+            if it.len > 0 && k < missing.len {
+                srv_log("limits_exceeded", str("model name=", rname(i), " is projected to be short by ", missing[k] / (1024 * 1024),
+                                               " MiB on ", it, " with nothing else loaded, loading anyway"));
+                k++;
+            }
+        };
+    }
+    return any_running;
+}
+
+fn measure_unmeasured() {
+    for i in rmodels.len { enqueue_measure(i, false); }
+}
+
+fn enqueue_measure(i: i64, front: bool) {
+    guard memory_enabled() && rmodels[i].mem_status == MemStatus.Unmeasured else { return; }
+    var at = -1;
+    for q, k in meas_queue { if q == i { at = k; } }
+    if at >= 0 {
+        guard front else { return; }        // already queued
+        for k in at..meas_queue.len - 1 { meas_queue[k] = meas_queue[k + 1]; }
+        meas_queue.pop();
+    }
+    meas_queue.push(i);
+    if front {
+        var k = meas_queue.len - 1;
+        while k > 0 { meas_queue[k] = meas_queue[k - 1]; k--; }
+        meas_queue[0] = i;
+    }
+    measure_next();
+}
+
+// one measure child at a time, the instance's arguments and --offline
+fn measure_next() {
+    guard meas_model < 0 else { return; }
+    while meas_queue.len > 0 {
+        let i = meas_queue[0];
+        for k in 0..meas_queue.len - 1 { meas_queue[k] = meas_queue[k + 1]; }
+        meas_queue.pop();
+        guard rmodels[i].mem_status == MemStatus.Unmeasured else { continue; }
+        if rmodels[i].args.len == 0 { update_args(i); }
+        var args = str(rget(rmodels[i].args));
+        args.append("--offline");
+        args.push(0);
+        var env = copy(base_env);
+        set_child_env(env, ENV_ROUTER_PORT, str(router_port));
+        set_child_env(env, "LLAMA_SERVER_CHILD_ROLE", "measure");
+        let child = proc::child_spawn(args, env, "");
+        if child < 0 {
+            srv_log("measure_next", str("failed to spawn measure process for model name=", rname(i)));
+            rmodels[i].mem_status = MemStatus.Failed;
+            continue;
+        }
+        srv_log("measure_next", str("measuring memory for model name=", rname(i)));
+        rmodels[i].mem_status = MemStatus.Measuring;
+        rmodels[i].mem_attempts++;
+        meas_model = i;
+        meas_child = child;
+        meas_started = time_ns() / 1000000;
+        return;
+    }
+}
+
+// the measure child's output: its log with port 0, its report; and its end
+fn poll_measure() {
+    guard meas_child >= 0 else { return; }
+    let i = meas_model;
+    var buf: u8[>..] = [];
+    buf.resize(16384, 0);
+    var closed = 0;
+    for stream in 2 {
+        loop {
+            let n = proc::child_read(meas_child, stream, buf);
+            var pending = str(rget(if stream == 0 { meas_out } else { meas_err }));
+            if n < 0 {
+                if pending.len > 0 { on_measure_line(i, stream, pending); }
+                if stream == 0 { rset(meas_out, ""); } else { rset(meas_err, ""); }
+                closed++;
+                break;
+            }
+            guard n > 0 else { break; }
+            pending.append(buf[..n]);
+            var start = 0;
+            for j in pending.len {
+                guard pending[j] == '\n' else { continue; }
+                on_measure_line(i, stream, pending[start..j]);
+                start = j + 1;
+            }
+            if stream == 0 { rset(meas_out, pending[start..]); } else { rset(meas_err, pending[start..]); }
+        }
+    }
+    if time_ns() / 1000000 - meas_started > MEASURE_TIMEOUT * 1000 { proc::child_terminate(meas_child); }
+    guard closed == 2 else { return; }
+    let code = proc::child_join(meas_child);
+    meas_child = -1;
+    meas_model = -1;
+    if rmodels[i].mem_status == MemStatus.Measuring {
+        // exited without a result: crashed, or killed after the timeout
+        srv_log("on_measure_exit", str("measure process for model name=", rname(i), " exited with status ", code,
+                                       " before reporting, memory limits will not apply to it"));
+        rmodels[i].mem_status = MemStatus.Failed;
+        notify_sse("model_memory", rname(i), mem_info_json(i));
+    }
+    measure_next();
+    // the monitor's line, after on_child_exit
+    srv_log("run", str("instance name=", rname(i), " exited with status ", code));
+}
+
+fn on_measure_line(i: i64, stream: i64, text: const u8[:]) {
+    let line = if text.len > 0 && text[text.len - 1] == '\r' { text[..text.len - 1] } else { text };
+    if stream == 1 { log(str("[    0] ", line)); }
+    else if starts_with(line, CMD_CHILD_TO_ROUTER_STATE) { measured_line(i, line); }
+    else { srv_log("on_line", str("[    0] unexpected output on the command pipe: ", line)); }
+}
+
+// handle_measured: the measure child's report
+fn measured_line(i: i64, line: const u8[:]) {
+    jdoc::reset();
+    let v = jdoc::parse(line[CMD_CHILD_TO_ROUTER_STATE.len..]);
+    guard jdoc::get_str(v, "state", "") == "measuring" else { return; }
+    let payload = jdoc::get(v, "payload");
+    let result = str(jdoc::get_str(payload, "result", ""));
+    var why = str(jdoc::get_str(payload, "error", "unknown error"));
+    var mn: u8[>..] = [];
+    var mx: u8[>..] = [];
+    var ok = result == "measured";
+    if ok {
+        let a = jdoc::get(payload, "min");
+        let b = jdoc::get(payload, "max");
+        ok = a >= 0 && b >= 0 && jdoc::is_obj(a) && jdoc::is_obj(b);
+        if ok {
+            jdoc::dump(mn, a);
+            jdoc::dump(mx, b);
+        } else {
+            srv_log("handle_measured", str("malformed memory measurement for model name=", rname(i), ": missing min or max"));
+        }
+    } else {
+        srv_log("handle_measured", str("measuring memory for model name=", rname(i), " failed: ", why));
+    }
+    if ok {
+        rset(rmodels[i].mem_min, mn);
+        rset(rmodels[i].mem_max, mx);
+        rmodels[i].mem_status = MemStatus.Measured;
+        mem_calibrate(mx, -1);      // the latest view of the devices
+        var rmin: DevRow[>..] = [];
+        var rmax: DevRow[>..] = [];
+        device_rows(mn, rmin);
+        device_rows(mx, rmax);
+        let n_min = mem_n_ctx(mn);
+        let n_max = mem_n_ctx(mx);
+        for k in min(rmin.len, rmax.len) {
+            guard rmin[k].name == rmax[k].name else { continue; }
+            srv_log("handle_measured", str("model name=", rname(i), " needs on ", rmin[k].name, ": ", rmin[k].self_ / (1024 * 1024),
+                                           " MiB at n_ctx=", n_min, " (min), ", rmax[k].self_ / (1024 * 1024), " MiB at n_ctx=", n_max,
+                                           " (max), ", rmax[k].free / (1024 * 1024), " MiB free"));
+        }
+    } else {
+        rset(rmodels[i].mem_min, "");
+        rset(rmodels[i].mem_max, "");
+        rmodels[i].mem_status = MemStatus.Failed;
+    }
+    notify_sse("model_memory", rname(i), mem_info_json(i));
+}
+
+// on_ready: the real use replaces the estimate
+fn mem_on_ready(i: i64, mem: const u8[:]) {
+    guard memory_enabled() else { return; }
+    if mem.len == 0 {
+        mem_reserve(i);         // woke up from sleep
+        return;
+    }
+    rset(rmodels[i].mem_eff, mem);
+    mem_release(i);
+    mem_reserve(i);
+    mem_calibrate(mem, i);
+    if rmodels[i].mem_status == MemStatus.Failed && rmodels[i].mem_attempts < 2 {
+        // the model was maybe not downloaded at measure time: again
+        rmodels[i].mem_status = MemStatus.Unmeasured;
+        enqueue_measure(i, false);
+    }
 }
 
 // GET /models/sse's clients (server_models_sse): each event
@@ -9447,8 +9799,12 @@ fn notify_status(status: const u8[:], members: const u8[:]) {
 fn memory_json(o: u8[>..]&) {
     var rows: context::MemRow[>..] = [];
     context::memory_rows(c, m, rows);
+    rows_json(o, c.n_ctx, rows);
+}
+
+fn rows_json(o: u8[>..]&, n_ctx: i64, rows: const context::MemRow[:]) {
     o.push('{');
-    ki(o, "n_ctx", c.n_ctx);
+    ki(o, "n_ctx", n_ctx);
     k(o, "devices");
     o.push('[');
     for r, i in rows {
@@ -9500,6 +9856,8 @@ fn q_leave(i: i64) {
 
 fn q_try_claim(i: i64) -> bool {
     guard rqueue.len > 0 && rqueue[0].model == i && !rqueue[0].loading && has_capacity() else { return false; }
+    // over the memory margin with every running model busy: wait for one to go idle
+    guard !(memory_enabled() && limits_exceeded(i, false) && pick_victim() < 0) else { return false; }
     rqueue[0].loading = true;
     return true;
 }
@@ -9550,7 +9908,8 @@ fn request_stop(i: i64) {
 
 // The children's output: their states, their logs (with their port), their exit.
 fn poll_children() -> bool {
-    var any = false;
+    var any = meas_child >= 0;
+    poll_measure();
     var buf: u8[>..] = [];
     buf.resize(16384, 0);
     for i in rmodels.len {
@@ -9593,6 +9952,9 @@ fn poll_children() -> bool {
         rmodels[i].status = RStatus.Unloaded;
         rmodels[i].exit_code = code;
         rmodels[i].stopping = false;
+        // on_unloaded
+        mem_release(i);
+        rset(rmodels[i].mem_eff, "");
         notify_sse("status_change", rname(i), str("{\"status\":\"unloaded\",\"exit_code\":", code, "}"));
         rfree(rmodels[i].info);
         rmodels[i].info = Run {};
@@ -9635,12 +9997,11 @@ fn child_line(i: i64, line: const u8[:]) {
             // the child's memory report, given on to the clients (server_model_memory)
             var mem: u8[>..] = [];
             let mv = jdoc::get(payload, "memory");
-            if mv >= 0 && jdoc::is_obj(mv) {
-                mem.append(",\"memory\":");
-                jdoc::dump(mem, mv);
-            }
-            notify_sse("status_change", rname(i), str("{\"status\":\"loaded\",\"info\":", o, mem, "}"));
+            if mv >= 0 && jdoc::is_obj(mv) { jdoc::dump(mem, mv); }
+            mem_on_ready(i, mem);
+            notify_sse("status_change", rname(i), str("{\"status\":\"loaded\",\"info\":", o, if mem.len > 0 { str(",\"memory\":", mem) } else { str("") }, "}"));
         } else {
+            mem_on_ready(i, "");
             notify_sse("status_change", rname(i), "{\"status\":\"loaded\"}");
         }
     } else if state == "loading" {
@@ -9652,6 +10013,7 @@ fn child_line(i: i64, line: const u8[:]) {
         notify_sse("status_change", rname(i), d);
     } else if state == "sleeping" {
         rmodels[i].status = RStatus.Sleeping;
+        mem_release(i);     // on_sleeping
         notify_sse("status_change", rname(i), "{\"status\":\"sleeping\"}");
     }
 }
@@ -9842,7 +10204,12 @@ fn router_engine(box: http::Box) {
         reap_proxies();
     }
     end_sse();
-    // unload_all: every child asked to exit, then waited for
+    // unload_all: the measures cancelled, every child asked to exit, then waited for
+    meas_queue.clear();
+    if meas_child >= 0 {
+        srv_log("cancel_measurements", str("stopping measure process for model name=", rname(meas_model)));
+        proc::child_terminate(meas_child);
+    }
     for i in rmodels.len { if rmodels[i].child >= 0 { unload_model(i); } }
     while any_child() { poll_children(); sleep_ms(10); }
     http::mail_close(box);
@@ -9850,7 +10217,7 @@ fn router_engine(box: http::Box) {
 
 fn any_child() -> bool {
     for r in rmodels { if r.child >= 0 { return true; } }
-    return false;
+    return meas_child >= 0;
 }
 
 fn router_run(u: Job.Request, a: plod::Asked<Job>&) {
@@ -10119,6 +10486,64 @@ fn text_progress(v: f32) { load_progress(LoadStage.Text, v); }
 fn spec_progress(v: f32) { load_progress(LoadStage.Spec, v); }
 fn mmproj_progress(v: f32) { load_progress(LoadStage.Mmproj, v); }
 
+// server_run_measure: a router's child that measures the memory of its model,
+// without allocating it, at the smallest context --fit may pick and at the
+// one it picks (common_measure_memory), and reports it
+fn measure_main() -> i32 {
+    let p = arg::params;
+    model_path.append(p.model_path);
+    mmproj_path.append(p.mmproj_path);
+    download::resolve(model_path, mmproj_path, !p.no_mmproj);
+    if model_path.len == 0 { die("--model is required"); }
+    // server_prepare_params: 4 slots in one cache unified for them, unless -np
+    var n_slots = p.n_parallel;
+    var kv_unified = p.kv_unified;
+    if n_slots < 0 {
+        n_slots = 4;
+        kv_unified = true;
+    }
+    model::n_gpu_layers = p.n_gpu_layers;
+    c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
+    c.n_ubatch = min(p.n_batch, p.n_ubatch);
+    arg::context_flash_attn(c);
+    c.unified = kv_unified && n_slots > 1;
+    c.n_seq_max = n_slots;
+    c.n_outputs_max = p.n_batch;            // common_context_params_to_llama's: n_batch
+    c.n_pool = max(64, n_slots);
+    // max: what --fit picks now
+    let n_ctx_fit = fit::apply(c, model_path, p.n_ctx);
+    var rows_max: context::MemRow[>..] = [];
+    let n_ctx_max, n_ctx_train = fit::measure_rows(c, model_path, n_ctx_fit, rows_max);
+    // min: the smallest context --fit may pick (it changes n_ctx only when it is 0)
+    var n_ctx_min = p.n_ctx;
+    if n_ctx_min == 0 && fit::enabled {
+        let n_streams = if kv_unified { 1 } else { max(1, n_slots) };
+        n_ctx_min = min(fit::min_ctx * n_streams, n_ctx_train * n_streams);
+    }
+    var rows_min: context::MemRow[>..] = [];
+    if n_ctx_min == 0 || n_ctx_min >= n_ctx_max {
+        n_ctx_min = n_ctx_max;
+        rows_min.append(rows_max);
+    } else {
+        let n, _ = fit::measure_rows(c, model_path, n_ctx_min, rows_min);
+        n_ctx_min = n;
+    }
+    var o: u8[>..] = [];
+    o.push('{');
+    ks(o, "result", "measured");
+    ki(o, "n_ctx_train", n_ctx_train);
+    k(o, "min");
+    rows_json(o, n_ctx_min, rows_min);
+    k(o, "max");
+    rows_json(o, n_ctx_max, rows_max);
+    o.push('}');
+    // common_params_model::get_name: the -hf repository, else the path
+    let name = if download::hf_repo.len > 0 { str(download::hf_repo) } else { str(model_path) };
+    log(str("srv  server_run_m: memory measured for model name=", name, " at n_ctx=", n_ctx_min, " (min) and n_ctx=", n_ctx_max, " (max)"));
+    notify_to_router("measuring", o);
+    return 0;
+}
+
 // server_role::setup's thread: the router's exit command stops the server, the end of stdin ends it
 thread_fn watch_router_stdin() {
     log("srv    operator(): child server monitoring thread started, waiting for EOF on stdin...");
@@ -10141,6 +10566,9 @@ fn main() {
     var cfg = http::Config { workers: 2, mail_slots: 64, mail_size: 16384, max_waiting: 1024,
                              max_body: MAX_BODY, max_drain: MAX_BODY, .. };
     if !arg::parse(args, arg::Example.Server) { exit(1); }
+    // a router's child that measures its model (LLAMA_SERVER_CHILD_ROLE=measure)
+    var role: u8[>..] = [];
+    if managed && env("LLAMA_SERVER_CHILD_ROLE", role) && role == "measure" { exit(measure_main()); }
     // the first address of --host
     for ch0 in arg::params.hostname { if ch0 == ',' { break; } cfg.address.push(ch0); }
     cfg.port = arg::params.port as! i32;

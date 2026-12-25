@@ -11,9 +11,9 @@
 // the user set is kept, with a warning. Each step's measures are logged at
 // -lv 4 (fit-params), as LOG_TRC's.
 // Not ported: several devices (-ts, overflowing to the next device), a
-// draft model's memory (speculative decoding), common_measure_memory (the
-// server's), the JSON breakdown of --log-jsonl.
-// port-of: common/fit.cpp (common_params_fit_impl, common_fit_params, common_get_device_memory_data, common_memory_breakdown_print, common_fit_print), common/common.cpp (common_fit_apply)
+// draft model's memory (speculative decoding), the JSON breakdown of
+// --log-jsonl.
+// port-of: common/fit.cpp (common_params_fit_impl, common_fit_params, common_get_device_memory_data, common_memory_breakdown_print, common_fit_print, common_fit_measure, common_measure_memory), common/common.cpp (common_fit_apply)
 import std;
 import os;
 import ffi;
@@ -115,6 +115,60 @@ fn get_memory(c: context::Context&, path: const u8[:], dev: Mem&, host: Mem&) {
     }
     if trace { print_breakdown(m, dev, host); }
     model::free(m);
+}
+
+// common_fit_measure: the memory of the model and a context like c of n_ctx
+// cells (0 for the trained size) as common_memory_breakdown_rows gives it,
+// measured without allocating; the context's size and the trained one.
+fn measure_rows(c: context::Context&, path: const u8[:], n_ctx: i64, rows: context::MemRow[>..]&) -> i64, i64 {
+    cur_ctx = n_ctx;
+    var dev = Mem { .. };
+    var host = Mem { .. };
+    let was_quiet = llama::quiet;
+    llama::quiet = true;
+    model::no_alloc = true;
+    var m = model::Model { .. };
+    model::load(m, path);
+    model::no_alloc = false;
+    llama::quiet = was_quiet;
+    let n_ctx_train = m.hp.n_ctx_train as i64;
+    let n = if n_ctx > 0 { n_ctx } else { n_ctx_train };
+    let mem = context::measure(c, m, n);
+    rows.clear();
+    if m.gpu >= 0 {
+        let gd = ggml::dev_get(m.gpu);
+        var r = context::MemRow { kind: context::MemKind.Device, name: [], model: mem.gpu_model, context: mem.gpu_context, compute: mem.gpu_compute };
+        r.name.append(ffi::cstr(ggml::dev_name(gd)));
+        ggml::dev_memory(gd, r.free, r.total);
+        rows.push(r);
+    }
+    var h = context::MemRow { kind: context::MemKind.Host, name: [], model: mem.host_model, context: mem.host_context, compute: mem.host_compute };
+    h.name.append("Host");
+    rows.push(h);
+    // the weights in the other buffer types (CPU_REPACK's), by the buffer type's address
+    var others: context::MemRow[>..] = [];
+    var keys: i64[>..] = [];
+    for buf, k in m.bufs {
+        guard buf.p != 0 else { break; }
+        let bt = ggml::backend_buffer_get_type(buf);
+        guard !ggml::buft_is_host(bt) && (m.gpu < 0 || bt.p != m.gpu_buft.p) else { continue; }
+        var at = -1;
+        for key, j in keys { if key == bt.p { at = j; } }
+        if at < 0 {
+            var r = context::MemRow { kind: context::MemKind.BufferType, name: [] };
+            r.name.append(ffi::cstr(ggml::buft_name(bt)));
+            others.push(r);
+            keys.push(bt.p);
+            at = others.len - 1;
+        }
+        others[at].model += m.buf_sizes[k];
+    }
+    var order: i64[>..] = [];
+    for k in keys.len { order.push(k); }
+    stable_sort(order) { a, b => keys[a] < keys[b] };
+    for k in order { rows.push(others[k]); }
+    model::free(m);
+    return n, n_ctx_train;
 }
 
 // common_memory_breakdown_print: a table of the memory by device, the host,
