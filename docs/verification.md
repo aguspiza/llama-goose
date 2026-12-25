@@ -2551,7 +2551,15 @@ the products llama.cpp makes with `ggml_mul_mat` alone skip the weights'
 scales here too. llama.cpp's `build_ffn` clamps every SwiGLU at the
 layer's `swiglu_clamp_shexp` when set: `build_ffn_swiglu` takes that
 limit (`model::get_f32_per_layer` reads it, and maple's
-`swiglu_clamp_exp`). kimi-linear: MLA attention layers without rope and
+`swiglu_clamp_exp`). Its real model Ling-3.0-tiny (MXFP4_MOE, in the
+download cache) asserted, then wrote another text: its MLA value is the
+key's first `kv_lora_rank` values (512), which the tiny model's
+`value_length` happens to equal but Ling's (128) does not; and its experts
+are chosen within the 4 best of 8 groups (DeepSeek V3's routing,
+`expert_group_count` and `expert_group_used_count`, now in
+`build_moe_ffn` for every architecture), which the tiny model has none of.
+Now 5 runs (greedy and sampled, `-t 4` and `-t 8`, `-fa off`, `-b 64 -ub
+32`, up to 200 tokens) give `llama-completion`'s text. kimi-linear: MLA attention layers without rope and
 bailingmoe3's kimi delta attention (now `context::build_kda` for both)
 with its gate a softplus of two projections and Q, K and V maybe from
 one product; experts with a selection bias and a shared expert; its
@@ -2973,8 +2981,9 @@ download cache's 7 models, `-c 2048 --models-memory-margin 512`):
   off`);
 - the router's lines about the measures, the `model_memory` events and
   `/models`' `memory` through a load and an unload, for all the models but
-  Ling-3.0-tiny (bailingmoe3), whose real model the port cannot run yet
-  (`ggml_can_mul_mat` asserts; its tiny model is right).
+  Ling-3.0-tiny (bailingmoe3), whose compute buffer the port measures
+  32 KiB larger (339787808 bytes against 339755040), though its text is
+  llama.cpp's (see the architectures' notes): not found yet.
 
 The reference here is built for the CPU, where only the host's memory is
 reported and nothing limits a load. On the iGPU (Vulkan) the port alone

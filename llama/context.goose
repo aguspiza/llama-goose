@@ -1237,6 +1237,20 @@ fn build_moe_ffn(b: Build&, m: model::Model&, ly: model::Layer, cur: ggml::Tenso
     var selection_probs = if ly.ffn_exp_probs_b.p != 0 && selected_in.p == 0 { ggml::add(ctx, probs, ly.ffn_exp_probs_b) } else { probs };
     if weight_before_ffn { selection_probs = logits; }       // llama4 chooses by the logits, sigmoid after
     if grove { selection_probs = ggml::sigmoid(ctx, logits); }
+    // the n_group_used groups of experts whose two best score highest, the others out of the choice
+    if hp.n_expert_groups > 1 && n_tokens > 0 {
+        let n_groups = hp.n_expert_groups as i64;
+        let n_per_group = n_expert / n_groups;
+        let groups = ggml::reshape_3d(ctx, selection_probs, n_per_group, n_groups, n_tokens);
+        var scores = ggml::argsort_top_k(ctx, groups, 2);
+        scores = ggml::get_rows(ctx, ggml::reshape_4d(ctx, groups, 1, n_per_group, n_groups, n_tokens), scores);
+        scores = ggml::sum_rows(ctx, ggml::reshape_3d(ctx, scores, ggml::ne(scores, 1), ggml::ne(scores, 2), ggml::ne(scores, 3)));
+        scores = ggml::reshape_2d(ctx, scores, ggml::ne(scores, 1), ggml::ne(scores, 2));
+        let kept = ggml::argsort_top_k(ctx, scores, hp.n_group_used as i32);
+        selection_probs = ggml::get_rows(ctx, groups, kept);
+        selection_probs = ggml::set_rows(ctx, ggml::fill(ctx, groups, NEG_INF), selection_probs, kept);
+        selection_probs = ggml::reshape_2d(ctx, selection_probs, n_expert, n_tokens);
+    }
     // the experts chosen, or those given (bienenelfe1)
     var selected = if selected_in.p != 0 { selected_in } else { ggml::argsort_top_k(ctx, selection_probs, n_expert_used as i32) };
     // grovemoe's chunk experts: the probabilities all the experts'
@@ -1440,7 +1454,8 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     let tv = ggml::tensor_type(cache_v);
     let n_head_kv = hp.n_head_kv[il] as i64;
     let hk = model::head_k(hp, il);
-    let hv = model::head_v(hp, il);
+    // MLA: the value is the key's first n_lora_kv values, whatever value_length says (Ling's 128)
+    let hv = if mla { hp.n_lora_kv as i64 } else { model::head_v(hp, il) };
     // the cells of the ubatch's streams (get_k, get_v)
     let k = ggml::view_4d(ctx, cache_k, hk, n_head_kv, n_kv, b.n_stream,
                           ggml::row_size(tk, hk), ggml::row_size(tk, n_embd_k),

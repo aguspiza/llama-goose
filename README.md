@@ -320,7 +320,7 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
 | baichuan | llama's layers; rope only on the 7B, ALiBi on the 13B |
 | bailingmoe | llama's layers, experts and shared experts in every layer |
 | bailingmoe2 | dots1's graph with a fused QKV |
-| bailingmoe3 | MLA attention with a gate per head, kimi delta attention, experts and a shared expert with SwiGLU limits |
+| bailingmoe3 | MLA attention with a gate per head, kimi delta attention, experts chosen within groups and a shared expert with SwiGLU limits; Ling-3.0-tiny (MXFP4_MOE, larger than 4 GB) gives llama-completion's text too |
 | beam | gated attention, temperature-scaled queries on full layers, depth-scaled residuals, experts |
 | clover_moe | qwen3next's gated attention, gated delta nets, experts with an optional gated shared expert |
 | codeshell | LayerNorms and biases, rope, GELU |

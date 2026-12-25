@@ -81,6 +81,8 @@ struct HParams {
     skip_loop_final_norm: bool,  // without the output norm between runs
     n_expert: u32,               // MoE: the experts,
     n_expert_used: u32,          // how many each token uses,
+    n_expert_groups: u32 = 0,    // the experts' groups, and those a token's choice keeps (DeepSeek V3's)
+    n_group_used: u32 = 0,
     n_ff_shexp: u32,             // the shared expert's size,
     expert_weights_scale: f32,   // a scale of the experts' weights
     expert_gating_func: Gating = Gating.None,  // and how the router's logits become them
@@ -1205,6 +1207,8 @@ fn load_hparams(m: Model&) {
         for u in used { if u != used[0] { abort("a number of experts per layer: not ported yet"); } }
         hp.n_expert_used = used[0];
     }
+    get_u32(m, "expert_group_count", hp.n_expert_groups, false);
+    get_u32(m, "expert_group_used_count", hp.n_group_used, false);
     get_u32_or_arr(m, "attention.head_count", hp.n_head, n, false);
     for i in n { hp.n_head_kv[i] = hp.n_head[i]; }
     get_u32_or_arr(m, "attention.head_count_kv", hp.n_head_kv, n, false);
