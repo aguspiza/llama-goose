@@ -507,7 +507,11 @@ fn error_json(out: u8[>..]&, kind: ErrorKind, msg: const u8[:]) {
 
 // A slot's context (n_ctx_slot): its stream's cells, at most the model's
 // training context.
-fn n_ctx_slot() -> i64 { min(c.n_ctx_seq, m.hp.n_ctx_train) }
+// n_ctx_slot: a slot's context, capped by --kv-unified-per-slot and by the model's training context
+fn n_ctx_slot() -> i64 {
+    let per_slot = arg::params.kv_unified_per_slot;
+    return min(if per_slot > 0 { min(c.n_ctx_seq, per_slot) } else { c.n_ctx_seq }, m.hp.n_ctx_train);
+}
 
 //
 // writing JSON: a member or an element is preceded by a comma unless it
@@ -8823,6 +8827,12 @@ fn setup() {
         kv_unified = true;
     }
     if n_slots > 64 { die("at most 64 slots"); }
+    // --kv-unified-per-slot sizes the KV pool, unless -c pins it (or -c 0 asks for the most)
+    if p.kv_unified_per_slot > 0 && n_ctx == 0 && fit::min_ctx != fit::FULL {
+        n_ctx = n_slots * p.kv_unified_per_slot;
+        srv_log("server_prepare_params", str("--kv-unified-per-slot: sizing KV pool to n_parallel * kv_unified_per_slot = ", n_slots, " * ",
+                                             p.kv_unified_per_slot, " = ", n_ctx));
+    }
     unified_kv = kv_unified;
     n_slots_cfg = n_slots;
     n_threads_cfg = n_threads;
@@ -8929,6 +8939,21 @@ fn load_target(resume: bool) {
     lora_disk.append(lora_global);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
     context::init(c, m, n_ctx_fit);
+    {
+        // the capping itself is n_ctx_slot's; here it is reported
+        let per_slot = p.kv_unified_per_slot;
+        if per_slot > 0 && c.n_ctx_seq > per_slot {
+            srv_log("load_model", str("capping per-slot context (", c.n_ctx_seq, ") to --kv-unified-per-slot (", per_slot, ")"));
+        } else if per_slot > c.n_ctx_seq {
+            srv_log("load_model", str("--kv-unified-per-slot (", per_slot, ") exceeds the per-slot pool capacity (", c.n_ctx_seq,
+                                      ") - cap has no effect, slots are limited to ", c.n_ctx_seq,
+                                      " (raise the KV pool with -c, or unset -c to size it to n_parallel * kv_unified_per_slot)"));
+        }
+        let capped = if per_slot > 0 { min(c.n_ctx_seq, per_slot) } else { c.n_ctx_seq };
+        if capped > m.hp.n_ctx_train {
+            srv_log("load_model", str("the slot context (", capped, ") exceeds the training context of the model (", m.hp.n_ctx_train, ") - capping"));
+        }
+    }
     if model::has_encoder(m) && n_slots != 1 {
         write_stderr("srv    load_model: encoder-decoder models only support one slot (-np 1)\n");
         write_stderr("srv          main: exiting due to model loading error\n");
@@ -10948,11 +10973,18 @@ fn measure_main() -> i32 {
     c.n_outputs_max = p.n_batch;            // common_context_params_to_llama's: n_batch
     c.n_pool = max(64, n_slots);
     // max: what --fit picks now
-    let n_ctx_fit = fit::apply(c, model_path, p.n_ctx);
+    // --kv-unified-per-slot sizes the KV pool, unless -c pins it
+    var n_ctx_req = p.n_ctx;
+    if p.kv_unified_per_slot > 0 && n_ctx_req == 0 && fit::min_ctx != fit::FULL {
+        n_ctx_req = n_slots * p.kv_unified_per_slot;
+        srv_log("server_prepare_params", str("--kv-unified-per-slot: sizing KV pool to n_parallel * kv_unified_per_slot = ", n_slots, " * ",
+                                             p.kv_unified_per_slot, " = ", n_ctx_req));
+    }
+    let n_ctx_fit = fit::apply(c, model_path, n_ctx_req);
     var rows_max: context::MemRow[>..] = [];
     let n_ctx_max, n_ctx_train = fit::measure_rows(c, model_path, n_ctx_fit, rows_max);
     // min: the smallest context --fit may pick (it changes n_ctx only when it is 0)
-    var n_ctx_min = p.n_ctx;
+    var n_ctx_min = n_ctx_req;
     if n_ctx_min == 0 && fit::enabled {
         let n_streams = if kv_unified { 1 } else { max(1, n_slots) };
         n_ctx_min = min(fit::min_ctx * n_streams, n_ctx_train * n_streams);

@@ -2906,6 +2906,14 @@ lines. `-cms` sets the fewest tokens between two context checkpoints
 one diverging at the second turn and one at the third (scratchpad
 `cmstest.py`), reuses the same tokens as llama-server with `-cms` unset,
 100 and 0 (22, 575 or 1129 of 1143, by the option), 4 of 4 in each.
+`--kv-unified-per-slot N` sizes the KV pool to the slots times N without
+`-c` (as `server_prepare_params` does, in the measure child too) and caps
+each slot's context at N, with llama-server's lines about the cap and the
+one about a slot context beyond the training context (which the port did
+not write). Compared on Qwen3 0.6B (scratchpad `perslot.py`: `/props`'
+`n_ctx` and slots, `/slots`' `n_ctx`, a prompt too long for a slot and
+one that fits) with the pool sized from it, a cap under the streams', one
+over them, and `-np` auto: the same in the 4, and the log lines.
 
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,
