@@ -1119,6 +1119,8 @@ fn akey(m: Model&, key: const u8[:]) -> u8[>..] { str(arch_name_of(m.hp.arch), "
 
 fn get_u32(m: Model&, key: const u8[:], v: u32&, required: bool = true) -> bool {
     let k = akey(m, key);
+    let o = vocab::override_of(k, vocab::KvType.Int);
+    if o >= 0 { v = vocab::kv_overrides[o].i as! u32; return true; }
     let id = vocab::key_of_type(m.meta, k, gguf::UINT32);
     if id < 0 {
         if required { abort(str("key not found in model: ", k)); }
@@ -1130,6 +1132,8 @@ fn get_u32(m: Model&, key: const u8[:], v: u32&, required: bool = true) -> bool 
 
 fn get_f32(m: Model&, key: const u8[:], v: f32&, required: bool = true) -> bool {
     let k = akey(m, key);
+    let o = vocab::override_of(k, vocab::KvType.Float);
+    if o >= 0 { v = vocab::kv_overrides[o].f as f32; return true; }
     let id = vocab::key_of_type(m.meta, k, gguf::FLOAT32);
     if id < 0 {
         if required { abort(str("key not found in model: ", k)); }

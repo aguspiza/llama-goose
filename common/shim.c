@@ -157,6 +157,10 @@ int64_t common_fmt_g(lg_buf out, double v) {
     return snprintf(out.data, (size_t) out.len, "%g", v);
 }
 
+// std::atol (a long: 32 bits on Windows) and std::atof of s.
+int64_t arg_atol(lg_text s) { char buf[512]; return (int64_t) atol(lg_cstr(s, buf, sizeof buf)); }
+double arg_atof(lg_text s) { char buf[512]; return atof(lg_cstr(s, buf, sizeof buf)); }
+
 // strtof(s) as std::stof reads it: the value, and in used how much was read,
 // -1 when it is out of range (errno ERANGE).
 float arg_stof(lg_text s, int64_t * used) {

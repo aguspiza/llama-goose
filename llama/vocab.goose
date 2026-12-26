@@ -290,7 +290,32 @@ fn key_of_type(ctx: gguf::Ctx, key: const u8[:], t: i32) -> i64 {
     return id;
 }
 
+// --override-kv (llama_model_kv_override): a metadata value given for a key, which
+// the loader's get_key takes instead of the file's, when its type is the one asked for
+enum KvType { Int, Float, Bool, Str }
+struct KvOverride { key: u8[..128], tag: KvType, i: i64, f: f64, b: bool, s: u8[..128] }
+var kv_overrides: KvOverride[>..] = [];
+
+fn kv_type_name(t: KvType) -> const u8[:] {
+    return match t { Int => "int", Float => "float", Bool => "bool", Str => "str" };
+}
+
+// validate_override: the override of key when it has type t (-1 if none, or of another
+// type, which llama.cpp warns about)
+fn override_of(key: const u8[:], t: KvType) -> i64 {
+    for o, i in kv_overrides {
+        guard o.key == key else { continue; }
+        if o.tag == t { return i; }
+        write_stderr(str("validate_override: Warning: Bad metadata override type for key '", key, "', expected ",
+                         kv_type_name(t), " but got ", kv_type_name(o.tag), "\n"));
+        return -1;
+    }
+    return -1;
+}
+
 fn get_str(ctx: gguf::Ctx, key: const u8[:], out: u8[>..]&) -> bool {
+    let o = override_of(key, KvType.Str);
+    if o >= 0 { out.clear(); out.append(kv_overrides[o].s); return true; }
     let id = key_of_type(ctx, key, gguf::STRING);
     guard id >= 0 else { return false; }
     out.clear();
@@ -299,6 +324,8 @@ fn get_str(ctx: gguf::Ctx, key: const u8[:], out: u8[>..]&) -> bool {
 }
 
 fn get_u32(ctx: gguf::Ctx, key: const u8[:], v: u32&) -> bool {
+    let o = override_of(key, KvType.Int);
+    if o >= 0 { v = kv_overrides[o].i as! u32; return true; }
     let id = key_of_type(ctx, key, gguf::UINT32);
     guard id >= 0 else { return false; }
     v = gguf::get_val_u32(ctx, id);
@@ -306,6 +333,8 @@ fn get_u32(ctx: gguf::Ctx, key: const u8[:], v: u32&) -> bool {
 }
 
 fn get_bool(ctx: gguf::Ctx, key: const u8[:], v: bool&) -> bool {
+    let o = override_of(key, KvType.Bool);
+    if o >= 0 { v = kv_overrides[o].b; return true; }
     let id = key_of_type(ctx, key, gguf::BOOL);
     guard id >= 0 else { return false; }
     v = gguf::get_val_bool(ctx, id);

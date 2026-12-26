@@ -1173,6 +1173,28 @@ the vocabulary, and none: 7 requests each (`ignore_eos` true, false and
 absent, a request's `logit_bias`, a grammar with and without biases),
 the same content and `generation_settings`.
 
+### --override-kv
+
+`--override-kv KEY=TYPE:VALUE,...` is read as `string_parse_kv_override`
+(int by `atol`, float by `atof`, bool `true` or `false`, str under 128
+bytes; its errors, then `Invalid type for KV override`), and the loader's
+reads of single values take an override of the type asked for instead of
+the file's, as `get_key` does (the model's hyperparameters and the
+tokenizer's flags, ids and names); one of another type is warned about
+(`Bad metadata override type`) and the file's value read. A per-layer
+key given as a scalar takes it too, an array not (`get_key_or_arr`).
+Compared with `llama-completion` (Qwen3 0.6B, gemma 2 2B, greedy): two
+float keys (the rope base, the norm epsilon), a key of the wrong type,
+`add_bos_token=bool:false`, `eos_token_id`, a tokenizer name llama.cpp
+does not know, and three malformed overrides: the same text and exit
+status; `llama-server` with the rope base overridden: the same content.
+Known difference: `block_count` below the file's makes llama.cpp refuse
+the file (`done_getting_tensors: wrong number of tensors`); the port loads
+the layers it asks for and ignores the rest, as it does every tensor no
+loader asks for (it does not have llama.cpp's flags for the tensors it
+skips on purpose). The server's draft model, loaded by its own thread, does
+not take the overrides.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens

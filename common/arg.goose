@@ -18,6 +18,7 @@ import ggml from "../ggml";
 import llama from "../llama";
 import llama.model;
 import llama.sampler;
+import llama.vocab;
 import llama.chat;
 import llama.context;
 import .console;
@@ -551,6 +552,8 @@ fn stoi(v: const u8[:]) -> i64 {
 }
 
 extern fn c_stof(s: const u8[:], used: i64&) -> f32 = "arg_stof";
+extern fn c_atol(s: const u8[:]) -> i64 = "arg_atol";
+extern fn c_atof(s: const u8[:]) -> f64 = "arg_atof";
 extern fn c_stoul(s: const u8[:], used: i64&) -> u64 = "arg_stoul";
 
 fn stof(v: const u8[:]) -> f32 {
@@ -824,6 +827,17 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         MirostatLr => { params.sampling.mirostat_eta = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_ETA; },
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
         IgnoreEos => { params.sampling.ignore_eos = true; },
+        OverrideKv => {
+            var items: u8[>..] = [];
+            add_csv_row(v, items, false);
+            var start = 0;
+            for ch, k in items {
+                guard ch == 0 else { continue; }
+                let item = items[start..k];
+                if !parse_kv_override(item) { runtime(str("error: Invalid type for KV override: ", item, "\n")); }
+                start = k + 1;
+            }
+        },
         SwaFull => { params.swa_full = true; },
         LogitBias => { logit_bias(v); },
         Grammar => { params.grammar.clear(); params.grammar.append(v); user_grammar(); },
@@ -1344,6 +1358,42 @@ fn logit_bias(v: const u8[:]) {
     let bias = f * (if sign == '-' { -1.0 } else { 1.0 });
     guard params.sampling.logit_bias.len < params.sampling.logit_bias.cap else { abort("more than 1024 logit biases: not supported"); }
     params.sampling.logit_bias.push(sampler::Bias { token: key as i32, bias: bias });
+}
+
+// string_parse_kv_override: KEY=TYPE:VALUE, the key under 128 bytes, int (atol), float
+// (atof), bool (true or false) or str (under 128 bytes); false, with its error, if not
+fn parse_kv_override(data: const u8[:]) -> bool {
+    fn err(what: const u8[:], tail: const u8[:] = "") -> bool {
+        write_stderr(str("cmn  string_parse: string_parse_kv_override: ", what, " '", data, "'", tail, "\n"));
+        return false;
+    }
+    var eq = -1;
+    for c, i in data { if c == '=' { eq = i; break; } }
+    guard eq >= 0 && eq < 128 else { return err("malformed KV override"); }
+    var o = vocab::KvOverride { tag: vocab::KvType.Int, .. };
+    o.key.append(data[..eq]);
+    let rest = data[eq + 1..];
+    fn after(prefix: const u8[:]) -> bool { rest.len >= prefix.len && rest[..prefix.len] == prefix }
+    if after("int:") {
+        o.i = c_atol(rest[4..]);
+    } else if after("float:") {
+        o.tag = vocab::KvType.Float;
+        o.f = c_atof(rest[6..]);
+    } else if after("bool:") {
+        o.tag = vocab::KvType.Bool;
+        let b = rest[5..];
+        if b == "true" { o.b = true; }
+        else if b == "false" { o.b = false; }
+        else { return err("invalid boolean value for KV override"); }
+    } else if after("str:") {
+        o.tag = vocab::KvType.Str;
+        guard rest.len - 4 <= 127 else { return err("malformed KV override", ", value cannot exceed 127 chars"); }
+        o.s.append(rest[4..]);
+    } else {
+        return err("invalid type for KV override");
+    }
+    vocab::kv_overrides.push(o);
+    return true;
 }
 
 fn user_grammar() {
