@@ -2887,6 +2887,28 @@ file type `unknown, may not work` where llama-server guesses it (`(guessed)
 all F32`, now `llama_model_ftype`'s as the port's loader guesses it), and
 31 of 31 now.
 
+CORS is llama-server's pre-routing handler's, on the HTTP workers: every
+answer's `Access-Control-Allow-Origin` (the request's own origin with
+`--cors-origins *` and credentials, `*` without them, the origin when it is
+one of a list's, with `Vary: Origin`, none for `localhost`), the preflight
+(`OPTIONS`, with `--cors-methods`, `--cors-headers` and
+`--cors-credentials`), and with any `--cors-origins` but `*` the
+cross-origin requests refused (an Origin not allowed, a cross-site request
+without one, a `Host` not loopback on a loopback server: the DNS rebinding
+guard), with its log line. A router's child refuses the requests a
+browser sends it straight (compared: the same 403 and log line, and the
+request through the router answered). The workers carry these settings in their
+`App`, which is flat. Whether the connection is loopback is the first
+`--host`'s, as goose-http does not give a connection's local address.
+Compared with llama-server (scratchpad `corstest.py`: 13 requests with and
+without `Origin`, `Sec-Fetch-*` and another `Host`; status, body and the
+CORS fields, the order of the fields aside) under 5 sets of options
+(none, `--no-cors-credentials`, `--cors-origins localhost`, a list of two,
+one with other methods and headers): 13 of 13 the same in each, the log
+lines too. The routes of the features not ported (`/cors-proxy`,
+`/tools`, `/tools/tasks*`) answer llama-server's 403 `feature_disabled`,
+as when they are off, here and in the router.
+
 `scripts/compare-server.py` sends 29 requests to it and to llama.cpp's
 `llama-server`, both with their 4 slots, and compares the responses, less
 ids, times and the cached-token counts: completions with and without

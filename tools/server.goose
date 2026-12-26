@@ -8242,6 +8242,7 @@ fn handle(raw: const u8[:]) {
         else if del && path == "/v1/stream" { route_stream_delete(); }
         else if post && path == "/lora-adapters" { route_lora_post(); }
         else if post && starts_with(path, "/slots/") { route_slots(path[7..], raw); }
+        else if is_disabled_feature(method, path) { respond_disabled(); }
         else if get && static_dir.len > 0 && serve_file(path) {}
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
     }
@@ -8263,7 +8264,9 @@ enum Job { Request { req: http::Shared, slot: bool } }
 // What a request waits on: the engine, or nothing yet.
 enum Use { None, Engine }
 struct St { use: Use = Use.None }
-struct App { engine: plod::Lane<Job, Use> }
+struct App { engine: plod::Lane<Job, Use>, cors: Cors }
+// The workers' CORS settings (--cors-*), flat for their threads; managed: a router's child
+struct Cors { origins: u8[..4096], methods: u8[..256], headers: u8[..256], credentials: bool, loopback: bool, managed: bool }
 
 let JSON_TYPE = "application/json; charset=utf-8";
 // The longest request body.
@@ -8496,9 +8499,114 @@ fn unload_target() {
 fn answer(out: http::Reply, status: i32, content_type: const u8[:], data: const u8[:]) {
     http::begin(out, status, data.len);
     if content_type.len > 0 { http::field(out, "Content-Type", content_type); }
-    http::field(out, "Access-Control-Allow-Origin", "*");
     http::send(out, data);
     http::end(out);
+}
+
+//
+// CORS (server_http_context's pre-routing handler): the Access-Control-Allow-Origin
+// of every answer, the preflights, and the cross-origin requests refused when
+// --cors-origins is not "*"
+//
+
+// The field's value in a request's fields, "" without it (get_header_value)
+fn field_value(fields: const u8[:], name: const u8[:]) -> const u8[:] {
+    let v, has = http::field_in(fields, name);
+    return if has { v } else { "" };
+}
+
+// Appends the CORS fields of an answer to the request with origin to out
+fn cors_append(c: Cors, out: u8[>..]&, origin: const u8[:]) {
+    if c.origins == "*" {
+        // any origin: with credentials the field can't be "*", so the request's own origin is echoed back
+        format(out, "Access-Control-Allow-Origin: ", if c.credentials { origin } else { "*" }, "\r\n");
+    } else if c.origins != "localhost" {
+        // a list of origins: the request's own when it is one of them, nothing otherwise
+        var found = false;
+        each_split(c.origins, ',') {
+            if !found && origin.len > 0 && trim(it) == origin {
+                format(out, "Access-Control-Allow-Origin: ", origin, "\r\nVary: Origin\r\n");
+                found = true;
+            }
+        };
+    }
+}
+
+// ipv4_is_loopback, addr_is_loopback: 127.0.0.0/8, ::1 or an IPv4 mapped 127.0.0.0/8
+fn ipv4_is_loopback(a: const u8[:]) -> bool {
+    var parts = 0;
+    var first = -1;
+    var ok = true;
+    each_split(a, '.') {
+        let v, vok = parse_int(it);
+        if !vok || v < 0 || v > 255 { ok = false; }
+        if parts == 0 { first = v; }
+        parts++;
+    };
+    return ok && parts == 4 && first == 127;
+}
+fn addr_is_loopback(a: const u8[:]) -> bool {
+    if starts_with(a, "::ffff:") { return ipv4_is_loopback(a[7..]); }
+    return a == "::1" || ipv4_is_loopback(a);
+}
+// host_name: a Host value's name, lowercase, without its port and IPv6 brackets
+fn host_name(host: const u8[:]) -> u8[>..] {
+    if host.len > 0 && host[0] == '[' {
+        let e = find(host, "]");
+        return if e < 0 { str("") } else { lower_ascii(host[1..e]) };
+    }
+    let c = find(host, ":");
+    return lower_ascii(if c >= 0 { host[..c] } else { host });
+}
+
+// server_setup_features' warning of a server any page may reach
+fn cors_warning() {
+    if arg::params.cors_origins == "*" && arg::params.api_keys.len == 0 {
+        srv_log("server_setup", "security: no API key is set and CORS allows all origins (see https://github.com/ggml-org/llama.cpp/pull/25655)");
+    }
+}
+
+// request_host_is_allowed: the DNS rebinding guard, a loopback connection's
+// Host loopback or the host of an allowed origin (the connection's local
+// address, which goose-http does not give: that of the first --host)
+fn host_allowed(c: Cors, fields: const u8[:]) -> bool {
+    guard c.loopback else { return true; }
+    let host = field_value(fields, "host");
+    let name = host_name(host);
+    if name == "localhost" || name == "0.0.0.0" || name == "::" || addr_is_loopback(name) { return true; }
+    let origins = c.origins[..];
+    guard origins != "localhost" else { return false; }
+    var yes = false;
+    each_split(origins, ',') {
+        let allowed = trim(it);
+        let sep = find(allowed, "://");
+        if sep >= 0 && lower_ascii(allowed[sep + 3..]) == lower_ascii(host) { yes = true; }
+    };
+    return yes;
+}
+
+// request_origin_is_allowed: the CSRF guard when --cors-origins is not "*"
+fn origin_allowed(c: Cors, method: const u8[:], path: const u8[:], fields: const u8[:]) -> bool {
+    let origins = c.origins[..];
+    guard origins != "*" else { return true; }
+    guard host_allowed(c, fields) else { return false; }
+    let origin = field_value(fields, "origin");
+    if origin.len > 0 {
+        // same-origin, e.g. the UI opened through a LAN address
+        let host = field_value(fields, "host");
+        let sep = find(origin, "://");
+        if host.len > 0 && sep >= 0 && lower_ascii(origin[sep + 3..]) == lower_ascii(host) { return true; }
+        guard origins != "localhost" else { return false; }
+        var yes = false;
+        each_split(origins, ',') { if trim(it) == origin { yes = true; } };
+        return yes;
+    }
+    // no Origin: a client that is not a browser, or a no-cors GET; cross-site, only a navigation to the UI
+    let site = field_value(fields, "sec-fetch-site");
+    if site == "cross-site" || site == "same-site" {
+        return method == "GET" && field_value(fields, "sec-fetch-mode") == "navigate" && path == "/";
+    }
+    return true;
 }
 
 // A request's first call, on a worker: CORS preflights, /health, and every
@@ -8509,13 +8617,36 @@ fn route(cx) {
     let target = cx.req.target;
     let q = find(target, "?");
     let path = if q >= 0 { target[..q] } else { target };
+    let fields = cx.req.fields;
+    let origin = field_value(fields, "origin");
+    // a router's child has no API key, and the router strips the browsers' fields: only a browser sends them here
+    let c = cx.app.cors;
+    if c.managed && (origin.len > 0 || field_value(fields, "sec-fetch-site").len > 0 || field_value(fields, "sec-fetch-mode").len > 0) {
+        srv_log("operator()", str("rejected browser request on router child: ", method, " ", path));
+        answer(cx.out, 403, JSON_TYPE, "{\"error\":{\"message\":\"Browser requests must go through the router\",\"type\":\"permission_error\",\"code\":403}}");
+        return;
+    }
+    // the CORS fields, in every answer to the request (cx.out.common), the later ones too (keep_fields)
+    let common = cx.out.common;
+    let at = cx.scratch.len;
+    cx.scratch.append(common);
+    cors_append(c, cx.scratch, origin);
+    cx.out.common = cx.scratch[at..];
+    defer { cx.out.common = common; }
+    // a preflight: no API key, which browsers do not send with it
     if method == "OPTIONS" {
         http::begin(cx.out, 200, 0);
-        http::field(cx.out, "Access-Control-Allow-Origin", "*");
-        http::field(cx.out, "Access-Control-Allow-Credentials", "true");
-        http::field(cx.out, "Access-Control-Allow-Methods", "GET, POST");
-        http::field(cx.out, "Access-Control-Allow-Headers", "*");
+        http::field(cx.out, "Access-Control-Allow-Credentials", if c.credentials { "true" } else { "false" });
+        http::field(cx.out, "Access-Control-Allow-Methods", c.methods);
+        http::field(cx.out, "Access-Control-Allow-Headers", c.headers);
+        http::field(cx.out, "Content-Type", "text/html");
         http::end(cx.out);
+        return;
+    }
+    if !origin_allowed(c, method, path, fields) {
+        srv_log("operator()", str("(CORS) rejected cross-origin request: ", method, " ", path, ", host = '", field_value(fields, "host"),
+                                  "', origin = '", origin, "', sec-fetch-site = '", field_value(fields, "sec-fetch-site"), "'"));
+        answer(cx.out, 403, JSON_TYPE, "{\"error\":{\"message\":\"Cross-origin request not allowed (see --cors-origins)\",\"type\":\"permission_error\",\"code\":403}}");
         return;
     }
     // while the model loads only /models/sse goes on, for its progress
@@ -8545,6 +8676,7 @@ fn route(cx) {
         http::shared_release(b);
         plod::fail(cx, 503, "unavailable");
     }
+    plod::keep_fields(cx, at, at + cx.out.common.len);
 }
 
 fn resume(u: Use.None, cx) { plod::fail(cx, 500, "not_waiting"); }
@@ -8579,7 +8711,6 @@ fn resume(u: Use.Engine, cx) {
             if colon > 0 { http::field(cx.out, f[..colon], f[colon + 2..]); }
         };
     }
-    http::field(cx.out, "Access-Control-Allow-Origin", "*");
     if length < 0 { http::field(cx.out, "Cache-Control", "no-cache"); }
     plod::relay_piece(cx.out, rest[nl2 + 1..], cx.more);
 }
@@ -8651,6 +8782,7 @@ fn setup() {
     kv_preempt = p.kv_unified_preempt;
     use_jinja = p.use_jinja;
     chat_input_special = p.chat_input_special;
+    cors_warning();
     if !chat_input_special {
         // the legacy template engine does not mark user input
         if !use_jinja {
@@ -10287,10 +10419,24 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
         else if post && path == "/models/load" { route_models_load(); }
         else if post && path == "/models/unload" { route_models_unload(); }
         else if is_proxied(method, path) { keep = route_proxy(w, post); }
+        else if is_disabled_feature(method, path) { respond_disabled(); }
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
     }
     exception::try<Fail>(body) { f => send_error(f.kind, fail_msg); };
     return keep;
+}
+
+// server_setup_features' routes of the features not ported, as llama-server
+// registers them when they are off (res_403): the CORS proxy (--ui-mcp-proxy)
+// and the server tools (--tools, MCP servers)
+fn is_disabled_feature(method: const u8[:], path: const u8[:]) -> bool {
+    if method == "GET" { return ["/cors-proxy", "/tools", "/tools/tasks/events", "/tools/tasks/output"].contains(path); }
+    if method == "POST" { return ["/cors-proxy", "/tools", "/tools/tasks"].contains(path); }
+    return method == "DELETE" && path == "/tools/tasks";
+}
+
+fn respond_disabled() {
+    respond_with(403, "application/json; charset=utf-8", "{\"error\":{\"message\":\"this feature is disabled\",\"type\":\"feature_disabled\"}}");
 }
 
 // server.cpp's routes a router passes on to the model's child
@@ -10860,12 +11006,18 @@ fn main() {
     http::gather_budget(MAX_BODY);
     let box, e = http::mail_open(64, 256);
     http::exit_on_error(e);
-    let app = App { engine: plod::lane_of<Job>(box, Use.Engine) };
+    var cors = Cors { origins: [], methods: [], headers: [], credentials: arg::params.cors_credentials,
+                      loopback: addr_is_loopback(host_name(cfg.address)) || host_name(cfg.address) == "localhost", managed: managed };
+    cors.origins.append(arg::params.cors_origins);
+    cors.methods.append(arg::params.cors_methods);
+    cors.headers.append(arg::params.cors_headers);
+    let app = App { engine: plod::lane_of<Job>(box, Use.Engine), cors: cors };
     // a server given no model is a router (server_role_detect)
     router_mode = !managed && arg::params.model_path.len == 0 && download::hf_repo.len == 0;
     if router_mode {
         let e = router_main();
         if e.len > 0 { srv_log("server_run_router", str("failed to initialize router models: ", e)); exit(1); }
+        cors_warning();
         srv_log("server_setup", "security: router mode enabled - do not expose to untrusted environments");
         let http_thread = thread_spawn(http_main, cfg, app);
         log(str("main: server is listening on http://", cfg.address, ":", cfg.port));
