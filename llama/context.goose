@@ -66,6 +66,7 @@ struct Context {
     // the indexer's, its compressor's state (values and scores) and the indexer compressor's;
     // the compressed caches' cells per stream
     ds_ck: ggml::Tensor[..512],
+    ds_crot: ggml::Tensor[..512],    // a quantized cache: the compressed caches' rotations, per layer
     ds_lk: ggml::Tensor[..512],
     ds_skv: ggml::Tensor[..512],
     ds_ssc: ggml::Tensor[..512],
@@ -173,8 +174,8 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
     // the recurrent memory: a cell per sequence (llama_memory_recurrent's mem_size)
     rec_on = any_recurrent(m);
     rec::init(if rec_on { c.n_seq_max } else { 1 });
-    c.kv_ctx = ggml::init((7 * n_layer + 1) * ggml::tensor_overhead(), true);
-    c.kv_ctx_cpu = ggml::init((7 * n_layer + 1) * ggml::tensor_overhead(), true);
+    c.kv_ctx = ggml::init((9 * n_layer + 1) * ggml::tensor_overhead(), true);
+    c.kv_ctx_cpu = ggml::init((9 * n_layer + 1) * ggml::tensor_overhead(), true);
     // llama_kv_cache_iswa: the sliding-window layers keep their own cache, of the
     // cells their windows need, plus a ubatch's, padded to 256
     c.n_swa_cells = 0;
@@ -298,6 +299,7 @@ fn set_lid_rot(c: Context&) {
     }
     for t in c.rot_k { if t.p != 0 { gen_hadamard(ggml::ne(t, 0), rot); ggml::backend_set_f32(t, rot); } }
     for t in c.rot_v { if t.p != 0 { gen_hadamard(ggml::ne(t, 0), rot); ggml::backend_set_f32(t, rot); } }
+    for t in c.ds_crot { if t.p != 0 { gen_hadamard(ggml::ne(t, 0), rot); ggml::backend_set_f32(t, rot); } }
 }
 
 // llama_kv_cache's attention rotation, for the base cache and the sliding-window
@@ -359,6 +361,18 @@ fn make_rotations(c: Context&, m: model::Model&) {
                 ggml::set_name(c.rot_v[il], str("cache_v_rot_l", il));
             }
         }
+    }
+    // deepseek4's compressed caches (CSA, HCA: llama_kv_cache_dsv4's sub-caches), each its own, of its rows' size
+    c.ds_crot.clear();
+    for il in n_layer {
+        var rot = ggml::NONE;
+        if c.ds_ck[il].p != 0 && !disable && ggml::is_quantized(c.type_k) && hp.n_embd_head_k % 64 == 0 {
+            let n = lid_rot_size(ggml::ne(c.ds_ck[il], 0));
+            let kctx = if m.gpu >= 0 && il < m.i_gpu_start { c.kv_ctx_cpu } else { c.kv_ctx };
+            rot = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, n, n);
+            ggml::set_name(rot, str("cache_ck_rot_l", il));
+        }
+        c.ds_crot.push(rot);
     }
 }
 
@@ -1553,7 +1567,7 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
     // (not by MLA's input without a sliding window, llm_graph_input_attn_k, nor DSA's: their build_attn has none)
     let src = m.hp.kv_source[il];
     let mla_src = src < c.v.len && c.v[src].p == 0;
-    let rotates = !(mla_src && c.n_swa_cells == 0) && m.hp.indexer_top_k == 0;
+    let rotates = !(mla_src && c.n_swa_cells == 0) && !model::dsa_attention(m.hp);
     let krot = if rotates && src < c.rot_k.len { c.rot_k[src] } else { ggml::NONE };
     let vrot = if rotates && src < c.rot_v.len { c.rot_v[src] } else { ggml::NONE };
     guard krot.p != 0 || vrot.p != 0 else {
@@ -6308,7 +6322,7 @@ fn msa_fa(b: Build&, m: model::Model&, q_cur: ggml::Tensor, k: ggml::Tensor, v: 
 // batch a mask of the chosen blocks' cells, in a decode the chosen cells
 // gathered. x is the attention's normed input; the heads' outputs returned.
 fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il: i64, x: ggml::Tensor,
-                  q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, mf: ggml::Tensor) -> ggml::Tensor {
+                  q_in: ggml::Tensor, k_in: ggml::Tensor, v_in: ggml::Tensor, mf: ggml::Tensor) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_tokens = b.n_tokens;
@@ -6342,6 +6356,15 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
                               ggml::row_size(ti, n_idx), ggml::row_size(ti, n_idx),
                               ggml::row_size(ti, n_idx * n_cells), ggml::row_size(ti, n_idx * n_cells) * b.s0);
 
+    // a quantized cache's rotations, as build_attn's (the output's by the caller)
+    var q = q_in;
+    var k_cur = k_in;
+    var v_cur = v_in;
+    if c.rot_k[il].p != 0 {
+        q = mul_mat_hadamard(ctx, q, c.rot_k[il]);
+        k_cur = mul_mat_hadamard(ctx, k_cur, c.rot_k[il]);
+    }
+    if c.rot_v[il].p != 0 { v_cur = mul_mat_hadamard(ctx, v_cur, c.rot_v[il]); }
     // the main branch: K and V into the cache, its views
     ggml::build_forward_expand(b.gf, q);
     ggml::build_forward_expand(b.gf, k_cur);
@@ -6506,7 +6529,9 @@ fn build_minimax_m3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
         if msa_on && hp.indexer_full[il] {
-            cur = mm(b, ly.wo, build_msa_attn(b, m, c, ly, il, cur, q, k, v, mf));
+            var att = build_msa_attn(b, m, c, ly, il, cur, q, k, v, mf);
+            if c.rot_v[il].p != 0 { att = mul_mat_hadamard(ctx, att, c.rot_v[il]); }
+            cur = mm(b, ly.wo, att);
         } else {
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         }
@@ -7697,7 +7722,7 @@ fn ds_compressor(b: Build&, m: model::Model&, c: Context&, cur: ggml::Tensor, wk
         let source_kv = ggml::concat(ctx, state_kv, kv_new, 1);
         let source_sc = ggml::concat(ctx, state_sc, score_new, 1);
         var comp = ds_compress(b, m, source_kv, source_sc, b.inp.ds[base + 3], b.inp.ds[base + 5], norm, ratio, n_embd_head, overlap, il);
-        if rot.p != 0 { comp = ggml::mul_mat(ctx, rot, comp); }
+        if rot.p != 0 { comp = mul_mat_hadamard(ctx, comp, rot); }
         let rows = ggml::view_2d(ctx, comp, n_embd_head, ggml::ne(comp, 2), ggml::nb(comp, 2), 0);
         ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, cache, rows, b.inp.ds[base + 4]));
     }
@@ -7732,12 +7757,12 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
     kv = ds_rope(b, m, kv, b.inp.pos, compress, false);
     if ratio == 4 {
         ds_compressor(b, m, c, cur, ly.attn_comp_wkv, ly.attn_comp_wgate, ly.attn_comp_ape, ly.attn_comp_norm,
-                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 0, 4, d, true, ggml::NONE, il);
+                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 0, 4, d, true, c.ds_crot[il], il);
         ds_compressor(b, m, c, cur, ly.indexer_comp_wkv, ly.indexer_comp_wgate, ly.indexer_comp_ape, ly.indexer_comp_norm,
                       c.ds_lkv[il], c.ds_lsc[il], c.ds_lk[il], 2, 4, hp.indexer_head_size, true, c.lid_rot, il);
     } else if ratio == 128 {
         ds_compressor(b, m, c, cur, ly.attn_comp_wkv, ly.attn_comp_wgate, ly.attn_comp_ape, ly.attn_comp_norm,
-                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 1, 128, d, false, ggml::NONE, il);
+                      c.ds_skv[il], c.ds_ssc[il], c.ds_ck[il], 1, 128, d, false, c.ds_crot[il], il);
     }
     // the compressed rows once some are visible (their masks), else the window alone
     let use_csa = ratio == 4 && b.inp.ds[0 * 8 + 6].p != 0 && b.inp.ds[2 * 8 + 6].p != 0;
@@ -7749,7 +7774,7 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
         let n_ih = hp.indexer_n_head as i64;
         var iq = ggml::reshape_3d(ctx, mm(b, ly.indexer_attn_q_b, qr), n_idx, n_ih, nt);
         iq = ds_rope(b, m, iq, b.inp.pos, true, false);
-        iq = ggml::mul_mat(ctx, c.lid_rot, iq);
+        iq = mul_mat_hadamard(ctx, iq, c.lid_rot);
         var iw = mm(b, ly.indexer_proj, cur);
         let n_w: f32 = n_idx * n_ih;
         iw = ggml::scale(ctx, iw, 1.0 / sqrt(n_w));
@@ -7761,6 +7786,12 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
         let score = ggml::lightning_indexer(ctx, iq, ik, iw, lid_mask);
         let n_top = min(ggml::ne(score, 0), hp.indexer_top_k);
         top_k = ggml::cont(ctx, ggml::top_k(ctx, score, n_top as i32));
+    }
+    // a quantized cache: Q and the keys rotated by the window's rotation, the output back
+    let krot = c.rot_k[il];
+    if krot.p != 0 {
+        q = mul_mat_hadamard(ctx, q, krot);
+        kv = mul_mat_hadamard(ctx, kv, krot);
     }
     // the raw window's keys: this ubatch's into the cache
     ggml::build_forward_expand(b.gf, q);
@@ -7789,6 +7820,7 @@ fn ds_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur:
     } else {
         out = ds_fa(b, m, c, q, raw_k, raw_mask, ly.attn_sinks, 0, kq_scale);
     }
+    if krot.p != 0 { out = mul_mat_hadamard(ctx, out, krot); }
     out = ggml::reshape_3d(ctx, out, d, n_head, nt);
     out = ds_rope(b, m, out, b.inp.pos, compress, true);
     out = ggml::reshape_3d(ctx, out, o_group_dim, n_groups, nt);
@@ -8016,6 +8048,12 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
     var out = ggml::NONE;
     let mask_c = b.inp.ds[base + 6];
     let tkr = ggml::tensor_type(c.k[il]);
+    // a quantized cache stores the window rotated (build_raw_attention); the compressed rows are not
+    let krot = c.rot_k[il];
+    if krot.p != 0 {
+        q = mul_mat_hadamard(ctx, q, krot);
+        kv = mul_mat_hadamard(ctx, kv, krot);
+    }
     if !compress || mask_c.p == 0 {
         ggml::build_forward_expand(b.gf, q);
         ggml::build_forward_expand(b.gf, kv);
@@ -8147,6 +8185,7 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
                     comp_k = ggml::get_rows(ctx, src_rows, sel);
                 }
                 comp_k = ggml::reshape_4d(ctx, comp_k, d, 1, k_sel, nt);
+                if krot.p != 0 { comp_k = mul_mat_hadamard(ctx, comp_k, krot); }
                 if ggml::tensor_type(comp_k) != tkr { comp_k = ggml::cast(ctx, comp_k, tkr); }
                 slot = ds41_kkey.len;
                 ds41_kkey.push(key);
@@ -8177,13 +8216,24 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
             out = ds_fa(b, m, c, q, k_all, ds41_mask[topk_src], ly.attn_sinks, 0, kq_scale);
         } else {
             var comp_k = ggml::view_4d(ctx, comp_all, d, 1, n_comp, ns, ggml::nb(comp_all, 1), ggml::nb(comp_all, 2), ggml::nb(comp_all, 3), 0);
-            comp_k = if ggml::tensor_type(comp_k) != tkr { ggml::cast(ctx, comp_k, tkr) } else { ggml::cont(ctx, comp_k) };
+            if krot.p != 0 {
+                // rotated in F32, then cast to the cache's type
+                comp_k = if ggml::tensor_type(comp_k) != ggml::TYPE_F32 { ggml::cast(ctx, comp_k, ggml::TYPE_F32) } else { ggml::cont(ctx, comp_k) };
+                comp_k = mul_mat_hadamard(ctx, comp_k, krot);
+                if ggml::tensor_type(comp_k) != tkr { comp_k = ggml::cast(ctx, comp_k, tkr); }
+            } else if ggml::is_quantized(ggml::tensor_type(comp_k)) {
+                // a quantized cache without rotation (LLAMA_ATTN_ROT_DISABLE): through F32 too
+                comp_k = ggml::cast(ctx, ggml::cast(ctx, comp_k, ggml::TYPE_F32), tkr);
+            } else {
+                comp_k = if ggml::tensor_type(comp_k) != tkr { ggml::cast(ctx, comp_k, tkr) } else { ggml::cont(ctx, comp_k) };
+            }
             let k_all = ggml::concat(ctx, raw_k, comp_k, 2);
             let kq_mask = ggml::concat(ctx, raw_mask, build_top_k_mask(b, mask_c, top_k), 0);
             let n_kv_max = min(ggml::ne(raw_mask, 0), hp.n_swa) + k_sel;
             out = ds_fa(b, m, c, q, k_all, kq_mask, ly.attn_sinks, n_kv_max, kq_scale);
         }
     }
+    if krot.p != 0 { out = mul_mat_hadamard(ctx, out, krot); }
     out = ggml::reshape_3d(ctx, out, d, n_head, nt);
     out = ds_rope(b, m, out, b.inp.pos, compress, true);
     out = ggml::permute(ctx, ggml::reshape_3d(ctx, out, n_head / n_groups * d, n_groups, nt), 0, 2, 1, 3);

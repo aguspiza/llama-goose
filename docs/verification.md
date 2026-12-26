@@ -1097,8 +1097,18 @@ divides the heads, by which Q and K are multiplied before the cache;
 with a quantized V, one of 64 for V and back for the output; per cache
 (the sliding-window layers' own apart), each layer's matrix in its
 cache's buffer, the product with ggml's `GGML_HINT_SRC0_IS_HADAMARD`. As
-in llama.cpp, MLA's attention without a sliding window and DSA's do not
-rotate. The session files carry the rotations (`n_rot_k`, `n_rot_v`), and
+in llama.cpp, MLA's attention without a sliding window and DSA's
+(`llm_graph_input_attn_k_dsa`, its sliding-window pair, a hybrid's
+`llm_graph_input_attn_k`) do not rotate; an indexer alone does not stop
+it (minimax-m3's dense layers, qwen4exp's). The architectures with their
+own attention rotate as theirs do: minimax-m3's sparse layers (Q, K, V
+and the output); deepseek4's queries, window keys and output by the
+window's rotation, and its compressed rows, as its compressor writes
+them, by their cache's own (CSA, HCA); deepseek41's the same for the
+window, its compressed rows rotated when read (in F32, then cast to K's
+type; through F32 too when the rotation is off). Deepseek4's compressor
+and indexer queries rotate with the hint as well, as
+`llama_mul_mat_hadamard` does there. The session files carry the rotations (`n_rot_k`, `n_rot_v`), and
 a file of another type is refused as llama.cpp refuses it, with its
 error and the program going on (it aborted before). Deepseek41's raw keys
 repeated over the tokens use doubling concats when quantized, as
@@ -1111,12 +1121,14 @@ q5_1 and iq4_nl, bf16 and f32, an unknown type, K with `-fa off`), gemma
 3 270M (sliding window), granite-4.0-h, mamba, gemma 2: the same; every
 tiny model of test-llama-archs with q8_0 both and `-fa on`: 165 of 170
 before the fixes above, then the 5 (grok, deepseek4 and 41) the same
-too, and with q4_0 grok and deepseek41 (deepseek4 not: below); a session written by llama-completion and read by
-the port, for Qwen3 and gemma 3, and one of another type refused alike.
-Not yet: the rotations of deepseek4's and minimax-m3's own attention
-builders (llama.cpp rotates their queries, keys and output too): with
-q8_0 their tiny models give llama.cpp's text, with q4_0 (deepseek4) and
-a q4_0 V (minimax-m3) not.
+too; a session written by llama-completion and read by the port, for
+Qwen3 and gemma 3, and one of another type refused alike. The tiny
+deepseek4, deepseek41, minimax-m3 and qwen4exp models (and their top-k
+variants) with q4_0 both, q8_0 both and a q4_0 V alone: the same text
+greedy (12 tokens) and sampled at temperature 1 (40 tokens after a
+269-token prompt, which reaches the compressed caches, three seeds);
+the rotation turned off on the port's side alone (`LLAMA_ATTN_ROT_DISABLE=1`)
+changes deepseek4's text in 5 of 6 runs, so the comparison sees it. Every tiny model with q4_0 both and `-fa on`: 170 of 170 the same.
 
 ### Session files (--prompt-cache)
 

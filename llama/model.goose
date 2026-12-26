@@ -264,6 +264,15 @@ fn lid_k_hdmd(hp: HParams&) -> bool {
     return a == Arch.Deepseek32 || a == Arch.GlmDsa || a == Arch.Dots3note || a == Arch.MistralLarge4 || a == Arch.Deepseek4;
 }
 
+// The architectures whose attention reads llama.cpp's DSA input (llm_graph_input_attn_k_dsa,
+// its sliding-window pair or a hybrid's llm_graph_input_attn_k): their build_attn rotates nothing.
+fn dsa_attention(hp: HParams&) -> bool {
+    return match hp.arch {
+        Deepseek32, GlmDsa, HyV4, Dots3note, HyV4Flash, MistralLarge4, Glm5Next, KimiK31 => true,
+        _ => false
+    };
+}
+
 fn n_embd_k_gqa(hp: HParams&, il: i64) -> i64 { head_k(hp, il) * hp.n_head_kv[il] }
 fn n_embd_v_gqa(hp: HParams&, il: i64) -> i64 { head_v(hp, il) * hp.n_head_kv[il] }
 
