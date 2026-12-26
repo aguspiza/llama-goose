@@ -11145,6 +11145,12 @@ fn main() {
     // the first address of --host
     for ch0 in arg::params.hostname { if ch0 == ',' { break; } cfg.address.push(ch0); }
     cfg.port = arg::params.port as! i32;
+    // -to: the time a request's head, each piece of its body and each write of the answer may take
+    cfg.request_ms = arg::params.timeout_read * 1000;
+    cfg.body_ms = arg::params.timeout_read * 1000;
+    cfg.write_ms = arg::params.timeout_write * 1000;
+    // --threads-http: the HTTP workers, each serving many connections (goose-http's own count without it)
+    if arg::params.n_threads_http > 0 { cfg.workers = arg::params.n_threads_http; }
     http::exit_on_error(http::stop_on_signals());
     http::gather_budget(MAX_BODY);
     let box, e = http::mail_open(64, 256);

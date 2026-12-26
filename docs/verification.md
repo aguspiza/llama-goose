@@ -2930,6 +2930,15 @@ cached tokens and slot) with `--cache-reuse` 8 and 16, without it, and
 with `-sps 0`, under 1, 2 and 4 slots: 6 of 6 the same in each; and two
 requests at once for slot 0 (scratchpad `defertest.py`): both on slot 0,
 the second after the first with its 8 tokens reused, as llama-server.
+`-to` sets the time a request's head, each piece of its body and each
+write may take, 600 s by default as llama-server's (goose-http's own were
+10 s), and `--threads-http` the HTTP workers. A body sent 3 s after its
+head (scratchpad `slowtest.py`) is answered by both, and with `-to 2` cut
+by both: llama-server's httplib closes the connection, goose-http answers
+408 first. Not ported: `--reuse-port` (goose-http gives each worker its
+own `SO_REUSEPORT` listener on Linux, and has none on Windows),
+`--api-prefix`, `--sse-ping-interval` (the pings of a stream that waits,
+which goose-http's workers would need their own waits for).
 
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,
