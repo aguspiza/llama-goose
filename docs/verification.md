@@ -2935,10 +2935,17 @@ write may take, 600 s by default as llama-server's (goose-http's own were
 10 s), and `--threads-http` the HTTP workers. A body sent 3 s after its
 head (scratchpad `slowtest.py`) is answered by both, and with `-to 2` cut
 by both: llama-server's httplib closes the connection, goose-http answers
-408 first. Not ported: `--reuse-port` (goose-http gives each worker its
-own `SO_REUSEPORT` listener on Linux, and has none on Windows),
-`--api-prefix`, `--sse-ping-interval` (the pings of a stream that waits,
-which goose-http's workers would need their own waits for).
+408 first. `--api-prefix` serves the routes under the prefix alone (the
+rest 404), the API key checked against the whole path, so that
+`<prefix>/health` needs it where the bare `/health` does not, as
+llama-server's public endpoints are the bare ones; the 401's body is now
+the middleware's (`message`, `type`, `code`). Compared with `/api` and
+with `/api/v2` and a key: 8 routes, each with a key, without one, with
+one without `Bearer` and one in `X-Api-Key` (32 requests): the same in
+each, but `/props`' build and media marker. Not ported: `--reuse-port`
+(goose-http gives each worker its own `SO_REUSEPORT` listener on Linux,
+and has none on Windows), `--sse-ping-interval` (the pings of a stream
+that waits, which goose-http's workers would need their own waits for).
 
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,

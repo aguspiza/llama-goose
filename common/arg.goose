@@ -175,6 +175,7 @@ root struct Params {
     timeout_read: i64 = 600,          // -to: the server's read and write timeouts, in seconds
     timeout_write: i64 = 600,
     n_threads_http: i64 = -1,         // --threads-http
+    api_prefix: u8[>..] = [],         // --api-prefix: the path the server serves from, without the trailing slash
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
     public_path: u8[>..] = [],
@@ -1111,6 +1112,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CacheReuse => { params.n_cache_reuse = n; },
         Timeout => { params.timeout_read = n; params.timeout_write = n; },
         ThreadsHttp => { params.n_threads_http = n; },
+        ApiPrefix => { params.api_prefix.clear(); params.api_prefix.append(v); },
         CheckpointMinStep => {
             if n < 0 { invalid("checkpoint-min-step must be non-negative"); }
             params.checkpoint_min_step = n;

@@ -8244,6 +8244,19 @@ fn content_type_of(file: const u8[:]) -> const u8[:] {
     return "application/octet-stream";
 }
 
+// middleware_validate_api_key's 401, its body as the middleware writes it
+fn respond_unauthorized() {
+    respond_with(401, JSON_TYPE, "{\"error\":{\"message\":\"Invalid API Key\",\"type\":\"authentication_error\",\"code\":401}}");
+}
+
+// A request's path under --api-prefix, as the routes see it, and whether it is
+// under it (the routes are registered with the prefix before them)
+fn unprefixed(path: const u8[:], prefix: const u8[:]) -> u8[>..], bool {
+    guard prefix.len > 0 else { return str(path), true; }
+    guard starts_with(path, prefix) && path.len > prefix.len && path[prefix.len] == '/' else { return str(path), false; }
+    return str(path[prefix.len..]), true;
+}
+
 // middleware_validate_api_key: any of --api-key's keys, from Authorization
 // (maybe after "Bearer "), else X-Api-Key; not for the public endpoints
 fn authorized() -> bool {
@@ -8272,9 +8285,11 @@ fn handle(raw: const u8[:]) {
     let st = net::take_request(raw);
     if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return; }
     let method = net::method();
-    let path = str(net::path());
-    log(str("request: ", method, " ", path));
-    if !authorized() { respond_error(ErrorKind.Authentication, "Invalid API Key"); return; }
+    log(str("request: ", method, " ", net::path()));
+    if !authorized() { respond_unauthorized(); return; }
+    // --api-prefix: the routes under it, the rest not found
+    let path, served = unprefixed(net::path(), arg::params.api_prefix);
+    guard served else { respond_error(ErrorKind.NotFound, "File Not Found"); return; }
     let get = method == "GET";
     let post = method == "POST";
     let del = method == "DELETE";
@@ -8336,7 +8351,8 @@ enum Use { None, Engine }
 struct St { use: Use = Use.None }
 struct App { engine: plod::Lane<Job, Use>, cors: Cors }
 // The workers' CORS settings (--cors-*), flat for their threads; managed: a router's child
-struct Cors { origins: u8[..4096], methods: u8[..256], headers: u8[..256], credentials: bool, loopback: bool, managed: bool }
+struct Cors { origins: u8[..4096], methods: u8[..256], headers: u8[..256], credentials: bool, loopback: bool, managed: bool,
+              prefix: u8[..256] }
 
 let JSON_TYPE = "application/json; charset=utf-8";
 // The longest request body.
@@ -8707,13 +8723,15 @@ fn route(cx) {
     let method = cx.req.method;
     let target = cx.req.target;
     let q = find(target, "?");
-    let path = if q >= 0 { target[..q] } else { target };
+    let full = if q >= 0 { target[..q] } else { target };
+    // --api-prefix: the workers' own routes (/health) under it too
+    let path, served = unprefixed(full, cx.app.cors.prefix);
     let fields = cx.req.fields;
     let origin = field_value(fields, "origin");
     // a router's child has no API key, and the router strips the browsers' fields: only a browser sends them here
     let c = cx.app.cors;
     if c.managed && (origin.len > 0 || field_value(fields, "sec-fetch-site").len > 0 || field_value(fields, "sec-fetch-mode").len > 0) {
-        srv_log("operator()", str("rejected browser request on router child: ", method, " ", path));
+        srv_log("operator()", str("rejected browser request on router child: ", method, " ", full));
         answer(cx.out, 403, JSON_TYPE, "{\"error\":{\"message\":\"Browser requests must go through the router\",\"type\":\"permission_error\",\"code\":403}}");
         return;
     }
@@ -8734,18 +8752,19 @@ fn route(cx) {
         http::end(cx.out);
         return;
     }
-    if !origin_allowed(c, method, path, fields) {
-        srv_log("operator()", str("(CORS) rejected cross-origin request: ", method, " ", path, ", host = '", field_value(fields, "host"),
+    if !origin_allowed(c, method, full, fields) {
+        srv_log("operator()", str("(CORS) rejected cross-origin request: ", method, " ", full, ", host = '", field_value(fields, "host"),
                                   "', origin = '", origin, "', sec-fetch-site = '", field_value(fields, "sec-fetch-site"), "'"));
         answer(cx.out, 403, JSON_TYPE, "{\"error\":{\"message\":\"Cross-origin request not allowed (see --cors-origins)\",\"type\":\"permission_error\",\"code\":403}}");
         return;
     }
     // while the model loads only /models/sse goes on, for its progress
-    if net::ready() == 0 && !(method == "GET" && path == "/models/sse") {
+    if net::ready() == 0 && !(method == "GET" && served && path == "/models/sse") {
         answer(cx.out, 503, JSON_TYPE, "{\"error\":{\"code\":503,\"message\":\"Loading model\",\"type\":\"unavailable_error\"}}");
         return;
     }
-    if method == "GET" && (path == "/health" || path == "/v1/health") {
+    // (under --api-prefix it is not public: the engine checks its key, as llama-server's public endpoints are the bare ones)
+    if method == "GET" && served && c.prefix.len == 0 && (path == "/health" || path == "/v1/health") {
         answer(cx.out, 200, JSON_TYPE, "{\"status\":\"ok\"}");
         return;
     }
@@ -10539,8 +10558,9 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     let st = net::take_request(raw);
     if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return false; }
     let method = net::method();
-    let path = str(net::path());
-    if !authorized() { respond_error(ErrorKind.Authentication, "Invalid API Key"); return false; }
+    let path, served = unprefixed(net::path(), arg::params.api_prefix);
+    if !authorized() { respond_unauthorized(); return false; }
+    guard served else { respond_error(ErrorKind.NotFound, "File Not Found"); return false; }
     let get = method == "GET";
     let post = method == "POST";
     let del = method == "DELETE";
@@ -11156,10 +11176,12 @@ fn main() {
     let box, e = http::mail_open(64, 256);
     http::exit_on_error(e);
     var cors = Cors { origins: [], methods: [], headers: [], credentials: arg::params.cors_credentials,
-                      loopback: addr_is_loopback(host_name(cfg.address)) || host_name(cfg.address) == "localhost", managed: managed };
+                      loopback: addr_is_loopback(host_name(cfg.address)) || host_name(cfg.address) == "localhost", managed: managed,
+                      prefix: [] };
     cors.origins.append(arg::params.cors_origins);
     cors.methods.append(arg::params.cors_methods);
     cors.headers.append(arg::params.cors_headers);
+    cors.prefix.append(arg::params.api_prefix);
     let app = App { engine: plod::lane_of<Job>(box, Use.Engine), cors: cors };
     // a server given no model is a router (server_role_detect)
     router_mode = !managed && arg::params.model_path.len == 0 && download::hf_repo.len == 0;
