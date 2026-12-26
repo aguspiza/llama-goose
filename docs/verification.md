@@ -2887,6 +2887,22 @@ file type `unknown, may not work` where llama-server guesses it (`(guessed)
 all F32`, now `llama_model_ftype`'s as the port's loader guesses it), and
 31 of 31 now.
 
+The API keys are llama-server's: any of `--api-key`'s and
+`--api-key-file`'s (one a line, `#` lines comments), from `Authorization`
+with or without `Bearer `, else `X-Api-Key`, with the `unauthorized` log
+line; only `/health`, `/v1/health` and `/` go without one (`/models` did
+here, which llama-server no longer leaves open). `-sps` sets the
+similarity a slot's prompt needs (0: the slot by LRU alone),
+`--no-cache-prompt` the requests' default `cache_prompt`, `--tags` the
+model's tags in `/v1/models`, whose `aliases` are now every `--alias`.
+Compared with llama-server (scratchpad `opttest.py`, Qwen3 0.6B): 17
+requests (keys right, wrong, missing and in each field; `/models` and
+`/v1/models`; 6 completions whose slots and cached tokens follow `-sps`)
+under 4 sets of options (keys from a file with CRLF, with `--api-key`
+too, `-np 2` and 3, `-sps` 0, 0.5 and 0.9, `--no-cache-prompt`, aliases
+and tags): 17 of 17 the same in each, and the number of `unauthorized`
+lines.
+
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,
 `--reasoning-effort`, `--reasoning-preserve`, and `preserve_reasoning`

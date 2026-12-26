@@ -114,7 +114,6 @@ var base_json_schema: u8[>..] = [];     // --json-schema: a chat request's when 
 var n_batch = 2048;
 var model_path: u8[>..] = [];
 var model_name: u8[>..] = [];
-var api_key: u8[>..] = [];
 var static_dir: u8[>..] = [];           // --path: the files served under /, such as the web UI
 var use_jinja = true;
 var reasoning_format = chat_render::ReasoningFormat.Deepseek;
@@ -658,7 +657,7 @@ fn reset_task(res_type: ResponseKind) {
     t_include_usage = false;
     t_timings_per_token = false;
     t_return_tokens = false;
-    t_cache_prompt = true;
+    t_cache_prompt = arg::params.cache_prompt;
     t_n_predict = base_n_predict;
     t_n_keep = base_n_keep;
     t_n_discard = 0;
@@ -3363,9 +3362,10 @@ var pick_update_cache = false;
 fn pick_slot(prompt: const i32[:]) -> i64 {
     var ret = -1;
     var sim_best: f32 = 0.0;
-    let sim_min: f32 = 0.1;
+    let sim_min = arg::params.slot_prompt_similarity;     // -sps, 0: not by similarity
     pick_update_cache = false;
     for sl, s in slots {
+        guard sim_min != 0.0 else { break; }
         guard !sl.busy && sl.n > 0 else { continue; }
         // the task would clear it: its state is of another LoRA config
         guard !lora_should_clear(prompt_lora_of(s), t_lora) else { continue; }
@@ -6170,11 +6170,19 @@ fn models_json(o: u8[>..]&) {
 fn model_info(o: u8[>..]&) {
     o.push('{');
     ks(o, "id", model_name);
+    // model_aliases: every --alias (a set), or the model's name without one
     k(o, "aliases");
     o.push('[');
-    es(o, model_name);
+    if arg::params.model_alias.len > 0 {
+        each_split(arg::params.model_alias, 0) { if it.len > 0 { es(o, it); } };
+    } else {
+        es(o, model_name);
+    }
     o.push(']');
-    kraw(o, "tags", "[]");
+    k(o, "tags");
+    o.push('[');
+    each_split(arg::params.model_tags, 0) { if it.len > 0 { es(o, it); } };
+    o.push(']');
     ks(o, "object", "model");
     kraw(o, "architecture", if mm { "{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]}" }
                             else { "{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}" });
@@ -8161,13 +8169,23 @@ fn content_type_of(file: const u8[:]) -> const u8[:] {
     return "application/octet-stream";
 }
 
+// middleware_validate_api_key: any of --api-key's keys, from Authorization
+// (maybe after "Bearer "), else X-Api-Key; not for the public endpoints
 fn authorized() -> bool {
-    guard api_key.len > 0 else { return true; }
+    let keys = arg::params.api_keys;
+    guard keys.len > 0 else { return true; }
     let p = net::path();
-    if p == "/health" || p == "/v1/health" || p == "/models" || p == "/v1/models" { return true; }
-    let auth = net::header("Authorization");
-    if auth == str("Bearer ", api_key) { return true; }
-    if net::header("X-Api-Key") == api_key { return true; }
+    if p == "/health" || p == "/v1/health" || p == "/" { return true; }
+    var key = net::header("Authorization");
+    if key.len == 0 { key = net::header("X-Api-Key"); }
+    if starts_with(key, "Bearer ") { key = key[7..]; }
+    var start = 0;
+    for c, k in keys {
+        if c != 0 { continue; }
+        if keys[start..k] == key { return true; }
+        start = k + 1;
+    }
+    srv_log("operator()", "unauthorized: Invalid API Key");
     return false;
 }
 
@@ -8750,7 +8768,6 @@ fn setup() {
     base_n_predict = p.n_predict;
     base_n_keep = p.n_keep;
     ctx_shift = p.ctx_shift;
-    for ch0 in p.api_keys { if ch0 == 0 { break; } api_key.push(ch0); }    // the first key
     static_dir.append(p.public_path);
     n_ctx_checkpoints = p.n_ctx_checkpoints;
     cache_on = p.cache_ram_mib != 0;

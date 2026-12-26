@@ -81,6 +81,7 @@ root struct Params {
     model_path: u8[>..] = [],        // model.path
     mmproj_path: u8[>..] = [],       // mmproj.path
     model_alias: u8[>..] = [],       // a set: sorted, no repeats
+    model_tags: u8[>..] = [],        // a set too (informational)
     prompt: u8[>..] = [],
     system_prompt: u8[>..] = [],
     prompt_file: u8[>..] = [],
@@ -172,6 +173,8 @@ root struct Params {
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
     public_path: u8[>..] = [],
+    slot_prompt_similarity: f32 = 0.1,
+    cache_prompt: bool = true,
     cors_origins: u8[>..] = "*",
     cors_origins_explicit: bool = false,
     cors_methods: u8[>..] = "GET, POST, DELETE, OPTIONS",
@@ -587,14 +590,15 @@ fn strip(s: const u8[:]) -> const u8[:] {
     return s[a..b];
 }
 
-// model_alias as a std::set: sorted, each once.
-fn add_alias(a: const u8[:]) {
+// model_alias and model_tags as a std::set: sorted, each once.
+fn add_alias(a: const u8[:]) { set_insert(params.model_alias, a); }
+fn set_insert(set: u8[>..]&, a: const u8[:]) {
     var names: u8[>..] = [];
     var placed = false;
     var start = 0;
-    for c, k in params.model_alias {
+    for c, k in set {
         if c != 0 { continue; }
-        let n = params.model_alias[start..k];
+        let n = set[start..k];
         if n == a { return; }
         if !placed && compare(a, n) < 0 { names.append(a); names.push(0); placed = true; }
         names.append(n);
@@ -602,8 +606,8 @@ fn add_alias(a: const u8[:]) {
         start = k + 1;
     }
     if !placed { names.append(a); names.push(0); }
-    params.model_alias.clear();
-    params.model_alias.append(names);
+    set.clear();
+    set.append(names);
 }
 
 // -ot, -cmoe and -ncmoe with the CPU alone: the only buffer type is CPU,
@@ -870,6 +874,12 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
                 if a.len > 0 { add_alias(a); }
             };
         },
+        Tags => {
+            each_split(v, ',') {
+                let t = strip(it);
+                if t.len > 0 { set_insert(params.model_tags, t); }
+            };
+        },
         Model => { params.model_path.clear(); params.model_path.append(v); },
         HfRepo => { download::hf_repo.clear(); download::hf_repo.append(v); },
         HfFile => { download::hf_file.clear(); download::hf_file.append(v); },
@@ -1082,6 +1092,14 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CorsCredentials => { params.cors_credentials = b; },
         Ui => { params.webui = b; },
         ApiKey => { add_csv_row(v, params.api_keys, true); },
+        ApiKeyFile => {
+            // one a line, those starting with a hash comments
+            var text: u8[>..] = [];
+            read_into(v, text);
+            each_split(text, '\n') { if it.len > 0 && it[0] != '#' { params.api_keys.append(it); params.api_keys.push(0); } };
+        },
+        SlotPromptSimilarity => { params.slot_prompt_similarity = stof(v); },
+        CachePrompt => { params.cache_prompt = b; },
         Metrics => { params.endpoint_metrics = true; },
         Props => { params.endpoint_props = true; },
         Slots => { params.endpoint_slots = b; },
