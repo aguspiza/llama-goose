@@ -2205,8 +2205,16 @@ the port writes the embeddings: a known difference. With a copy whose
 `add_eos_token` is false (which a WPM vocabulary does not read to
 tokenize): three sentences and 783 tokens, the model's mean pooling, cls,
 none, `--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the
-same; the server's 13 requests on the model itself, the same. Not yet:
-jina-bert-v3, modern-bert, nomic-bert-moe.
+same; the server's 13 requests on the model itself, the same.
+
+nomic-bert-moe: nomic-bert's graph with a feed-forward of experts every
+`moe_every_n_layers` layers (the 2nd, 4th...: GELU experts, softmax gating,
+the weights not normalized), bert's GELU with biases in the others; its
+tokenizer UGM. nomic-embed-text-v2-moe Q4_K_M against llama-embedding: four
+sentences (one in German, one with CJK) and 783 tokens, mean, cls, none,
+`--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the same; the
+server's 13 requests, the same. Not yet: jina-bert-v3, modern-bert,
+eurobert, neo-bert.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
