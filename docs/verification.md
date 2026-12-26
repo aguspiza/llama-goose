@@ -2887,6 +2887,25 @@ file type `unknown, may not work` where llama-server guesses it (`(guessed)
 all F32`, now `llama_model_ftype`'s as the port's loader guesses it), and
 31 of 31 now.
 
+The chat template's kwargs are llama-server's: those of the command line
+(`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,
+`--reasoning-effort`, `--reasoning-preserve`, and `preserve_reasoning`
+true when none is given, as `common_params_parse` sets it), then the
+request's `chat_template_kwargs` over them, one value a key, in the order
+of a `std::map`; `enable_thinking` read from the merged ones, and a
+request's `reasoning_effort` `none` or `off` turning thinking off (the
+kwarg kept only when the template lists that level). At startup the lines
+about preserving reasoning, and the deprecation warnings of
+`--chat-template-kwargs`. Compared with llama-server on LFM3 1.7B (whose
+template preserves reasoning; scratchpad `kwtest.py`): 8 `/apply-template`
+requests with a history that has reasoning (the request's
+`preserve_reasoning`, other kwargs, `enable_thinking` as a boolean and as
+a string, `reasoning_effort` `off`, `none` and `high`) under 5 sets of
+options (none, `--no-reasoning-preserve`, `--reasoning off`,
+`--reasoning-effort high`, `--chat-template-kwargs` with
+`preserve_reasoning`): 8 of 8 the same in each, and the log lines.
+Not ported: `--skip-chat-parsing`.
+
 CORS is llama-server's pre-routing handler's, on the HTTP workers: every
 answer's `Access-Control-Allow-Origin` (the request's own origin with
 `--cors-origins *` and credentials, `*` without them, the origin when it is

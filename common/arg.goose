@@ -29,6 +29,7 @@ import .chat_apply;
 import .number;
 import .speculative;
 import .arg_opts;
+import .jdoc;
 
 namespace arg;
 
@@ -182,6 +183,10 @@ root struct Params {
     enable_chat_template: bool = true,
     reasoning_format: ReasonFmt = ReasonFmt.Deepseek,
     enable_reasoning: i64 = -1,
+    // default_template_kwargs: the chat template's kwargs given at startup, each
+    // "key\0value\0" with the value as JSON text, at most once each
+    template_kwargs: u8[>..] = [],
+    preserve_reasoning_specified: bool = false,
     reasoning_budget: i64 = -1,         // the reasoning budget's tokens, -1 unlimited
     spm_infill: bool = false,           // /infill's suffix before its prefix
     embedding: bool = false,            // the context's embeddings (--embeddings)
@@ -1043,6 +1048,34 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         Port => { params.port = n; },
         Path => { params.public_path.clear(); params.public_path.append(v); },
+        ChatTemplateKwargs => {
+            jdoc::reset();
+            let e = jdoc::parse_error_of(v);
+            if e.len > 0 { invalid(e); }
+            let o = jdoc::parse(v);
+            if jdoc::is_obj(o) {
+                for j in jdoc::len(o) {
+                    let key = jdoc::key(o, j);
+                    if key == "enable_thinking" {
+                        write_stderr("Setting 'enable_thinking' via --chat-template-kwargs is deprecated. Use --reasoning on / --reasoning off instead.\n");
+                    }
+                    if key == "preserve_reasoning" {
+                        write_stderr("Setting 'preserve_reasoning' via --chat-template-kwargs is deprecated. Use --reasoning-preserve / --no-reasoning-preserve instead.\n");
+                    }
+                    var value: u8[>..] = [];
+                    jdoc::dump(value, jdoc::at(o, j));
+                    kwarg_set(key, value);
+                }
+            }
+        },
+        ReasoningEffort => {
+            if v == "default" { kwarg_erase("reasoning_effort"); }
+            else { var value: u8[>..] = []; jdoc::put_str(value, v); kwarg_set("reasoning_effort", value); }
+        },
+        ReasoningPreserve => {
+            kwarg_set("preserve_reasoning", if b { "true" } else { "false" });
+            params.preserve_reasoning_specified = true;
+        },
         CorsOrigins => { params.cors_origins.clear(); params.cors_origins.append(v); params.cors_origins_explicit = true; },
         CorsMethods => { params.cors_methods.clear(); params.cors_methods.append(v); },
         CorsHeaders => { params.cors_headers.clear(); params.cors_headers.append(v); },
@@ -1073,8 +1106,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             else { runtime(str("Unknown reasoning format: ", v)); }
         },
         Reasoning => {
-            if is_truthy(v) { params.enable_reasoning = 1; }
-            else if is_falsey(v) { params.enable_reasoning = 0; }
+            if is_truthy(v) { params.enable_reasoning = 1; kwarg_set("enable_thinking", "true"); }
+            else if is_falsey(v) { params.enable_reasoning = 0; kwarg_set("enable_thinking", "false"); }
             else if is_autoy(v) { params.enable_reasoning = -1; }
             else { invalid(str("error: unknown value for --reasoning: '", v, "'\n")); }
         },
@@ -1442,7 +1475,49 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
         runtime(str("error: the supplied chat template is not supported: ", params.chat_template,
                     if params.use_jinja { "" } else { "\nnote: llama.cpp was started without --jinja, we only support commonly used templates" }, "\n"));
     }
+
+    // the preserve_reasoning kwarg not given: enabled by default
+    if kwarg_at("preserve_reasoning") < 0 { kwarg_set("preserve_reasoning", "true"); }
 }
+
+// A map of kwargs in a text, each "key\0value\0" (default_template_kwargs' std::map)
+fn kwm_at(m: const u8[:], key: const u8[:]) -> i64, i64, i64 {
+    var at = 0;
+    while at < m.len {
+        let k_end = at + find(m[at..], "\0");
+        let v_end = k_end + 1 + find(m[k_end + 1..], "\0");
+        if m[at..k_end] == key { return at, k_end, v_end; }
+        at = v_end + 1;
+    }
+    return -1, -1, -1;
+}
+fn kwm_get(m: const u8[:], key: const u8[:]) -> const u8[:] {
+    let at, k_end, v_end = kwm_at(m, key);
+    return if at >= 0 { m[k_end + 1..v_end] } else { "" };
+}
+fn kwm_erase(m: u8[>..]&, key: const u8[:]) {
+    let at, k_end, v_end = kwm_at(m, key);
+    guard at >= 0 else { return; }
+    var rest: u8[>..] = [];
+    rest.append(m[v_end + 1..]);
+    m.resize(at, 0);
+    m.append(rest);
+}
+fn kwm_set(m: u8[>..]&, key: const u8[:], value: const u8[:]) {
+    kwm_erase(m, key);
+    m.append(key);
+    m.push(0);
+    m.append(value);
+    m.push(0);
+}
+
+// The default template kwargs (default_template_kwargs)
+fn kwarg_at(key: const u8[:]) -> i64 {
+    let at, k_end, v_end = kwm_at(params.template_kwargs, key);
+    return at;
+}
+fn kwarg_erase(key: const u8[:]) { kwm_erase(params.template_kwargs, key); }
+fn kwarg_set(key: const u8[:], value: const u8[:]) { kwm_set(params.template_kwargs, key, value); }
 
 // llama_supports_gpu_offload: a GPU or an integrated one in the registry.
 fn supports_gpu_offload() -> bool {

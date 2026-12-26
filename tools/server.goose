@@ -1264,12 +1264,6 @@ fn need_str(v: i64, what: const u8[:]) -> const u8[:] {
 
 // The prompt of a chat request (into prompt), and the task's chat parameters.
 // Whether the template renders reasoning_effort = none as a level of its own.
-fn effort_none_known() -> bool {
-    let caps = if ts.has_tool_use { ts.tool_use.caps } else { ts.main.caps };
-    for lv in caps.reasoning_effort_levels { if lv == 0 { return true; } }
-    return false;
-}
-
 // nlohmann's at(key) on an object without it, as llama.cpp's errors say it
 fn json_at(v: i64, key: const u8[:]) -> i64 {
     let c = jdoc::get(v, key);
@@ -1521,80 +1515,63 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
         // only a few models natively support response_format and tools, but none have support yet
         if json_schema_text.len > 0 { fail(ErrorKind.InvalidRequest, "Cannot use response_format or json_schema with tools."); }
     }
-    // the template's kwargs: the request's, as JSON
-    var kw_text: u8[>..] = [];
-    var kw_ends: i64[>..] = [];
+    // the template's kwargs (a std::map: one value each, by key): those given at
+    // startup (default_template_kwargs), then the request's, each as JSON
+    var kwt: u8[>..] = [];
+    kwt.append(arg::params.template_kwargs);
     {
         let kw = jdoc::get(body, "chat_template_kwargs");
         if jdoc::is_obj(kw) {
             for i in jdoc::len(kw) {
-                kw_text.append(jdoc::key(kw, i));
-                kw_ends.push(kw_text.len);
-                jdoc::dump(kw_text, jdoc::at(kw, i));
-                kw_ends.push(kw_text.len);
-                let key = jdoc::key(kw, i);
-                if key == "enable_thinking" {
-                    let v = jdoc::at(kw, i);
-                    if jdoc::is_bool(v) { thinking = jdoc::bool_of(v); }
-                    else if jdoc::is_str(v) { fail(ErrorKind.InvalidRequest, "invalid type for \"enable_thinking\" (expected boolean, got string)"); }
-                }
+                var value: u8[>..] = [];
+                jdoc::dump(value, jdoc::at(kw, i));
+                arg::kwm_set(kwt, jdoc::key(kw, i), value);
             }
         }
+        // the "enable_thinking" kwarg overrides the default
+        let et = str(arg::kwm_get(kwt, "enable_thinking"));
+        if et == "true" { thinking = true; }
+        else if et == "false" { thinking = false; }
+        else if et.len > 0 && et[0] == '"' { fail(ErrorKind.InvalidRequest, "invalid type for \"enable_thinking\" (expected boolean, got string)"); }
+        // the OAI "reasoning_effort"; "none" (or "off") disables reasoning
         if jdoc::contains(body, "reasoning_effort") {
             let effort = jdoc::get_str(body, "reasoning_effort", "");
             let caps = if ts.has_tool_use { ts.tool_use.caps } else { ts.main.caps };
             var levels: u8[>..] = [];
-            var none_level = false;
+            var listed = false;
             for lv, i in caps.reasoning_effort_levels {
                 if i > 0 { levels.append(", "); }
                 levels.append(jinja::effort_name(lv));
-                if lv == 0 { none_level = true; }
+                if jinja::effort_name(lv) == effort { listed = true; }
             }
-            if effort == "none" {
+            var quoted: u8[>..] = [];
+            jdoc::put_str(quoted, effort);
+            if effort == "none" || effort == "off" {
                 thinking = false;
                 // some templates know reasoning_effort = none, others raise on it
-                if none_level {
-                    kw_text.append("reasoning_effort");
-                    kw_ends.push(kw_text.len);
-                    jdoc::put_str(kw_text, effort);
-                    kw_ends.push(kw_text.len);
-                }
+                if listed { arg::kwm_set(kwt, "reasoning_effort", quoted); } else { arg::kwm_erase(kwt, "reasoning_effort"); }
             } else if effort.len > 0 {
                 for lv in caps.reasoning_effort_rejected {
                     if jinja::effort_name(lv) == effort {
                         fail(ErrorKind.InvalidRequest, str("reasoning_effort \"", effort, "\" is not supported by the chat template, supported levels: ", levels));
                     }
                 }
-                kw_text.append("reasoning_effort");
-                kw_ends.push(kw_text.len);
-                jdoc::put_str(kw_text, effort);
-                kw_ends.push(kw_text.len);
+                arg::kwm_set(kwt, "reasoning_effort", quoted);
             }
         }
     }
+    // in the map's order, by key
     var kws: chat_apply::KV[>..] = [];
     {
-        var start = 0;
-        var i = 0;
-        while i < kw_ends.len {
-            let key = kw_text[start..kw_ends[i]];
-            let value = kw_text[kw_ends[i]..kw_ends[i + 1]];
-            // a key given twice: the last one
-            var dup = -1;
-            for kv, j in kws { if kv.key == key { dup = j; } }
-            if dup >= 0 { kws[dup] = chat_apply::KV { key: key, value: value }; }
-            else { kws.push(chat_apply::KV { key: key, value: value }); }
-            start = kw_ends[i + 1];
-            i += 2;
+        var at = 0;
+        while at < kwt.len {
+            let k_end = at + find(kwt[at..], "\0");
+            let v_end = k_end + 1 + find(kwt[k_end + 1..], "\0");
+            kws.push(chat_apply::KV { key: kwt[at..k_end], value: kwt[k_end + 1..v_end] });
+            at = v_end + 1;
         }
     }
-    // reasoning_effort "none" also drops the kwarg, unless the template knows it
-    if jdoc::get_str(body, "reasoning_effort", "") == "none" && !effort_none_known() {
-        var kept: chat_apply::KV[>..] = [];
-        for kv in kws { if kv.key != "reasoning_effort" { kept.push(kv); } }
-        kws.clear();
-        kws.append(kept);
-    }
+    stable_sort(kws) { a, b => compare(a.key, b.key) < 0 };
 
     let inp = chat_apply::Inputs {
         messages: msgs,
@@ -8873,6 +8850,18 @@ fn setup() {
             messages: msgs, add_generation_prompt: true, enable_thinking: true,
             reasoning_format: chat_render::ReasoningFormat.Deepseek, ..
         }) && chat_render::supports_thinking;
+    }
+    {
+        // the preserve_reasoning kwarg: enabled by default when not given (the tool-use template's caps when there is one)
+        let caps = if ts.has_tool_use { ts.tool_use.caps } else { ts.main.caps };
+        let supported = caps.supports_preserve_reasoning;
+        let specified = arg::params.preserve_reasoning_specified;
+        let enabled = arg::kwm_get(arg::params.template_kwargs, "preserve_reasoning") == "true";
+        if supported && !specified {
+            srv_log("init", "chat template supports preserving reasoning, it is enabled by default (may use more tokens, disable via --no-reasoning-preserve)");
+        }
+        if supported && !enabled { srv_log("init", "chat template supports preserving reasoning, consider enabling it via --reasoning-preserve"); }
+        if !supported && specified && enabled { srv_log("init", "chat template does NOT support preserving reasoning, --reasoning-preserve has no effect"); }
     }
     if tmpl_src.len == 0 { tmpl_src.append(chat_render::source(ts.main)); }
     tmpl_tool_src.append(tool_use);
