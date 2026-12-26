@@ -2901,7 +2901,11 @@ requests (keys right, wrong, missing and in each field; `/models` and
 under 4 sets of options (keys from a file with CRLF, with `--api-key`
 too, `-np 2` and 3, `-sps` 0, 0.5 and 0.9, `--no-cache-prompt`, aliases
 and tags): 17 of 17 the same in each, and the number of `unauthorized`
-lines.
+lines. `-cms` sets the fewest tokens between two context checkpoints
+(8192 before, fixed): granite-4.0-h 350M with chats of long user turns,
+one diverging at the second turn and one at the third (scratchpad
+`cmstest.py`), reuses the same tokens as llama-server with `-cms` unset,
+100 and 0 (22, 575 or 1129 of 1143, by the option), 4 of 4 in each.
 
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,

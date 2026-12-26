@@ -3040,7 +3040,7 @@ struct Checkpoint {
 }
 var ckpts: Checkpoint[>..] = [];    // oldest first
 var n_ctx_checkpoints = 32;         // a slot's most (--ctx-checkpoints)
-let CHECKPOINT_MIN_STEP = 8192;     // the fewest tokens between two
+var checkpoint_min_step = 8192;      // the fewest tokens between two (-cms)
 var n_tasks = 0;
 var t_id = -1;          // the request's task id, which start gives its slot
 // the request's tasks posted: an error cancels them (server_response_reader::stop),
@@ -3156,8 +3156,8 @@ fn create_checkpoint(s: i64, n_cur: i64, pos_min: i64, pos_max: i64) {
         while q > 0 {
             q--;
             let ck = ckpts[mine[q]];
-            let keep = ck.task == task || q == 0 || ck.n_tokens + CHECKPOINT_MIN_STEP >= n_tokens_new ||
-                       ck.n_tokens + CHECKPOINT_MIN_STEP <= next;
+            let keep = ck.task == task || q == 0 || ck.n_tokens + checkpoint_min_step >= n_tokens_new ||
+                       ck.n_tokens + checkpoint_min_step <= next;
             if !keep { gone.push(mine[q]); continue; }
             next = ck.n_tokens;
         }
@@ -3834,7 +3834,7 @@ fn step() {
                 // a batch ends at the last user message, or at one a step past the last checkpoint
                 if is_user_start(s, n_kv) {
                     let li = last_checkpoint(s);
-                    if n_kv == slots[s].last_user || li < 0 || n_kv > ckpts[li].n_tokens + CHECKPOINT_MIN_STEP { break; }
+                    if n_kv == slots[s].last_user || li < 0 || n_kv > ckpts[li].n_tokens + checkpoint_min_step { break; }
                 }
                 // and 4 + n_ubatch and 4 tokens before the prompt's end, for a checkpoint there
                 if n_prompt_s == n_kv + min(n_batch, 4 + c.n_ubatch) || n_prompt_s == n_kv + min(n_batch, 4) { break; }
@@ -3853,7 +3853,7 @@ fn step() {
                 let pos_min = context::memory_seq_pos_min(c, m, s);
                 let li = last_checkpoint(s);
                 if pos_min >= 0 && (li < 0 || n_start == slots[s].last_user || near_end ||
-                                    n_start > ckpts[li].n_tokens + CHECKPOINT_MIN_STEP) {
+                                    n_start > ckpts[li].n_tokens + checkpoint_min_step) {
                     create_checkpoint(s, n_cur, pos_min, context::memory_seq_pos_max(c, m, s));
                 }
             }
@@ -8770,6 +8770,7 @@ fn setup() {
     ctx_shift = p.ctx_shift;
     static_dir.append(p.public_path);
     n_ctx_checkpoints = p.n_ctx_checkpoints;
+    checkpoint_min_step = p.checkpoint_min_step;
     cache_on = p.cache_ram_mib != 0;
     cache_limit_size = if p.cache_ram_mib < 0 { 0 } else { p.cache_ram_mib * 1024 * 1024 };
     cache_idle = p.cache_idle_slots;

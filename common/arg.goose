@@ -170,6 +170,7 @@ root struct Params {
     n_pca_iterations: i64 = 1000,
     cvector_mean: bool = false,         // the mean rather than PCA
     n_ctx_checkpoints: i64 = 32,
+    checkpoint_min_step: i64 = 8192,
     port: i64 = 9931,
     hostname: u8[>..] = "127.0.0.1",   // hostnames, comma-separated
     public_path: u8[>..] = [],
@@ -1100,6 +1101,10 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         SlotPromptSimilarity => { params.slot_prompt_similarity = stof(v); },
         CachePrompt => { params.cache_prompt = b; },
+        CheckpointMinStep => {
+            if n < 0 { invalid("checkpoint-min-step must be non-negative"); }
+            params.checkpoint_min_step = n;
+        },
         Metrics => { params.endpoint_metrics = true; },
         Props => { params.endpoint_props = true; },
         Slots => { params.endpoint_slots = b; },
