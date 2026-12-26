@@ -2190,7 +2190,23 @@ its tanh when it has one (`cls`), then `cls.output`. ms-marco-MiniLM-L4-v2
 Q8_0 (`cls.output` alone) against llama-embedding (`--pooling rank`, the
 scores raw and as json; normalized, the known difference above) and
 llama-server (`--rerank`, `scripts/compare-rerank.py`'s 20 requests): the
-same. Not yet: jina-bert, modern-bert, nomic-bert-moe.
+same.
+
+jina-bert-v2 (the graph of bert.cpp): no positions but ALiBi (a maximum
+bias of 8: the mask without memory holds minus each pair's distance, as
+llama.cpp's no-cache input does with use_alibi), Q and K normed when the
+model has their norms, a second norm after the attention's when it has
+one, and a GELU feed-forward by a gate beside the up (GEGLU when the up
+holds the gate: not checked, no such small model). Compared on
+jina-embeddings-v2-small-en Q8_0: llama-embedding throws out_of_range on
+this model before it reads a prompt (it asks for the text of the EOS it
+adds, `tokenizer.ggml.add_eos_token`, and the vocabulary has none), where
+the port writes the embeddings: a known difference. With a copy whose
+`add_eos_token` is false (which a WPM vocabulary does not read to
+tokenize): three sentences and 783 tokens, the model's mean pooling, cls,
+none, `--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the
+same; the server's 13 requests on the model itself, the same. Not yet:
+jina-bert-v3, modern-bert, nomic-bert-moe.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
