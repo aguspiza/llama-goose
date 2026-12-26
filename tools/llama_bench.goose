@@ -24,6 +24,7 @@ import llama.model;
 import llama.context;
 import common from "../common";
 import common.console;
+import common.cpu;
 import common.number;
 import common.ctype;
 
@@ -1357,7 +1358,6 @@ fn unsupported(x: Inst) -> const u8[:] {
     if x.no_host != 0 { return "--no-host 1"; }
     if x.split_mode >= 2 { return "-sm row/tensor"; }
     if x.main_gpu != 0 { return "-mg other than 0"; }
-    if list_get(cpu_mask, x.cpu_mask) != "0x0" || x.cpu_strict != 0 || x.poll != 50 { return "-C/--cpu-strict/--poll"; }
     let d = list_get(devices, x.devices);
     if d != "auto" {
         // the one GPU the model goes to by default, named
@@ -1405,8 +1405,11 @@ fn main() {
     ggml::dev_count();
 
     if !verbose { llama::quiet = true; }
-    if numa != 0 { die("--numa is not supported by this port yet"); }
-    if prio != 0 { die("--prio is not supported by this port yet"); }
+    if numa != 0 { llama::numa_init(numa as! i32); }
+    if prio != 0 && !cpu::set_process_priority(prio as! i32) {
+        write_stderr("llama_bench: error: failed to set process priority\n");
+        exit(1);
+    }
 
     devices_info();
     if output_format != Format.None { print_header(output_format, false); }
@@ -1441,6 +1444,16 @@ fn main() {
         var c = context::Context { .. };
         c.n_ubatch = min(x.n_ubatch, x.n_batch);
         c.n_threads = x.n_threads as! i32;
+        // the test's threadpool: its CPUs, placement and polling, and the priority
+        let mask = list_get(cpu_mask, x.cpu_mask);
+        if !cpu::parse_cpu_mask(mask, c.cpu) {
+            write_stderr(str("llama_bench: failed to parse cpu-mask: ", mask, "\n"));
+            exit(1);
+        }
+        c.cpu.strict = x.cpu_strict != 0;
+        c.cpu.poll = (x.poll & 0xFFFFFFFF) as! u32;
+        c.cpu.prio = prio as! i32;
+        c.cpu_batch = c.cpu;
         // llama_flash_attn_type: auto (-1), off (0, the V cache transposed), on (1)
         c.flash_attn = x.flash_attn != 0;
         c.flash_attn_auto = x.flash_attn == -1;

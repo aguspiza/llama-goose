@@ -214,6 +214,49 @@ int64_t arg_hardware_concurrency(void) { return (int64_t) sysconf(_SC_NPROCESSOR
 int64_t arg_dir_sep(void) { return '/'; }
 #endif
 
+// std::stoull's strtoull: the characters used, -1 when out of range.
+uint64_t arg_stoull(lg_text s, int64_t * used) {
+    char buf[512];
+    const char * c = lg_cstr(s, buf, sizeof buf);
+    char * end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(c, &end, 10);
+    *used = errno == ERANGE ? -1 : end - c;
+    return (uint64_t) v;
+}
+
+// set_process_priority (prio: a ggml_sched_priority, not normal): 0, or the
+// error, its text into msg on POSIX (the warning it writes is the caller's)
+#ifdef _WIN32
+int64_t arg_set_process_priority(int prio, lg_text msg) {
+    DWORD p = NORMAL_PRIORITY_CLASS;
+    switch (prio) {
+        case -1: p = BELOW_NORMAL_PRIORITY_CLASS; break;
+        case 0:  p = NORMAL_PRIORITY_CLASS;       break;
+        case 1:  p = ABOVE_NORMAL_PRIORITY_CLASS; break;
+        case 2:  p = HIGH_PRIORITY_CLASS;         break;
+        case 3:  p = REALTIME_PRIORITY_CLASS;     break;
+    }
+    (void) msg;
+    return SetPriorityClass(GetCurrentProcess(), p) ? 0 : (int64_t) GetLastError();
+}
+#else
+#include <sys/resource.h>
+int64_t arg_set_process_priority(int prio, lg_text msg) {
+    int p = 0;
+    switch (prio) {
+        case -1: p = 5;   break;
+        case 0:  p = 0;   break;
+        case 1:  p = -5;  break;
+        case 2:  p = -10; break;
+        case 3:  p = -20; break;
+    }
+    if (setpriority(PRIO_PROCESS, 0, p) == 0) { return 0; }
+    snprintf((char *) msg.data, (size_t) msg.len, "%s", strerror(errno));
+    return errno;
+}
+#endif
+
 // std::filesystem's preferred separator: what joining a directory and a name puts between them.
 int64_t lg_path_sep(void) {
 #ifdef _WIN32

@@ -10,8 +10,21 @@ namespace llama;
 extern fn default_threads() -> i32 = "lg_default_threads";
 // The backend's threads kept between graphs, not started at each one: a new
 // pool, the backend's last one (old, 0 for none) freed.
-extern fn use_threadpool(b: ggml::Backend, n_threads: i32, old: u64) -> u64 = "lg_use_threadpool";
-extern fn batch_threadpool(n_threads: i32, old: u64) -> u64 = "lg_batch_threadpool";
+// Its threads placed, prioritised and polling as cpu says (common_cpu_params).
+extern fn use_threadpool(b: ggml::Backend, n_threads: i32, mask: const u8[:], strict: i32, prio: i32, poll: u32, paused: i32,
+                         old: u64) -> u64 = "lg_use_threadpool";
+extern fn batch_threadpool(n_threads: i32, mask: const u8[:], strict: i32, prio: i32, poll: u32, old: u64) -> u64 = "lg_batch_threadpool";
+extern fn numa_init(strategy: i32) = "lg_numa_init";
+
+// common_cpu_params but its n_threads: the CPUs the threads may run on (-C, -Cr: a flag
+// per CPU, none set when not given, ggml's default affinity), strict placement, priority
+// (ggml_sched_priority) and polling level
+struct CpuParams { strict: bool = false, prio: i32 = 0, poll: u32 = 50, mask: u8[512] = [0; 512] }
+
+// ggml_threadpool_params_match, given the threads of each
+fn same_pool(a: CpuParams, n_a: i32, b: CpuParams, n_b: i32) -> bool {
+    n_a == n_b && a.prio == b.prio && a.poll == b.poll && a.strict == b.strict && a.mask[..] == b.mask[..]
+}
 extern fn set_threadpool(b: ggml::Backend, pool: u64) = "lg_set_threadpool";
 extern fn set_quiet(q: i32) = "lg_set_quiet";
 extern fn stderr_unbuffered() = "lg_stderr_unbuffered";

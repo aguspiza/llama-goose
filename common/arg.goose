@@ -8,7 +8,7 @@
 // common/preset), the remote presets of -hf repos, and the options of what
 // the port lacks: such an option is listed, and fails when given, with
 // "not ported" as its invalid value.
-// port-of: common/arg.cpp (common_arg, common_params_parse, common_params_parse_ex, common_params_print_usage, common_params_print_completion, break_str_into_lines, common_arg_utils, parse_bool_value, parse_csv_row, read_file, list_builtin_chat_templates), common/arg.h, common/common.cpp (string_process_escapes), common/common.h (LLM_FFN_EXPS_REGEX, llm_ffn_block_regex)
+// port-of: common/arg.cpp (common_arg, common_params_parse, common_params_parse_ex, common_params_print_usage, common_params_print_completion, break_str_into_lines, common_arg_utils, parse_bool_value, parse_csv_row, read_file, list_builtin_chat_templates), common/arg.h, common/common.cpp (string_process_escapes, parse_cpu_range, postprocess_cpu_params), common/common.h (LLM_FFN_EXPS_REGEX, llm_ffn_block_regex)
 import std;
 import .ctype;
 import os;
@@ -22,6 +22,7 @@ import llama.vocab;
 import llama.chat;
 import llama.context;
 import .console;
+import .cpu;
 import .download;
 import .fit;
 import .json_schema;
@@ -47,6 +48,9 @@ fn context_params(c: context::Context&) {
     c.swa_full = params.swa_full;
     c.rope_in = params.rope;
     if params.n_threads_batch > 0 { c.n_threads_batch = params.n_threads_batch as! i32; }
+    c.cpu = params.cpu;
+    c.cpu_batch = params.cpu_batch;
+    cpu::set_process_priority(params.cpu.prio);    // as common_init_from_params
 }
 
 // kv_cache_types: the types a KV cache may have, by their ggml names
@@ -104,6 +108,11 @@ root struct Params {
     grp_attn_w: i64 = 512,
     n_threads: i64 = -1,             // cpuparams.n_threads
     n_threads_batch: i64 = -1,       // cpuparams_batch.n_threads, -t's when not given
+    cpu: llama::CpuParams = llama::CpuParams { .. },          // cpuparams' others: -C, -Cr, --cpu-strict, --prio, --poll
+    cpu_batch: llama::CpuParams = llama::CpuParams { .. },    // cpuparams_batch's (-Cb...): cpu when -tb is not given
+    cpu_draft: llama::CpuParams = llama::CpuParams { .. },    // speculative.draft's (-Cd...), only checked: its
+    cpu_draft_batch: llama::CpuParams = llama::CpuParams { .. },    // context takes the main one's
+    numa: i32 = 0,                   // --numa: a ggml_numa_strategy
     n_gpu_layers: i64 = -1,
     flash_attn: FaType = FaType.Auto,
     sampling: sampler::Params = sampler::Params { .. },
@@ -585,6 +594,39 @@ fn stoul(v: const u8[:]) -> u64 {
 
 fn is_finite(f: f32) -> bool { f == f && f - f == 0.0 }
 
+extern fn c_stoull(s: const u8[:], used: i64&) -> u64 = "arg_stoull";
+fn stoull(v: const u8[:]) -> u64 {
+    var used = 0;
+    let n = c_stoull(v, used);
+    if used <= 0 { invalid("stoull"); }
+    return n;
+}
+
+// parse_cpu_range: lo-hi (either may be left out) added to p's mask
+fn parse_cpu_range(range: const u8[:], p: llama::CpuParams&) -> bool {
+    fn err(msg: const u8[:]) { write_stderr(str("cmn  parse_cpu_ra: ", msg)); }
+    let dash = find(range, "-");
+    if dash < 0 {
+        err("Format of CPU range is invalid! Expected [<start>]-[<end>].\n");
+        return false;
+    }
+    var start: u64 = 0;
+    if dash > 0 {
+        start = stoull(range[..dash]);
+        if start >= cpu::MAX_N_THREADS as u64 { err("Start index out of bounds!\n"); return false; }
+    }
+    var end = (cpu::MAX_N_THREADS - 1) as u64;
+    if dash != range.len - 1 {
+        end = stoull(range[dash + 1..]);
+        if end >= cpu::MAX_N_THREADS as u64 { err("End index out of bounds!\n"); return false; }
+    }
+    let lo = start as! i64;
+    let hi = end as! i64;
+    for i in lo..hi + 1 { p.mask[i] = 1; }
+    return true;
+}
+
+
 // read_file, as a handler reads it.
 // On Windows the std::ifstream of a handler reads in text mode: each \r\n
 // as \n, and nothing from the first Ctrl+Z (0x1A) on.
@@ -712,6 +754,43 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         ThreadsBatch => {
             params.n_threads_batch = n;
             if params.n_threads_batch <= 0 { params.n_threads_batch = cpu_count(); }
+        },
+        CpuMask => { if !cpu::parse_cpu_mask(v, params.cpu) { invalid("invalid cpumask"); } },
+        CpuRange => { if !parse_cpu_range(v, params.cpu) { invalid("invalid range"); } },
+        CpuStrict => { params.cpu.strict = stoul(v) != 0; },
+        Prio => {
+            if n < -1 || n > 3 { invalid("invalid value"); }
+            params.cpu.prio = n as! i32;
+        },
+        Poll => { params.cpu.poll = (stoul(v) & 0xFFFFFFFF) as! u32; },
+        CpuMaskBatch => { if !cpu::parse_cpu_mask(v, params.cpu_batch) { invalid("invalid cpumask"); } },
+        CpuRangeBatch => { if !parse_cpu_range(v, params.cpu_batch) { invalid("invalid range"); } },
+        CpuStrictBatch => { params.cpu_batch.strict = n != 0; },
+        PrioBatch => {
+            if n < 0 || n > 3 { invalid("invalid value"); }
+            params.cpu_batch.prio = n as! i32;
+        },
+        PollBatch => { params.cpu_batch.poll = (n & 0xFFFFFFFF) as! u32; },
+        SpecDraftCpuMask => { if !cpu::parse_cpu_mask(v, params.cpu_draft) { invalid("invalid cpumask"); } },
+        SpecDraftCpuRange => { if !parse_cpu_range(v, params.cpu_draft) { invalid("invalid range"); } },
+        SpecDraftCpuStrict => { params.cpu_draft.strict = n != 0; },
+        SpecDraftPrio => {
+            if n < 0 || n > 3 { invalid("invalid value"); }
+            params.cpu_draft.prio = n as! i32;
+        },
+        SpecDraftPoll => { params.cpu_draft.poll = (n & 0xFFFFFFFF) as! u32; },
+        SpecDraftCpuMaskBatch => { if !cpu::parse_cpu_mask(v, params.cpu_draft_batch) { invalid("invalid cpumask"); } },
+        SpecDraftCpuStrictBatch => { params.cpu_draft_batch.strict = n != 0; },
+        SpecDraftPrioBatch => {
+            if n < 0 || n > 3 { invalid("invalid value"); }
+            params.cpu_draft_batch.prio = n as! i32;
+        },
+        SpecDraftPollBatch => { params.cpu_draft_batch.poll = (n & 0xFFFFFFFF) as! u32; },
+        Numa => {
+            if v == "distribute" || v == "" { params.numa = 1; }
+            else if v == "isolate" { params.numa = 2; }
+            else if v == "numactl" { params.numa = 3; }
+            else { invalid("invalid value"); }
         },
         CtxSize => {
             params.n_ctx = n;
@@ -1528,6 +1607,9 @@ fn parse(args: const u8[:][>..]&, ex: Example) -> bool {
         write_stdout(out);
         exit(0);
     }
+    // llama_numa_init, by the programs that call it after parsing their options
+    let numa_init = match ex { Bench, Cli, Completion, CvectorGenerator, FitParams, Imatrix, Perplexity, Results, Server, Tts => true, _ => false };
+    if numa_init && params.numa != 0 { llama::numa_init(params.numa); }
     return true;
 }
 
@@ -1632,6 +1714,18 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
         };
         i += 1;
     }
+
+    // postprocess_cpu_params: the batch's parameters the generation's when -tb is not
+    // given, the draft's those of the main ones when -td (-tbd) is not
+    let n_main = if params.n_threads < 0 { llama::default_threads() as i64 } else { params.n_threads };
+    cpu::warn_cpu_mask(params.cpu, n_main);
+    if params.n_threads_batch < 0 { params.cpu_batch = params.cpu; }
+    let n_batch = if params.n_threads_batch < 0 { n_main } else { params.n_threads_batch };
+    cpu::warn_cpu_mask(params.cpu_batch, n_batch);
+    if spec.draft_threads < 0 { params.cpu_draft = params.cpu; }
+    cpu::warn_cpu_mask(params.cpu_draft, if spec.draft_threads < 0 { n_main } else { spec.draft_threads });
+    if spec.draft_threads_batch < 0 { params.cpu_draft_batch = params.cpu_batch; }
+    cpu::warn_cpu_mask(params.cpu_draft_batch, if spec.draft_threads_batch < 0 { n_batch } else { spec.draft_threads_batch });
 
     if params.prompt_cache_all && (params.interactive || params.interactive_first) {
         invalid("error: --prompt-cache-all not supported in interactive mode yet\n");

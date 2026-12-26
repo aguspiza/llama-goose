@@ -48,6 +48,8 @@ struct Context {
     n_ctx_seq: i64,              // those of one stream: the context of a sequence (llama_n_ctx_seq)
     n_threads: i32 = 0,          // 0: llama::default_threads()
     n_threads_batch: i32 = 0,    // a ubatch of more than one token's (-tb); 0: n_threads
+    cpu: llama::CpuParams = llama::CpuParams { .. },          // where and how they run (-C, --prio, --poll...)
+    cpu_batch: llama::CpuParams = llama::CpuParams { .. },    // and those of the batch (-Cb...)
     type_k: i32 = 1,             // the cache's ggml types (-ctk, -ctv), f16 by default
     type_v: i32 = 1,
     kv_ctx: ggml::Ctx,
@@ -595,9 +597,15 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     make_cache(c, m, if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 });
     warn_v_padding(c, m);
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
-    m.threadpool = llama::use_threadpool(m.backend, c.n_threads, m.threadpool);
     if c.n_threads_batch <= 0 { c.n_threads_batch = c.n_threads; }
-    m.threadpool_batch = llama::batch_threadpool(if c.n_threads_batch != c.n_threads { c.n_threads_batch } else { 0 }, m.threadpool_batch);
+    // common_threadpools::init: the batch's own pool when it differs, the other paused then
+    let own_batch = !llama::same_pool(c.cpu, c.n_threads, c.cpu_batch, c.n_threads_batch);
+    let cb = c.cpu_batch;
+    m.threadpool_batch = llama::batch_threadpool(if own_batch { c.n_threads_batch } else { 0 }, cb.mask[..],
+                                                 if cb.strict { 1 } else { 0 }, cb.prio, cb.poll, m.threadpool_batch);
+    let cm = c.cpu;
+    m.threadpool = llama::use_threadpool(m.backend, c.n_threads, cm.mask[..], if cm.strict { 1 } else { 0 }, cm.prio, cm.poll,
+                                         if own_batch { 1 } else { 0 }, m.threadpool);
     drop_graph();
     if m.gpu >= 0 {
         // the cache of the offloaded layers on the GPU (offload_kqv); the

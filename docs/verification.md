@@ -77,10 +77,32 @@ Read byte for byte, a text with `\r\n` line ends gave other tokens, and
 perplexity printed 57.7282 for its first chunk of 128 tokens where
 llama-perplexity printed 57.4986; it prints 57.4986 now.
 
+The threads' CPU parameters (`-C`, `-Cr`, `--cpu-strict`, `--prio`,
+`--poll`, their `-batch` ones and the draft's) are parsed as llama.cpp
+parses them (the hex mask, CPU 0 its last bit; a range with either end
+left out), the batch's taken from the generation's when `-tb` is not
+given, the warning of a mask with fewer CPUs than threads written for each
+of the four sets, as postprocess_cpu_params writes it; each context's
+threadpool takes them (ggml_threadpool_params_from_cpu_params), the batch
+its own one, the other paused, when the two differ (common_threadpools),
+and the process its priority (set_process_priority). As in llama.cpp, the
+draft model's context takes the main one's, its own only checked.
+`--numa` calls ggml_numa_init in the programs that call llama_numa_init.
+Compared with llama-completion on Qwen3 0.6B: 17 invalid arguments (hex,
+ranges out of bounds or with no dash, priorities, `stoul`/`stoull`, the
+draft's, which llama-completion does not take) the same
+message, usage and exit code; a mask of 2 CPUs for 4 threads the same four
+warnings; masks with and without strict placement, `-Cr`, `--poll 0`,
+`--prio 1`, a batch mask, `-t 2 -tb 4` with a range, priority and polling
+of its own, `--numa distribute`: the same text. With `--prio 2` the
+process runs at a high priority class. llama.cpp's log also writes "llama
+threadpool init"; the port does not (its log, block 6). Four threads on two
+CPUs with polling are slow in both (each waits spinning for the others).
+
 The differences, all known:
 
 - The options of what is not ported (speculative
-  decoding outside the server, devices and RPC, the CPU masks and priorities, the router
+  decoding outside the server, devices and RPC, the router
   server, ...) are listed in `-h`, but fail when given, as an invalid value
   named "not ported", where llama.cpp takes them.
 - The system config files (`config.ini`, read through `common/preset`) and
@@ -1629,7 +1651,11 @@ the build's commit and number masked (stderr's `\r\n` read as `\n`):
   `-ngl 0,99,10`, `-m` Qwen3, gemma 3 and LFM2.5 together, `-lm
   auto,none,mmap`, `--repack 0,1`, `-ot` groups, `-lzm on,off,auto` with
   `-lm mlock`: the same output; gemma-4 E2B (3 GB) loaded six times in a
-  run, with no memory left behind.
+  run, with no memory left behind;
+- the threads' parameters (`-C` lists with `--cpu-strict 0,1 --poll
+  0,50`, `--prio 1`, `--numa distribute`), now run rather than refused:
+  the same output; an invalid mask the same error (llama.cpp's line of
+  parse_cpu_mask after it, written by its log's thread).
 
 The speed, its defaults (pp512, tg128, five repetitions) on Qwen3 0.6B, two
 runs each: llama.cpp 569.0–576.0 and 63.6–65.2 t/s, the port 568.8–569.2

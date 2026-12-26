@@ -177,9 +177,23 @@ int lg_default_threads(void) {
 // its threads and joins them at each graph, each token. A context made after
 // another of the same backend replaces its pool, old, freed once the backend
 // no longer has it: setting the new one pauses the old. Gives the new pool.
-struct ggml_threadpool * lg_use_threadpool(ggml_backend_t backend, int n_threads, struct ggml_threadpool * old) {
+// Its threads as ggml_threadpool_params_from_cpu_params gives them: the CPUs
+// of mask (GGML_MAX_N_THREADS flags, all zero for the default affinity), strict
+// placement, priority and polling; paused, the batch's pool taking the work.
+static struct ggml_threadpool * lg_new_threadpool(int n_threads, lg_bytes mask, int strict, int prio, uint32_t poll, int paused) {
     struct ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
-    struct ggml_threadpool * pool = ggml_threadpool_new(&params);
+    GGML_ASSERT(mask.len == GGML_MAX_N_THREADS);
+    memcpy(params.cpumask, mask.data, GGML_MAX_N_THREADS);
+    params.prio = (enum ggml_sched_priority) prio;
+    params.poll = poll;
+    params.strict_cpu = strict != 0;
+    params.paused = paused != 0;
+    return ggml_threadpool_new(&params);
+}
+
+struct ggml_threadpool * lg_use_threadpool(ggml_backend_t backend, int n_threads, lg_bytes mask, int strict, int prio, uint32_t poll,
+                                           int paused, struct ggml_threadpool * old) {
+    struct ggml_threadpool * pool = lg_new_threadpool(n_threads, mask, strict, prio, poll, paused);
     ggml_backend_cpu_set_threadpool(backend, pool);
     if (old) { ggml_threadpool_free(old); }
     return pool;
@@ -187,14 +201,15 @@ struct ggml_threadpool * lg_use_threadpool(ggml_backend_t backend, int n_threads
 
 // The batch's own threadpool (common_init's threadpool_batch) when n_threads > 0, else none;
 // the old one freed.
-struct ggml_threadpool * lg_batch_threadpool(int n_threads, struct ggml_threadpool * old) {
-    struct ggml_threadpool * pool = NULL;
-    if (n_threads > 0) {
-        struct ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
-        pool = ggml_threadpool_new(&params);
-    }
+struct ggml_threadpool * lg_batch_threadpool(int n_threads, lg_bytes mask, int strict, int prio, uint32_t poll, struct ggml_threadpool * old) {
+    struct ggml_threadpool * pool = n_threads > 0 ? lg_new_threadpool(n_threads, mask, strict, prio, poll, 0) : NULL;
     if (old) { ggml_threadpool_free(old); }
     return pool;
+}
+
+// llama_numa_init, for a strategy other than disabled
+void lg_numa_init(int strategy) {
+    ggml_numa_init((enum ggml_numa_strategy) strategy);
 }
 
 void lg_set_threadpool(ggml_backend_t backend, struct ggml_threadpool * pool) {
