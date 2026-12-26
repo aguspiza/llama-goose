@@ -322,6 +322,7 @@ var cur_tool_choice = chat_render::ToolChoice.Auto;
 var cur_parallel = false;
 var cur_reasoning_format = chat_render::ReasoningFormat.None;
 var cur_enable_thinking = true;
+var cur_force_pure = false;         // --skip-chat-parsing: the template's output taken as content
 var cur_add_gen = true;
 var cur_cont = chat_render::Continue.None;
 var cur_has_cont_msg = false;
@@ -396,6 +397,7 @@ fn apply(ts: Templates, inp: Inputs) -> bool {
     cur_parallel = inp.parallel_tool_calls;
     cur_reasoning_format = inp.reasoning_format;
     cur_enable_thinking = inp.enable_thinking;
+    cur_force_pure = inp.force_pure_content;
     cur_cont = cont;
     cur_add_gen = add_gen;
     cur_has_cont_msg = has_cont_msg;
@@ -460,6 +462,28 @@ fn apply_current() -> bool {
         add_eos: cur_ts.add_eos,
         mark_input: true,
     };
+    if cur_force_pure {
+        // no reasoning or tools rendered apart: the prompt without reasoning, its generation prompt, then content
+        write_stderr("Forcing pure content template, will not render reasoning or tools separately.");
+        var g_plain = g;
+        g_plain.reasoning_format = chat_render::ReasoningFormat.None;
+        var gp: u8[>..] = [];
+        var rendered = false;
+        fn render() {
+            chat_render::generation_prompt(t, g, chat_render::Override { .. }, gp);
+            chat_render::direct_apply(t, g_plain, chat_render::Override { .. });
+            rendered = true;
+        }
+        exception::try<jinja::Fail>(render) { f => err.clear(); err.append(jinja::err); };
+        if !rendered { err_server = true; return false; }
+        chat_render::format = chat_render::Format.PegNative;
+        chat_render::gen_prompt.append(gp);
+        peg::begin();
+        let lit = peg::literal(gp);
+        let rest = chat_peg::content(peg::rest());
+        chat_render::parser = peg::build(peg::spaced(lit, rest));
+        return true;
+    }
     if t.handler != chat_render::Handler.None {
         if !chat_parsers::try_init(t, g) {
             err.clear();

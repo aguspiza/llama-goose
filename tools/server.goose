@@ -1597,6 +1597,7 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
         reasoning_format: rfmt,
         enable_thinking: thinking,
         kwargs: kws,
+        force_pure_content: arg::params.force_pure_content_parser,
     };
     if !chat_apply::apply(ts, inp) { fail(if chat_apply::err_server { ErrorKind.Server } else { ErrorKind.InvalidRequest }, chat_apply::err); }
     prompt.append(chat_render::prompt);

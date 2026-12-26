@@ -192,6 +192,7 @@ root struct Params {
     // "key\0value\0" with the value as JSON text, at most once each
     template_kwargs: u8[>..] = [],
     preserve_reasoning_specified: bool = false,
+    force_pure_content_parser: bool = false,   // --skip-chat-parsing
     reasoning_budget: i64 = -1,         // the reasoning budget's tokens, -1 unlimited
     spm_infill: bool = false,           // /infill's suffix before its prefix
     embedding: bool = false,            // the context's embeddings (--embeddings)
@@ -1084,6 +1085,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             if v == "default" { kwarg_erase("reasoning_effort"); }
             else { var value: u8[>..] = []; jdoc::put_str(value, v); kwarg_set("reasoning_effort", value); }
         },
+        SkipChatParsing => { params.force_pure_content_parser = b; },
         ReasoningPreserve => {
             kwarg_set("preserve_reasoning", if b { "true" } else { "false" });
             params.preserve_reasoning_specified = true;

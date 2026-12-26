@@ -2948,7 +2948,13 @@ a string, `reasoning_effort` `off`, `none` and `high`) under 5 sets of
 options (none, `--no-reasoning-preserve`, `--reasoning off`,
 `--reasoning-effort high`, `--chat-template-kwargs` with
 `preserve_reasoning`): 8 of 8 the same in each, and the log lines.
-Not ported: `--skip-chat-parsing`.
+`--skip-chat-parsing` applies the template without its reasoning format
+and parses the answer as content after the generation prompt, reasoning
+and tool calls included, as `common_chat_templates_apply_jinja` does when
+`force_pure_content` is set, with its warning. Compared on Qwen3 0.6B
+(scratchpad `puretest.py`: `/apply-template`, a chat, one with tools, one
+with `reasoning_format`) with and without it: 4 of 4 the same each time,
+and the warnings, 4 of them.
 
 CORS is llama-server's pre-routing handler's, on the HTTP workers: every
 answer's `Access-Control-Allow-Origin` (the request's own origin with
