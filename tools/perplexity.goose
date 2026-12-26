@@ -1,5 +1,6 @@
 // llama.cpp's llama-perplexity, its default mode: the perplexity of a text
-// file in chunks of n_ctx tokens, scoring the second half of each chunk.
+// file in chunks of n_ctx tokens, scoring the second half of each chunk;
+// and the KL divergence against a base model (--kl-divergence-base, --kl-divergence).
 //   perplexity -m model.gguf -f text.txt [-c n_ctx] [-b n_batch] [--chunks n]
 // The arguments are llama-perplexity's (common/arg; -h lists them).
 // n_batch / n_ctx chunks in a batch, a sequence each, as llama.cpp packs
@@ -25,6 +26,8 @@ import common.arg;
 import common.cvec;
 import common.adapters;
 import common.fit;
+import common.number;
+import binary;
 
 fn fail(msg: const u8[:]) {
     write_stderr(str("error: ", msg, "\n"));
@@ -42,15 +45,360 @@ fn log_softmax(logits: const f32[:], tok: i32) -> f64 {
 
 fn fixed(out: u8[>..]&, v: f64, decimals: i64) { format_flt(out, v, decimals); }
 
-struct Row { i: i32, tok: i32, logits: f32[] }    // i == -1: no more work
-struct Score { i: i32, nll: f64 }
+// nearest_int: the float rounded to an int by the 1.5*2^23 trick
+fn nearest_int(fval: f32) -> i32 {
+    let val: f32 = fval + 12582912.0;
+    return ((binary::bits_of_f32(val) & 0x007fffff) as! i32) - 0x00400000;
+}
+
+// The row's log-probabilities for --kl-divergence-base, as llama.cpp stores them: the scale
+// and the smallest one (16 below the largest at most) as two floats, then each quantized
+// to 16 bits; the negative log-likelihood of tok.
+fn quantize_log_probs(logits: const f32[:], tok: i32, q: u16[:]) -> f64 {
+    var max_logit = logits[0];
+    var min_logit = logits[0];
+    for l in logits[1..] { max_logit = max(max_logit, l); min_logit = min(min_logit, l); }
+    min_logit = max(min_logit, max_logit - 16.0);
+    var sum_exp: f64 = 0.0;
+    for l in logits { sum_exp += exp(l - max_logit); }
+    let log_sum_exp: f32 = log(sum_exp) as f32;
+    let min_log_prob: f32 = min_logit - max_logit - log_sum_exp;
+    let scale: f32 = (max_logit - min_logit) / 65535.0;
+    let sb = binary::bits_of_f32(scale);
+    let mb = binary::bits_of_f32(min_log_prob);
+    q[0] = (sb & 0xffff) as! u16;
+    q[1] = (sb >> 16) as! u16;
+    q[2] = (mb & 0xffff) as! u16;
+    q[3] = (mb >> 16) as! u16;
+    if scale != 0.0 {
+        let inv_scale: f32 = 1.0 / scale;
+        for l, i in logits { q[4 + i] = if l > min_logit { (nearest_int(inv_scale * (l - min_logit)) & 0xffff) as! u16 } else { 0 }; }
+    }
+    let nll: f32 = max_logit + log_sum_exp - logits[tok];
+    return nll;
+}
+
+// kl_divergence_result's terms of one row (log_softmax against the base's log-probabilities)
+struct KlRow { nll: f32, nll_base: f32, kld: f64, p_diff: f32, same_top: bool }
+
+fn kl_row(logits: const f32[:], base: const u16[:], tok: i32) -> KlRow {
+    let n_vocab = logits.len;
+    var max_logit = logits[0];
+    var imax = 0;
+    for i in 1..n_vocab { if logits[i] > max_logit { max_logit = logits[i]; imax = i; } }
+    var sum_exp: f64 = 0.0;
+    for l in logits { sum_exp += exp(l - max_logit); }
+    let log_sum_exp: f32 = log(sum_exp) as f32;
+    let scale = binary::f32_of_bits((base[0] as u32) | ((base[1] as u32) << 16));
+    let min_log_prob = binary::f32_of_bits((base[2] as u32) | ((base[3] as u32) << 16));
+    let b = base[4..];
+    let nll: f32 = max_logit + log_sum_exp - logits[tok];
+    let nll_base: f32 = -(scale * (b[tok] as f32) + min_log_prob);
+    max_logit += log_sum_exp;
+    var sum: f64 = 0.0;
+    var imax_base = -1;
+    var p_log_base_max: f32 = 0.0;
+    for i in n_vocab {
+        let p_log_base: f32 = scale * (b[i] as f32) + min_log_prob;
+        if i == 0 || p_log_base > p_log_base_max { p_log_base_max = p_log_base; imax_base = i; }
+        if p_log_base > -16.0 {
+            let p_base: f32 = exp(p_log_base);
+            let d: f32 = p_log_base - logits[i] + max_logit;
+            let t: f32 = p_base * d;
+            sum += t;
+        }
+    }
+    let p_base: f32 = exp(-nll_base);
+    let pr: f32 = exp(-nll);
+    return KlRow { nll: nll, nll_base: nll_base, kld: sum, p_diff: pr - p_base, same_top: imax == imax_base };
+}
+
+// a row to score: 0 its log-likelihood, 1 with its quantized log-probabilities, 2 against the base's
+struct Row { i: i32, tok: i32, mode: i32, logits: f32[], base: u16[] }    // i == -1: no more work
+struct Score { i: i32, nll: f64, kl: KlRow, q: u16[] }
 
 thread_fn scorer() {
     loop {
         let r = qget<Row>();
         guard r.i >= 0 else { break; }
-        qput(Score { i: r.i, nll: -log_softmax(r.logits, r.tok) });
+        if r.mode == 0 {
+            qput(Score { i: r.i, nll: -log_softmax(r.logits, r.tok), kl: KlRow { nll: 0.0, nll_base: 0.0, kld: 0.0, p_diff: 0.0, same_top: false }, q: [] });
+        } else if r.mode == 1 {
+            let nv = 2 * ((r.logits.len + 1) / 2) + 4;
+            var q: u16[>..] = [];
+            q.resize(nv, 0);
+            let v = quantize_log_probs(r.logits, r.tok, q[..]);
+            qput(Score { i: r.i, nll: v, kl: KlRow { nll: 0.0, nll_base: 0.0, kld: 0.0, p_diff: 0.0, same_top: false }, q: q[..] });
+        } else {
+            qput(Score { i: r.i, nll: 0.0, kl: kl_row(r.logits, r.base, r.tok), q: [] });
+        }
     }
+}
+
+extern fn c_read_at(path: const u8[:], offset: i64, out: u8[:]) -> i64 = "common_file_read_at";
+
+// printf's %W.Pf
+fn f(out: u8[>..]&, v: f64, width: i64, prec: i64) { number::fmt_f(out, width, prec, v); }
+
+// mean_and_uncertainty: the mean, and its uncertainty with more than 10 values
+fn mean_unc(sum: f64, sum2: f64, count: i64) -> f64, f64 {
+    guard count >= 1 else { return 0.0, 0.0; }
+    let m = sum / count as f64;
+    var df = sum2 / count as f64 - m * m;
+    df = if df > 0.0 && count > 10 { sqrt(df / (count - 1) as f64) } else { 0.0 };
+    return m, df;
+}
+
+fn covariance(suma: f64, sumb: f64, sumab: f64, count: i64) -> f64 {
+    guard count >= 10 else { return 0.0; }
+    var v = sumab / count as f64 - (suma / count as f64) * (sumb / count as f64);
+    v /= (count - 1) as f64;
+    return v;
+}
+
+// the percentile of sorted values (linear between the two nearest), in float
+fn percentile(values: const f32[:], fraction: f32) -> f32 {
+    if fraction <= 0.0 { return values[0]; }
+    if fraction >= 1.0 { return values[values.len - 1]; }
+    var p: f32 = fraction * (values.len - 1) as f32;
+    let ip = p as! i64;
+    p -= ip as f32;
+    return (1.0 - p) * values[ip] + p * values[min(ip + 1, values.len - 1)];
+}
+
+fn median(values: const f32[:]) -> f32 {
+    let n = values.len;
+    return if n % 2 == 0 { 0.5 * (values[n / 2] + values[n / 2 - 1]) } else { values[n / 2] };
+}
+
+// kl_divergence: the model's distributions against the base's, of the file --kl-divergence-base
+// wrote (its tokens, each scored row's log-probabilities), chunk by chunk as perplexity scores them
+fn kl_divergence(c: context::Context&, m: model::Model&, path: const u8[:], n_batch: i64, n_chunks: i64, add_bos: bool) {
+    fn err(msg: const u8[:]) { write_stderr(str("kl_divergence: ", msg, "\n")); }
+    guard path.len > 0 else { err("you must provide a name of a file containing the log probabilities of the base model"); return; }
+    var head: u8[>..] = [];
+    head.resize(20, 0);
+    let got = c_read_at(path, 0, head);
+    guard got >= 0 else { err(str("failed to open ", path)); return; }
+    guard got >= 8 && head[..8] == "_logits_" else { err(str(path, " does not look like a file containing log-probabilities")); return; }
+    let n_ctx_u, _a = binary::read_u32le(head, 8);
+    let n_ctx = n_ctx_u as i64;
+    if n_ctx > c.n_ctx { err(str(path, " has been computed with ", n_ctx, ", while the current context is ", arg::params.n_ctx, ". Increase it with -c and retry")); }
+    guard got >= 20 else { err(str("failed reading n_vocab, n_chunk from ", path)); return; }
+    let nvu, _b = binary::read_u32le(head, 12);
+    let ncu, _c = binary::read_u32le(head, 16);
+    let n_vocab = nvu as! i32 as i64;
+    var n_chunk = ncu as! i32 as i64;
+    if n_vocab != vocab::n_tokens() { err(str("inconsistent vocabulary (", n_vocab, " vs ", vocab::n_tokens(), ")")); }
+    var raw: u8[>..] = [];
+    raw.resize(n_ctx * n_chunk * 4, 0);
+    guard c_read_at(path, 20, raw) == raw.len else { err(str("failed reading evaluation tokens from ", path)); return; }
+    var tokens: i32[>..] = [];
+    for k in n_ctx * n_chunk { let t, _d = binary::read_u32le(raw, k * 4); tokens.push(t as! i32); }
+    var offset = 20 + raw.len;
+    if n_chunks >= 0 { n_chunk = min(n_chunk, n_chunks); }
+    let num_batches = (n_ctx + n_batch - 1) / n_batch;
+    let n_seq_max = c.n_seq_max;
+    var n_seq = max(1, n_batch / n_ctx);
+    if n_seq > n_seq_max {
+        write_stderr(str("kl_divergence: calculated n_seq=", n_seq, " exceeds context's n_seq_max=", n_seq_max, ", capping at ", n_seq_max, "\n"));
+        n_seq = n_seq_max;
+    }
+    let nv = 2 * ((n_vocab + 1) / 2) + 4;
+    let first = n_ctx / 2;
+    let n_rows = n_ctx - 1 - first;
+    write_stderr(str("kl_divergence: computing over ", n_chunk, " chunks, n_ctx=", n_ctx, ", batch_size=", n_batch, ", n_seq=", n_seq, "\n"));
+
+    var sum_nll: f64 = 0.0;
+    var sum_nll2: f64 = 0.0;
+    var sum_nll_base: f64 = 0.0;
+    var sum_nll_base2: f64 = 0.0;
+    var sum_nll_nll_base: f64 = 0.0;
+    var sum_kld: f64 = 0.0;
+    var sum_kld2: f64 = 0.0;
+    var sum_p_diff: f64 = 0.0;
+    var sum_p_diff2: f64 = 0.0;
+    var sum_p_diff4: f64 = 0.0;
+    var max_p_diff: f32 = 0.0;
+    var n_same_top = 0;
+    var count = 0;
+    var kld_values: f32[>..] = [];
+    var p_diff_values: f32[>..] = [];
+    var logits: f32[>..] = [];
+    var all_logits: f32[>..] = [];
+    var batch: i32[>..] = [];
+    var pos: i64[>..] = [];
+    var seqs: u64[>..] = [];
+    var outputs: i32[>..] = [];
+    var qraw: u8[>..] = [];
+    var base: u16[>..] = [];
+    var line: u8[>..] = [];
+    var rows: KlRow[>..] = [];
+    var i = 0;
+    while i < n_chunk {
+        let start = i * n_ctx;
+        let end = start + n_ctx;
+        let n_seq_batch = min(n_seq, n_chunk - i);
+        let t0 = clock();
+        context::clear(c);
+        all_logits.clear();
+        for j in num_batches {
+            let batch_start = start + j * n_batch;
+            let batch_size = min(end - batch_start, n_batch);
+            batch.clear();
+            pos.clear();
+            seqs.clear();
+            outputs.clear();
+            for seq in n_seq_batch {
+                let seq_start = batch_start + seq * n_ctx;
+                for k in batch_size {
+                    let at = j * n_batch + k;
+                    if at >= first { outputs.push(batch.len as i32); }
+                    batch.push(if add_bos && j == 0 && k == 0 { vocab::special_bos_id } else { tokens[seq_start + k] });
+                    pos.push(at);
+                    seqs.push((1 as u64) << seq);
+                }
+            }
+            context::decode_seqs(c, m, batch, pos, seqs, logits, outputs, c.n_ubatch);
+            if outputs.len > 0 { all_logits.append(logits); }
+        }
+        if i == 0 {
+            let t_total = (clock() - t0) as f32;
+            line.clear();
+            format(line, "kl_divergence: ");
+            f(line, t_total, 0, 2);
+            format(line, " seconds per pass - ETA ");
+            write_stderr(line);
+            var total_seconds = (t_total * n_chunk / n_seq) as! i64;
+            line.clear();
+            if total_seconds >= 60 * 60 {
+                format(line, total_seconds / (60 * 60), " hours ");
+                total_seconds = total_seconds % (60 * 60);
+            }
+            f(line, total_seconds as f64 / 60.0, 0, 2);
+            format(line, " minutes\n\n");
+            format(line, "chunk             PPL               ln(PPL(Q)/PPL(base))          KL Divergence              Δp RMS            Same top p\n");
+            write_stdout(line);
+        }
+        for seq in n_seq_batch {
+            qraw.clear();
+            qraw.resize(n_rows * nv * 2, 0);
+            guard c_read_at(path, offset, qraw) == qraw.len else { err(str("failed reading log-probs for chunk ", i + seq)); return; }
+            offset += qraw.len;
+            base.clear();
+            for k in n_rows * nv { base.push((qraw[2 * k] as u16) | ((qraw[2 * k + 1] as u16) << 8)); }
+            let lbase = seq * (n_ctx - first) * n_vocab;
+            for t in n_rows {
+                let at = lbase + t * n_vocab;
+                qput(Row { i: t as i32, tok: tokens[start + seq * n_ctx + first + t + 1], mode: 2,
+                           logits: all_logits[at..at + n_vocab], base: base[t * nv..(t + 1) * nv] });
+            }
+            rows.clear();
+            rows.resize(n_rows, KlRow { nll: 0.0, nll_base: 0.0, kld: 0.0, p_diff: 0.0, same_top: false });
+            for done in n_rows { let sc = qget<Score>(); rows[sc.i] = sc.kl; }
+            for r in rows {
+                sum_nll += r.nll;
+                sum_nll2 += r.nll * r.nll;
+                sum_nll_base += r.nll_base;
+                sum_nll_base2 += r.nll_base * r.nll_base;
+                sum_nll_nll_base += r.nll * r.nll_base;
+                sum_kld += r.kld;
+                sum_kld2 += r.kld * r.kld;
+                sum_p_diff += r.p_diff;
+                let p_diff2: f64 = r.p_diff * r.p_diff;
+                sum_p_diff2 += p_diff2;
+                sum_p_diff4 += p_diff2 * p_diff2;
+                max_p_diff = max(max_p_diff, abs(r.p_diff));
+                if r.same_top { n_same_top++; }
+                count++;
+                kld_values.push(r.kld as f32);
+                p_diff_values.push(r.p_diff);
+            }
+            line.clear();
+            let num = str(i + seq + 1);
+            for _ in max(0, 4 - num.len) { line.push(' '); }
+            line.append(num);
+            let lp, lpu = mean_unc(sum_nll, sum_nll2, count);
+            let ppl = exp(lp);
+            line.append("    "); f(line, ppl, 9, 4); line.append(" ± "); f(line, ppl * lpu, 9, 4);
+            let lb, lbu = mean_unc(sum_nll_base, sum_nll_base2, count);
+            let cov = covariance(sum_nll, sum_nll_base, sum_nll_nll_base, count);
+            line.append("    "); f(line, lp - lb, 10, 5); line.append(" ± "); f(line, sqrt(lpu * lpu + lbu * lbu - 2.0 * cov), 10, 5);
+            let kl, klu = mean_unc(sum_kld, sum_kld2, count);
+            line.append("    "); f(line, kl, 10, 5); line.append(" ± "); f(line, klu, 10, 5);
+            let mse, mseu = mean_unc(sum_p_diff2, sum_p_diff4, count);
+            let rms = sqrt(mse);
+            line.append("    "); f(line, 100.0 * rms, 6, 3); line.append(" ± "); f(line, 100.0 * (0.5 / rms * mseu), 6, 3); line.append(" %");
+            let top: f64 = n_same_top as f64 / count as f64;
+            line.append("    "); f(line, 100.0 * top, 6, 3); line.append(" ± "); f(line, 100.0 * sqrt(top * (1.0 - top) / (count - 1) as f64), 6, 3); line.append(" %");
+            line.push('\n');
+            write_stdout(line);
+        }
+        i += n_seq;
+    }
+    write_stdout("\n");
+    guard count >= 100 else { return; }    // no statistics on so few values
+    sort(kld_values);
+    sort(p_diff_values);
+    line.clear();
+    line.append("====== Perplexity statistics ======\n");
+    let lp, lpu = mean_unc(sum_nll, sum_nll2, count);
+    let ppl = exp(lp);
+    let ppl_unc = ppl * lpu;
+    line.append("Mean PPL(Q)                   : "); f(line, ppl, 10, 6); line.append(" ± "); f(line, ppl_unc, 10, 6); line.push('\n');
+    let lb, lbu = mean_unc(sum_nll_base, sum_nll_base2, count);
+    let ppl_base = exp(lb);
+    let ppl_base_unc = ppl_base * lbu;
+    line.append("Mean PPL(base)                : "); f(line, ppl_base, 10, 6); line.append(" ± "); f(line, ppl_base_unc, 10, 6); line.push('\n');
+    let cov = covariance(sum_nll, sum_nll_base, sum_nll_nll_base, count);
+    let cor = cov / (lpu * lbu);
+    line.append("Cor(ln(PPL(Q)), ln(PPL(base))): "); f(line, 100.0 * cor, 6, 2); line.append("%\n");
+    let ratio = lp - lb;
+    let ratio_unc = sqrt(lpu * lpu + lbu * lbu - 2.0 * cov);
+    line.append("Mean ln(PPL(Q)/PPL(base))     : "); f(line, ratio, 10, 6); line.append(" ± "); f(line, ratio_unc, 10, 6); line.push('\n');
+    let pr = exp(ratio);
+    line.append("Mean PPL(Q)/PPL(base)         : "); f(line, pr, 10, 6); line.append(" ± "); f(line, pr * ratio_unc, 10, 6); line.push('\n');
+    let ppl_cov = ppl * ppl_base * cov;
+    line.append("Mean PPL(Q)-PPL(base)         : "); f(line, ppl - ppl_base, 10, 6); line.append(" ± ");
+    f(line, sqrt(ppl_unc * ppl_unc + ppl_base_unc * ppl_base_unc - 2.0 * ppl_cov), 10, 6); line.push('\n');
+    line.append("\n====== KL divergence statistics ======\n");
+    let kl, klu = mean_unc(sum_kld, sum_kld2, count);
+    line.append("Mean    KLD: "); f(line, kl, 10, 6); line.append(" ± "); f(line, klu, 10, 6); line.push('\n');
+    fn kv(label: const u8[:], v: f32) { line.append(label); f(line, v, 10, 6); line.push('\n'); }
+    kv("Maximum KLD: ", kld_values[kld_values.len - 1]);
+    kv("99.9%   KLD: ", percentile(kld_values, 0.999));
+    kv("99.0%   KLD: ", percentile(kld_values, 0.990));
+    kv("95.0%   KLD: ", percentile(kld_values, 0.950));
+    kv("90.0%   KLD: ", percentile(kld_values, 0.900));
+    kv("Median  KLD: ", median(kld_values));
+    kv("10.0%   KLD: ", percentile(kld_values, 0.100));
+    kv(" 5.0%   KLD: ", percentile(kld_values, 0.050));
+    kv(" 1.0%   KLD: ", percentile(kld_values, 0.010));
+    kv(" 0.1%   KLD: ", percentile(kld_values, 0.001));
+    kv("Minimum KLD: ", kld_values[0]);
+    line.append("\n====== Token probability statistics ======\n");
+    let pd, pdu = mean_unc(sum_p_diff, sum_p_diff2, count);
+    line.append("Mean    Δp: "); f(line, 100.0 * pd, 6, 3); line.append(" ± "); f(line, 100.0 * pdu, 5, 3); line.append(" %\n");
+    fn pv(label: const u8[:], v: f32) { line.append(label); f(line, 100.0 * v, 6, 3); line.append("%\n"); }
+    pv("Maximum Δp: ", p_diff_values[p_diff_values.len - 1]);
+    pv("99.9%   Δp: ", percentile(p_diff_values, 0.999));
+    pv("99.0%   Δp: ", percentile(p_diff_values, 0.990));
+    pv("95.0%   Δp: ", percentile(p_diff_values, 0.950));
+    pv("90.0%   Δp: ", percentile(p_diff_values, 0.900));
+    pv("75.0%   Δp: ", percentile(p_diff_values, 0.750));
+    pv("Median  Δp: ", median(p_diff_values));
+    pv("25.0%   Δp: ", percentile(p_diff_values, 0.250));
+    pv("10.0%   Δp: ", percentile(p_diff_values, 0.100));
+    pv(" 5.0%   Δp: ", percentile(p_diff_values, 0.050));
+    pv(" 1.0%   Δp: ", percentile(p_diff_values, 0.010));
+    pv(" 0.1%   Δp: ", percentile(p_diff_values, 0.001));
+    pv("Minimum Δp: ", p_diff_values[0]);
+    let mse, mseu = mean_unc(sum_p_diff2, sum_p_diff4, count);
+    let rms = sqrt(mse);
+    line.append("RMS Δp    : "); f(line, 100.0 * rms, 6, 3); line.append(" ± "); f(line, 100.0 * (0.5 / rms * mseu), 5, 3); line.append(" %\n");
+    let top: f64 = n_same_top as f64 / count as f64;
+    line.append("Same top p: "); f(line, 100.0 * top, 6, 3); line.append(" ± "); f(line, 100.0 * sqrt(top * (1.0 - top) / (count - 1) as f64), 5, 3); line.append(" %\n");
+    write_stdout(line);
 }
 
 fn main() {
@@ -94,6 +442,38 @@ fn main() {
     let add_bos = vocab::add_bos;
     assert(!vocab::add_eos);
 
+    context::init(c, m, n_seq * n_ctx);
+    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
+    if cvec::apply(m) { adapters::apply(); }
+
+    var workers: i64[>..] = [];
+    for w in max(1, hardware_threads()) { workers.push(thread_spawn(scorer)); }
+    fn stop_workers() {
+        for w in workers { qput(Row { i: -1, tok: 0, mode: 0, logits: [], base: [] }); }
+        for w in workers { thread_wait(w); }
+    }
+    if p.kl_divergence {
+        kl_divergence(c, m, p.logits_file, n_batch, n_chunks, add_bos);
+        stop_workers();
+        write_stdout("\n");        // main's LOG after the results
+        return;
+    }
+
+    // --kl-divergence-base: the header, then the tokens and each scored row's log-probabilities
+    let base_file = p.logits_file;
+    if base_file.len > 0 {
+        var h: u8[>..] = [];
+        h.append("_logits_");
+        binary::write_u32le(h, n_ctx as! u32);
+        guard write_file(base_file, h) else {
+            write_stderr(str("perplexity: failed to open ", base_file, " for writing\n"));
+            stop_workers();
+            write_stdout("\n");
+            return;
+        }
+        write_stderr(str("perplexity: saving all logits to ", base_file, "\n"));
+    }
+
     var tokens: i32[>..] = [];
     let t_tok = clock();
     vocab::tokenize(text, true, false, tokens);
@@ -102,10 +482,6 @@ fn main() {
         fail(str("you need at least ", 2 * n_ctx, " tokens to evaluate perplexity with a context of ", n_ctx,
                  "; the file tokenizes to only ", tokens.len));
     }
-
-    context::init(c, m, n_seq * n_ctx);
-    // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
-    if cvec::apply(m) { adapters::apply(); }
 
     let n_vocab = vocab::n_tokens();
     let n_chunk_max = tokens.len / n_ctx;
@@ -126,8 +502,15 @@ fn main() {
     var seqs: u64[>..] = [];
     var line: u8[>..] = [];
     var nlls: f64[>..] = [];
-    var workers: i64[>..] = [];
-    for w in max(1, hardware_threads()) { workers.push(thread_spawn(scorer)); }
+    if base_file.len > 0 {
+        var h: u8[>..] = [];
+        binary::write_u32le(h, n_vocab as! u32);
+        binary::write_u32le(h, n_chunk as! u32);
+        for t in tokens[..n_chunk * n_ctx] { binary::write_u32le(h, t as! u32); }
+        append_file(base_file, h);
+    }
+    let nv = 2 * ((n_vocab + 1) / 2) + 4;
+    var qrows: u8[>..] = [];
 
     var i = 0;
     while i < n_chunk {
@@ -198,14 +581,21 @@ fn main() {
             let base = seq * (n_ctx - first) * n_vocab;     // its rows among the outputs
             for t in n_rows {
                 let at = base + t * n_vocab;
-                qput(Row { i: t as i32, tok: tokens[start + seq * n_ctx + first + t + 1], logits: all_logits[at..at + n_vocab] });
+                qput(Row { i: t as i32, tok: tokens[start + seq * n_ctx + first + t + 1], mode: if base_file.len > 0 { 1 } else { 0 },
+                           logits: all_logits[at..at + n_vocab], base: [] });
             }
             nlls.clear();
             nlls.resize(n_rows, 0.0);
+            if base_file.len > 0 { qrows.clear(); qrows.resize(n_rows * nv * 2, 0); }
             for done in n_rows {
                 let s = qget<Score>();
                 nlls[s.i] = s.nll;
+                if base_file.len > 0 {
+                    let at = s.i as i64 * nv * 2;
+                    for x, k in s.q { qrows[at + 2 * k] = (x & 0xff) as! u8; qrows[at + 2 * k + 1] = (x >> 8) as! u8; }
+                }
             }
+            if base_file.len > 0 { append_file(base_file, qrows); }
             for v in nlls {
                 nll += v;
                 nll2 += v * v;
@@ -221,8 +611,7 @@ fn main() {
         i += n_seq;
     }
     write_stdout("\n");
-    for w in workers { qput(Row { i: -1, tok: 0, logits: [] }); }
-    for w in workers { thread_wait(w); }
+    stop_workers();
 
     nll2 /= count;
     nll /= count;

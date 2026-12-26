@@ -88,6 +88,8 @@ root struct Params {
     n_ubatch: i64 = 512,
     n_keep: i64 = 0,
     n_chunks: i64 = -1,
+    kl_divergence: bool = false,     // perplexity's --kl-divergence
+    logits_file: u8[>..] = [],       // --kl-divergence-base: the base model's log-probabilities
     n_parallel: i64 = 1,
     n_sequences: i64 = 1,
     grp_attn_n: i64 = 1,
@@ -829,6 +831,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         MirostatLr => { params.sampling.mirostat_eta = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_ETA; },
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
         IgnoreEos => { params.sampling.ignore_eos = true; },
+        KlDivergence => { params.kl_divergence = true; },
+        SaveAllLogits => { params.logits_file.clear(); params.logits_file.append(v); },
         OverrideKv => {
             var items: u8[>..] = [];
             add_csv_row(v, items, false);

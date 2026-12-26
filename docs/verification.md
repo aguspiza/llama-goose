@@ -1732,6 +1732,30 @@ smollm3, bloom, phi-3, internlm2).
 
 ## tools/perplexity
 
+`--kl-divergence-base FILE` (`--save-all-logits`) writes, as the perplexity
+is computed, the file llama-perplexity writes: `_logits_`, `n_ctx`,
+`n_vocab`, `n_chunk`, the tokens, then each scored row's log-probabilities
+(its scale and smallest value as two floats, each quantized to 16 bits by
+the 1.5*2^23 rounding trick); its perplexity is the one that form gives.
+`--kl-divergence` reads such a file (its tokens, so no text is needed),
+decodes the chunks as the perplexity does (several in a batch, a sequence
+each, capped at the context's), and compares the model's distributions
+with the base's: each chunk's PPL, ln(PPL(Q)/PPL(base)), KL divergence, the
+RMS of the change of the right token's probability and the share of the
+same top token, with their uncertainties, then (from 100 rows) the
+perplexity, KL and Δp statistics with their percentiles, in llama.cpp's
+float and double arithmetic. The rows are summed in their order, where
+llama.cpp sums each of its threads' share as the thread ends. Compared
+with llama-perplexity: the base file of LFM2.5 230M Q8_0 (`-c 256`, 4
+chunks of the README, 66.6 MB) and of Qwen3 0.6B (`-c 128`, 3 chunks), the
+same bytes, and the same stdout; the KL of LFM2.5 Q4_K_M against its Q8_0
+base, the same stdout with `-b 1024` (four chunks a batch), `-b 64` (four
+batches a chunk; but for the ETA), `--chunks 2`, a file of a larger
+`n_ctx` than `-c` (its error, then the same results), a file of fewer
+than 100 rows (no statistics), each program reading the other's file, and
+no file, a file of another kind and one that is missing (their errors);
+Qwen3's KL against its own base, the same.
+
 `tools/perplexity` is llama-perplexity's default mode. Over the first chunks of llama.cpp's README at `-c 512`, with
 `-b 512` and `-b 128`, it prints the same perplexities as llama-perplexity
 for all three architectures. It scores the logits on a pool of Goose

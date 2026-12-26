@@ -157,6 +157,21 @@ int64_t common_fmt_g(lg_buf out, double v) {
     return snprintf(out.data, (size_t) out.len, "%g", v);
 }
 
+// Up to out.len bytes of path from offset into out: the number read, -1 when it cannot be opened.
+int64_t common_file_read_at(lg_text path, int64_t offset, lg_buf out) {
+    char buf[4096];
+    FILE * f = fopen(lg_cstr(path, buf, sizeof buf), "rb");
+    if (!f) return -1;
+#ifdef _WIN32
+    int ok = _fseeki64(f, offset, SEEK_SET) == 0;
+#else
+    int ok = fseeko(f, (off_t) offset, SEEK_SET) == 0;
+#endif
+    int64_t n = ok ? (int64_t) fread(out.data, 1, (size_t) out.len, f) : 0;
+    fclose(f);
+    return n;
+}
+
 // std::atol (a long: 32 bits on Windows) and std::atof of s.
 int64_t arg_atol(lg_text s) { char buf[512]; return (int64_t) atol(lg_cstr(s, buf, sizeof buf)); }
 double arg_atof(lg_text s) { char buf[512]; return atof(lg_cstr(s, buf, sizeof buf)); }
