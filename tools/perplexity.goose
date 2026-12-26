@@ -608,6 +608,208 @@ fn hellaswag_score(c: context::Context&, m: model::Model&, text: const u8[:], n_
     write_stdout("\n");
 }
 
+// a WinoGrande task: the sentence's two parts around its '_', the two choices, the answer (1 or 2)
+struct Wino { first: u8[..1024], second: u8[..1024], c1: u8[..256], c2: u8[..256], answer: i64 }
+
+// load_winogrande_from_csv: index, sentence (quoted or not), choice 1, choice 2, answer; a line
+// without its four commas, an '_' or an answer is skipped, with its error; the last line counts
+// only when a newline ends it (getline's eof)
+fn load_winogrande(text: const u8[:], out: Wino[>..]&) {
+    var start = 0;
+    for ch, at in text {
+        guard ch == '\n' else { continue; }
+        let line = text[start..at];
+        start = at + 1;
+        var commas: i64[4] = [0, 0, 0, 0];
+        var n = 0;
+        var quoted = false;
+        for x, i in line {
+            if !quoted {
+                if x == ',' { commas[n] = i; n++; if n == 4 { break; } }
+                else if x == '"' { quoted = true; }
+            } else if x == '"' { quoted = false; }
+        }
+        if n != 4 { write_stderr(str("load_winogrande_from_csv: failed to find comma separators in <", line, ">\n")); continue; }
+        let sentence = if line[commas[0] + 1] == '"' { line[commas[0] + 2..commas[1] - 1] } else { line[commas[0] + 1..commas[1]] };
+        let choice1 = line[commas[1] + 1..commas[2]];
+        let choice2 = line[commas[2] + 1..commas[3]];
+        let answer = line[commas[3] + 1..];
+        var where = 0;
+        while where < sentence.len && sentence[where] != '_' { where++; }
+        if where == sentence.len { write_stderr(str("load_winogrande_from_csv: no _ in <", sentence, ">\n")); continue; }
+        // std::istringstream >> int: blanks, a sign, digits
+        var k = 0;
+        while k < answer.len && ascii::is_space(answer[k]) { k++; }
+        let d0 = k;
+        if k < answer.len && (answer[k] == '+' || answer[k] == '-') { k++; }
+        while k < answer.len && answer[k] >= '0' && answer[k] <= '9' { k++; }
+        let a, ok = parse_int(answer[d0..k]);
+        if !ok || a < 1 || a > 2 { write_stderr(str("load_winogrande_from_csv: failed to parse answer <", answer, ">\n")); continue; }
+        var w = Wino { answer: a, .. };
+        w.first.append(sentence[..where]);
+        w.second.append(sentence[where + 1..]);
+        w.c1.append(choice1);
+        w.c2.append(choice2);
+        out.push(w);
+    }
+}
+
+// winogrande_score: each task's two sentences (the choices in the blank) sharing their prefix in two
+// sequences; each scored by the mean log-probability of its tokens after the choice (from the choice
+// when what follows it is short), the last one left out; the higher one is the answer
+fn winogrande_score(c: context::Context&, m: model::Model&, text: const u8[:], n_tasks: i64, n_batch: i64) {
+    var data: Wino[>..] = [];
+    load_winogrande(text, data);
+    if data.len == 0 { write_stderr("winogrande_score: no tasks\n"); return; }
+    write_stderr(str("winogrande_score : loaded ", data.len, " tasks from prompt.\n"));
+    if n_tasks > 0 && n_tasks < data.len {
+        write_stderr(str("winogrande_score : selecting ", n_tasks, " random tasks\n"));
+        var rng = sampler::Mt19937 { mt: [0; 624], index: 624 };
+        sampler::mt_seed(rng, 1);
+        var aux: i64[>..] = [];
+        for i in data.len { aux.push(i); }
+        let scale: f32 = 1.0 / (1.0 + 4294967295.0);
+        var selected: Wino[>..] = [];
+        for i in n_tasks {
+            let r = sampler::mt_next(rng);
+            let j = (scale * (r as f32) * (aux.len as f32)) as! i64;
+            selected.push(data[aux[j]]);
+            aux[j] = aux[aux.len - 1];
+            aux.pop();
+        }
+        data = copy(selected);
+    }
+    write_stderr("winogrande_score : tokenizing selected tasks\n");
+    let n_task = data.len;
+    var toks: i32[>..] = [];           // each task's two sequences, one after the other
+    var at0: i64[>..] = [];
+    var len0: i64[>..] = [];
+    var len1: i64[>..] = [];
+    var prefix: i64[>..] = [];
+    var base1: i64[>..] = [];
+    var base2: i64[>..] = [];
+    var required: i64[>..] = [];
+    var tmp: i32[>..] = [];
+    for w in data {
+        at0.push(toks.len);
+        tmp.clear(); vocab::tokenize(str(w.first, w.c1, w.second), true, false, tmp); len0.push(tmp.len); toks.append(tmp);
+        tmp.clear(); vocab::tokenize(str(w.first, w.c2, w.second), true, false, tmp); len1.push(tmp.len); toks.append(tmp);
+        let a = at0[at0.len - 1];
+        let l0 = len0[len0.len - 1];
+        let l1 = len1[len1.len - 1];
+        var cp = 0;
+        while cp < l0 && cp < l1 && toks[a + cp] == toks[a + l0 + cp] { cp++; }
+        prefix.push(cp);
+        required.push(cp + l0 - cp + l1 - cp);
+        tmp.clear(); vocab::tokenize(str(w.first, w.c1), true, false, tmp); base1.push(tmp.len);
+        tmp.clear(); vocab::tokenize(str(w.first, w.c2), true, false, tmp); base2.push(tmp.len);
+    }
+    write_stderr("winogrande_score : calculating winogrande score over selected tasks.\n");
+    let n_ctx = c.n_ctx;
+    let n_vocab = vocab::n_tokens();
+    let max_seq = min(2 * 128, c.n_seq_max);
+    var n_correct = 0;
+    var n_done = 0;
+    var bt: i32[>..] = [];
+    var pos: i64[>..] = [];
+    var seqs: u64[>..] = [];
+    var outs: bool[>..] = [];
+    var logits: f32[>..] = [];
+    var i_logits: i64[>..] = [];
+    i_logits.resize(n_task, 0);
+    var line: u8[>..] = [];
+    // size_t's: below 0 is very large
+    fn ugt(a: i64, b: i64) -> bool { (a as! u64) > (b as! u64) }
+    var i0 = 0;
+    while i0 < n_task {
+        var n_cur = 0;
+        var i1 = i0;
+        var il = 0;
+        bt.clear(); pos.clear(); seqs.clear(); outs.clear();
+        while n_cur + required[i1] <= n_ctx {
+            let s0 = 2 * (i1 - i0);
+            if s0 + 2 > max_seq { break; }
+            let cp = prefix[i1];
+            let a = at0[i1];
+            var n_logits = 0;
+            for k in cp { bt.push(toks[a + k]); pos.push(k); seqs.push((3 as u64) << s0 as! u64); outs.push(false); }
+            outs[outs.len - 1] = true;
+            n_logits++;
+            for s in 2 {
+                let base = if s == 0 { a } else { a + len0[i1] };
+                let len = if s == 0 { len0[i1] } else { len1[i1] };
+                for k in cp..len { bt.push(toks[base + k]); pos.push(k); seqs.push((1 as u64) << (s0 + s) as! u64); outs.push(true); n_logits++; }
+            }
+            i_logits[i1] = il;
+            il += n_logits;
+            n_cur += required[i1];
+            i1++;
+            if i1 == n_task { break; }
+        }
+        if i0 == i1 {
+            write_stderr(str("winogrande_score : task ", i0, " does not fit in the context window (requires ", required[i0], " tokens)\n"));
+            return;
+        }
+        context::clear(c);
+        decode_batches(c, m, bt, pos, seqs, outs, n_batch, logits);
+        for t in i0..i1 {
+            let cp = prefix[t];
+            let l0 = len0[t];
+            let l1 = len1[t];
+            let a = at0[t];
+            let skip_choice = ugt(l0 - cp, 3) && ugt(l1 - cp, 3);
+            let nb1 = if skip_choice { base1[t] } else { cp };
+            let last1 = if ugt(l0 - nb1, 1) { 1 } else { 0 };
+            var score1: f32 = 0.0;
+            var li = nb1 - cp;
+            var j = nb1 - 1;
+            while (j as! u64) < ((l0 - 1 - last1) as! u64) {
+                let r = (i_logits[t] + li) * n_vocab;
+                li++;
+                score1 += logprob_f32(logits[r..r + n_vocab], toks[a + j + 1]);
+                j++;
+            }
+            score1 /= ((l0 - nb1 - last1) as! u64) as f32;
+            let nb2 = if skip_choice { base2[t] } else { cp };
+            let last2 = if ugt(l1 - nb2, 1) { 1 } else { 0 };
+            var score2: f32 = 0.0;
+            li = l0 - cp + nb2 - cp;
+            j = nb2 - 1;
+            while (j as! u64) < ((l1 - 1 - last2) as! u64) {
+                let r = (i_logits[t] + li) * n_vocab;
+                li++;
+                score2 += logprob_f32(logits[r..r + n_vocab], toks[a + l0 + j + 1]);
+                j++;
+            }
+            score2 /= ((l1 - nb2 - last2) as! u64) as f32;
+            let result = if score1 > score2 { 1 } else { 2 };
+            if result == data[t].answer { n_correct++; }
+            n_done++;
+            line.clear();
+            format(line, t + 1, "\t");
+            number::fmt_f(line, 0, 4, 100.0 * n_correct as f64 / n_done as f64);
+            line.push('\t');
+            number::fmt_f(line, 10, 6, score1);
+            line.append("  ");
+            number::fmt_f(line, 10, 6, score2);
+            format(line, "  ", result, "  ", data[t].answer, "\n");
+            write_stdout(line);
+        }
+        i0 = i1;
+    }
+    write_stdout("\n");
+    guard n_done >= 100 else { return; }
+    let pr: f32 = n_correct as f32 / n_done as f32;
+    let sigma: f32 = 100.0 * sqrt(pr * (1.0 - pr) / (n_done - 1) as f32);
+    line.clear();
+    format(line, "Final Winogrande score(", n_done, " tasks): ");
+    number::fmt_f(line, 0, 4, 100.0 * pr);
+    line.append(" +/- ");
+    number::fmt_f(line, 0, 4, sigma);
+    line.push('\n');
+    write_stderr(line);
+}
+
 // softmax: each probability in float, the sum in double
 fn prob_of(logits: const f32[:], tok: i32) -> f32 {
     var max_logit = logits[0];
@@ -767,6 +969,12 @@ fn main() {
     fn stop_workers() {
         for w in workers { qput(Row { i: -1, tok: 0, mode: 0, logits: [], base: [] }); }
         for w in workers { thread_wait(w); }
+    }
+    if p.winogrande {
+        winogrande_score(c, m, text, p.winogrande_tasks, n_batch);
+        stop_workers();
+        write_stdout("\n");        // main's LOG after the results
+        return;
     }
     if p.hellaswag {
         hellaswag_score(c, m, text, p.hellaswag_tasks, n_batch);

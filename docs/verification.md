@@ -1769,6 +1769,19 @@ LFM2.5 230M and Qwen3 0.6B with 40 tasks, LFM2.5 with `-np 8` (two tasks a
 batch), `-b 64`, `-c 16` (a task that does not fit) and a file whose lines
 are not a multiple of 6: the same stdout.
 
+`--winogrande` (`--winogrande-tasks`, all by default) reads the CSV as
+llama.cpp does (four commas outside quotes, the blank `_`, an answer of 1
+or 2, the last line only when a newline ends it), picks the tasks at
+random with llama.cpp's float arithmetic over mt19937, puts each task's
+two sentences in two sequences sharing their prefix, and scores each by
+the mean float log-probability of its tokens after the choice (from the
+choice when what follows it is three tokens or fewer), the last token
+left out, with llama.cpp's `size_t` arithmetic; then the final score
+from 100 tasks. Compared with llama-perplexity over
+`winogrande-debiased-eval.csv` (scripts/get-winogrande.sh): LFM2.5 with
+150 tasks (and the final score), Qwen3 with 120, LFM2.5 with `-np 16 -b
+64`, and a file that is not that CSV: the same stdout and score.
+
 `--ppl-stride N` is perplexity_v2: the context half a stride larger,
 windows of the context's size every N tokens, each token output and the
 last N of each scored by a float softmax and a float log; no BOS (llama.cpp
