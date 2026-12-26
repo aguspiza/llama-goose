@@ -98,6 +98,8 @@ fn get_memory(c: context::Context&, path: const u8[:], dev: Mem&, host: Mem&) {
     measure_failed = !context::init_checks(probe, m, false);
     guard !measure_failed else { model::free(m); return; }
     let mem = context::measure(probe, m, if cur_ctx > 0 { cur_ctx } else { hp_nct });
+    // read once the context is made, which a custom YaRN scaling re-adjusts (llama_init_from_model)
+    hp_nct = m.hp.n_ctx_train;
     host = Mem { total: llama::host_memory_total(), model: mem.host_model, context: mem.host_context, compute: mem.host_compute };
     nd = if m.gpu >= 0 { 1 } else { 0 };
     dev = Mem { .. };

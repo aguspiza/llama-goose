@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Check the port-of lines (scripts/check-port-of.sh) and that ggml/ is
-# llama.cpp's (scripts/check-ggml.sh), then build and run every program in
-# tests/; each exits non-zero on failure.
+# Check the port-of lines (scripts/check-port-of.sh), that ggml/ is
+# llama.cpp's (scripts/check-ggml.sh) and that every program of tools/
+# typechecks, then build and run every program in tests/; each exits
+# non-zero on failure.
 # tokenizer_0 runs once per test vocab of llama.cpp (LLAMA_CPP_DIR/models,
 # default ../llama.cpp/models), since a process holds one vocab; arch_logits
 # once per tiny model of tests/data/arch_logits_passing.txt, when
@@ -21,6 +22,11 @@ run() {
 "$root/scripts/check-port-of.sh" || failed=$((failed + 1))
 # ggml/: llama.cpp's ggml unchanged, and the .goose and .build that build it
 "$root/scripts/check-ggml.sh" || failed=$((failed + 1))
+# every program of tools/ typechecks (the tests below build a few of them)
+goose=${GOOSE:-$HOME/goose/goose.exe}     # as scripts/build.sh's
+for program in "$root"/tools/*.goose; do
+    "$goose" check "$program" > /dev/null 2>&1 || { failed=$((failed + 1)); echo "FAILED: goose check ${program#$root/}"; }
+done
 
 for program in "$root"/tests/*.goose; do
     "$root/scripts/build.sh" "$program" > /dev/null

@@ -36,7 +36,7 @@ namespace arg;
 
 // common_context_params_to_llama, for what the programs share: flash_attn_type (-fa on,
 // off, or auto, which context::init resolves as llama.cpp's resolve_fused_ops does), the
-// cache's types, --swa-full and the batch's threads.
+// cache's types, --swa-full, the batch's threads and the rope's overrides.
 fn context_params(c: context::Context&) {
     c.flash_attn = params.flash_attn != FaType.Disabled;
     c.flash_attn_auto = params.flash_attn == FaType.Auto;
@@ -45,6 +45,7 @@ fn context_params(c: context::Context&) {
     c.type_k = params.cache_type_k;
     c.type_v = params.cache_type_v;
     c.swa_full = params.swa_full;
+    c.rope_in = params.rope;
     if params.n_threads_batch > 0 { c.n_threads_batch = params.n_threads_batch as! i32; }
 }
 
@@ -132,6 +133,7 @@ root struct Params {
     ctx_shift: bool = false,
     kv_unified: bool = false,
     swa_full: bool = false,            // --swa-full: the sliding-window cache as large as the base one
+    rope: context::RopeOverrides,      // --rope-scaling, --rope-scale, --rope-freq-*, --yarn-*
     cache_ram_mib: i64 = 8192,          // --cache-ram: the server's prompt cache in RAM, -1 no limit, 0 none
     cache_disk_path: u8[>..] = [],      // --cache-disk: the directory of its prompt cache on disk, empty = none
     cache_disk_max_size_mib: i64 = -1,  // -1 = no limit
@@ -839,6 +841,20 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             }
         },
         SwaFull => { params.swa_full = true; },
+        RopeScaling => {
+            if v == "none" { params.rope.scaling = context::RopeScaling.None; }
+            else if v == "linear" { params.rope.scaling = context::RopeScaling.Linear; }
+            else if v == "yarn" { params.rope.scaling = context::RopeScaling.Yarn; }
+            else { invalid("invalid value"); }
+        },
+        RopeScale => { params.rope.freq_scale = 1.0 / stof(v); },
+        RopeFreqBase => { params.rope.freq_base = stof(v); },
+        RopeFreqScale => { params.rope.freq_scale = stof(v); },
+        YarnOrigCtx => { params.rope.orig_ctx = n; },
+        YarnExtFactor => { params.rope.ext_factor = stof(v); },
+        YarnAttnFactor => { params.rope.attn_factor = stof(v); },
+        YarnBetaSlow => { params.rope.beta_slow = stof(v); },
+        YarnBetaFast => { params.rope.beta_fast = stof(v); },
         LogitBias => { logit_bias(v); },
         Grammar => { params.grammar.clear(); params.grammar.append(v); user_grammar(); },
         GrammarFile => { read_into(v, params.grammar); user_grammar(); },

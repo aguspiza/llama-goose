@@ -35,6 +35,7 @@ import .model;
 import .backend;
 import .lora;
 import .memory_recurrent;
+import .weights;
 namespace context;
 
 let MAX_NODES = 8192;
@@ -80,6 +81,8 @@ struct Context {
     n_past: i64,                 // sequence 0's next position: its last + 1
     unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
     swa_full: bool = false,      // the sliding-window layers' cache as large as the base one (--swa-full)
+    rope_in: RopeOverrides,      // --rope-* and --yarn-*
+    cp: RopeCparams,             // what the graphs' rope reads (resolve_rope)
                                  // cells' rows when fused_kv_rows; else each has a stream of its own
     fused_kv_rows: bool = true,  // resolved by init: the cache's device runs attention over rows
     fused_conv_2d_dw: bool = true,   // resolved by init: the layers' device runs the direct depthwise conv (qwen4exp's PLE)
@@ -516,7 +519,67 @@ fn init_checks(c: Context&, m: model::Model&, warn: bool = true) -> bool {
 }
 
 // n_ctx 0: the model's trained context (llama_context's default).
+// llama_context's rope settings (cparams): the overrides over the model's, the scaling
+// type's consequences and YaRN's attention factor (get_yarn_attn_factor).
+fn resolve_rope(c: Context&, m: model::Model&) {
+    let hp .= m.hp;
+    let o = c.rope_in;
+    var cp = RopeCparams { .. };
+    cp.ext_factor = if o.ext_factor >= 0.0 { o.ext_factor } else { hp.yarn_ext_factor };
+    cp.attn_factor = if o.attn_factor >= 0.0 { o.attn_factor } else { hp.yarn_attn_factor };
+    cp.beta_fast = if o.beta_fast >= 0.0 { o.beta_fast } else { hp.yarn_beta_fast };
+    cp.beta_slow = if o.beta_slow >= 0.0 { o.beta_slow } else { hp.yarn_beta_slow };
+    cp.freq_base = if o.freq_base == 0.0 { hp.rope_freq_base_train } else { o.freq_base };
+    cp.freq_scale = if o.freq_scale == 0.0 { hp.rope_freq_scale_train } else { o.freq_scale };
+    cp.n_ctx_orig = if o.orig_ctx != 0 { o.orig_ctx } else if hp.n_ctx_orig_yarn != 0 { hp.n_ctx_orig_yarn as i64 } else { hp.n_ctx_train as i64 };
+    let train = if hp.rope_scaling_yarn { RopeScaling.Yarn } else if hp.rope_scaling_none { RopeScaling.None }
+                else if hp.rope_scaling_longrope { RopeScaling.LongRope } else { RopeScaling.Linear };
+    let scaling = if o.scaling == RopeScaling.Unspecified { train } else { o.scaling };
+    if scaling == RopeScaling.None { cp.freq_scale = 1.0; }    // never scale if the scaling type is none
+    if cp.ext_factor < 0.0 { cp.ext_factor = if scaling == RopeScaling.Yarn { 1.0 } else { 0.0 }; }
+    cp.attn_factor = yarn_attn_factor(m, cp, train, scaling);
+    if cp.ext_factor != 0.0 {
+        // ggml's rope scales by this factor with YaRN on; cancel it
+        let factor: f32 = 1.0 / cp.freq_scale;
+        cp.attn_factor *= 1.0 / (1.0 + 0.1 * log(factor));
+    }
+    cp.attn_factor *= hp.rope_attn_factor;
+    c.cp = cp;
+}
+
+// llama_init_from_model, once the context is made: a custom YaRN scaling re-adjusts the
+// model's n_ctx_train (the next contexts' default size)
+fn adjust_yarn_ctx(c: Context&, m: model::Model&) {
+    let train = m.hp.rope_scaling_yarn;
+    let scaling = if c.rope_in.scaling == RopeScaling.Unspecified { train } else { c.rope_in.scaling == RopeScaling.Yarn };
+    if scaling && c.cp.freq_scale != m.hp.rope_freq_scale_train {
+        m.hp.n_ctx_train = (c.cp.n_ctx_orig as f32 / c.cp.freq_scale) as! u32;
+    }
+}
+
+// llama_model::get_yarn_attn_factor, with deepseek2's and olmo2's own
+fn yarn_attn_factor(m: model::Model&, cp: RopeCparams, train: RopeScaling, scaling: RopeScaling) -> f32 {
+    let hp .= m.hp;
+    guard cp.ext_factor != 0.0 else { return cp.attn_factor; }
+    // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]: mscale == mscale_all_dim, the magnitude cancels out to 1
+    if hp.arch == model::Arch.Deepseek2 && hp.rope_yarn_log_mul != 0.0 && hp.rope_yarn_log_mul != 1.0 { return 1.0; }
+    // old OLMo 3 converters stored the final YaRN magnitude in rope.scaling.attn_factor
+    if hp.arch == model::Arch.Olmo2 && hp.rope_attn_factor != 1.0 && train == RopeScaling.Yarn && scaling == RopeScaling.Yarn {
+        var buf: u8[64] = [0; 64];
+        let n = llama::fmt_f(buf[..], 0, 4, hp.rope_attn_factor);
+        write_stderr(str("get_yarn_attn_factor: applying legacy rope.scaling.attn_factor = ", buf[..n], " as the final YaRN magnitude\n"));
+        return 1.0;
+    }
+    fn get_mscale(scale: f32, mscale: f32) -> f32 { if scale <= 1.0 { 1.0 } else { 0.1 * mscale * log(scale) + 1.0 } }
+    let factor: f32 = 1.0 / cp.freq_scale;
+    // ref: https://github.com/huggingface/transformers/blob/6d00f6b0a5679c36510f203e4226e36f517c3032/src/transformers/modeling_rope_utils.py#L336-L348
+    // (mscale assumed 1)
+    if hp.rope_yarn_log_mul != 0.0 { return get_mscale(factor, 1.0) / get_mscale(factor, hp.rope_yarn_log_mul); }
+    return get_mscale(factor, 1.0);
+}
+
 fn init(c: Context&, m: model::Model&, n_ctx: i64) {
+    resolve_rope(c, m);
     // llama_context: the Hy4 flash pools gather their members from a single KV stream
     if hy4_needs_unified(c, m) {
         write_stderr("llama_context: hy_v4_flash needs a unified KV cache, the sequences share n_ctx\n");
@@ -599,6 +662,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
         }
     }
     reserve(c, m);
+    adjust_yarn_ctx(c, m);
 }
 
 // resolve_fused_ops for flash attention: with -fa auto, its probe over the
@@ -748,9 +812,11 @@ struct Memory {
 // are all its cells), on each backend of the scheduler. Nothing is
 // allocated. Before init: it makes the streams.
 fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
-    var t = Context { unified: like.unified, n_seq_max: like.n_seq_max, n_ubatch: like.n_ubatch, n_outputs_max: like.n_outputs_max,
-                     embeddings: like.embeddings, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
-                     v_trans: like.v_trans, .. };
+    var t = Context { type_k: like.type_k, type_v: like.type_v, unified: like.unified, swa_full: like.swa_full,
+                     rope_in: like.rope_in, n_seq_max: like.n_seq_max, n_outputs_max: like.n_outputs_max,
+                     n_ubatch: like.n_ubatch, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
+                     v_trans: like.v_trans, embeddings: like.embeddings, .. };
+    resolve_rope(t, m);
     // llama_context and llama_init_from_model (init writes their warnings): one stream for
     // hy_v4_flash, no flash attention for Grok
     if hy4_needs_unified(t, m) { t.unified = true; }
@@ -800,6 +866,8 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     if dummy_cpu.p != 0 { ggml::backend_buffer_free(dummy_cpu); }
     ggml::free(t.kv_ctx);
     ggml::free(t.kv_ctx_cpu);
+    // llama_init_from_model's, as for the context measured
+    adjust_yarn_ctx(t, m);
     return mem;
 }
 
@@ -1042,8 +1110,35 @@ struct Inputs {
 }
 
 // Per graph: what the graph builders read.
+// The rope's settings of a context (llama_cparams'): the model's, or the command line's
+// overrides, and YaRN's derived from them.
+struct RopeCparams {
+    freq_base: f32 = 0.0,
+    freq_scale: f32 = 0.0,
+    ext_factor: f32 = 0.0,
+    attn_factor: f32 = 1.0,
+    beta_fast: f32 = 0.0,
+    beta_slow: f32 = 0.0,
+    n_ctx_orig: i64 = 0,
+}
+
+enum RopeScaling { Unspecified, None, Linear, Yarn, LongRope }
+
+// The command line's (common_params): 0, -1 or Unspecified for the model's own.
+struct RopeOverrides {
+    scaling: RopeScaling = RopeScaling.Unspecified,
+    freq_base: f32 = 0.0,
+    freq_scale: f32 = 0.0,
+    ext_factor: f32 = -1.0,
+    attn_factor: f32 = -1.0,
+    beta_fast: f32 = -1.0,
+    beta_slow: f32 = -1.0,
+    orig_ctx: i64 = 0,
+}
+
 struct Build {
     ctx: ggml::Ctx,
+    cp: RopeCparams,
     gf: ggml::Graph,
     n_tokens: i64,
     n_kv: i64,
@@ -1265,7 +1360,7 @@ fn build_norm_ln(b: Build&, m: model::Model&, cur: ggml::Tensor, w: ggml::Tensor
 // context's size (llama_model::get_rope_factors).
 fn rope_factors(m: model::Model&, c: Context&, ly: model::Layer) -> ggml::Tensor {
     if ly.rope_freqs.p != 0 { return ly.rope_freqs; }
-    if c.n_ctx_seq > m.hp.n_ctx_orig_yarn { return ly.rope_long; }
+    if c.n_ctx_seq > m.hp.n_ctx_orig_yarn { return ly.rope_long; }    // the model's, not the context's
     return ly.rope_short;
 }
 
@@ -1996,6 +2091,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
     var b = Build {
         ctx: gctx,
+        cp: c.cp,
         gf: ggml::new_graph_custom(gctx, max_nodes(), false),
         n_tokens: n_tokens,
         n_kv: n_kv,
@@ -2136,8 +2232,8 @@ fn rope(b: Build&, m: model::Model&, x: ggml::Tensor, freq_base: f32, freq_scale
     let hp .= m.hp;
     let n_dims = if n_rot >= 0 { n_rot } else { hp.n_rot as i64 };
     return ggml::rope_ext(b.ctx, x, b.inp.pos, factors, n_dims as i32, hp.rope_type,
-                          hp.n_ctx_orig_yarn as i32, freq_base, freq_scale, hp.yarn_ext_factor, hp.yarn_attn_factor,
-                          hp.yarn_beta_fast, hp.yarn_beta_slow);
+                          b.cp.n_ctx_orig as i32, freq_base, freq_scale, b.cp.ext_factor, b.cp.attn_factor,
+                          b.cp.beta_fast, b.cp.beta_slow);
 }
 
 // models/apertus.cpp: Q and K normed before the rope, the feed-forward an up
@@ -2158,8 +2254,8 @@ fn build_apertus(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         let factors = rope_factors(m, c, ly);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -2464,16 +2560,16 @@ fn hf_rope_to_neox(ctx: ggml::Ctx, x: ggml::Tensor) -> ggml::Tensor {
 }
 
 // hy_v4_flash's rope of x at pos (M-RoPE's four planes, the last one t):
-// the layer's base, the context's scale and YaRN.
-fn hf_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, n_rot: i64, freq_base: f32) -> ggml::Tensor {
+// the base and scale given (the layer's, or the indexer's: the context's scale), the context's YaRN.
+fn hf_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, n_rot: i64, freq_base: f32, freq_scale: f32) -> ggml::Tensor {
     let hp .= m.hp;
     if hp.rope_type == ggml::ROPE_TYPE_IMROPE {
         return ggml::rope_multi(b.ctx, hf_rope_to_neox(b.ctx, x), pos, ggml::NONE, n_rot as i32, hp.rope_sections, hp.rope_type,
-                                hp.n_ctx_orig_yarn as i32, freq_base, hp.rope_freq_scale_train, hp.yarn_ext_factor,
-                                hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                                b.cp.n_ctx_orig as i32, freq_base, freq_scale, b.cp.ext_factor,
+                                b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
     }
-    return ggml::rope_ext(b.ctx, ggml::cont(b.ctx, x), pos, ggml::NONE, n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
-                          freq_base, hp.rope_freq_scale_train, hp.yarn_ext_factor, hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+    return ggml::rope_ext(b.ctx, ggml::cont(b.ctx, x), pos, ggml::NONE, n_rot as i32, hp.rope_type, b.cp.n_ctx_orig as i32,
+                          freq_base, freq_scale, b.cp.ext_factor, b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
 }
 
 // the trailing n_rot of each indexer head roped, the front left as it is (build_indexer_rope)
@@ -2485,7 +2581,7 @@ fn hf_indexer_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tens
     let tx = ggml::tensor_type(x);
     let front = ggml::view_3d(ctx, x, n_nope, ggml::ne(x, 1), ggml::ne(x, 2), ggml::nb(x, 1), ggml::nb(x, 2), 0);
     let back = ggml::view_3d(ctx, x, n_rot, ggml::ne(x, 1), ggml::ne(x, 2), ggml::nb(x, 1), ggml::nb(x, 2), ggml::row_size(tx, n_nope));
-    return ggml::concat(ctx, ggml::cont(ctx, front), hf_rope(b, m, back, pos, n_rot, freq_base), 0);
+    return ggml::concat(ctx, ggml::cont(ctx, front), hf_rope(b, m, back, pos, n_rot, freq_base, b.cp.freq_scale), 0);
 }
 
 // the cells a token of a sparse layer attends to (build_pool_select): its
@@ -2667,7 +2763,7 @@ fn build_hy_v4_flash(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = hf_hc_pre(b, m, inpL, ly.hc_attn_fn, ly.hc_attn_scale, ly.hc_attn_base, post);
         cur = build_norm_rms(b, m, cur, ly.attn_norm, il);
         // the attention (build_attention)
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
         let qr = build_norm_rms(b, m, mm(b, ly.wq_a, cur), ly.attn_q_a_norm, il);
         let q = mm(b, ly.wq_b, qr);
         let qt = ggml::tensor_type(q);
@@ -2680,8 +2776,10 @@ fn build_hy_v4_flash(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_rot, 1, n_tokens, ggml::row_size(kt, kv_lora_rank + n_rot),
                                  ggml::row_size(kt, kv_lora_rank + n_rot), ggml::row_size(kt, kv_lora_rank));
         if hp.rope_type == ggml::ROPE_TYPE_IMROPE {
-            q_pe = hf_rope(b, m, q_pe, pos, n_rot, freq_base);
-            k_pe = hf_rope(b, m, k_pe, pos, n_rot, freq_base);
+            // build_rope's: the layer's scale (a sliding-window layer's its own)
+            let rp = rope_params(m, c, il);
+            q_pe = hf_rope(b, m, q_pe, pos, n_rot, freq_base, rp.freq_scale);
+            k_pe = hf_rope(b, m, k_pe, pos, n_rot, freq_base, rp.freq_scale);
         } else {
             let rp = rope_params(m, c, il);
             q_pe = rope_rp(b, m, q_pe, rp);
@@ -2890,8 +2988,8 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 
     for il in n_layer {
         let ly = m.layers[il];
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
 
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
 
@@ -2944,8 +3042,8 @@ fn build_phi2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var attn_norm_output = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var q, k, v = build_qkv(b, m, ly, attn_norm_output, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         q = ggml::scale(ctx, q, 1.0 / sqrt(n_embd_head as f32));
         var cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0);
         if il == n_layer - 1 {
@@ -2978,8 +3076,8 @@ fn build_phi3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let factors = rope_factors(m, c, ly);
         let attn_norm_output = add_bias(b, build_norm_rms(b, m, inpL, ly.attn_norm, il), ly.attn_norm_b);
         var q, k, v = build_qkv(b, m, ly, attn_norm_output, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         q = ggml::scale(ctx, q, 1.0 / sqrt(n_embd_head as f32));
         var cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0);
         if il == n_layer - 1 {
@@ -3017,8 +3115,8 @@ fn build_stablelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if ly.attn_q_norm.p != 0 { q = build_norm_ln(b, m, q, ly.attn_q_norm, ggml::NONE, il); }
         if ly.attn_k_norm.p != 0 { k = build_norm_ln(b, m, k, ly.attn_k_norm, ggml::NONE, il); }
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -3065,8 +3163,8 @@ fn build_smollm3_granite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tens
                        else { (il + 1) % hp.n_no_rope_layer_step != 0 };
         if use_rope {
             let factors = if granite { rope_factors(m, c, ly) } else { ggml::NONE };
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         if il == n_layer - 1 {
@@ -3124,8 +3222,8 @@ fn build_classic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, b.n_tokens);
         }
         if has_rope {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         if il == n_layer - 1 {
@@ -3181,8 +3279,8 @@ fn build_bitnet(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         cur = build_norm_rms(b, m, cur, ly.attn_sub_norm, il);
         cur = add_bias(b, mm(b, ly.wo, cur), ly.bo);
@@ -3217,8 +3315,8 @@ fn build_chatglm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -3246,8 +3344,8 @@ fn build_gemma(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         q = ggml::scale(ctx, q, 1.0 / sqrt(n_embd_head as f32));
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0);
         if il == n_layer - 1 {
@@ -3282,8 +3380,8 @@ fn build_olmo_refact(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = norm(inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if olmo {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -3316,8 +3414,8 @@ fn build_openelm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             residual = ggml::get_rows(ctx, residual, b.inp.out_ids);
@@ -3343,8 +3441,8 @@ fn build_smallthinker(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
     var inpL = inp_embd(b, m);
     for il in n_layer {
         let ly = m.layers[il];
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
         var inpSA = inpL;
         let use_rope = hp.n_no_rope_layer_step == hp.n_layer || il % hp.n_no_rope_layer_step != 0;
         var probs = mm(b, ly.ffn_gate_inp, inpL);     // [n_expert, n_tokens]
@@ -3384,8 +3482,8 @@ fn build_arcee(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = rope_factors(m, c, ly);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -3428,13 +3526,14 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], b.n_tokens);
             if hp.is_swa[il] {
                 // olmo2's sliding window layers: no rope scaling
-                q = ggml::rope_ext(ctx, q, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
-                                   hp.rope_freq_base_train_swa, 1.0, 0.0, 1.0, hp.yarn_beta_fast, hp.yarn_beta_slow);
-                k = ggml::rope_ext(ctx, k, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type, hp.n_ctx_orig_yarn as i32,
-                                   hp.rope_freq_base_train_swa, 1.0, 0.0, 1.0, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                // (the context's base: olmo2's get_rope_params)
+                q = ggml::rope_ext(ctx, q, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type, b.cp.n_ctx_orig as i32,
+                                   b.cp.freq_base, 1.0, 0.0, 1.0, b.cp.beta_fast, b.cp.beta_slow);
+                k = ggml::rope_ext(ctx, k, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type, b.cp.n_ctx_orig as i32,
+                                   b.cp.freq_base, 1.0, 0.0, 1.0, b.cp.beta_fast, b.cp.beta_slow);
             } else {
-                q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-                k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+                q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+                k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             }
         } else {
             q, k, v = build_qkv(b, m, ly, inpL, il);
@@ -3442,8 +3541,9 @@ fn build_post_norm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
             if hp.is_swa[il] || hp.swa_type == model::Swa.None {
                 let factors = rope_factors(m, c, ly);
-                let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-                let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+                // the context's base and scale, the sliding-window layers' too (exaone4's get_rope_params)
+                let freq_base = b.cp.freq_base;
+                let freq_scale = b.cp.freq_scale;
                 q = rope(b, m, q, freq_base, freq_scale, factors);
                 k = rope(b, m, k, freq_base, freq_scale, factors);
             }
@@ -3483,8 +3583,8 @@ fn build_hunyuan_dense(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor
             q = rope_multi(b, m, q);
             k = rope_multi(b, m, k);
         } else {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         }
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
@@ -3520,8 +3620,8 @@ fn build_gemma2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     inpL = ggml::scale(ctx, inpL, sqrt(hp.n_embd as f32));
     for il in n_layer {
         let ly = m.layers[il];
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
 
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
@@ -3582,8 +3682,8 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             q = rope_multi(b, m, q);
             k = rope_multi(b, m, k);
         } else if has_rope(hp, il) {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, ly.rope_freqs);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, ly.rope_freqs);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, ly.rope_freqs);
         }
         if b.inp.attn_scale.p != 0 { q = ggml::mul(ctx, q, b.inp.attn_scale); }
         if il == 0 { trace(b, "Qcur-0", q); trace(b, "Kcur-0", k); }
@@ -3648,9 +3748,9 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
             k = rope_rp(b, m, k, rp);
         } else {
-            q = if multi { rope_multi(b, m, q) } else { rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train) };
+            q = if multi { rope_multi(b, m, q) } else { rope(b, m, q, b.cp.freq_base, b.cp.freq_scale) };
             if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
-            k = if multi { rope_multi(b, m, k) } else { rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train) };
+            k = if multi { rope_multi(b, m, k) } else { rope(b, m, k, b.cp.freq_base, b.cp.freq_scale) };
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
 
@@ -3842,8 +3942,8 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         if arch == model::Arch.FalconH1 {
             // attention and mamba2, both on the normed input, added
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             let attn_out = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
             cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
             let ssm_out = build_mamba2_layer(b, m, c, ly, cur, il);
@@ -3864,8 +3964,8 @@ fn build_hybrid(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             var q, k, v = build_qkv(b, m, ly, cur, il);
             if arch == model::Arch.GraniteHybrid && hp.rope_finetuned {
                 let factors = rope_factors(m, c, ly);
-                q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-                k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+                q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+                k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
             }
             cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale);
         }
@@ -3944,9 +4044,9 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         v_states = ggml::cont(ctx, v_states);
 
         // rope the last n_rot dimensions of q, and k_pe
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
         q = ggml::rope_set_offset(q, n_nope as i32);
-        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale, factors);
         let k_states = ggml::concat(ctx, k_nope, ggml::repeat_4d(ctx, k_pe, n_rope, n_head, n_tokens, 1), 0);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k_states, v_states, kq_scale);
         if il == n_layer - 1 {
@@ -4285,9 +4385,9 @@ fn build_plamo2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         } else {
             var q, k, v = build_qkv(b, m, ly, cur, il);
             q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
             k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head_v as f32));
         }
         if il == n_layer - 1 {
@@ -4351,8 +4451,8 @@ fn build_plamo3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var residual = inpL;
         let swa = hp.swa_type != model::Swa.None && hp.is_swa[il];
-        let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
@@ -4396,8 +4496,8 @@ fn build_cohere2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         if ly.attn_k_norm.p != 0 { k = build_norm_ln(b, m, k, ly.attn_k_norm, ggml::NONE, il); }
         if hp.is_swa[il] || hp.arch == model::Arch.CommandR {
             let factors = rope_factors(m, c, ly);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -4437,8 +4537,8 @@ fn build_cohere2moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var ffn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if has_rope(hp, il) {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -4481,8 +4581,8 @@ fn build_pangu_embed(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -4554,8 +4654,8 @@ fn build_limite(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         k = ggml::rms_norm(ctx, k, hp.f_norm_rms_eps);
         // the full attention layers have no positions
         if hp.is_swa[il] {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_kqv(b, m, c, il, q, k, v, hp.f_attention_scale);
         if ly.attn_xsa_alpha.p != 0 {
@@ -4616,8 +4716,8 @@ fn build_hrm_text(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             cur = build_norm_rms(b, m, cur, ggml::NONE, -1);
             var gate = mm(b, ly.attn_gate, cur);
             var q, k, v = build_qkv(b, m, ly, cur, s);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             cur = build_kqv(b, m, c, s, q, k, v, kq_scale);
             gate = ggml::sigmoid(ctx, gate);
             cur = ggml::mul(ctx, cur, gate);
@@ -4658,8 +4758,8 @@ fn build_spark2_5(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let n_head = hp.n_head[il] as i64;
         let swa = hp.is_swa[il];
-        let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
         var attn_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = rope(b, m, q, freq_base, freq_scale, ggml::NONE, model::rot(hp, il));
@@ -4730,8 +4830,8 @@ fn build_k2_horizon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         // a per-head RMS norm, a weight for every head
         if ly.attn_q_norm.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm, il); }
         if ly.attn_k_norm.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm, il); }
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         if ly.attn_gate.p != 0 {
             // the output gate, before the output projection: softplus with
             // beta = ln(2), log2(1 + 2^x)
@@ -4837,8 +4937,8 @@ fn build_talkie(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inp_skip = embd_skip;
         var cur = build_norm_rms(b, m, inpL, ggml::NONE, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ggml::NONE, il);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
@@ -4874,8 +4974,8 @@ fn build_ernie4_5_moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor 
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -4914,9 +5014,9 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd_head_qk_rope = hp.n_rot as i64;
     let n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
     let kv_lora_rank = hp.n_lora_kv as i64;
-    assert(hp.yarn_ext_factor >= 0.0);
-    let freq_scale = hp.rope_freq_scale_train;
-    let attn_factor_org = hp.yarn_attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
+    assert(b.cp.ext_factor >= 0.0);
+    let freq_scale = b.cp.freq_scale;
+    let attn_factor_org = b.cp.attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
     let mscale = attn_factor_org * (1.0 + 0.1 * hp.rope_yarn_log_mul * log(1.0 / freq_scale));
     let kq_scale = 1.0 * mscale * mscale / sqrt(n_embd_head_k as f32);
 
@@ -4954,12 +5054,12 @@ fn build_deepseek2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
                                  ggml::row_size(ty, kv_lora_rank + n_embd_head_qk_rope),
                                  ggml::row_size(ty, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(ty, kv_lora_rank));
-        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale);
         kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
         var q_nope = ggml::view_3d(ctx, q, n_embd_head_qk_nope, n_head, n_tokens, ggml::nb(q, 1), ggml::nb(q, 2), 0);
         var q_pe = ggml::view_3d(ctx, q, n_embd_head_qk_rope, n_head, n_tokens, ggml::nb(q, 1), ggml::nb(q, 2),
                                  ggml::row_size(ggml::tensor_type(q), n_embd_head_qk_nope));
-        q_pe = rope(b, m, q_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q_pe = rope(b, m, q_pe, b.cp.freq_base, b.cp.freq_scale);
         q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
         var q_nope_absorbed = mm(b, ly.wk_b, q_nope);
         q_nope_absorbed = ggml::permute(ctx, q_nope_absorbed, 0, 2, 1, 3);
@@ -5001,15 +5101,15 @@ fn rope_indexer(b: Build&, m: model::Model&, c: Context&, x: ggml::Tensor, il: i
     if hp.arch == model::Arch.HyV4 {
         // the model's rope type on the last n_rot dimensions of the indexer's heads
         let res = ggml::rope_ext(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_type,
-                                 hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
-                                 hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                                 b.cp.n_ctx_orig as i32, b.cp.freq_base, b.cp.freq_scale, b.cp.ext_factor,
+                                 b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
         let n_offs = hp.indexer_head_size - hp.n_rot;
         return if n_offs > 0 { ggml::rope_set_offset(res, n_offs as i32) } else { res };
     }
     let typ: i32 = if hp.arch == model::Arch.GlmDsa { ggml::ROPE_TYPE_NORMAL } else { ggml::ROPE_TYPE_NEOX };
     return ggml::rope_ext(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, typ,
-                          hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
-                          hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                          b.cp.n_ctx_orig as i32, b.cp.freq_base, b.cp.freq_scale, b.cp.ext_factor,
+                          b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
 }
 
 // DSA's lightning indexer: each token's score of the cells, from its own
@@ -5130,9 +5230,9 @@ fn build_xing4_0(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd_head_qk_rope = hp.n_rot as i64;
     let n_embd_head_qk_nope = n_embd_head_k - n_embd_head_qk_rope;
     let kv_lora_rank = hp.n_lora_kv as i64;
-    assert(hp.yarn_ext_factor >= 0.0);
-    let freq_scale = hp.rope_freq_scale_train;
-    let attn_factor_org = hp.yarn_attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
+    assert(b.cp.ext_factor >= 0.0);
+    let freq_scale = b.cp.freq_scale;
+    let attn_factor_org = b.cp.attn_factor * (1.0 + 0.1 * log(1.0 / freq_scale));
     let mscale = attn_factor_org * (1.0 + 0.1 * hp.rope_yarn_log_mul * log(1.0 / freq_scale));
     let kq_scale = 1.0 * mscale * mscale / sqrt(n_embd_head_k as f32);
 
@@ -5161,8 +5261,8 @@ fn build_xing4_0(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
                                  ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope),
                                  ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(kt, kv_lora_rank));
-        q_pe = rope(b, m, q_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q_pe = rope(b, m, q_pe, b.cp.freq_base, b.cp.freq_scale);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale);
         kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
         q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
         var q_nope_absorbed = mm(b, ly.wk_b, q_nope);
@@ -5328,8 +5428,8 @@ fn build_hy_v4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var k_pe = ggml::view_3d(ctx, kv_cmpr_pe, n_embd_head_qk_rope, 1, n_tokens,
                                  ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope),
                                  ggml::row_size(kt, kv_lora_rank + n_embd_head_qk_rope), ggml::row_size(kt, kv_lora_rank));
-        q_pe = rope(b, m, q_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q_pe = rope(b, m, q_pe, b.cp.freq_base, b.cp.freq_scale);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale);
         kv_cmpr = build_norm_rms(b, m, kv_cmpr, ly.attn_kv_a_norm, il);
         q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
         var q_nope_absorbed = mm(b, ly.wk_b, q_nope);
@@ -5594,8 +5694,8 @@ fn build_llama4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if use_rope {
             let swa = hp.is_swa[il];
-            let base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-            let scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+            let base = if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+            let scale = if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
             q = rope(b, m, q, base, scale, ly.rope_freqs);
             k = rope(b, m, k, base, scale, ly.rope_freqs);
         } else {
@@ -5834,8 +5934,8 @@ fn build_flint(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if has_rope(hp, il) {
             let factors = rope_factors(m, c, ly);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32), ly.attn_sinks);
         if il == n_layer - 1 {
@@ -6026,8 +6126,8 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
         q_pe = rope_multi(b, m, q_pe);
         k_pe = rope_multi(b, m, k_pe);
     } else {
-        q_pe = rope(b, m, q_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k_pe = rope(b, m, k_pe, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q_pe = rope(b, m, q_pe, b.cp.freq_base, b.cp.freq_scale);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale);
     }
     kv = build_norm_rms(b, m, kv, ly.attn_kv_a_norm, il);
     q_nope = ggml::permute(ctx, q_nope, 0, 2, 1, 3);
@@ -6360,8 +6460,8 @@ fn build_msa_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il
     ik = ggml::reshape_3d(ctx, ik, n_idx, 1, n_tokens);
     iq = build_norm_rms(b, m, iq, ly.indexer_q_norm, il);
     ik = build_norm_rms(b, m, ik, ly.indexer_k_norm, il);
-    iq = rope(b, m, iq, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-    ik = rope(b, m, ik, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    iq = rope(b, m, iq, b.cp.freq_base, b.cp.freq_scale);
+    ik = rope(b, m, ik, b.cp.freq_base, b.cp.freq_scale);
     let cache_i = c.k_lid[il];
     let ik_rows = ggml::view_2d(ctx, ik, n_idx, n_tokens, ggml::nb(ik, 2), 0);
     let i_dst = if n_stream > 1 { ggml::reshape_2d(ctx, cache_i, ggml::ne(cache_i, 0), ggml::ne(cache_i, 1)) } else { cache_i };
@@ -6542,8 +6642,8 @@ fn build_minimax_m3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         if msa_on && hp.indexer_full[il] {
             var att = build_msa_attn(b, m, c, ly, il, cur, q, k, v, mf);
             if c.rot_v[il].p != 0 { att = mul_mat_hadamard(ctx, att, c.rot_v[il]); }
@@ -7170,8 +7270,8 @@ fn build_qsa_sel(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     pooled_new = build_norm_rms(b, m, pooled_new, ly.indexer_k_norm, il);
     pooled_new = ggml::reshape_3d(ctx, pooled_new, idx_dim, 1, n_new);
     pooled_new = ggml::rope_multi(ctx, pooled_new, b.inp.kp_new_pool_pos, ggml::NONE, hp.n_rot as i32, hp.rope_sections, hp.rope_type,
-                                  hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
-                                  hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                                  b.cp.n_ctx_orig as i32, b.cp.freq_base, b.cp.freq_scale, b.cp.ext_factor,
+                                  b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
     pooled_new = ggml::reshape_2d(ctx, pooled_new, idx_dim, n_new);
     ggml::build_forward_expand(b.gf, ggml::set_rows(ctx, pooled_all, pooled_new, b.inp.kp_new_pool_rep));
     var pooled = ggml::get_rows(ctx, pooled_all, b.inp.kp_pool_cells);
@@ -7632,13 +7732,13 @@ fn ds_rope(b: Build&, m: model::Model&, x: ggml::Tensor, pos: ggml::Tensor, comp
     let hp .= m.hp;
     let n_rot = hp.n_rot as i64;
     let nope = ggml::ne(x, 0) - n_rot;
-    let base = if compress { hp.dsv4_compress_rope_base } else { hp.rope_freq_base_train };
-    let fscale = if compress { hp.rope_freq_scale_train } else { 1.0 };
-    let ext = if compress { hp.yarn_ext_factor } else { 0.0 };
+    let base = if compress { hp.dsv4_compress_rope_base } else { b.cp.freq_base };
+    let fscale = if compress { b.cp.freq_scale } else { 1.0 };
+    let ext = if compress { b.cp.ext_factor } else { 0.0 };
     let attn: f32 = if ext == 0.0 { 1.0 } else { 1.0 / (1.0 + 0.1 * log(1.0 / fscale)) };
-    let bf = if compress { hp.yarn_beta_fast } else { 0.0 };
-    let bs = if compress { hp.yarn_beta_slow } else { 0.0 };
-    let n_orig = if compress { hp.n_ctx_orig_yarn as i32 } else { 0 };
+    let bf = if compress { b.cp.beta_fast } else { 0.0 };
+    let bs = if compress { b.cp.beta_slow } else { 0.0 };
+    let n_orig = if compress { b.cp.n_ctx_orig as i32 } else { 0 };
     let r = if back { ggml::rope_ext_back(b.ctx, x, pos, ggml::NONE, n_rot as i32, hp.rope_type, n_orig, base, fscale, ext, attn, bf, bs) }
             else { ggml::rope_ext(b.ctx, x, pos, ggml::NONE, n_rot as i32, hp.rope_type, n_orig, base, fscale, ext, attn, bf, bs) };
     return ggml::rope_set_offset(r, nope as i32);
@@ -8769,8 +8869,8 @@ fn build_minimax_01(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var residual = cur;
         if !hp.is_recr[il] {
             var q, k, v = build_qkv(b, m, ly, cur, il);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         } else {
             cur = build_lightning_attn(b, m, c, ly, cur, il);
@@ -9067,8 +9167,8 @@ fn build_zonos3_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer,
     gate = ggml::sigmoid(ctx, ggml::reshape_3d(ctx, gate, 1, n_head, n_tokens));
     q = ggml::mul(ctx, ggml::rms_norm(ctx, q, 1e-6), ly.attn_q_norm);
     k = ggml::rms_norm(ctx, k, 1e-6);
-    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+    k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
     var o = build_kqv(b, m, c, il, q, k, v, 1.0 / sqrt(n_embd_head as f32));
     o = ggml::reshape_3d(ctx, o, n_embd_head, n_head, n_tokens);
     o = ggml::mul(ctx, o, gate);
@@ -9209,8 +9309,8 @@ fn build_zaya1_cca(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, c
     q = ggml::scale(ctx, ggml::l2_norm(ctx, q, 1e-6), head_scale);
     k = ggml::scale(ctx, ggml::l2_norm(ctx, k, 1e-6), head_scale);
     k = ggml::mul(ctx, k, ggml::reshape_2d(ctx, ly.cca_temp, 1, n_head_kv));
-    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+    k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
 
     let v_prev = ggml::view_3d(ctx, v_del_ext, n_v_half, n_seq_tokens, n_seqs, ggml::nb(v_del_ext, 1), ggml::nb(v_del_ext, 2), 0);
     let v_cur = ggml::view_3d(ctx, v_raw, n_v_half, n_seq_tokens, n_seqs, ggml::nb(v_raw, 1), n_seq_tokens * ggml::nb(v_raw, 1), 0);
@@ -9436,8 +9536,8 @@ fn build_pockettts(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9465,8 +9565,8 @@ fn build_moshi(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         let ly = m.layers[il];
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9506,8 +9606,12 @@ fn build_maion_coder(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if has_rope(hp, il) {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            // the rope's layers are the sliding-window ones, with their own base and scale
+            let swa = hp.is_swa[il];
+            let base = if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+            let scale = if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
+            q = rope(b, m, q, base, scale);
+            k = rope(b, m, k, base, scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -9551,8 +9655,8 @@ fn build_domyn_edge(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         q = build_norm_rms(b, m, q, ggml::NONE, il);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
         if has_rope(hp, il) {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, ggml::NONE, model::rot(hp, il));
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, ggml::NONE, model::rot(hp, il));
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, ggml::NONE, model::rot(hp, il));
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, ggml::NONE, model::rot(hp, il));
         }
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
@@ -9586,10 +9690,10 @@ fn build_gpt_oss(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         let swa = hp.is_swa[il];
-        q = rope(b, m, q, if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
-                 if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train });
-        k = rope(b, m, k, if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
-                 if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train });
+        q = rope(b, m, q, if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base },
+                 if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale });
+        k = rope(b, m, k, if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base },
+                 if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale });
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_rot as f32), ly.attn_sinks);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9628,8 +9732,8 @@ fn build_granite_swa(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var q, k, v = build_qkv(b, m, ly, cur, il);
         if has_rope(hp, il) {
             let factors = rope_factors(m, c, ly);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train, factors);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, factors);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, factors);
         }
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, kq_scale, ly.attn_sinks);
         if il == n_layer - 1 {
@@ -9767,9 +9871,9 @@ fn build_grovemoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
         q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
         k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9891,8 +9995,8 @@ fn build_arctic(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9924,8 +10028,8 @@ fn build_grok(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var inpSA = inpL;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -9970,8 +10074,8 @@ fn build_falcon(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var attn_norm = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
         var cur = if ly.attn_norm_2.p != 0 { build_norm_ln(b, m, inpL, ly.attn_norm_2, ly.attn_norm_2_b, il) } else { attn_norm };
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -10002,8 +10106,8 @@ fn build_plamo(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         var sa_inp = cur;
         var q, k, v = build_qkv(b, m, ly, cur, il);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -10040,8 +10144,8 @@ fn build_olmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], n_tokens);
         k = ggml::reshape_3d(ctx, k, n_embd_head, hp.n_head_kv[il], n_tokens);
         v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], n_tokens);
-        q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-        k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
@@ -10082,8 +10186,8 @@ fn build_glm4moe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             q = rope_multi(b, m, q);
             k = rope_multi(b, m, k);
         } else {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -10128,8 +10232,8 @@ fn build_glm4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             q = rope_multi(b, m, q);
             k = rope_multi(b, m, k);
         } else {
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
         }
         cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         if il == n_layer - 1 {
@@ -10159,8 +10263,8 @@ fn build_afmoe(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     inpL = ggml::scale(ctx, inpL, sqrt(hp.n_embd as f32));
     for il in n_layer {
         let ly = m.layers[il];
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
         var inpSA = inpL;
         let use_rope = hp.n_no_rope_layer_step > 0 && (il + 1) % hp.n_no_rope_layer_step != 0;
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
@@ -10262,8 +10366,8 @@ fn build_gemma3n(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 
     for il in n_layer {
         let ly = m.layers[il];
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
 
         // altup_predict
         var predictions = ggml::NONE;
@@ -10484,8 +10588,8 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         assert(n_embd_head == model::head_v(hp, il));
         let n_head = hp.n_head[il] as i64;
         let n_head_kv = hp.n_head_kv[il] as i64;
-        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
         let n_rot_l = model::rot(hp, il);
         var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
         let factors = if hp.is_swa[il] { ggml::NONE } else { ly.rope_freqs };
@@ -10790,8 +10894,8 @@ fn build_qwen3next_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
     let v = ggml::reshape_3d(ctx, v0, n_embd_head, n_head_kv, n_tokens);
     q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
     k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-    q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-    k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+    q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+    k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
     let kq_scale: f32 = if hp.f_attention_scale == 0.0 { 1.0 / sqrt(n_embd_head as f32) } else { hp.f_attention_scale };
     var attn = build_kqv(b, m, c, il, q, k, v, kq_scale);
     gate = ggml::cont_2d(ctx, gate, n_embd_head * n_head, n_tokens);
@@ -10803,8 +10907,8 @@ fn build_qwen3next_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Lay
 fn rope_multi(b: Build&, m: model::Model&, x: ggml::Tensor) -> ggml::Tensor {
     let hp .= m.hp;
     return ggml::rope_multi(b.ctx, x, b.inp.pos, ggml::NONE, hp.n_rot as i32, hp.rope_sections, hp.rope_type,
-                            hp.n_ctx_orig_yarn as i32, hp.rope_freq_base_train, hp.rope_freq_scale_train, hp.yarn_ext_factor,
-                            hp.yarn_attn_factor, hp.yarn_beta_fast, hp.yarn_beta_slow);
+                            b.cp.n_ctx_orig as i32, b.cp.freq_base, b.cp.freq_scale, b.cp.ext_factor,
+                            b.cp.attn_factor, b.cp.beta_fast, b.cp.beta_slow);
 }
 
 // models/qwen35.cpp
@@ -10852,7 +10956,15 @@ fn build_qwen35(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, ggml::add(ctx, cur, ffn_residual), il);
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
-    return lm_head(b, m, cur);
+    let out = lm_head(b, m, cur);
+    if m.cls_out.p != 0 {
+        // qwen35's embedding projection: the embeddings are its output
+        var embd = mm(b, m.cls_out, cur);
+        if m.cls_out_b.p != 0 { embd = ggml::add(b.ctx, embd, m.cls_out_b); }
+        b.t_embd = embd;
+        ggml::build_forward_expand(b.gf, embd);
+    }
+    return out;
 }
 
 // A short convolution over the layer's last l_cache - 1 inputs, which its
@@ -10909,8 +11021,8 @@ fn build_lfm2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
             var q, k, v = build_qkv(b, m, ly, cur, il);
             q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
             k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
-            q = rope(b, m, q, hp.rope_freq_base_train, hp.rope_freq_scale_train);
-            k = rope(b, m, k, hp.rope_freq_base_train, hp.rope_freq_scale_train);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
             cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(n_embd_head as f32));
         }
         if il == n_layer - 1 {
@@ -10947,8 +11059,8 @@ fn build_lfm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         } else {
             let n_head = hp.n_head[il] as i64;
             let swa = hp.is_swa[il];
-            let freq_base = if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train };
-            let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train };
+            let freq_base = if swa { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+            let freq_scale = if swa { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
             let factors = if swa { ggml::NONE } else { ly.rope_freqs };
             var q, k, v = build_qkv(b, m, ly, cur, il);
             q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
@@ -11269,13 +11381,13 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     var rp = RopeParams {
         n_rot: model::rot(hp, il),
         n_offs: if hp.n_lora_kv > 0 { model::head_k(hp, il) - model::rot(hp, il) } else { 0 },
-        freq_base: if swa { hp.rope_freq_base_train_swa } else { hp.rope_freq_base_train },
-        n_ctx_orig: hp.n_ctx_orig_yarn,
-        freq_scale: if swa { hp.rope_freq_scale_train_swa } else { hp.rope_freq_scale_train },
-        ext_factor: hp.yarn_ext_factor,
-        attn_factor: hp.yarn_attn_factor,
-        beta_fast: hp.yarn_beta_fast,
-        beta_slow: hp.yarn_beta_slow,
+        freq_base: if swa { hp.rope_freq_base_train_swa } else { c.cp.freq_base },
+        n_ctx_orig: c.cp.n_ctx_orig,
+        freq_scale: if swa { hp.rope_freq_scale_train_swa } else { c.cp.freq_scale },
+        ext_factor: c.cp.ext_factor,
+        attn_factor: c.cp.attn_factor,
+        beta_fast: c.cp.beta_fast,
+        beta_slow: c.cp.beta_slow,
         factors: rope_factors(m, c, ly),
         k_norm: ggml::NONE,
     };
@@ -11283,13 +11395,13 @@ fn rope_params(m: model::Model&, c: Context&, il: i64) -> RopeParams {
     if a == model::Arch.Cohere2 || a == model::Arch.Exaone4 || a == model::Arch.Lfm2 || a == model::Arch.Limite || a == model::Arch.Flint || a == model::Arch.ExaoneMoe || a == model::Arch.GraniteSwa ||
        a == model::Arch.Cohere2moe || a == model::Arch.DomynEdge {
         // the sliding-window layers with the global base and scale
-        rp.freq_base = hp.rope_freq_base_train;
-        rp.freq_scale = hp.rope_freq_scale_train;
+        rp.freq_base = c.cp.freq_base;
+        rp.freq_scale = c.cp.freq_scale;
     } else if a == model::Arch.Olmo2 {
-        rp.freq_base = hp.rope_freq_base_train;
+        rp.freq_base = c.cp.freq_base;
         if swa { rp.freq_scale = 1.0; rp.ext_factor = 0.0; rp.attn_factor = 1.0; }   // without YaRN
     } else if a == model::Arch.Dots3note {
-        rp.freq_scale = hp.rope_freq_scale_train;     // every layer's, the sliding-window ones' too
+        rp.freq_scale = c.cp.freq_scale;     // every layer's, the sliding-window ones' too
     } else if a == model::Arch.Mellum && swa {
         // the sliding-window layers without YaRN
         rp.ext_factor = 0.0;
@@ -12034,8 +12146,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     let n_tokens = sh.n_tokens;
     let n_outputs = sh.n_outputs;
     let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
+    guard c.cp.freq_base != 0.0 else { abort("build: the context's rope settings are not resolved (context::init)"); }
     var b = Build {
         ctx: gctx,
+        cp: c.cp,
         gf: ggml::new_graph_custom(gctx, max_nodes(), false),
         n_tokens: n_tokens,
         n_kv: sh.n_kv,
@@ -13500,8 +13614,8 @@ fn state_seq_compat_id(c: Context&, m: model::Model&) -> u64 {
     put_le(b, 0, 4);         // ctx_type: LLAMA_CONTEXT_TYPE_DEFAULT
     put_le(b, 0, 4);         // n_rs_seq
     b.push(1);               // causal_attn
-    put_f32(b, hp.rope_freq_base_train);
-    put_f32(b, hp.rope_freq_scale_train);
+    put_f32(b, c.cp.freq_base);
+    put_f32(b, c.cp.freq_scale);
     for il in hp.n_layer as i64 {
         guard has_rope(hp, il) else { continue; }
         let rp = rope_params(m, c, il);

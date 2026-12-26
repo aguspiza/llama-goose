@@ -82,6 +82,10 @@ fn main() {
     }
     model::load(m, model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
+    var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
+    arg::context_params(c);
+    c.unified = p.kv_unified;
+    c.n_seq_max = n_seq;
     if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr("llama_perplexity: failed to create context\n");
@@ -99,10 +103,6 @@ fn main() {
                  "; the file tokenizes to only ", tokens.len));
     }
 
-    var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
-    arg::context_params(c);
-    c.unified = p.kv_unified;
-    c.n_seq_max = n_seq;
     context::init(c, m, n_seq * n_ctx);
     // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
     if cvec::apply(m) { adapters::apply(); }

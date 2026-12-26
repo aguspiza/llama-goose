@@ -61,6 +61,7 @@ struct HParams {
     arch: Arch,
     pooling_type: i64 = -1,      // the model's pooling (llama_pooling_type), -1 unspecified
     n_cls_out: i64 = 1,          // a classifier's outputs: its labels', else one
+    n_embd_out_key: u32 = 0,     // embedding_length_out: the embeddings' size when not n_embd (n_embd_out)
     n_ctx_train: u32,
     n_embd: u32,
     n_layer: u32,
@@ -205,7 +206,7 @@ struct HParams {
     rope_freq_scale_train: f32,
     rope_freq_base_train_swa: f32 = 10000.0,
     rope_freq_scale_train_swa: f32 = 1.0,
-    yarn_ext_factor: f32 = -1.0,     // after load: the values rope reads (llama_context's cparams)
+    yarn_ext_factor: f32 = -1.0,     // the file's: a context resolves its own (context::resolve_rope)
     yarn_attn_factor: f32 = 1.0,
     yarn_beta_fast: f32 = 32.0,
     yarn_beta_slow: f32 = 1.0,
@@ -272,6 +273,9 @@ fn dsa_attention(hp: HParams&) -> bool {
         _ => false
     };
 }
+
+// llama_hparams::n_embd_out: the size of the embeddings a context gives
+fn n_embd_out(hp: HParams&) -> i64 { if hp.n_embd_out_key > 0 { hp.n_embd_out_key as i64 } else { hp.n_embd as i64 } }
 
 fn n_embd_k_gqa(hp: HParams&, il: i64) -> i64 { head_k(hp, il) * hp.n_head_kv[il] }
 fn n_embd_v_gqa(hp: HParams&, il: i64) -> i64 { head_v(hp, il) * hp.n_head_kv[il] }
@@ -1202,6 +1206,7 @@ fn load_hparams(m: Model&) {
     let hp .= m.hp;
     get_u32(m, "context_length", hp.n_ctx_train);
     get_u32(m, "embedding_length", hp.n_embd);
+    get_u32(m, "embedding_length_out", hp.n_embd_out_key, false);
     get_u32(m, "block_count", hp.n_layer);
     guard hp.n_layer > 0 && hp.n_layer <= MAX_LAYERS else { abort("bad block_count"); }
     let n = hp.n_layer as i64;
@@ -2783,29 +2788,6 @@ fn load_hparams(m: Model&) {
         },
         _ => abort("unknown architecture"),
     }
-    resolve_rope(hp);
-}
-
-// The rope settings llama_context derives from the model's (its cparams):
-// YaRN's extrapolation, and its attention factor.
-fn resolve_rope(hp: HParams&) {
-    if hp.rope_scaling_none { hp.rope_freq_scale_train = 1.0; }    // never scale if the scaling type is none
-    if hp.yarn_ext_factor < 0.0 { hp.yarn_ext_factor = if hp.rope_scaling_yarn { 1.0 } else { 0.0 }; }
-    if hp.yarn_ext_factor != 0.0 {
-        fn get_mscale(scale: f32, mscale: f32) -> f32 { if scale <= 1.0 { 1.0 } else { 0.1 * mscale * log(scale) + 1.0 } }
-        let factor: f32 = 1.0 / hp.rope_freq_scale_train;
-        // ref: https://github.com/huggingface/transformers/blob/6d00f6b0a5679c36510f203e4226e36f517c3032/src/transformers/modeling_rope_utils.py#L336-L348
-        if hp.rope_yarn_log_mul != 0.0 {
-            // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]: deepseek2's mscale is its mscale_all_dims
-            let mscale: f32 = if hp.arch == Arch.Deepseek2 && hp.rope_yarn_log_mul != 1.0 { hp.rope_yarn_log_mul } else { 1.0 };
-            hp.yarn_attn_factor = get_mscale(factor, mscale) / get_mscale(factor, hp.rope_yarn_log_mul);
-        } else {
-            hp.yarn_attn_factor = get_mscale(factor, 1.0);
-        }
-        // ggml's rope scales by this factor with YaRN on; cancel it
-        hp.yarn_attn_factor *= 1.0 / (1.0 + 0.1 * log(factor));
-    }
-    hp.yarn_attn_factor *= hp.rope_attn_factor;
 }
 
 fn set_swa_pattern(hp: HParams&, n_pattern: u32, dense_first: bool) {
@@ -4493,11 +4475,10 @@ fn load_tensors_qwen35(m: Model&) {
     m.output_norm = tensor(m, "output_norm.weight");
     m.output = tensor(m, "output.weight", false);
     if m.output.p == 0 { m.output = m.tok_embd; }
-    // qwen35's embedding projection, loaded as llama.cpp loads it: only the
-    // embeddings read it, and the port gives none
+    // qwen35's embedding projection: the embeddings are its output
     if m.hp.arch == Arch.Qwen35 {
-        tensor(m, "cls.output.weight", false);
-        tensor(m, "cls.output.bias", false);
+        m.cls_out = tensor(m, "cls.output.weight", false);
+        m.cls_out_b = tensor(m, "cls.output.bias", false);
     }
     for il in m.hp.n_layer as i64 {
         var ly = Layer { attn_norm: layer_tensor(m, il, "attn_norm"), .. };

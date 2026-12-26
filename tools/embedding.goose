@@ -23,6 +23,7 @@ import common from "../common";
 import common.console;
 import common.download;
 import common.arg;
+import common.fit;
 import common.cvec;
 import common.adapters;
 import common.embd;
@@ -80,23 +81,6 @@ fn main() {
     }
     guard p.kv_unified else { abort("embeddings with a stream per sequence (-np without -kvu): not ported yet"); }
 
-    var m = model::Model { .. };
-    model::n_gpu_layers = p.n_gpu_layers;
-    model::load(m, p.model_path);
-    // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) || !adapters::context_ok(c, m) {
-        adapters::no_context();
-        // (llama.cpp's program goes on with no context and crashes)
-        exit(1);
-    }
-
-    var c = context::Context { .. };
-    arg::context_params(c);
-    c.unified = true;
-    c.n_seq_max = min(p.n_parallel, 64);
-    c.n_pool = max(64, p.n_parallel);
-    c.embeddings = true;
-    c.pooling = context::resolve_pooling(p.pooling_type, m.hp);
     // the whole context in a batch; one ubatch, unless the attention is said to be causal
     var n_batch = p.n_batch;
     if n_batch < p.n_ctx {
@@ -104,9 +88,33 @@ fn main() {
         n_batch = p.n_ctx;
     }
     let n_ubatch = if p.attention_type != 0 { n_batch } else { p.n_ubatch };
+
+    var c = context::Context { .. };
+    arg::context_params(c);
+    c.unified = true;
+    c.n_seq_max = min(p.n_parallel, 64);
+    c.n_pool = max(64, p.n_parallel);
+    c.embeddings = true;
+    c.n_ubatch = min(n_batch, n_ubatch);
+    // common_init_from_params: --fit, then the model
+    let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
+    var m = model::Model { .. };
+    model::n_gpu_layers = p.n_gpu_layers;
+    model::load(m, p.model_path);
+    // the LoRA adapters, before the context (common_init_result): without them, no context
+    guard adapters::load(m) else {
+        adapters::no_context();
+        // (llama.cpp's program goes on with no context and crashes)
+        exit(1);
+    }
+    c.pooling = context::resolve_pooling(p.pooling_type, m.hp);
     // the context's (llama_context): its batch no larger than the context, its ubatch than that
-    let n_ctx_req = if p.n_ctx > 0 { p.n_ctx } else { m.hp.n_ctx_train as i64 };
-    c.n_ubatch = min(min(n_ctx_req, n_batch), n_ubatch);
+    let n_ctx_req = if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 };
+    c.n_ubatch = min(n_ctx_req, c.n_ubatch);
+    if !adapters::context_ok(c, m) {
+        adapters::no_context();
+        exit(1);
+    }
     context::init(c, m, n_ctx_req);
     // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
     if cvec::apply(m) { adapters::apply(); }
@@ -197,7 +205,7 @@ fn main() {
     }
 
     let n_embd_count = if pooling == context::Pooling.None { inputs.len } else { n_prompts };
-    let n_embd = m.hp.n_embd as i64;
+    let n_embd = model::n_embd_out(m.hp);
     var emb: f32[>..] = [];
     emb.resize(n_embd_count * n_embd, 0.0);
 

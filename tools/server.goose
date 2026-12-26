@@ -4068,7 +4068,7 @@ fn unpack_bytes(w: const i64[:], n: i64, out: u8[>..]&) {
 struct DraftInit {
     path: u8[..1024], n_ctx: i64, n_seq: i64, unified: bool, n_ubatch: i64, n_threads: i32, ngl: i64,
     flash_attn: bool, flash_attn_auto: bool, v_trans: bool, n_max: i64, n_min: i64, p_min: f32, n_vocab_tgt: i64,
-    stages: u8[..64], swa_full: bool, n_threads_batch: i32,
+    stages: u8[..64], swa_full: bool, n_threads_batch: i32, rope_in: context::RopeOverrides,
 }
 // what the server checks the draft model with
 struct DraftInfo {
@@ -4175,6 +4175,7 @@ fn draft_serve(init: DraftInit) -> bool {
     var dc = context::Context { n_ubatch: init.n_ubatch, .. };
     dc.n_threads = init.n_threads;
     dc.n_threads_batch = init.n_threads_batch;
+    dc.rope_in = init.rope_in;
     dc.unified = init.unified;
     dc.n_seq_max = init.n_seq;
     dc.n_outputs_max = init.n_seq;
@@ -4332,6 +4333,7 @@ fn start_draft(n_slots: i64) {
         n_max: max(0, p.draft_n_max), n_min: p.draft_n_min, p_min: p.draft_p_min, n_vocab_tgt: vocab::n_tokens(),
         stages: load_stages, swa_full: c.swa_full,
         n_threads_batch: if p.draft_threads_batch > 0 { p.draft_threads_batch as! i32 } else { c.n_threads_batch },
+        rope_in: c.rope_in,
     };
     spec_progress(0.0);
     qput(dl);
@@ -6920,7 +6922,7 @@ fn send_embedding(s: i64, seqs_sub: const u64[:]) {
         send_rerank(s);
         return;
     }
-    let n_embd = m.hp.n_embd as i64;
+    let n_embd = model::n_embd_out(m.hp);
     let bit: u64 = 1 << s as! u64;
     var vecs: u8[>..] = [];         // the vectors, JSON arrays joined by commas
     var first: f32[>..] = [];

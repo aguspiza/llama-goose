@@ -1173,6 +1173,43 @@ the vocabulary, and none: 7 requests each (`ignore_eos` true, false and
 absent, a request's `logit_bias`, a grammar with and without biases),
 the same content and `generation_settings`.
 
+### Rope and YaRN (--rope-*, --yarn-*)
+
+`--rope-scaling`, `--rope-scale`, `--rope-freq-base`, `--rope-freq-scale`,
+`--yarn-orig-ctx`, `--yarn-ext-factor`, `--yarn-attn-factor`,
+`--yarn-beta-fast` and `--yarn-beta-slow` override the model's rope as
+llama_context's cparams do (`context::resolve_rope`, which also gives the
+model's own values when none is given: the scaling type's consequences,
+YaRN's attention factor with deepseek2's and olmo2's own, the n_ctx_train
+llama_init_from_model adjusts for a custom YaRN scaling). The graphs read
+the context's settings where llama.cpp's `get_rope_params` reads its
+cparams (every layer but the sliding-window ones, which keep the model's
+`_swa` values), the hyperparameters keep the file's (`print_info`, the
+long and short rope factors' choice); the session files' compatibility
+id takes the context's. `--fit`'s measure now builds its context with
+the KV cache's types, `--swa-full` and these (it measured an F16 cache
+before).
+
+Compared with llama.cpp on every tiny model: `llama-completion`'s text
+(12 tokens, greedy) and `llama-embedding`'s hidden states (`--pooling
+none`, JSON, a 20-word prompt; they change with the overrides where the
+text of a tiny model mostly does not), with none, `--rope-freq-base 5000
+--rope-freq-scale 0.5`, `--rope-scaling yarn --rope-scale 4
+--yarn-orig-ctx 128`, `--rope-scaling none`, and YaRN with each of its
+four factors given: the text the same on all 170 in every set; the
+hidden states 162 of 170 in every set (the other 8, deepseek4 and 41 and
+the diffusion models, are not taken by the port's embedding yet), but
+aion with `--rope-freq-scale 0.5`: its tiny `n_ctx_orig_yarn` and the
+custom YaRN scaling leave `n_ctx_train` at 32, below the prompt, and
+llama-embedding aborts (`GGML_ASSERT(n_outputs_max <=
+cparams.n_outputs_max)`) where the port embeds it. The comparison found
+exaone4's and olmo2's sliding-window layers (the context's base, their
+own `get_rope_params`), maion-coder's (the model's), hy_v4_flash's queries
+and keys (the layer's scale), and `n_ctx_train` adjusted before the cache
+was made, and in `--fit`'s measure only after the context is (the size a
+LongRoPE model's factors are chosen by). Qwen3 0.6B's text changes with the
+base, as llama.cpp's.
+
 ### --override-kv
 
 `--override-kv KEY=TYPE:VALUE,...` is read as `string_parse_kv_override`
@@ -1910,6 +1947,18 @@ a unified cache the port set the attention's rows, which a model without
 attention layers does not have in its graph; it sets them only when the
 graph has them now. The builders that do not end in the head refuse
 embeddings.
+
+It runs `--fit` before it loads the model, as `common_init_from_params`
+does for llama-embedding (it did not: the context's size could then differ,
+with a custom YaRN scaling for one). qwen35's embeddings are its projection
+(`cls.output`, of `embedding_length_out` rows when the model gives it), as
+llama.cpp's graph makes them; the port gave the hidden state before it.
+Every tiny model of test-llama-archs with `--pooling none` (the hidden
+states in JSON, a 20-word prompt): 162 of 170 the same; the 8 others are
+deepseek4 and 41 and the diffusion models, which the port's embedding does
+not take yet (it exits with an error where llama-embedding gives them).
+llama-embedding's JSON can come out cut at its exit (its log thread), so
+these runs take the longest of up to three of llama.cpp's.
 
 Not ported: rank pooling (rerankers, with their classifier head), a stream
 per sequence (`-np` without `-kvu`), non-causal attention, and more than 64
