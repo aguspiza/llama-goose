@@ -106,6 +106,7 @@ var ch = sampler::Chain { .. };
 var base_sp = sampler::Params { .. };   // the sampling defaults, the command line's
 var base_n_predict = -1;
 var base_n_keep = 0;
+var base_n_cache_reuse = 0;              // --cache-reuse, 0 when the context cannot shift
 var ctx_shift = false;                   // --context-shift
 var base_stops: u8[>..] = [];           // --reverse-prompt, each ended by a NUL
 var base_grammar: u8[>..] = [];         // --grammar or --json-schema's
@@ -311,6 +312,7 @@ struct Slot {
     // tokens, then copies them; meanwhile its prompt is wait_at..wait_at + wait_len of wait_prompts
     n_task: i64 = 0,
     can_donate: bool = false,
+    shares_cells: bool = false,     // cells copied from or to another slot, which a shift would move for both
     alora_start: i64 = -1,          // aLoRA: where its invocation starts in the prompt (alora_invocation_start)
     sess: i64 = -1,                 // its stream's session (the uid), -1 none
     donor: i64 = -1,
@@ -619,6 +621,8 @@ var t_return_tokens = false;
 var t_cache_prompt = true;
 var t_n_predict = -1;
 var t_n_keep = 0;
+var t_n_cache_reuse = 0;
+var t_id_slot = -1;                 // the slot the request asks for (id_slot), -1 any
 var t_n_discard = 0;
 var t_n_indent = 0;
 var t_max_predict_ms = -1;
@@ -664,6 +668,8 @@ fn reset_task(res_type: ResponseKind) {
     t_cache_prompt = arg::params.cache_prompt;
     t_n_predict = base_n_predict;
     t_n_keep = base_n_keep;
+    t_n_cache_reuse = base_n_cache_reuse;
+    t_id_slot = -1;
     t_n_discard = 0;
     t_n_indent = 0;
     t_max_predict_ms = -1;
@@ -791,6 +797,8 @@ fn eval_params(data: i64, chat_rb: bool = false) {
     t_n_predict = num_i_hard(data, t_n_predict, -1, I32_MAX, "n_predict", "max_completion_tokens", "max_tokens");
     t_n_indent = num_i_hard(data, t_n_indent, 0, I32_MAX, "n_indent");
     t_n_keep = num_i_hard(data, t_n_keep, -1, I32_MAX, "n_keep");
+    t_n_cache_reuse = num_i_hard(data, t_n_cache_reuse, 0, I32_MAX, "n_cache_reuse");
+    t_id_slot = requested_slot(data);
     t_n_discard = num_i_hard(data, t_n_discard, 0, I32_MAX, "n_discard");
     t_max_predict_ms = num_i_hard(data, t_max_predict_ms, -1, 9223372036854775807, "t_max_predict_ms");
     {
@@ -2912,6 +2920,7 @@ fn route_stream_delete() {
 // prompt_clear: the slot's tokens forgotten, their cells free.
 fn forget(s: i64) {
     keep_first(s, 0);
+    slots[s].shares_cells = false;
     drop_checkpoints(s);
     drop_media(s, 0);
     slots[s].n = 0;
@@ -3334,6 +3343,8 @@ fn start_waiting_slots() {
             let n_copy = if share_prompt_exact { n_all } else { n_donor };
             for k in n_copy { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
             if share_prompt_exact || n_donor == n_all { seq_cp(d, s, -1, -1); } else { seq_cp(d, s, 0, n_donor); }
+            slots[s].shares_cells = true;
+            slots[d].shares_cells = true;
             if share_prompt_exact {
                 for i in ckpts.len {
                     guard ckpts[i].slot == d else { continue; }
@@ -3363,13 +3374,28 @@ fn start_waiting_slots() {
 // the cache holds a better start.
 var pick_update_cache = false;
 
+// json_value(data, "id_slot", -1): -1 unless it is a number
+fn requested_slot(data: i64) -> i64 {
+    let v = jdoc::get(data, "id_slot");
+    return if v >= 0 && jdoc::is_num(v) { int_val(v) } else { -1 };
+}
+
+// The slot a request's id_slot names, wrapped around (C's %), -1 none
+fn slot_by_id(id: i64) -> i64 {
+    guard id != -1 && slots.len > 0 else { return -1; }
+    let k = id % slots.len;
+    return if k >= 0 { k } else { -1 };
+}
+
 fn pick_slot(prompt: const i32[:]) -> i64 {
-    var ret = -1;
+    // a specific slot asked for: it, through the cache's checks below (serve defers a request for a busy one)
+    var ret = slot_by_id(t_id_slot);
     var sim_best: f32 = 0.0;
     let sim_min = arg::params.slot_prompt_similarity;     // -sps, 0: not by similarity
     pick_update_cache = false;
     for sl, s in slots {
         guard sim_min != 0.0 else { break; }
+        guard t_id_slot == -1 || s == t_id_slot else { continue; }
         guard !sl.busy && sl.n > 0 else { continue; }
         // the task would clear it: its state is of another LoRA config
         guard !lora_should_clear(prompt_lora_of(s), t_lora) else { continue; }
@@ -3378,8 +3404,10 @@ fn pick_slot(prompt: const i32[:]) -> i64 {
         if sim > sim_best && sim > sim_min { sim_best = sim; ret = s; }
     }
     if ret >= 0 {
-        let f_keep: f32 = if slots[ret].n > 0 { (sim_best * prompt.len) / slots[ret].n } else { 0.0 };
-        if f_keep < 0.5 { pick_update_cache = true; }
+        if sim_min != 0.0 {
+            let f_keep: f32 = if slots[ret].n > 0 { (sim_best * prompt.len) / slots[ret].n } else { 0.0 };
+            if f_keep < 0.5 { pick_update_cache = true; }
+        }
     } else {
         for sl, s in slots {
             guard !sl.busy else { continue; }
@@ -3591,6 +3619,40 @@ fn start(prompt: const i32[:]) {
     begin_prompt(s, prompt, true);
 }
 
+// --cache-reuse: past the common prefix, each chunk of the slot's cached tokens of at
+// least n_cache_reuse that the prompt has next moved there (its cells shifted), the
+// new n_past; not with images, nor for cells another slot shares
+fn reuse_chunks(s: i64, prompt: const i32[:], n_past0: i64) -> i64 {
+    var n_past = n_past0;
+    // has_mtmd: a server with an mmproj
+    let can_reuse = context::can_shift(c, m) && !mm && !slots[s].shares_cells;
+    if !can_reuse && t_n_cache_reuse > 0 {
+        log(str("slot update_slots: id  ", s, " | task ", slots[s].task, " | cache reuse is not supported",
+                if slots[s].shares_cells { " for a prompt shared with another slot" } else { "" }, " - ignoring n_cache_reuse = ", t_n_cache_reuse));
+    }
+    guard can_reuse && t_n_cache_reuse > 0 else { return n_past; }
+    let at = s * c.n_ctx_seq;
+    let n_cached = slots[s].n;
+    var head_c = n_past;
+    var head_p = n_past;
+    while head_c < n_cached && head_p < prompt.len {
+        var n_match = 0;
+        while head_c + n_match < n_cached && head_p + n_match < prompt.len && slot_tokens[at + head_c + n_match] == prompt[head_p + n_match] { n_match++; }
+        if n_match >= t_n_cache_reuse {
+            let kv_shift = head_p - head_c;
+            seq_rm(s, head_p, head_c);
+            seq_add(s, head_c, head_c + n_match, kv_shift);
+            for i in n_match { slot_tokens[at + head_p + i] = slot_tokens[at + head_c + i]; }
+            n_past += n_match;
+            head_c += n_match;
+            head_p += n_match;
+        } else {
+            head_c += 1;
+        }
+    }
+    return n_past;
+}
+
 // The prompt of slot s's request against what its cache holds (update_slots'
 // start of a prompt): the common prefix kept, from a checkpoint if need be,
 // the rest to process in the steps to come; with_media: its images encoded.
@@ -3600,6 +3662,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     if t_cache_prompt { n_past = common_prefix(s, prompt); }
     // an aLoRA's: the cache kept up to the start of its invocation
     if t_cache_prompt && slots[s].alora_start > 0 { n_past = min(n_past, slots[s].alora_start - 1); }
+    if t_cache_prompt { n_past = reuse_chunks(s, prompt, n_past); }
     // server_prompt::get_reuse: the cache is of use when it starts before the window of the
     // first token to evaluate (a SWA model), or before that token (others); else the newest
     // checkpoint that does, from which the prompt is evaluated
@@ -3651,6 +3714,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
         if n_keep == n_past { break; }
     }
     drop_media(s, n_past);
+    if n_past == 0 { slots[s].shares_cells = false; }
     for t, i in prompt { slot_tokens[s * c.n_ctx_seq + i] = t; }
     slots[s].n = prompt.len;
     slots[s].n_kv = n_past;
@@ -4901,6 +4965,12 @@ fn serve_deferred() {
     }
 }
 var replaying = false;      // a deferred slot action served again
+
+// Whether a deferred request's slot is free, so that it can be served now
+fn deferred_ready() -> bool {
+    for d in deferred { if !slots[d.slot].busy { return true; } }
+    return false;
+}
 
 // The filename of the request's body, checked.
 fn slot_filename(body: i64) -> u8[>..] {
@@ -8346,11 +8416,31 @@ fn serve(w: Waiting) {
     http::shared_append(req, 0, http::shared_len(req), raw);
     http::shared_release(req);
     guard http::mail_live(w.reply) else { return; }
+    // a request for a slot at work waits for it (queue_tasks.defer)
+    let busy = asked_slot_busy(raw);
+    if busy >= 0 {
+        let r = deferred_raw.alloc_copy(raw);
+        deferred.push(Deferred { reply: w.reply, piece: w.piece, job: w.job, slot: busy, at: deferred_raw.items.range_index(r), len: raw.len });
+        return;
+    }
     unload();
     reply_to = w.reply;
     reply_piece = w.piece;
     reply_job = w.job;
     handle(raw);
+}
+
+// The slot a request's id_slot asks for when it is at work, -1 otherwise
+fn asked_slot_busy(raw: const u8[:]) -> i64 {
+    let end = find(raw, "\r\n\r\n");
+    guard end > 0 && find(raw[end..], "id_slot") >= 0 else { return -1; }
+    jdoc::reset();
+    let body = raw[end + 4..];
+    guard jdoc::parse_error_of(body).len == 0 else { return -1; }
+    let d = jdoc::parse(body);
+    guard jdoc::is_obj(d) else { return -1; }
+    let k = slot_by_id(requested_slot(d));
+    return if k >= 0 && slots[k].busy { k } else { -1 };
 }
 
 // The engine's loop, until the workers stop: the jobs they sent taken, the
@@ -8360,8 +8450,9 @@ fn engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     t_last_task = time_ms();
     while !http::mail_stopped(box) {
-        // nothing at work: a job to wait for, unless tasks wait for a slot; or until it is time to sleep
-        if !any_busy() && embd_tasks.len == 0 {
+        // nothing at work: a job to wait for, unless tasks wait for a slot (or a deferred one for a slot
+        // now free); or until it is time to sleep
+        if !any_busy() && embd_tasks.len == 0 && !deferred_ready() {
             var ms: i64 = if sessions.len > 0 { max(1, sess_gc_at - unix_time()) * 1000 } else { -1 };
             if may_sleep() {
                 let left = max(0, t_last_task + arg::params.sleep_idle_seconds * 1000 - time_ms());
@@ -8772,6 +8863,7 @@ fn setup() {
     base_n_predict = p.n_predict;
     base_n_keep = p.n_keep;
     ctx_shift = p.ctx_shift;
+    base_n_cache_reuse = p.n_cache_reuse;
     static_dir.append(p.public_path);
     n_ctx_checkpoints = p.n_ctx_checkpoints;
     checkpoint_min_step = p.checkpoint_min_step;
@@ -8984,16 +9076,27 @@ fn load_target(resume: bool) {
             ctx_shift = false;
             write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");
         }
+        if base_n_cache_reuse > 0 {
+            base_n_cache_reuse = 0;
+            write_stderr("warning: cache_reuse is not supported by multimodal, it will be disabled\n");
+        }
     }
-    if ctx_shift && !context::can_shift(c, m) {
-        write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
-        ctx_shift = false;
+    if !context::can_shift(c, m) {
+        if ctx_shift {
+            write_stderr("warning: ctx_shift is not supported by this context, it will be disabled\n");
+            ctx_shift = false;
+        }
+        if base_n_cache_reuse > 0 {
+            base_n_cache_reuse = 0;
+            write_stderr("warning: cache_reuse is not supported by this context, it will be disabled\n");
+        }
     }
     // prompt sharing: the copy shares cells between two slots, which a shift would move for both
     {
         let reason: const u8[:] = if n_slots < 2 { "single slot" }
             else if !unified_kv { "it needs --kv-unified" }
             else if ctx_shift { "not compatible with --context-shift" }
+            else if base_n_cache_reuse > 0 { "not compatible with --cache-reuse" }
             else if m.hp.n_swa > 0 { "not supported with a sliding window, it needs --swa-full" }
             else if !context::uses_kv_rows(c, m) { "the model does not use KV rows" }
             else if has_draft && !draft_kv_rows { "the draft model does not use KV rows" }

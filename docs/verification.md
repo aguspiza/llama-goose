@@ -2914,6 +2914,22 @@ not write). Compared on Qwen3 0.6B (scratchpad `perslot.py`: `/props`'
 `n_ctx` and slots, `/slots`' `n_ctx`, a prompt too long for a slot and
 one that fits) with the pool sized from it, a cap under the streams', one
 over them, and `-np` auto: the same in the 4, and the log lines.
+`--cache-reuse N` (and a request's `n_cache_reuse`) moves, past the
+common prefix, each chunk of at least N cached tokens that the prompt has
+next to where the prompt has it (its cells shifted with `seq_add`), not
+with an mmproj, a context that cannot shift, nor cells copied from or to
+another slot (`shares_cells`); it turns prompt sharing off, as
+llama-server does. A request's `id_slot` now takes that slot (wrapped
+around), through the same checks of the cache, and waits for it when it
+is at work (deferred, as a slot action is). That wait never ended: the
+engine, with nothing at work, waited for a new job before it served the
+deferred ones, which now it does not. Compared on Qwen3 0.6B (scratchpad
+`reusetest.py`: 6 prompts that insert, drop and reorder blocks of 30
+facts on slot 0, with `n_cache_reuse` 0, 4 and 64 in some; content,
+cached tokens and slot) with `--cache-reuse` 8 and 16, without it, and
+with `-sps 0`, under 1, 2 and 4 slots: 6 of 6 the same in each; and two
+requests at once for slot 0 (scratchpad `defertest.py`): both on slot 0,
+the second after the first with its 8 tokens reused, as llama-server.
 
 The chat template's kwargs are llama-server's: those of the command line
 (`--chat-template-kwargs`, `enable_thinking` from `--reasoning on|off`,
