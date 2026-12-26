@@ -57,6 +57,7 @@ fn environment() -> u8[>..] {
 // rest of stdout sent to stderr; a command line written to it.
 extern fn c_reserve_stdout() -> i64 = "proc_reserve_stdout";
 extern fn cmd_write(s: const u8[:]) = "proc_cmd_write";
+extern fn cmd_file() -> u64 = "proc_cmd_file";
 fn reserve_stdout() -> bool { c_reserve_stdout() != 0 }
 
 // A flag a thread sets when it is done (the router's proxies): a number, -1 none free.

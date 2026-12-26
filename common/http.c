@@ -13,6 +13,7 @@
 #define http_isatty _isatty
 #else
 #include <dlfcn.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #define http_isatty isatty
@@ -135,6 +136,77 @@ static char * cstr(http_text s) {
     return c;
 }
 
+// What a router's download child tells the router of its downloads
+// (server_download_progress): each file's start and end, and its progress,
+// throttled to one update every 100 ms per file (the first always passes);
+// the lines of server_notify_download_progress, written to the router's
+// pipe. And the router's stop, which cancels the download (is_cancelled).
+// port-of: tools/server/server.cpp (server_download_progress, server_notify_download_progress)
+static FILE * report_out;
+static char report_prefix[64];
+static volatile int report_cancel;
+#define REPORT_URLS 64
+static struct { char * url; int64_t last; } report_times[REPORT_URLS];
+static int report_n;
+
+static int64_t now_ms(void) {
+#ifdef _WIN32
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (int64_t) (c.QuadPart * 1000 / f.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+// Reports go to file (a FILE *), each line after prefix.
+void common_http_report_to(uint64_t file, http_text prefix) {
+    report_out = (FILE *) (uintptr_t) file;
+    size_t n = (size_t) prefix.len < sizeof report_prefix - 1 ? (size_t) prefix.len : sizeof report_prefix - 1;
+    memcpy(report_prefix, prefix.data, n);
+    report_prefix[n] = 0;
+}
+void common_http_cancel(void) { report_cancel = 1; }
+int64_t common_http_cancelled(void) { return report_cancel; }
+
+static void report_line(const char * url, int64_t downloaded, int64_t total) {
+    fprintf(report_out, "%s{\"payload\":{\"downloaded\":%lld,\"total\":%lld,\"url\":\"", report_prefix,
+            (long long) downloaded, (long long) total);
+    for (const unsigned char * c = (const unsigned char *) url; *c; c++) {
+        if (*c == '"' || *c == '\\') fprintf(report_out, "\\%c", *c);
+        else if (*c < 0x20) fprintf(report_out, "\\u%04x", *c);
+        else fputc(*c, report_out);
+    }
+    fputs("\"},\"state\":\"downloading\"}\n", report_out);
+    fflush(report_out);
+}
+
+// on_start and on_done (throttled 0), on_update (1): nothing when not reporting
+static void report(const char * url, int64_t downloaded, int64_t total, int throttled) {
+    if (!report_out) return;
+    if (throttled) {
+        int64_t now = now_ms();
+        int k = 0;
+        while (k < report_n && strcmp(report_times[k].url, url) != 0) k++;
+        if (k < report_n && now - report_times[k].last < 100) return;
+        if (k == report_n && report_n < REPORT_URLS) {
+            report_times[k].url = strdup(url);
+            report_n++;
+        }
+        if (k < report_n) report_times[k].last = now;
+    }
+    report_line(url, downloaded, total);
+}
+
+void common_http_report(http_text url, int64_t downloaded, int64_t total, int64_t throttled) {
+    char * u = cstr(url);
+    if (u) report(u, downloaded, total, (int) throttled);
+    free(u);
+}
+
 // The progress bar llama.cpp's downloads draw on a terminal.
 // port-of: common/download.cpp (ProgressBar::on_start, on_update)
 typedef struct {
@@ -144,6 +216,8 @@ typedef struct {
     int bar;            // whether to draw it
     int drawn;          // whether its line was started
     int status;         // the status of the response being received
+    const char * url;   // what is reported to the router (report_out)
+    int64_t rstep;      // the bytes when it was last told of them
     char name[256];     // the file's name, cut at 39 characters
     size_t name_len;    // its length in characters
 } transfer;
@@ -191,6 +265,16 @@ static int on_progress(void * p, int64_t dltotal, int64_t dlnow, int64_t ultotal
         if (t->step == 0 || now - t->step >= total / 1000 || now == total) {
             bar_draw(t, now, total);
             t->step = now;
+        }
+    }
+    // common_pull_file: the callback told every thousandth of the file (each
+    // piece when its size is not known), the download stopped when cancelled
+    if (report_out && t->file && dlnow > 0) {
+        int64_t total = dltotal > 0 ? t->offset + dltotal : 0, now = t->offset + dlnow;
+        if (now != t->rstep && (now - t->rstep >= total / 1000 || now == total)) {
+            report(t->url, now, total, 1);
+            t->rstep = now;
+            if (report_cancel && (total == 0 || now != total)) return 1;
         }
     }
     return 0;
@@ -246,6 +330,8 @@ int64_t common_http_request(http_text url, http_text header_lines, int64_t head,
         }
     }
     t.offset = resume_from > 0 ? resume_from : 0;
+    t.rstep = t.offset;
+    t.url = u;
     t.bar = bar && http_isatty(1);
     bar_name(&t, u);
 
@@ -274,7 +360,7 @@ int64_t common_http_request(http_text url, http_text header_lines, int64_t head,
 #endif
     if (head) curl.easy_setopt(h, CURLOPT_NOBODY, 1L);
     if (t.offset > 0) curl.easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (int64_t) t.offset);
-    if (t.bar) {
+    if (t.bar || (report_out && t.file)) {
         curl.easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
         curl.easy_setopt(h, CURLOPT_XFERINFOFUNCTION, on_progress);
         curl.easy_setopt(h, CURLOPT_XFERINFODATA, &t);

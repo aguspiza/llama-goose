@@ -9671,8 +9671,13 @@ fn names_json(o: u8[>..]&, names: const u8[:]) {
 }
 
 // GET /models in router mode
+// get_meta, get_all_meta: the list reloaded once a download is done (by the routes that
+// look a model up through them, not by POST and DELETE /models, nor /models/sse)
+fn sync_models() { if need_reload { reload_models(); } }
+
 fn route_router_models() {
     if query_param("reload").len > 0 { reload_models(); }
+    sync_models();
     let t = unix_time();
     var o: u8[>..] = [];
     o.append("{\"data\":[");
@@ -10583,9 +10588,12 @@ fn child_line(i: i64, line: const u8[:]) {
         notify_sse("status_change", rname(i), d);
     } else if state == "downloading" {
         let result = jdoc::get_str(payload, "result", "");
+        let url = jdoc::get_str(payload, "url", "");
         if result == "download_finished" || result == "download_failed" {
             download_done(i, result == "download_finished");
             if rmodels[i].child >= 0 { proc::child_write(rmodels[i].child, str(CMD_ROUTER_TO_CHILD_EXIT, "\n")); }
+        } else if url.len > 0 {
+            download_progress(i, url, jdoc::get_int(payload, "downloaded", 0), jdoc::get_int(payload, "total", 0));
         }
     } else if state == "sleeping" {
         rmodels[i].status = RStatus.Sleeping;
@@ -10646,6 +10654,8 @@ fn conv_forget(conv: const u8[:]) {
 }
 // resolve_child_for_conv: the model of a conversation if it is loaded, -1 otherwise
 fn conv_owner(conv: const u8[:]) -> i64 {
+    // resolve_child_for_conv: the tracked model's meta
+    if conv_model(conv) >= 0 { sync_models(); }
     let i = conv_model(conv);
     return if i >= 0 && rmodels[i].status == RStatus.Loaded { i } else { -1 };
 }
@@ -10753,8 +10763,6 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     let post = method == "POST";
     let del = method == "DELETE";
     var keep = false;
-    // get_meta, get_all_meta: the list reloaded once a download is done
-    if need_reload { reload_models(); }
     fn body() {
         if get && (path == "/models" || path == "/v1/models") { route_router_models(); }
         else if get && path == "/v1/stream" { keep = route_router_stream_get(w); }
@@ -10763,7 +10771,7 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
         else if get && path == "/props" && query_param("model").len == 0 { route_router_props(); }
         else if get && path == "/models/sse" { keep = route_models_sse(w); }
         else if post && path == "/models/load" { route_models_load(); }
-        else if post && path == "/models/unload" { route_models_unload(); }
+        else if post && path == "/models/unload" { keep = route_models_unload(w); }
         else if del && path == "/models" { keep = route_models_delete(w); }
         else if post && path == "/models" { route_models_post(); }
         else if is_proxied(method, path) { keep = route_proxy(w, post); }
@@ -10816,6 +10824,7 @@ fn route_proxy(w: Waiting, post: bool) -> bool {
     }
     let autoload = autoload_of();
     guard name.len > 0 else { fail(ErrorKind.InvalidRequest, "model name is missing from the request"); return false; }
+    sync_models();
     let i = find_model(name);
     guard i >= 0 else { fail(ErrorKind.InvalidRequest, str("model '", name, "' not found")); return false; }
     if !autoload && !is_running(i) { fail(ErrorKind.InvalidRequest, "model is not loaded"); return false; }
@@ -10944,6 +10953,7 @@ fn hex_digit(d: u8) -> u8 { if d < 10 { '0' + d } else { 'A' + d - 10 } }
 // POST /models/load
 fn route_models_load() {
     let b = body_json();
+    sync_models();
     let i = find_model(jdoc::get_str(b, "model", ""));
     guard i >= 0 else { fail(ErrorKind.NotFound, "model is not found"); return; }
     guard !is_running(i) else { fail(ErrorKind.InvalidRequest, "model is already running"); return; }
@@ -10952,14 +10962,49 @@ fn route_models_load() {
     respond_json("{\"success\":true}");
 }
 
-// POST /models/unload
-fn route_models_unload() {
+// POST /models/unload[?wait=1]: a download stopped (its partial files kept), the
+// request waiting for its end; or an instance stopped, with wait until it is down (or
+// started again, on another port); true while the request waits
+struct RUnload { w: Waiting, model: i64, port: i64, wait: bool }
+var runloads: RUnload[>..] = [];
+
+fn route_models_unload(w: Waiting) -> bool {
     let b = body_json();
+    sync_models();
     let i = find_model(jdoc::get_str(b, "model", ""));
-    guard i >= 0 else { fail(ErrorKind.InvalidRequest, "model is not found"); return; }
-    guard is_running(i) else { fail(ErrorKind.InvalidRequest, "model is not running"); return; }
+    guard i >= 0 else { fail(ErrorKind.InvalidRequest, "model is not found"); return false; }
+    let downloading = rmodels[i].status == RStatus.Downloading;
+    guard is_running(i) || downloading else { fail(ErrorKind.InvalidRequest, "model is not running"); return false; }
+    let wait = query_param("wait") == "1" || query_param("wait") == "true";
+    if downloading {
+        srv_log("unload", str("cancelling download for model name=", rname(i)));
+        rmodels[i].dl_stop = true;
+        if rmodels[i].child >= 0 && !proc::child_write(rmodels[i].child, str(CMD_ROUTER_TO_CHILD_EXIT, "\n")) { proc::child_terminate(rmodels[i].child); }
+        runloads.push(RUnload { w: w, model: i, port: rmodels[i].port, wait: false });
+        return true;
+    }
+    let port = rmodels[i].port;
     unload_model(i);
-    respond_json("{\"success\":true}");
+    guard wait else { respond_json("{\"success\":true}"); return false; }
+    runloads.push(RUnload { w: w, model: i, port: port, wait: true });
+    return true;
+}
+
+// The unload requests whose download has ended, or whose instance is down or runs again elsewhere
+fn serve_runloads() {
+    var k = 0;
+    while k < runloads.len {
+        let u = runloads[k];
+        let i = u.model;
+        let done = if u.wait { !is_running(i) || rmodels[i].port != u.port } else { rmodels[i].status != RStatus.Downloading };
+        guard done else { k++; continue; }
+        reply_to = u.w.reply;
+        reply_piece = u.w.piece;
+        reply_job = u.w.job;
+        respond_json("{\"success\":true}");
+        http::shared_release(blob_of(u.w.job));
+        runloads.remove_at(k);
+    }
 }
 
 // server_unfinished_downloads: the downloads of the router not finished, by
@@ -11215,6 +11260,48 @@ fn start_download(name: const u8[:], sidecars: const u8[:], partials: const u8[:
     return "";
 }
 
+// update_download_progress, not done: the file's bytes, done and total, in the entry's
+// loaded_info under progress, by url (in the order of nlohmann's object, its std::map); all
+// of it told to the clients
+struct DlEntry { url: Run = Run {}, done: i64 = 0, total: i64 = 0 }
+fn download_progress(i: i64, url: const u8[:], done: i64, total: i64) {
+    var es: DlEntry[>..] = [];
+    var info = str(rget(rmodels[i].info));
+    let v = if info.len > 0 { jdoc::parse(info) } else { -1 };
+    let pr = jdoc::get(v, "progress");
+    if jdoc::is_obj(pr) {
+        for k in jdoc::len(pr) {
+            guard jdoc::key(pr, k) != url else { continue; }
+            let e = jdoc::at(pr, k);
+            var r = Run {};
+            rset(r, jdoc::key(pr, k));
+            es.push(DlEntry { url: r, done: jdoc::get_int(e, "done", 0), total: jdoc::get_int(e, "total", 0) });
+        }
+    }
+    var r = Run {};
+    rset(r, url);
+    // in its place among the others, by its bytes
+    es.push(DlEntry { url: r, done: done, total: total });
+    var at = es.len - 1;
+    while at > 0 && compare(url, rget(es[at - 1].url)) < 0 {
+        let e = es[at - 1];
+        es[at - 1] = es[at];
+        es[at] = e;
+        at--;
+    }
+    var o: u8[>..] = [];
+    o.append("{\"progress\":{");
+    for e, k in es {
+        if k > 0 { o.push(','); }
+        jdoc::put_str(o, rget(e.url));
+        o.append(str(":{\"done\":", e.done, ",\"total\":", e.total, "}"));
+    }
+    o.append("}}");
+    for e in es { rfree(e.url); }
+    rset(rmodels[i].info, o);
+    notify_sse("download_progress", rname(i), o);
+}
+
 // update_download_progress, done: the entry downloaded (erased on the next reload), the
 // clients told; a failed download keeps its record, its partial files resumable
 fn download_done(i: i64, ok: bool) {
@@ -11321,12 +11408,13 @@ fn serve_rdels() {
 fn router_engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     while !http::mail_stopped(box) {
-        let busy = rwaits.len > 0 || rproxies.len > 0 || rdels.len > 0 || any_child();
+        let busy = rwaits.len > 0 || rproxies.len > 0 || rdels.len > 0 || runloads.len > 0 || any_child();
         http::mail_wait(box, if busy { 20 } else { -1 });
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => router_run(u, a); }; };
         poll_children();
         serve_rwaits();
         serve_rdels();
+        serve_runloads();
         reap_proxies();
     }
     end_sse();
@@ -11692,12 +11780,31 @@ fn download_main() -> i32 {
     let p = arg::params;
     model_path.append(p.model_path);
     mmproj_path.append(p.mmproj_path);
+    // each file's progress to the router, and its stop (sent while the files come) cancels them
+    download::report_to(proc::cmd_file(), CMD_CHILD_TO_ROUTER_STATE);
+    let watch = thread_spawn(watch_download_stdin);
     download::resolve(model_path, mmproj_path, !p.no_mmproj);
-    notify_to_router("downloading", "{\"result\":\"download_finished\"}");
-    var line: u8[>..] = [];
-    while read_line(line) { if find(line, CMD_ROUTER_TO_CHILD_EXIT) >= 0 { break; } }
-    log("srv  server_run_d: download completed successfully");
+    let ok = download::c_cancelled() == 0;
+    notify_to_router("downloading", if ok { "{\"result\":\"download_finished\"}" } else { "{\"result\":\"download_failed\"}" });
+    // the router's exit command after the result
+    thread_wait(watch);
+    log(str("srv  server_run_d: download completed ", if ok { "successfully" } else { "with errors" }));
     return 0;
+}
+
+// server_role::setup's thread in a download child: the router's exit command cancels the download
+thread_fn watch_download_stdin() {
+    log("srv    operator(): child server monitoring thread started, waiting for EOF on stdin...");
+    var line: u8[>..] = [];
+    while read_line(line) {
+        if find(line, CMD_ROUTER_TO_CHILD_EXIT) >= 0 {
+            log("srv    operator(): exit command received, exiting...");
+            download::cancel();
+            return;
+        }
+    }
+    log("srv    operator(): EOF on stdin detected, forcing shutdown...");
+    exit(1);
 }
 
 // server_role::setup's thread: the router's exit command stops the server, the end of stdin ends it

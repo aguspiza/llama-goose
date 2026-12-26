@@ -24,6 +24,12 @@ extern fn c_error(out: u8[:]) -> i64 = "common_http_error";
 extern fn c_file_size(path: const u8[:]) -> i64 = "common_file_size";
 extern fn c_symlink(target: const u8[:], link: const u8[:]) -> i64 = "common_symlink";
 extern fn c_link_target(path: const u8[:], out: u8[:]) -> i64 = "common_link_target";
+// A router's download child: each file's progress told to the router (to file, a FILE *,
+// each line after prefix), and the router's stop
+extern fn report_to(file: u64, prefix: const u8[:]) = "common_http_report_to";
+extern fn c_report(url: const u8[:], downloaded: i64, total: i64, throttled: i64) = "common_http_report";
+extern fn cancel() = "common_http_cancel";
+extern fn c_cancelled() -> i64 = "common_http_cancelled";
 
 let PARTIAL_SUFFIX = ".downloadInProgress";
 
@@ -760,25 +766,47 @@ fn list_ggufs() {
 // Downloads url to path, unless path or alt (the snapshot entry) is there:
 // a HEAD for the size and whether the server resumes, then up to 3
 // attempts into path + PARTIAL_SUFFIX, each resuming the last.
+// Each file's start, its progress and its end are told to a router (the callback of
+// common_download_opts, when a download child reports them): a file in the cache
+// starts and ends at once.
 fn download_file(url: const u8[:], path: const u8[:], alt: const u8[:]) -> bool {
-    if file_exists(path) || (alt.len > 0 && file_exists(alt)) { return true; }
+    if file_exists(path) || (alt.len > 0 && file_exists(alt)) {
+        c_report(url, 0, 0, 0);
+        c_report(url, 0, 0, 0);
+        return true;
+    }
     guard !offline else {
         write_stderr(str("common_download_file_single: required file is not available in cache (offline mode): ", path, "\n"));
         return false;
     }
+    c_report(url, 0, 0, 0);
     let headers = request_headers(false);
     let status = c_request(url, headers, 1, "", 0, 0);
     guard status >= 200 && status < 300 else {
         if status < 0 { write_stderr(str("download: ", last_error(), "\n")); }
         write_stderr(str("download: HEAD ", url, " failed, status: ", status, "\n"));
+        c_report(url, 0, 0, 0);
         return false;
     }
     let ranges, has_ranges = last_header("Accept-Ranges");
     let supports_ranges = has_ranges && ranges != "none";
+    let length, has_length = last_header("Content-Length");
+    var total = 0;
+    if has_length {
+        for ch in length {
+            guard ch >= '0' && ch <= '9' else { total = 0; break; }
+            total = total * 10 + (ch - '0') as i64;
+        }
+    }
     make_dirs(parent(path));
     let tmp = str(path, PARTIAL_SUFFIX);
+    // the resume offset, so that a resumed file does not start at 0
+    let partial = c_file_size(tmp);
+    var downloaded = if supports_ranges && partial > 0 { partial } else { 0 };
+    c_report(url, downloaded, total, 1);
     var delay = 2;
     for attempt in 0..3 {
+        if c_cancelled() != 0 { break; }
         if attempt > 0 {
             write_stderr(str("common_download_file_single_online: retrying after ", delay, " seconds...\n"));
             sleep(delay);
@@ -788,6 +816,7 @@ fn download_file(url: const u8[:], path: const u8[:], alt: const u8[:]) -> bool 
         if existing > 0 && !supports_ranges { delete_file(tmp); existing = 0; }
         if existing < 0 { existing = 0; }
         let st = c_request(url, headers, 0, tmp, existing, 1);
+        downloaded = max(c_file_size(tmp), 0);
         guard st == 200 || st == 206 else {
             if st < 0 { write_stderr(str("common_pull_file: download failed: ", last_error(), "\n")); }
             else { write_stderr(str("common_pull_file: download received non-successful status code: ", st, "\n")); }
@@ -797,11 +826,14 @@ fn download_file(url: const u8[:], path: const u8[:], alt: const u8[:]) -> bool 
         }
         guard rename_file(tmp, path) else {
             write_stderr(str("common_download_file_single_online: unable to rename file: ", tmp, " to ", path, "\n"));
+            c_report(url, downloaded, total, 0);
             return false;
         }
+        c_report(url, downloaded, if total > 0 { total } else { downloaded }, 0);
         return true;
     }
     write_stderr("common_download_file_single_online: download failed after 3 attempts\n");
+    c_report(url, downloaded, total, 0);
     return false;
 }
 

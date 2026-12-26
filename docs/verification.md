@@ -3390,12 +3390,39 @@ after each but for the times, the program's path and the ports, the same
 files in each cache; and the same `/models/sse` events for a download and
 a removal (`model_status` downloading, `download_finished`,
 `models_reload`, `model_remove`). The router's earlier comparisons (18
-requests, the stream routes' 21) are still the same. Not yet: the
-download's progress events (`download_progress`: the port's downloads
-report no progress), a child that fails is told by its exit rather than
-by its report (the same `download_failed` event and state), and `-hf`'s
-draft sidecars (`mtp`, `dflash`, `eagle3`, `dspark`), which the port's
-downloads do not pull yet.
+requests, the stream routes' 21) are still the same. Not yet: a child
+that fails is told by its exit rather than by its report (the same
+`download_failed` event and state), and `-hf`'s draft sidecars (`mtp`,
+`dflash`, `eagle3`, `dspark`), which the port's downloads do not pull yet.
+
+Each file of a download child tells the router how far it is
+(server_download_progress): its start, its resume offset once the HEAD
+gives its size, its bytes every thousandth of the file (one update every
+100 ms per file at most, the first always), and its end; a file in the
+cache starts and ends at once. The C of the downloads writes those lines
+to the router's pipe itself (Goose cannot be called back from C, see the
+LoRA callbacks), and the router keeps each file's `done` and `total` in
+the entry's `progress`, by URL, and sends it as `download_progress`. The
+router's stop now cancels the transfer (is_cancelled: libcurl's progress
+function aborts it, no attempt follows), its partial file kept, so that a
+later `POST /models` resumes it; `POST /models/unload` of a model that is
+downloading stops it so, the request waiting for the download's end, and
+`?wait=1` waits until an unloaded instance is down. The list is reloaded
+after a download only by the routes that look a model up as llama.cpp's
+get_meta and get_all_meta do (`GET /models`, `/models/load`,
+`/models/unload`, the requests passed on, the stream routes of a known
+conversation), not by `POST` and `DELETE /models` or `/models/sse`: a
+`POST /models` after a paused download sent a `models_reload` of its own.
+Compared with llama-server's router through a Hub of one repository
+served locally (`HF_ENDPOINT`, LFM2.5 230M Q4_K_M at 20 MB/s, ranges
+answered; this machine's llama-server has no TLS): a download, the same
+`/models/sse` events, the same 86 `download_progress` and the same `GET
+/models`; a download paused at about 20 MB by `/models/unload` and
+resumed by another `POST /models`, the same events but for the byte at
+which each stopped, the same responses, a partial file kept in each, the
+same `GET /models`. DELETE's 13 steps, POST's 12, the SSE events, the
+router's 18 requests and the stream routes' 21 are still the same (but
+for a child's port).
 
 A child's log reaches the router as it is written: every program now
 writes stderr unbuffered, as llama.cpp's logger flushes each message, where

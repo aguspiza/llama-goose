@@ -327,6 +327,9 @@ int64_t proc_reserve_stdout(void) {
 }
 
 // A line to the router (notify_to_router).
+// The router's pipe, as a FILE *, for the C that writes to it itself (the downloads' progress).
+uint64_t proc_cmd_file(void) { return (uint64_t) (uintptr_t) lg_cmd_out; }
+
 void proc_cmd_write(lg_text s) {
     if (!lg_cmd_out) return;
     fwrite(s.data, 1, (size_t) s.len, lg_cmd_out);
