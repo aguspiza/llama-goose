@@ -401,6 +401,107 @@ fn kl_divergence(c: context::Context&, m: model::Model&, path: const u8[:], n_ba
     write_stdout(line);
 }
 
+// softmax: each probability in float, the sum in double
+fn prob_of(logits: const f32[:], tok: i32) -> f32 {
+    var max_logit = logits[0];
+    for l in logits { max_logit = max(max_logit, l); }
+    var sum_exp: f64 = 0.0;
+    for l in logits { let e: f32 = exp(l - max_logit); sum_exp += e; }
+    let e: f32 = exp(logits[tok] - max_logit);
+    return (e / sum_exp) as f32;
+}
+
+// perplexity_v2 (--ppl-stride): windows of the context's size every stride tokens, each token
+// output, the last stride of each scored; no BOS (llama.cpp sets it after the decode, and restores it)
+fn perplexity_v2(c: context::Context&, m: model::Model&, text: const u8[:], stride: i64, n_batch: i64, n_chunks: i64, output_type: i64) {
+    write_stderr("perplexity_v2: tokenizing the input ..\n");
+    var tokens: i32[>..] = [];
+    vocab::tokenize(text, true, false, tokens);
+    let n_ctx = c.n_ctx;
+    if tokens.len < 2 * n_ctx {
+        write_stderr(str("perplexity_v2: you need at least ", 2 * n_ctx, " tokens to evaluate perplexity with a context of ", n_ctx, "\n"));
+        write_stderr(str("perplexity_v2: the data file you provided tokenizes to only ", tokens.len, " tokens\n"));
+        return;
+    }
+    let calc_chunk = n_ctx;
+    write_stderr(str("perplexity_v2: have ", tokens.len, " tokens. Calculation chunk = ", calc_chunk, "\n"));
+    if tokens.len <= calc_chunk {
+        write_stderr(str("perplexity_v2: there are only ", tokens.len, " tokens, this is not enough for a context size of ", n_ctx, " and stride ", stride, "\n"));
+        return;
+    }
+    let n_chunk_max = (tokens.len - calc_chunk + stride - 1) / stride;
+    let n_chunk = if n_chunks < 0 { n_chunk_max } else { min(n_chunks, n_chunk_max) };
+    let n_vocab = vocab::n_tokens();
+    var count = 0;
+    var nll: f64 = 0.0;
+    let n_seq = max(1, n_batch / n_ctx);
+    write_stderr(str("perplexity_v2: computing over ", n_chunk, " chunks, n_ctx=", n_ctx, ", batch_size=", n_batch, ", n_seq=", n_seq, "\n"));
+    var logits: f32[>..] = [];
+    var all: f32[>..] = [];
+    var batch: i32[>..] = [];
+    var outputs: i32[>..] = [];
+    var line: u8[>..] = [];
+    for i in n_chunk {
+        // a window larger than a sequence's cells (several sequences, each its own cells): llama.cpp's
+        // decode fails, and perplexity_v2 returns without a word
+        guard calc_chunk <= c.n_ctx_seq else { return; }
+        let start = i * stride;
+        let end = start + calc_chunk;
+        let num_batches = (calc_chunk + n_batch - 1) / n_batch;
+        let t0 = clock();
+        context::clear(c);
+        all.clear();
+        for j in num_batches {
+            let batch_start = start + j * n_batch;
+            let batch_size = min(end - batch_start, n_batch);
+            batch.clear();
+            outputs.clear();
+            for k in batch_size { batch.push(tokens[batch_start + k]); outputs.push(k as i32); }
+            context::decode(c, m, batch, logits, outputs);
+            all.append(logits);
+        }
+        if i == 0 {
+            let t_total = (clock() - t0) as f32;
+            line.clear();
+            format(line, "perplexity_v2: ");
+            fixed(line, t_total, 2);
+            format(line, " seconds per pass - ETA ");
+            write_stderr(line);
+            var total_seconds = (t_total * n_chunk) as! i64;
+            line.clear();
+            if total_seconds >= 60 * 60 {
+                format(line, total_seconds / (60 * 60), " hours ");
+                total_seconds = total_seconds % (60 * 60);
+            }
+            fixed(line, total_seconds as f64 / 60.0, 2);
+            format(line, " minutes\n");
+            write_stdout(line);
+        }
+        for j in n_ctx - stride - 1..n_ctx - 1 {
+            let prob = prob_of(all[j * n_vocab..(j + 1) * n_vocab], tokens[start + j + 1]);
+            let lp: f32 = log(prob);
+            nll += -lp;
+            count++;
+        }
+        line.clear();
+        if output_type == 0 {
+            format(line, "[", i + 1, "]");
+            fixed(line, exp(nll / count), 4);
+            line.push(',');
+        } else {
+            let at = str(i * stride);
+            for _ in max(0, 8 - at.len) { line.push(' '); }
+            line.append(at);
+            line.append("  ");
+            fixed(line, exp(nll / count), 4);
+            line.push('\n');
+        }
+        write_stdout(line);
+        flush_stdout();
+    }
+    write_stdout("\n");
+}
+
 fn main() {
     let args = console::utf8_args();
     arg::params.n_ctx = 512;
@@ -416,6 +517,13 @@ fn main() {
     let n_batch = min(p.n_batch, n_seq * n_ctx);
     if !(n_batch < n_ctx || n_batch % n_ctx == 0) { abort("GGML_ASSERT(n_batch < n_ctx || n_batch % n_ctx == 0) failed"); }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
+    // the strided perplexity's context: half a stride more
+    var n_ctx_total = n_seq * n_ctx;
+    if p.ppl_stride > 0 {
+        write_stderr(str("Will perform strided perplexity calculation -> adjusting context size from ", n_ctx_total, " to ",
+                         n_ctx_total + p.ppl_stride / 2, "\n"));
+        n_ctx_total += p.ppl_stride / 2;
+    }
     let n_chunks = p.n_chunks;
 
     var m = model::Model { .. };
@@ -442,7 +550,7 @@ fn main() {
     let add_bos = vocab::add_bos;
     assert(!vocab::add_eos);
 
-    context::init(c, m, n_seq * n_ctx);
+    context::init(c, m, n_ctx_total);
     // the control vectors (common_init_from_params), without them if they cannot be, nor the adapters
     if cvec::apply(m) { adapters::apply(); }
 
@@ -451,6 +559,12 @@ fn main() {
     fn stop_workers() {
         for w in workers { qput(Row { i: -1, tok: 0, mode: 0, logits: [], base: [] }); }
         for w in workers { thread_wait(w); }
+    }
+    if p.ppl_stride > 0 {
+        perplexity_v2(c, m, text, p.ppl_stride, n_batch, n_chunks, p.ppl_output_type);
+        stop_workers();
+        write_stdout("\n");        // main's LOG after the results
+        return;
     }
     if p.kl_divergence {
         kl_divergence(c, m, p.logits_file, n_batch, n_chunks, add_bos);
@@ -602,9 +716,25 @@ fn main() {
             }
             count += n_ctx - first - 1;
             line.clear();
-            format(line, "[", i + seq + 1, "]");
-            fixed(line, exp(nll / count), 4);
-            line.push(',');
+            if p.ppl_output_type == 0 {
+                format(line, "[", i + seq + 1, "]");
+                fixed(line, exp(nll / count), 4);
+                line.push(',');
+            } else {
+                let av = nll / count;
+                var av2 = nll2 / count - av * av;
+                if av2 > 0.0 { av2 = sqrt(av2 / (count - 1)); }
+                let at = str(i * n_ctx);
+                for _ in max(0, 8 - at.len) { line.push(' '); }
+                line.append(at);
+                line.append("  ");
+                fixed(line, exp(nll / count), 4);
+                line.append("  ");
+                number::fmt_f(line, 4, 6, av);
+                line.append("  ");
+                number::fmt_f(line, 4, 6, av2);
+                line.push('\n');
+            }
             write_stdout(line);
         }
         flush_stdout();

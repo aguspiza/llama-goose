@@ -1756,6 +1756,20 @@ than 100 rows (no statistics), each program reading the other's file, and
 no file, a file of another kind and one that is missing (their errors);
 Qwen3's KL against its own base, the same.
 
+`--ppl-stride N` is perplexity_v2: the context half a stride larger,
+windows of the context's size every N tokens, each token output and the
+last N of each scored by a float softmax and a float log; no BOS (llama.cpp
+sets it after the decode and restores it before scoring). A window larger
+than a sequence's cells (several sequences of their own cells, with a
+`-b` above `-c`) fails llama.cpp's decode, and perplexity_v2 returns
+without a word; the port does the same. `--ppl-output-type 1` prints a
+line per chunk, its position and perplexity (with the mean and deviation
+of the log-likelihood in the default mode). Compared with
+llama-perplexity (LFM2.5 230M Q4_K_M and Qwen3 0.6B, the README): strides
+of 64, 32 and 50 with `-b` 256, 128 and 100 (one or several batches a
+window), output type 1 in both modes, a window that does not fit and a
+text too short: the same stdout but for the ETA's time.
+
 `tools/perplexity` is llama-perplexity's default mode. Over the first chunks of llama.cpp's README at `-c 512`, with
 `-b 512` and `-b 128`, it prints the same perplexities as llama-perplexity
 for all three architectures. It scores the logits on a pool of Goose

@@ -89,6 +89,8 @@ root struct Params {
     n_keep: i64 = 0,
     n_chunks: i64 = -1,
     kl_divergence: bool = false,     // perplexity's --kl-divergence
+    ppl_stride: i64 = 0,             // --ppl-stride: the strided perplexity (perplexity_v2)
+    ppl_output_type: i64 = 0,        // --ppl-output-type
     logits_file: u8[>..] = [],       // --kl-divergence-base: the base model's log-probabilities
     n_parallel: i64 = 1,
     n_sequences: i64 = 1,
@@ -832,6 +834,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
         IgnoreEos => { params.sampling.ignore_eos = true; },
         KlDivergence => { params.kl_divergence = true; },
+        PplStride => { params.ppl_stride = n; },
+        PplOutputType => { params.ppl_output_type = n; },
         SaveAllLogits => { params.logits_file.clear(); params.logits_file.append(v); },
         OverrideKv => {
             var items: u8[>..] = [];
