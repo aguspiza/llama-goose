@@ -9041,7 +9041,7 @@ fn load_target(resume: bool) {
     n_ctx_cfg = n_ctx_fit;
     model::load_reporting(m, model_path, text_progress);
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr(str("srv    load_model: failed to create_context with model '", model_path, "'\n"));
         write_stderr("srv          main: exiting due to model loading error\n");

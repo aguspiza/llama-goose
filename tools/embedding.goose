@@ -84,7 +84,7 @@ fn main() {
     model::n_gpu_layers = p.n_gpu_layers;
     model::load(m, p.model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         // (llama.cpp's program goes on with no context and crashes)
         exit(1);

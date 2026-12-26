@@ -93,7 +93,11 @@ fn get_memory(c: context::Context&, path: const u8[:], dev: Mem&, host: Mem&) {
     hp_ngl = m.hp.n_layer;
     hp_nct = m.hp.n_ctx_train;
     hp_nex = m.hp.n_expert;
-    let mem = context::measure(c, m, if cur_ctx > 0 { cur_ctx } else { hp_nct });
+    // llama_init_from_model's checks, on the context made to measure (a quantized V turns flash attention on)
+    var probe = c;
+    measure_failed = !context::init_checks(probe, m, false);
+    guard !measure_failed else { model::free(m); return; }
+    let mem = context::measure(probe, m, if cur_ctx > 0 { cur_ctx } else { hp_nct });
     host = Mem { total: llama::host_memory_total(), model: mem.host_model, context: mem.host_context, compute: mem.host_compute };
     nd = if m.gpu >= 0 { 1 } else { 0 };
     dev = Mem { .. };
@@ -133,7 +137,10 @@ fn measure_rows(c: context::Context&, path: const u8[:], n_ctx: i64, rows: conte
     llama::quiet = was_quiet;
     let n_ctx_train = m.hp.n_ctx_train as i64;
     let n = if n_ctx > 0 { n_ctx } else { n_ctx_train };
-    let mem = context::measure(c, m, n);
+    // the context as llama_init_from_model makes it (a quantized V turns flash attention on)
+    var probe = c;
+    context::init_checks(probe, m, false);
+    let mem = context::measure(probe, m, n);
     rows.clear();
     if m.gpu >= 0 {
         let gd = ggml::dev_get(m.gpu);
@@ -277,6 +284,7 @@ struct Ngl {
 // Why the fit stopped: common_params_fit_exception's message (kind 1, a
 // warning) or a runtime_error's (kind 2, an error).
 var fail_kind = 0;
+var measure_failed = false;     // the context to measure was not made (llama_init_from_model's checks)
 var fail_msg: u8[>..] = [];
 
 fn fail(kind: i64, msg: const u8[:]) -> bool {
@@ -353,6 +361,7 @@ fn fit_impl(c: context::Context&, path: const u8[:]) -> bool {
     var full = Mem { .. };
     var host = Mem { .. };
     get_memory(c, path, full, host);
+    guard !measure_failed else { return fail(2, "failed to create llama_context from model"); }
     let n_ctx_max = min(hp_nct * n_streams, FULL);
     let n_ctx_min_total = min(min_ctx * n_streams, FULL);
     if n_ctx_auto {

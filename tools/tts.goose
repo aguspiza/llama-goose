@@ -82,7 +82,7 @@ fn main() {
         n_batch = p.n_ubatch;
     }
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr("failed to init model/context\n");
         exit(1);

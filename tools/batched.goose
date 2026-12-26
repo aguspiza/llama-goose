@@ -59,6 +59,7 @@ fn main() {
     c.unified = kv_unified;
     c.n_seq_max = n_parallel;
     c.n_ubatch = n_ubatch;
+    if !context::init_checks(c, m) { write_stderr("main: error: failed to create the llama_context\n"); exit(1); }
     context::init(c, m, n_kv_req);
     write_stderr(str("\nmain: n_predict = ", n_predict, ", n_ctx = ", c.n_ctx, ", n_batch = ", n_batch,
                      ", n_parallel = ", n_parallel, ", n_kv_req = ", n_kv_req, "\n"));

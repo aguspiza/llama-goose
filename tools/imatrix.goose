@@ -1849,7 +1849,7 @@ fn main() {
     let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr("main : failed to init\n");
         exit(1);

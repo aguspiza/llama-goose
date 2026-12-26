@@ -59,6 +59,7 @@ fn main() {
     c.n_threads = n_threads;
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
+    if !context::init_checks(c, m) { write_stderr("main: error: failed to create the llama_context\n"); exit(1); }
     context::init(c, m, n_ctx);
     let n_vocab = vocab::n_tokens();
     let n_kv_max = c.n_ctx;

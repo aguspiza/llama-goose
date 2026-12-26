@@ -26,6 +26,14 @@ fn load(m: model::Model&) -> bool {
     return true;
 }
 
+// llama_init_from_model's checks, when the adapters are loaded: a context it
+// does not make has its error twice, from common_init_result and from
+// common_init_from_params (the caller writes the second)
+fn context_ok(c: context::Context&, m: model::Model&) -> bool {
+    guard context::init_checks(c, m) else { no_context(); return false; }
+    return true;
+}
+
 // llama_init's error then: the context it does not make.
 fn no_context() {
     write_stderr(str("cmn  common_init_: failed to create context with model '", arg::params.model_path, "'\n"));

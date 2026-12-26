@@ -82,7 +82,7 @@ fn main() {
     }
     model::load(m, model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr("llama_perplexity: failed to create context\n");
         exit(1);

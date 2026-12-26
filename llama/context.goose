@@ -46,12 +46,19 @@ struct Context {
     n_ctx: i64,                  // the cells of all the streams (llama_n_ctx)
     n_ctx_seq: i64,              // those of one stream: the context of a sequence (llama_n_ctx_seq)
     n_threads: i32 = 0,          // 0: llama::default_threads()
+    type_k: i32 = 1,             // the cache's ggml types (-ctk, -ctv), f16 by default
+    type_v: i32 = 1,
     kv_ctx: ggml::Ctx,
     kv_buf: ggml::Buffer,
     kv_ctx_cpu: ggml::Ctx,       // with the model offloaded in part: the cache of the layers left on the CPU
     kv_buf_cpu: ggml::Buffer,
     k: ggml::Tensor[..512],      // per attention layer: [n_embd_k_gqa, n_ctx], f16, stream after stream
     v: ggml::Tensor[..512],
+    // a quantized cache's Hadamard rotations of each layer's K (with Q) and V (with the output), [n_rot, n_rot], f32
+    rot_k: ggml::Tensor[..512],
+    rot_v: ggml::Tensor[..512],
+    n_rot_k: i64[2] = [0; 2],    // of the base cache and the sliding-window one's (llama_kv_cache's n_rot_k, n_rot_v)
+    n_rot_v: i64[2] = [0; 2],
     r: ggml::Tensor[..512],      // per recurrent layer: its convolution's state, [n_embd_r, 1], f32
     s: ggml::Tensor[..512],      // and a gated delta net's, [n_embd_s, 1], f32
     p: ggml::Tensor[..512],      // qwen4exp's PLE layer: its convolution's history, [ple_conv_state, 1], f32
@@ -166,8 +173,8 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
     // the recurrent memory: a cell per sequence (llama_memory_recurrent's mem_size)
     rec_on = any_recurrent(m);
     rec::init(if rec_on { c.n_seq_max } else { 1 });
-    c.kv_ctx = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
-    c.kv_ctx_cpu = ggml::init((5 * n_layer + 1) * ggml::tensor_overhead(), true);
+    c.kv_ctx = ggml::init((7 * n_layer + 1) * ggml::tensor_overhead(), true);
+    c.kv_ctx_cpu = ggml::init((7 * n_layer + 1) * ggml::tensor_overhead(), true);
     // llama_kv_cache_iswa: the sliding-window layers keep their own cache, of the
     // cells their windows need, plus a ubatch's, padded to 256
     c.n_swa_cells = 0;
@@ -185,14 +192,14 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         let kctx = if m.gpu >= 0 && il < m.i_gpu_start { c.kv_ctx_cpu } else { c.kv_ctx };
         if model::has_kv(m.hp, il) {
             let n_cells = n_stream * (if c.n_swa_cells > 0 && m.hp.is_swa[il] { c.n_swa_cells } else { c.n_ctx_seq });
-            k = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, model::n_embd_k_gqa(m.hp, il), n_cells);
+            k = ggml::new_tensor_2d(kctx, c.type_k, model::n_embd_k_gqa(m.hp, il), n_cells);
             ggml::set_name(k, str("cache_k_l", il));
             // MLA: the values are a view of the keys
             // deepseek4's raw cache: keys only, the values the same (dsv4_make_k_only)
             if !model::is_mla(m.hp) && m.hp.arch != model::Arch.Deepseek4 && m.hp.arch != model::Arch.Deepseek41 {
                 // transposed, every layer's as wide as the widest ([TAG_V_CACHE_VARIABLE])
                 let n_embd_v = if c.v_trans { n_embd_v_gqa_max(m.hp) } else { model::n_embd_v_gqa(m.hp, il) };
-                v = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_embd_v, n_cells);
+                v = ggml::new_tensor_2d(kctx, c.type_v, n_embd_v, n_cells);
                 ggml::set_name(v, str("cache_v_l", il));
             }
         }
@@ -229,7 +236,7 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             c.ds_csa_cells = pad_to(max(1, (c.n_ctx_seq + 1) / 2), 256);
             c.ds_hca_cells = pad_to(max(1, c.n_ctx_seq), 256);
             let ratio = m.hp.compress_ratios[il] as i64;
-            ck = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, row, ns * (if ratio == 2 { c.ds_csa_cells } else { c.ds_hca_cells }));
+            ck = ggml::new_tensor_2d(kctx, c.type_k, row, ns * (if ratio == 2 { c.ds_csa_cells } else { c.ds_hca_cells }));
             skv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, ratio * ns);
             ssc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, ratio * ns);
         }
@@ -241,14 +248,15 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
             let ratio = m.hp.compress_ratios[il];
             if ratio == 4 {
                 let n_idx = m.hp.indexer_head_size as i64;
-                ck = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, d, ns * c.ds_csa_cells);
-                lk = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_idx, ns * c.ds_csa_cells);
+                // the compressed caches and the indexer's: K's type (llama_kv_cache_dsv4's sub-caches)
+                ck = ggml::new_tensor_2d(kctx, c.type_k, d, ns * c.ds_csa_cells);
+                lk = ggml::new_tensor_2d(kctx, c.type_k, n_idx, ns * c.ds_csa_cells);
                 skv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * d, 8 * ns);
                 ssc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * d, 8 * ns);
                 lkv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * n_idx, 8 * ns);
                 lsc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, 2 * n_idx, 8 * ns);
             } else if ratio == 128 {
-                ck = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, d, ns * c.ds_hca_cells);
+                ck = ggml::new_tensor_2d(kctx, c.type_k, d, ns * c.ds_hca_cells);
                 skv = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, 128 * ns);
                 ssc = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, d, 128 * ns);
             }
@@ -264,12 +272,13 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
         if m.hp.indexer_top_k > 0 && m.hp.indexer_full[il] && !m.hp.is_recr[il] {
             // a k-pool indexer's rows: the token's parts and the pooled key side by side
             let n_row = m.hp.indexer_head_size * (if m.hp.indexer_kpool > 0 { m.hp.indexer_kpool_row } else { 1 });
-            k_lid = ggml::new_tensor_2d(kctx, ggml::TYPE_F16, n_row, n_stream * c.n_ctx_seq);
+            k_lid = ggml::new_tensor_2d(kctx, c.type_k, n_row, n_stream * c.n_ctx_seq);
             ggml::set_name(k_lid, str("cache_k_l", il));
         }
         c.k_lid.push(k_lid);
     }
     // the indexer keys' rotation (lid_k_hdmd): 64 doubled while it divides the head
+    make_rotations(c, m);
     c.lid_rot = ggml::NONE;
     if m.hp.indexer_top_k > 0 && model::lid_k_hdmd(m.hp) {
         let n = lid_rot_size(m.hp.indexer_head_size);
@@ -279,12 +288,88 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
     kv_on = has_attn_cache(c, m);
 }
 
-// The indexer keys' rotation into its tensor (after the cache's buffers are cleared).
+// The indexer keys' rotation into its tensor (after the cache's buffers are cleared),
+// and the quantized cache's
 fn set_lid_rot(c: Context&) {
-    guard c.lid_rot.p != 0 else { return; }
     var rot: f32[>..] = [];
-    gen_hadamard(ggml::ne(c.lid_rot, 0), rot);
-    ggml::backend_set_f32(c.lid_rot, rot);
+    if c.lid_rot.p != 0 {
+        gen_hadamard(ggml::ne(c.lid_rot, 0), rot);
+        ggml::backend_set_f32(c.lid_rot, rot);
+    }
+    for t in c.rot_k { if t.p != 0 { gen_hadamard(ggml::ne(t, 0), rot); ggml::backend_set_f32(t, rot); } }
+    for t in c.rot_v { if t.p != 0 { gen_hadamard(ggml::ne(t, 0), rot); ggml::backend_set_f32(t, rot); } }
+}
+
+// llama_kv_cache's attention rotation, for the base cache and the sliding-window
+// layers' own: with a quantized K (V), a Walsh-Hadamard rotation of each head's
+// keys and queries (values and output) in blocks of n_rot, 64 doubled while it
+// divides the heads (64 for V), when every layer's heads are of one size, a
+// multiple of 64; not with LLAMA_ATTN_ROT_DISABLE.
+fn make_rotations(c: Context&, m: model::Model&) {
+    let hp .= m.hp;
+    let n_layer = hp.n_layer as i64;
+    c.rot_k.clear();
+    c.rot_v.clear();
+    for il in n_layer { c.rot_k.push(ggml::NONE); c.rot_v.push(ggml::NONE); }
+    var env_v: u8[>..] = [];
+    var disable = false;
+    if env("LLAMA_ATTN_ROT_DISABLE", env_v) {
+        let v, ok = parse_int(env_v);        // atoi: a number, else 0
+        disable = ok && v != 0;
+    }
+    // (llama.cpp's info line: "attention rotation force disabled (LLAMA_ATTN_ROT_DISABLE)")
+    let mla = model::is_mla(hp);
+    for g in 2 {
+        // the layers of this cache: the sliding-window ones in the second when they have their own
+        let swa = g == 1;
+        guard !swa || c.n_swa_cells > 0 else { c.n_rot_k[g] = 0; c.n_rot_v[g] = 0; continue; }
+        var head_k_all = 0;
+        var head_v_all = 0;
+        var any = false;
+        for il in n_layer {
+            guard model::has_kv(hp, il) && hp.kv_source[il] == il && (c.n_swa_cells > 0 && hp.is_swa[il]) == swa else { continue; }
+            any = true;
+            let hk = model::head_k(hp, il);
+            if head_k_all == 0 { head_k_all = hk; } else if head_k_all > 0 && head_k_all != hk { head_k_all = -1; }
+            if !mla {
+                let hv = model::head_v(hp, il);
+                if head_v_all == 0 { head_v_all = hv; } else if head_v_all > 0 && head_v_all != hv { head_v_all = -1; }
+            }
+        }
+        var n_rot_k = 0;
+        var n_rot_v = 0;
+        if any && !disable {
+            if head_k_all > 0 && ggml::is_quantized(c.type_k) && hp.n_embd_head_k % 64 == 0 {
+                n_rot_k = 64;
+                while head_k_all % (2 * n_rot_k) == 0 { n_rot_k *= 2; }
+            }
+            if head_v_all > 0 && ggml::is_quantized(c.type_v) && hp.n_embd_head_v % 64 == 0 { n_rot_v = 64; }
+        }
+        c.n_rot_k[g] = n_rot_k;
+        c.n_rot_v[g] = n_rot_v;
+        for il in n_layer {
+            guard model::has_kv(hp, il) && hp.kv_source[il] == il && (c.n_swa_cells > 0 && hp.is_swa[il]) == swa else { continue; }
+            let kctx = if m.gpu >= 0 && il < m.i_gpu_start { c.kv_ctx_cpu } else { c.kv_ctx };
+            if n_rot_k > 0 && c.k[il].p != 0 {
+                c.rot_k[il] = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, n_rot_k, n_rot_k);
+                ggml::set_name(c.rot_k[il], str("cache_k_rot_l", il));
+            }
+            if n_rot_v > 0 && c.v[il].p != 0 {
+                c.rot_v[il] = ggml::new_tensor_2d(kctx, ggml::TYPE_F32, n_rot_v, n_rot_v);
+                ggml::set_name(c.rot_v[il], str("cache_v_rot_l", il));
+            }
+        }
+    }
+}
+
+// llama_mul_mat_hadamard: cur rotated in blocks of the rotation's size
+fn mul_mat_hadamard(ctx: ggml::Ctx, cur: ggml::Tensor, rot: ggml::Tensor) -> ggml::Tensor {
+    let n = ggml::ne(rot, 0);
+    var res = if !ggml::is_contiguous(cur) { ggml::cont_2d(ctx, cur, n, ggml::nelements(cur) / n) }
+              else { ggml::reshape_2d(ctx, cur, n, ggml::nelements(cur) / n) };
+    res = ggml::mul_mat(ctx, rot, res);
+    ggml::mul_mat_set_hint(res, ggml::HINT_SRC0_IS_HADAMARD);
+    return ggml::reshape_4d(ctx, res, ggml::ne(cur, 0), ggml::ne(cur, 1), ggml::ne(cur, 2), ggml::ne(cur, 3));
 }
 
 fn lid_rot_size(head: i64) -> i64 {
@@ -352,6 +437,58 @@ fn warn_v_padding(c: Context&, m: model::Model&) {
 
 fn hy4_needs_unified(c: Context&, m: model::Model&) -> bool {
     return m.hp.arch == model::Arch.HyV4Flash && !c.unified && c.n_seq_max > 1;
+}
+
+// llama_init_from_model's checks of the cache's types, false (after its
+// error) when it makes no context: MLA's one cache needs K's type for V;
+// a quantized V needs flash attention (auto turns it on); a quantized
+// type's block must divide the heads it stores.
+fn init_checks(c: Context&, m: model::Model&, warn: bool = true) -> bool {
+    let hp .= m.hp;
+    // grok: no flash attention, before the checks that need it (fit's measures write no warnings)
+    if hp.arch == model::Arch.Grok && (c.flash_attn || c.flash_attn_auto) {
+        if warn { write_stderr("llama_init_from_model: flash_attn is not compatible with Grok - forcing off\n"); }
+        c.flash_attn = false;
+        c.flash_attn_auto = false;
+        c.v_trans = true;
+    }
+    let tk = ffi::cstr(ggml::type_name(c.type_k));
+    let tv = ffi::cstr(ggml::type_name(c.type_v));
+    if (model::is_mla(hp) || hp.arch == model::Arch.Deepseek4 || hp.arch == model::Arch.Deepseek41) && c.type_k != c.type_v {
+        write_stderr(str("llama_init_from_model: model does not support different K (", tk, ") and V (", tv, ") cache types\n"));
+        return false;
+    }
+    if ggml::is_quantized(c.type_v) && !(c.flash_attn && !c.flash_attn_auto) {
+        if c.flash_attn_auto {
+            // (with llama.cpp's info line "enabling flash_attn since it is required for quantized V cache")
+            c.flash_attn = true;
+            c.flash_attn_auto = false;
+            c.v_trans = false;
+        } else {
+            write_stderr("llama_init_from_model: quantized V cache requires flash_attn to be enabled\n");
+            return false;
+        }
+    }
+    let fa_on = c.flash_attn || c.flash_attn_auto;
+    if fa_on && ggml::is_quantized(c.type_k) {
+        let bs = ggml::blck_size(c.type_k);
+        for il in hp.n_layer as i64 {
+            if model::head_k(hp, il) % bs != 0 {
+                write_stderr(str("llama_init_from_model: K cache type ", tk, " with block size ", bs, " does not divide n_embd_head_k=", model::head_k(hp, il), "\n"));
+                return false;
+            }
+        }
+    }
+    if fa_on && ggml::is_quantized(c.type_v) {
+        let bs = ggml::blck_size(c.type_v);
+        for il in hp.n_layer as i64 {
+            if model::head_v(hp, il) % bs != 0 {
+                write_stderr(str("llama_init_from_model: V cache type ", tv, " with block size ", bs, " does not divide n_embd_head_v=", model::head_v(hp, il), "\n"));
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 // n_ctx 0: the model's trained context (llama_context's default).
@@ -1411,6 +1548,37 @@ fn build_kqv(b: Build&, m: model::Model&, c: Context&, il: i64,
              n_kv_max: i64 = -1, bias: ggml::Tensor = ggml::NONE, bias_idxs: ggml::Tensor = ggml::NONE,
              rows_in: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     if b.no_cache { return build_kqv_no_cache(b, m, c, il, q, k_cur, v_cur, kq_scale, kq_b, sinks, v_mla); }
+    // a quantized cache's rotations (build_attn): Q and K by K's, V by V's, the output back by V's
+    // (by K's with MLA, whose values are the keys)
+    // (not by MLA's input without a sliding window, llm_graph_input_attn_k, nor DSA's: their build_attn has none)
+    let src = m.hp.kv_source[il];
+    let mla_src = src < c.v.len && c.v[src].p == 0;
+    let rotates = !(mla_src && c.n_swa_cells == 0) && m.hp.indexer_top_k == 0;
+    let krot = if rotates && src < c.rot_k.len { c.rot_k[src] } else { ggml::NONE };
+    let vrot = if rotates && src < c.rot_v.len { c.rot_v[src] } else { ggml::NONE };
+    guard krot.p != 0 || vrot.p != 0 else {
+        return build_kqv_cached(b, m, c, il, q, k_cur, v_cur, kq_scale, kq_b, sinks, v_mla, mask_in, n_kv_max, bias, bias_idxs, rows_in);
+    }
+    let ctx = b.ctx;
+    var qr = q;
+    var kr = k_cur;
+    var vr = v_cur;
+    if krot.p != 0 {
+        qr = mul_mat_hadamard(ctx, qr, krot);
+        if kr.p != 0 { kr = mul_mat_hadamard(ctx, kr, krot); }
+    }
+    if vrot.p != 0 && vr.p != 0 { vr = mul_mat_hadamard(ctx, vr, vrot); }
+    var cur = build_kqv_cached(b, m, c, il, qr, kr, vr, kq_scale, kq_b, sinks, v_mla, mask_in, n_kv_max, bias, bias_idxs, rows_in);
+    let mla = c.v[src].p == 0;
+    let orot = if mla { krot } else { vrot };
+    if orot.p != 0 { cur = mul_mat_hadamard(ctx, cur, orot); }
+    return cur;
+}
+
+fn build_kqv_cached(b: Build&, m: model::Model&, c: Context&, il: i64,
+                    q: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
+                    kq_b: ggml::Tensor, sinks: ggml::Tensor, v_mla: ggml::Tensor, mask_in: ggml::Tensor,
+                    n_kv_max: i64, bias: ggml::Tensor, bias_idxs: ggml::Tensor, rows_in: ggml::Tensor) -> ggml::Tensor {
     let hp .= m.hp;
     let ctx = b.ctx;
     let n_embd_k = model::n_embd_k_gqa(hp, il);
@@ -7984,7 +8152,22 @@ fn ds41_attention(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cu
                 ds41_kkey.push(key);
                 ds41_kval.push(comp_k);
             }
-            if ns == 1 && nt > 1 { raw_k = ggml::repeat_4d(ctx, raw_k, d, 1, n_raw, nt); }
+            if ns == 1 && nt > 1 {
+                if ggml::is_quantized(ggml::tensor_type(raw_k)) {
+                    // no REPEAT kernel for quantized types: byte-exact copies by doubling concats
+                    var rep = ggml::NONE;
+                    var pw = raw_k;
+                    var n = nt;
+                    while n > 0 {
+                        if (n & 1) != 0 { rep = if rep.p != 0 { ggml::concat(ctx, rep, pw, 3) } else { pw }; }
+                        if n > 1 { pw = ggml::concat(ctx, pw, pw, 3); }
+                        n >>= 1;
+                    }
+                    raw_k = rep;
+                } else {
+                    raw_k = ggml::repeat_4d(ctx, raw_k, d, 1, n_raw, nt);
+                }
+            }
             let k_all = ggml::concat(ctx, raw_k, ds41_kval[slot], 2);
             if ds41_mask[topk_src].p == 0 {
                 var sel_mask = ggml::get_rows(ctx, ggml::reshape_3d(ctx, mask_c, 1, n_comp, nt), sel);
@@ -12649,8 +12832,8 @@ fn kv_state_write(c: Context&, m: model::Model&, kind: i64, s: i64, partial: boo
         cell_runs(idxs, runs);
         put_le(out, if c.v_trans { 1 } else { 0 }, 4);
         put_le(out, layers.len, 4);
-        put_le(out, 0, 4);   // n_rot_k, n_rot_v: the cache is F16, never rotated
-        put_le(out, 0, 4);
+        put_le(out, c.n_rot_k[kind], 4);    // the rotations of a quantized cache
+        put_le(out, c.n_rot_v[kind], 4);
         for kv in 2 {
             for il in layers {
                 let t = if kv == 0 { c.k[il] } else { c.v[il] };
@@ -12822,8 +13005,12 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
             write_stderr("state_read_data: incompatible V transposition\n");
             return false;
         }
-        guard n_rot_k == 0 && n_rot_v == 0 else {
-            write_stderr(str("state_read_data: incompatible key rotation (", n_rot_k, " instead of 0)\n"));
+        guard n_rot_k == c.n_rot_k[kind] else {
+            write_stderr(str("state_read_data: incompatible key rotation (", n_rot_k, " instead of ", c.n_rot_k[kind], ")\n"));
+            return false;
+        }
+        guard n_rot_v == c.n_rot_v[kind] else {
+            write_stderr(str("state_read_data: incompatible value rotation (", n_rot_v, " instead of ", c.n_rot_v[kind], ")\n"));
             return false;
         }
         for kv in 2 {
@@ -12832,7 +13019,7 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
                 guard t.p != 0 else { continue; }
                 let typ = ggml::tensor_type(t);
                 guard get_le(data, at, 4, v) && v == typ else {
-                    write_stderr(str("state_read_data: mismatched ", if kv == 0 { "key" } else { "value" }, " type (", v, " != ", typ, ", layer ", il, ")\n"));
+                    write_stderr(str("state_read_data: mismatched ", if kv == 0 { "key" } else { "value" }, " type (", typ, " != ", v, ", layer ", il, ")\n"));
                     return false;
                 }
                 if kv == 1 && c.v_trans {
@@ -13034,9 +13221,14 @@ fn state_load(c: Context&, m: model::Model&, data: const u8[:], tokens: i32[>..]
     let arch = data[at..at + arch_len];
     at += arch_len;
     guard arch == model::arch_name_of(m.hp.arch) else {
-        abort(str("wrong model arch: '", arch, "' instead of '", model::arch_name_of(m.hp.arch), "'"));
+        // state_read_data throws; llama_state_load_file catches it
+        write_stderr(str("llama_state_load_file: error loading session file: wrong model arch: '", arch, "' instead of '", model::arch_name_of(m.hp.arch), "'\n"));
+        return false;
     }
-    guard memory_state_read(c, m, -1, false, data, at) else { abort("failed to restore kv cache"); }
+    guard memory_state_read(c, m, -1, false, data, at) else {
+        write_stderr("llama_state_load_file: error loading session file: failed to restore kv cache\n");
+        return false;
+    }
     guard at - start == n_state else {
         write_stderr(str("llama_state_load_file: did not read all of the session file data! size ", n_state, ", got ", at - start, "\n"));
         return false;
@@ -13176,8 +13368,8 @@ fn memory_layout_write(c: Context&, m: model::Model&, out: u8[>..]&) {
             put_le(out, if iswa_base { 0 } else { swa_type }, 4);
             put_le(out, if c.v_trans { 1 } else { 0 }, 4);
             put_le(out, layers.len, 4);
-            put_le(out, 0, 4);   // n_rot_k, n_rot_v
-            put_le(out, 0, 4);
+            put_le(out, c.n_rot_k[kind], 4);    // n_rot_k, n_rot_v
+            put_le(out, c.n_rot_v[kind], 4);
             for kv in 2 {
                 for il in layers {
                     let t = if kv == 0 { c.k[il] } else { c.v[il] };

@@ -1079,6 +1079,45 @@ disk, one loaded back, and a short one, also with `--cache-disk-max-size`
 without `--metrics` nor `--props`, whose 501s are the same. All the same,
 the disk files too.
 
+### The KV cache's types (-ctk, -ctv)
+
+`-ctk` and `-ctv` take llama.cpp's cache types (f32, f16, bf16, q8_0,
+q4_0, q4_1, iq4_nl, q5_0, q5_1; not f8_e4m3, whose per-layer scales are
+not ported), for the cache, for deepseek4's compressed caches and for
+the DSA indexer's, as llama.cpp's sub-caches take `type_k`.
+`llama_init_from_model`'s checks are ported (`context::init_checks`,
+before the context is made, and in `--fit`'s measure): MLA needs K's
+type for V; a quantized V needs flash attention (`auto` turns it on);
+grok turns flash attention off first; a quantized type's block must
+divide the heads. A context they refuse gives llama.cpp's errors, and
+`failed to create context` twice as `common_init` writes it. A quantized
+cache rotates (llama_kv_cache's attention rotation, `LLAMA_ATTN_ROT_DISABLE`
+off): with a quantized K, a Walsh-Hadamard matrix of 64 doubled while it
+divides the heads, by which Q and K are multiplied before the cache;
+with a quantized V, one of 64 for V and back for the output; per cache
+(the sliding-window layers' own apart), each layer's matrix in its
+cache's buffer, the product with ggml's `GGML_HINT_SRC0_IS_HADAMARD`. As
+in llama.cpp, MLA's attention without a sliding window and DSA's do not
+rotate. The session files carry the rotations (`n_rot_k`, `n_rot_v`), and
+a file of another type is refused as llama.cpp refuses it, with its
+error and the program going on (it aborted before). Deepseek41's raw keys
+repeated over the tokens use doubling concats when quantized, as
+llama.cpp's (no REPEAT kernel for them).
+
+Compared with `llama-completion` (`scripts/compare-completion.sh`, 12 to
+40 tokens, greedy): Qwen3 0.6B with 9 sets (q8_0 both with `-fa on`, K
+alone, q4_0 both, V alone with `-fa auto`, V with `-fa off` (the error),
+q5_1 and iq4_nl, bf16 and f32, an unknown type, K with `-fa off`), gemma
+3 270M (sliding window), granite-4.0-h, mamba, gemma 2: the same; every
+tiny model of test-llama-archs with q8_0 both and `-fa on`: 165 of 170
+before the fixes above, then the 5 (grok, deepseek4 and 41) the same
+too, and with q4_0 grok and deepseek41 (deepseek4 not: below); a session written by llama-completion and read by
+the port, for Qwen3 and gemma 3, and one of another type refused alike.
+Not yet: the rotations of deepseek4's and minimax-m3's own attention
+builders (llama.cpp rotates their queries, keys and output too): with
+q8_0 their tiny models give llama.cpp's text, with q4_0 (deepseek4) and
+a q4_0 V (minimax-m3) not.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens

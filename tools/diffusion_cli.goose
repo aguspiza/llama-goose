@@ -315,6 +315,7 @@ fn main() {
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     let n_ctx = if p.n_ctx > 0 { p.n_ctx } else { m.hp.n_ctx_train as i64 };
     c.n_ubatch = min(min(n_ctx, p.n_batch), p.n_ubatch);
+    if !context::init_checks(c, m) { write_stderr("error: failed to create context\n"); exit(1); }
     context::init(c, m, n_ctx);
 
     // format_input_text: the prompt through the model's chat template, unless --no-chat-template...

@@ -40,6 +40,22 @@ fn context_flash_attn(c: context::Context&) {
     c.flash_attn_auto = params.flash_attn == FaType.Auto;
     // the V cache made transposed when it is off from the start (attn_v_trans)
     c.v_trans = params.flash_attn == FaType.Disabled;
+    c.type_k = params.cache_type_k;
+    c.type_v = params.cache_type_v;
+}
+
+// kv_cache_types: the types a KV cache may have, by their ggml names
+let KV_CACHE_TYPE_IDS: i32[10] = [0, 1, 30, 43, 8, 2, 3, 20, 6, 7];   // f32 f16 bf16 f8_e4m3 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1
+fn kv_cache_type_from_str(s: const u8[:]) -> i32 {
+    for t in KV_CACHE_TYPE_IDS {
+        if ffi::cstr(ggml::type_name(t)) == s {
+            // an FP8 cache needs the model's per-layer scales (k_cache_s, v_cache_s)
+            if t == 43 { invalid("not ported"); }
+            return t;
+        }
+    }
+    runtime(str("Unsupported cache type: ", s));
+    return 1;
 }
 
 // llama_example: the program whose options are parsed.
@@ -172,6 +188,8 @@ root struct Params {
     n_ctx_checkpoints: i64 = 32,
     checkpoint_min_step: i64 = 8192,
     n_cache_reuse: i64 = 0,           // --cache-reuse: the fewest tokens of a chunk moved for reuse
+    cache_type_k: i32 = 1,            // -ctk, -ctv: the KV cache's ggml types (f16)
+    cache_type_v: i32 = 1,
     timeout_read: i64 = 600,          // -to: the server's read and write timeouts, in seconds
     timeout_write: i64 = 600,
     n_threads_http: i64 = -1,         // --threads-http
@@ -1110,6 +1128,8 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         CachePrompt => { params.cache_prompt = b; },
         KvUnifiedPerSlot => { params.kv_unified_per_slot = n; },
         CacheReuse => { params.n_cache_reuse = n; },
+        CacheTypeK => { params.cache_type_k = kv_cache_type_from_str(v); },
+        CacheTypeV => { params.cache_type_v = kv_cache_type_from_str(v); },
         Timeout => { params.timeout_read = n; params.timeout_write = n; },
         ThreadsHttp => { params.n_threads_http = n; },
         ApiPrefix => { params.api_prefix.clear(); params.api_prefix.append(v); },

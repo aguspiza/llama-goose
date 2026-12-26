@@ -200,6 +200,9 @@ extern fn rwkv_wkv7(ctx: Ctx, r: Tensor, w: Tensor, k: Tensor, v: Tensor, a: Ten
 extern fn gated_linear_attn(ctx: Ctx, k: Tensor, v: Tensor, q: Tensor, g: Tensor, state: Tensor,
                             scale: f32) -> Tensor = "ggml_gated_linear_attn";
 extern fn prec_set_acc(a: Tensor, prec: i32) -> bool = "ggml_prec_set_acc";
+// the hint of a matrix multiplication (GGML_HINT_SRC0_IS_HADAMARD: a Walsh-Hadamard rotation as src0)
+extern fn mul_mat_set_hint(a: Tensor, hint: i32) = "ggml_mul_mat_set_hint";
+let HINT_SRC0_IS_HADAMARD: i32 = 1;
 
 // graphs
 extern fn new_graph_custom(ctx: Ctx, size: i64, grads: bool) -> Graph = "ggml_new_graph_custom";

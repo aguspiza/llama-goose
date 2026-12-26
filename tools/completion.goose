@@ -116,7 +116,7 @@ fn main() {
     n_ctx = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
-    if !adapters::load(m) {
+    if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
         write_stderr("llama_completion: error: unable to create context\n");
         exit(1);
