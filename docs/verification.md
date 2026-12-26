@@ -2183,8 +2183,14 @@ tokens, base64 and an empty input, `/embedding` of one and of a list,
 `/tokenize` with pieces, `/detokenize`, and `/completion` and `/infill`,
 which llama-server refuses for a model without memory ("the current context
 does not support logits computation"; the port's diffusion models are now
-refused so too): 13 the same on each model. Not yet: a reranker's
-classifier head (refused at load), jina-bert, modern-bert, nomic-bert-moe.
+refused so too): 13 the same on each model. A bert reranker's head (rank
+pooling): the first token's row, as an encoder's cls input takes it
+(encode's causal_attn is false), through the classifier's dense layer and
+its tanh when it has one (`cls`), then `cls.output`. ms-marco-MiniLM-L4-v2
+Q8_0 (`cls.output` alone) against llama-embedding (`--pooling rank`, the
+scores raw and as json; normalized, the known difference above) and
+llama-server (`--rerank`, `scripts/compare-rerank.py`'s 20 requests): the
+same. Not yet: jina-bert, modern-bert, nomic-bert-moe.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp (bert's and nomic-bert's graph: not the MoE layers, jina-bert's, a reranker's head) src/models/nomic-bert.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp (bert's and nomic-bert's graph: not the MoE layers, nor jina-bert's) src/models/nomic-bert.cpp
 import std;
 import math;
 import os;
@@ -12446,6 +12446,11 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, sh.n_rank);
             ggml::set_input(b.inp.pool_cls);
             var cur = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
+            if m.cls.p != 0 {
+                cur = mm(b, m.cls, cur);
+                if m.cls_b.p != 0 { cur = ggml::add(b.ctx, cur, m.cls_b); }
+                cur = ggml::tanh(b.ctx, cur);     // act_cls
+            }
             if m.cls_out.p != 0 {
                 cur = mm(b, m.cls_out, cur);
                 if m.cls_out_b.p != 0 { cur = ggml::add(b.ctx, cur, m.cls_out_b); }
@@ -12884,7 +12889,7 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         for i0 in n_kv { mask.push(if i0 < n_tokens && ctz(seqs[i0]) == s1 { 0.0 } else { NEG_INF }); }
     }
     set_mask(b.inp.mask, mask);
-    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank); }
+    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank, false); }
     guard compute_graph(c, m, b.gf, tokens.len > 1) else { abort("decode: graph compute failed"); }
     logits.clear();
     if sh.pooled {
@@ -12904,7 +12909,7 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
 // ubatch: a sequence's row is its place among the ubatch's sequences, in
 // order (seq_idx). Mean weighs each of its tokens by one over their number;
 // cls takes its first position's row, last its last's.
-fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_rank: i64) {
+fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_rank: i64, causal: bool = true) {
     let n_tokens = seqs.len;
     var all: u64 = 0;
     for bits in seqs { all |= bits; }
@@ -12925,8 +12930,9 @@ fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_
         ggml::backend_set_f32(b.inp.pool_mean, data);
         return;
     }
-    // rank pooling (a causal reranker's) reads the last token too, into a row for each of the ubatch's sequences
-    let last = c.pooling == Pooling.Last || c.pooling == Pooling.Rank;
+    // rank pooling reads, into a row for each of the ubatch's sequences, a causal reranker's
+    // last token too, an encoder's first (cparams.causal_attn, false in encode)
+    let last = c.pooling == Pooling.Last || (c.pooling == Pooling.Rank && causal);
     let n_rows = if c.pooling == Pooling.Rank { n_rank } else { c.n_pool };
     var target_pos: i64[>..] = [];
     var target_row: i64[>..] = [];
