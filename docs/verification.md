@@ -1756,6 +1756,19 @@ than 100 rows (no statistics), each program reading the other's file, and
 no file, a file of another kind and one that is missing (their errors);
 Qwen3's KL against its own base, the same.
 
+`--hellaswag` (`--hellaswag-tasks`, 400 by default) scores HellaSwag's
+tasks of 6 lines, picked at random as llama.cpp picks them (std::mt19937
+seeded 1, `uniform_int_distribution` as libstdc++ draws it: Lemire's
+method), each ending by the mean log-probability of its tokens (the first
+by a float softmax, the others in float as `compute_logprobs`), the four
+endings of a task sharing its common prefix in four sequences, as many
+tasks a batch as fit (at least 4 sequences, a unified cache, sub-batches
+of `-b`); the running acc_norm with its Wilson interval. Compared with
+llama-perplexity over `hellaswag_val_full.txt` (scripts/get-hellaswag.sh):
+LFM2.5 230M and Qwen3 0.6B with 40 tasks, LFM2.5 with `-np 8` (two tasks a
+batch), `-b 64`, `-c 16` (a task that does not fit) and a file whose lines
+are not a multiple of 6: the same stdout.
+
 `--ppl-stride N` is perplexity_v2: the context half a stride larger,
 windows of the context's size every N tokens, each token output and the
 last N of each scored by a float softmax and a float log; no BOS (llama.cpp

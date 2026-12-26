@@ -19,6 +19,7 @@ import llama.vocab;
 import llama.model;
 import llama.backend;
 import llama.context;
+import llama.sampler;
 import common from "../common";
 import common.download;
 import common.console;
@@ -401,6 +402,212 @@ fn kl_divergence(c: context::Context&, m: model::Model&, path: const u8[:], n_ba
     write_stdout(line);
 }
 
+// std::uniform_int_distribution<size_t>(0, n - 1) over a std::mt19937 (libstdc++: Lemire's
+// nearly divisionless method, 32 bits by 32 into 64)
+fn uniform_below(r: sampler::Mt19937&, n: i64) -> i64 {
+    let range = n as! u32;
+    var product: u64 = (sampler::mt_next(r) as u64) * (range as u64);
+    var low = product as! u32;
+    if low < range {
+        let threshold = (0 as u32 - range) % range;
+        while low < threshold {
+            product = (sampler::mt_next(r) as u64) * (range as u64);
+            low = product as! u32;
+        }
+    }
+    return (product >> 32) as! i64;
+}
+
+// compute_logprobs: the log-probability of tok after the row, all in float
+fn logprob_f32(logits: const f32[:], tok: i32) -> f32 {
+    var max_logit = logits[0];
+    for l in logits[1..] { max_logit = max(max_logit, l); }
+    var sum_p: f32 = 0.0;
+    for l in logits { sum_p += exp(l - max_logit); }
+    let lg: f32 = log(sum_p);
+    return logits[tok] - max_logit - lg;
+}
+
+// decode_helper: the batch in sub-batches of n_batch, each decoded on its own, the outputs in order
+fn decode_batches(c: context::Context&, m: model::Model&, toks: const i32[:], pos: const i64[:], seqs: const u64[:],
+                  outs: const bool[:], n_batch: i64, logits: f32[>..]&) {
+    logits.clear();
+    var part: f32[>..] = [];
+    var o: i32[>..] = [];
+    var i = 0;
+    while i < toks.len {
+        let n = min(n_batch, toks.len - i);
+        o.clear();
+        for k in n { if outs[i + k] { o.push(k as i32); } }
+        context::decode_seqs(c, m, toks[i..i + n], pos[i..i + n], seqs[i..i + n], part, o, c.n_ubatch);
+        if o.len > 0 { logits.append(part); }
+        i += n;
+    }
+}
+
+// the Wilson score interval's line of a running accuracy
+fn acc_line(out: u8[>..]&, n: i64, freq: f64) {
+    let za: f64 = 1.95996398454;
+    let z = za * za / n as f64;
+    let cnf = z * sqrt(n as f64 * (4.0 * freq * (1.0 - freq) + z)) / (za + za);
+    let a = (freq + z * 0.5 - cnf) / (1.0 + z);
+    let b = (freq + z * 0.5 + cnf) / (1.0 + z);
+    format(out, n, "\t");
+    number::fmt_f(out, 3, 8, freq * 100.0);
+    out.append("%\t[");
+    number::fmt_f(out, 3, 4, a * 100.0);
+    out.append("%, ");
+    number::fmt_f(out, 3, 4, b * 100.0);
+    out.append("%]\n");
+}
+
+// hellaswag_score: acc_norm over tasks of 6 lines (a context, the gold ending, four endings),
+// picked at random (mt19937 seeded 1), each ending scored by its tokens' mean log-probability, the
+// four sharing the context's tokens in one batch, as many tasks a batch as the context holds
+fn hellaswag_score(c: context::Context&, m: model::Model&, text: const u8[:], n_tasks: i64, n_batch: i64) {
+    var lines: u8[>..] = [];         // each line NUL-ended
+    var n_lines = 0;
+    var start = 0;
+    for ch, i in text {
+        if ch == '\n' { lines.append(text[start..i]); lines.push(0); n_lines++; start = i + 1; }
+    }
+    if start < text.len { lines.append(text[start..]); lines.push(0); n_lines++; }
+    if n_lines % 6 != 0 { write_stderr("hellaswag_score : number of lines in prompt not a multiple of 6.\n"); return; }
+    var all = download::split_nul(lines);
+    var count = n_lines / 6;
+    write_stderr(str("hellaswag_score : loaded ", count, " tasks from prompt.\n"));
+    write_stderr(str("================================= is_spm = ", if vocab::vtype == vocab::Type.Spm { 1 } else { 0 }, "\n"));
+    if n_tasks < count { count = n_tasks; }
+    var rng = sampler::Mt19937 { mt: [0; 624], index: 624 };
+    sampler::mt_seed(rng, 1);
+    write_stderr(str("hellaswag_score : selecting ", count, " randomized tasks.\n"));
+    // each task: its gold ending, its common prefix, the four sequences' tokens
+    var gold: i64[>..] = [];
+    var prefix: i64[>..] = [];
+    var seq_toks: i32[>..] = [];       // the four sequences of each task, one after the other
+    var seq_len: i64[>..] = [];        // their lengths, 4 per task
+    var required: i64[>..] = [];
+    for t in count {
+        let idx = uniform_below(rng, all.len / 6);
+        let g, ok = parse_int(all[idx * 6 + 1]);
+        gold.push(if ok { g } else { 0 });
+        let s0 = seq_toks.len;
+        var lens: i64[4] = [0, 0, 0, 0];
+        for j in 4 {
+            var toks: i32[>..] = [];
+            vocab::tokenize(str(all[idx * 6], " ", all[idx * 6 + 2 + j]), true, false, toks);
+            lens[j] = toks.len;
+            seq_len.push(toks.len);
+            seq_toks.append(toks);
+        }
+        // the common prefix of the four
+        let base = [s0, s0 + lens[0], s0 + lens[0] + lens[1], s0 + lens[0] + lens[1] + lens[2]];
+        var cp = 0;
+        while cp < lens[0] {
+            let tk = seq_toks[base[0] + cp];
+            guard cp < lens[1] && cp < lens[2] && cp < lens[3] && seq_toks[base[1] + cp] == tk &&
+                  seq_toks[base[2] + cp] == tk && seq_toks[base[3] + cp] == tk else { break; }
+            cp++;
+        }
+        prefix.push(cp);
+        required.push(cp + lens[0] - cp + lens[1] - cp + lens[2] - cp + lens[3] - cp);
+        // the task taken out of those left
+        var rest: const u8[:][>..] = [];
+        for line, k in all { if k < idx * 6 || k >= idx * 6 + 6 { rest.push(line); } }
+        all = copy(rest);
+    }
+    write_stderr("hellaswag_score : calculating hellaswag score over selected tasks.\n");
+    write_stdout("\ntask\tacc_norm\t95% confidence interval\n");
+    // the first token of each task's sequences
+    var task_at: i64[>..] = [];
+    var at = 0;
+    for t in count { task_at.push(at); at += seq_len[t * 4] + seq_len[t * 4 + 1] + seq_len[t * 4 + 2] + seq_len[t * 4 + 3]; }
+    let n_ctx = c.n_ctx;
+    let n_vocab = vocab::n_tokens();
+    let max_seq = min(4 * 32, c.n_seq_max);
+    var acc: f64 = 0.0;
+    var toks: i32[>..] = [];
+    var pos: i64[>..] = [];
+    var seqs: u64[>..] = [];
+    var outs: bool[>..] = [];
+    var logits: f32[>..] = [];
+    var i_logits: i64[>..] = [];
+    i_logits.resize(count, 0);
+    var line: u8[>..] = [];
+    var i0 = 0;
+    while i0 < count {
+        var n_cur = 0;
+        var i1 = i0;
+        var il = 0;
+        toks.clear(); pos.clear(); seqs.clear(); outs.clear();
+        while n_cur + required[i1] <= n_ctx {
+            let s0 = 4 * (i1 - i0);
+            if s0 + 4 > max_seq { break; }
+            var n_logits = 0;
+            let cp = prefix[i1];
+            let b0 = task_at[i1];
+            for k in cp {
+                toks.push(seq_toks[b0 + k]); pos.push(k);
+                seqs.push((15 as u64) << s0 as! u64); outs.push(false);
+            }
+            outs[outs.len - 1] = true;
+            n_logits++;
+            var bs = b0;
+            for s in 4 {
+                let len = seq_len[i1 * 4 + s];
+                for k in cp..len {
+                    let need = k < len - 1;
+                    toks.push(seq_toks[bs + k]); pos.push(k);
+                    seqs.push((1 as u64) << (s0 + s) as! u64); outs.push(need);
+                    if need { n_logits++; }
+                }
+                bs += len;
+            }
+            i_logits[i1] = il;
+            il += n_logits;
+            n_cur += required[i1];
+            i1++;
+            if i1 == count { break; }
+        }
+        if i0 == i1 {
+            write_stderr(str("hellaswag_score : task ", i0, " does not fit in the context window (requires ", required[i0], " tokens)\n"));
+            return;
+        }
+        context::clear(c);
+        decode_batches(c, m, toks, pos, seqs, outs, n_batch, logits);
+        for t in i0..i1 {
+            let cp = prefix[t];
+            let row0 = i_logits[t] * n_vocab;
+            let first = logits[row0..row0 + n_vocab];
+            var li = 1;
+            var best = 0;
+            var best_val: f64 = 0.0;
+            var bs = task_at[t];
+            for s in 4 {
+                let len = seq_len[t * 4 + s];
+                let p0: f32 = log(prob_of(first, seq_toks[bs + cp]));
+                var lp: f64 = p0;
+                var n = 1;
+                for j in cp..len - 1 {
+                    let r = (i_logits[t] + li) * n_vocab;
+                    li++;
+                    lp += logprob_f32(logits[r..r + n_vocab], seq_toks[bs + j + 1]);
+                    n++;
+                }
+                lp /= n as f64;
+                if s == 0 || lp > best_val { best = s; best_val = lp; }
+                bs += len;
+            }
+            if best == gold[t] { acc += 1.0; }
+            line.clear();
+            acc_line(line, t + 1, acc / (t + 1) as f64);
+            write_stdout(line);
+        }
+        i0 = i1;
+    }
+    write_stdout("\n");
+}
+
 // softmax: each probability in float, the sum in double
 fn prob_of(logits: const f32[:], tok: i32) -> f32 {
     var max_logit = logits[0];
@@ -512,10 +719,11 @@ fn main() {
     let text = p.prompt;
     let n_ctx = p.n_ctx;
     if n_ctx <= 0 { fail("perplexity tool requires '--ctx-size' > 0"); }
-    // a sequence for each chunk of a batch, each of n_ctx (n_parallel)
-    let n_seq = max(1, p.n_batch / n_ctx);
+    // a sequence for each chunk of a batch, each of n_ctx (n_parallel); the tasks at least 4 in one cache
+    let tasks = p.hellaswag || p.winogrande || p.multiple_choice;
+    let n_seq = if tasks { max(4, p.n_parallel) } else { max(1, p.n_batch / n_ctx) };
     let n_batch = min(p.n_batch, n_seq * n_ctx);
-    if !(n_batch < n_ctx || n_batch % n_ctx == 0) { abort("GGML_ASSERT(n_batch < n_ctx || n_batch % n_ctx == 0) failed"); }
+    if !tasks && !(n_batch < n_ctx || n_batch % n_ctx == 0) { abort("GGML_ASSERT(n_batch < n_ctx || n_batch % n_ctx == 0) failed"); }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     // the strided perplexity's context: half a stride more
     var n_ctx_total = n_seq * n_ctx;
@@ -540,7 +748,7 @@ fn main() {
     // the LoRA adapters, before the context (common_init_result): without them, no context
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
     arg::context_params(c);
-    c.unified = p.kv_unified;
+    c.unified = p.kv_unified || tasks;
     c.n_seq_max = n_seq;
     if !adapters::load(m) || !adapters::context_ok(c, m) {
         adapters::no_context();
@@ -559,6 +767,12 @@ fn main() {
     fn stop_workers() {
         for w in workers { qput(Row { i: -1, tok: 0, mode: 0, logits: [], base: [] }); }
         for w in workers { thread_wait(w); }
+    }
+    if p.hellaswag {
+        hellaswag_score(c, m, text, p.hellaswag_tasks, n_batch);
+        stop_workers();
+        write_stdout("\n");        // main's LOG after the results
+        return;
     }
     if p.ppl_stride > 0 {
         perplexity_v2(c, m, text, p.ppl_stride, n_batch, n_chunks, p.ppl_output_type);

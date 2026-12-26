@@ -89,6 +89,12 @@ root struct Params {
     n_keep: i64 = 0,
     n_chunks: i64 = -1,
     kl_divergence: bool = false,     // perplexity's --kl-divergence
+    hellaswag: bool = false,         // --hellaswag, --hellaswag-tasks
+    hellaswag_tasks: i64 = 400,
+    winogrande: bool = false,        // --winogrande, --winogrande-tasks
+    winogrande_tasks: i64 = 0,
+    multiple_choice: bool = false,   // --multiple-choice, --multiple-choice-tasks
+    multiple_choice_tasks: i64 = 0,
     ppl_stride: i64 = 0,             // --ppl-stride: the strided perplexity (perplexity_v2)
     ppl_output_type: i64 = 0,        // --ppl-output-type
     logits_file: u8[>..] = [],       // --kl-divergence-base: the base model's log-probabilities
@@ -834,6 +840,12 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
         IgnoreEos => { params.sampling.ignore_eos = true; },
         KlDivergence => { params.kl_divergence = true; },
+        Hellaswag => { params.hellaswag = true; },
+        HellaswagTasks => { params.hellaswag_tasks = n; },
+        Winogrande => { params.winogrande = true; },
+        WinograndeTasks => { params.winogrande_tasks = n; },
+        MultipleChoice => { params.multiple_choice = true; },
+        MultipleChoiceTasks => { params.multiple_choice_tasks = n; },
         PplStride => { params.ppl_stride = n; },
         PplOutputType => { params.ppl_output_type = n; },
         SaveAllLogits => { params.logits_file.clear(); params.logits_file.append(v); },
