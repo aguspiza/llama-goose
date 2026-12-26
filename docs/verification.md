@@ -2213,8 +2213,22 @@ the weights not normalized), bert's GELU with biases in the others; its
 tokenizer UGM. nomic-embed-text-v2-moe Q4_K_M against llama-embedding: four
 sentences (one in German, one with CJK) and 783 tokens, mean, cls, none,
 `--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the same; the
-server's 13 requests, the same. Not yet: jina-bert-v3, modern-bert,
-eurobert, neo-bert.
+server's 13 requests, the same.
+
+modern-bert (models/modern-bert.cpp): pre-norm layers with LayerNorms
+without bias (the first layer's attention reading its input unnormed), a
+fused QKV, the rope of each layer's kind (the window's base in two layers
+of three), GEGLU (erf) feed-forwards, the hidden states normed as the
+output. Its window is symmetric (LLAMA_SWA_TYPE_SYMMETRIC: a token sees
+those within n_swa/2 of it, before or after), the mask of the window's
+layers in the path without memory. modernbert-embed-base Q8_0 (BPE, the
+modern-bert pre-tokenizer) against llama-embedding: three sentences, 16
+lines of 783 tokens and one text of about 560 tokens (past the window of
+128), mean, cls, none, `--embd-normalize -1`, json, `-b 256`, `-fa on` and
+`off`: 24 the same; the server's 13 requests, the same. Refused at load, as
+not ported: a decision model's head (`decision_block_count`), a classifier
+(a reranker), an activation other than GEGLU (`hidden_act`). Not yet:
+jina-bert-v3, eurobert, neo-bert.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

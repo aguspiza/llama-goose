@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp (bert's, nomic-bert's, nomic-bert-moe's and jina-bert-v2's graph: not jina-bert-v3's) src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp (bert's, nomic-bert's, nomic-bert-moe's and jina-bert-v2's graph: not jina-bert-v3's) src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/modern-bert.cpp (its encoder: not a decision model's head nor a classifier, GEGLU alone)
 import std;
 import math;
 import os;
@@ -3336,6 +3336,42 @@ fn build_bert(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     b.t_embd = inpL;
     return inpL;
+}
+
+// models/modern-bert.cpp: pre-norm layers (LayerNorms without bias, the first layer's
+// attention unnormed), the rope of each layer's kind, GEGLU (erf) feed-forwards; the hidden
+// states normed are the output
+fn build_modern_bert(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_layer = hp.n_layer as i64;
+    let head: f32 = n_embd_head;
+    var inpL = inp_embd(b, m);
+    inpL = build_norm_ln(b, m, inpL, m.tok_norm, ggml::NONE, 0);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = inpL;
+        if ly.attn_norm.p != 0 { cur = build_norm_ln(b, m, inpL, ly.attn_norm, ggml::NONE, il); }
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        // get_rope_freq_base/scale: the window's for a layer of the window
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
+        q = rope(b, m, q, freq_base, freq_scale);
+        k = rope(b, m, k, freq_base, freq_scale);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, 1.0 / sqrt(head));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpL);
+        cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ggml::NONE, il);
+        cur = mm(b, ly.ffn_down, ggml::geglu_erf(ctx, mm(b, ly.ffn_up, cur)));
+        inpL = ggml::add(ctx, cur, ffn_inp);
+    }
+    let out = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE, -1);
+    b.t_embd = out;
+    return out;
 }
 
 // A GELU feed-forward without gate, with biases (build_ffn, LLM_FFN_GELU, LLM_FFN_SEQ).
@@ -12455,6 +12491,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         HunyuanDense, HunyuanVl, HunyuanMoe => build_hunyuan_dense(b, m, c),
         Gpt2, Starcoder, Gptneox, Starcoder2, Bloom => build_classic(b, m, c),
         Bert, NomicBert, JinaBertV2, NomicBertMoe => build_bert(b, m, c),
+        ModernBert => build_modern_bert(b, m, c),
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },
     };
@@ -12897,7 +12934,8 @@ fn decode_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], logits: 
 fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                           outputs: const i32[:], logits: f32[>..]&) {
     let n_tokens = tokens.len;
-    guard m.hp.swa_type == model::Swa.None else { abort("decode: a sliding window without memory is not ported yet"); }
+    let sym = m.hp.swa_type == model::Swa.Symmetric;
+    guard m.hp.swa_type == model::Swa.None || sym else { abort("decode: a sliding window without memory is not ported yet"); }
     let n_kv = pad_to(n_tokens, 256);
     let sh = Shape { n_tokens: n_tokens, n_outputs: outputs.len, n_kv: n_kv, n_kv_swa: n_kv, n_slices: 1, n_rows: 0,
                      n_rows_swa: 0, n_enc: 0, n_stream: 1, s0: 0, n_slice_outputs: 0, embd: false, pooled: pools(c),
@@ -12922,6 +12960,17 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         }
     }
     set_mask(b.inp.mask, mask);
+    if sym {
+        // the window's layers: a token sees those within n_swa/2 of it (LLAMA_SWA_TYPE_SYMMETRIC)
+        let half = (m.hp.n_swa / 2) as i64;
+        for i1 in n_tokens {
+            for i0 in n_tokens {
+                let d = pos[i1] - pos[i0];
+                if d < -half || d > half { mask[i1 * n_kv + i0] = NEG_INF; }
+            }
+        }
+        set_mask(b.inp.mask_swa, mask);
+    }
     if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank, false); }
     guard compute_graph(c, m, b.gf, tokens.len > 1) else { abort("decode: graph compute failed"); }
     logits.clear();
@@ -13666,7 +13715,7 @@ fn memory_layout_write(c: Context&, m: model::Model&, out: u8[>..]&) {
             put_le(out, n_stream, 4);
             let iswa_base = c.n_swa_cells > 0 && kind == 0;
             put_le(out, if iswa_base { 0 } else { m.hp.n_swa as i64 }, 4);
-            let swa_type = match m.hp.swa_type { None => 0, Standard => 1, Chunked => 2 };   // enum llama_swa_type
+            let swa_type = match m.hp.swa_type { None => 0, Standard => 1, Chunked => 2, Symmetric => 3 };   // enum llama_swa_type
             put_le(out, if iswa_base { 0 } else { swa_type }, 4);
             put_le(out, if c.v_trans { 1 } else { 0 }, 4);
             put_le(out, layers.len, 4);
