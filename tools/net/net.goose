@@ -225,6 +225,7 @@ fn open_request(host: const u8[:], port: i64, method: const u8[:], path: const u
     buf.resize(16384, 0);
     var end = -1;
     while end < 0 {
+        if chead_timeout_ms >= 0 && wait([cfd], chead_timeout_ms) < 0 { close_request(); return -1; }
         let n = recv(cfd, buf);
         guard n > 0 else { close_request(); return -1; }
         craw.append(buf[..n]);
@@ -333,6 +334,27 @@ fn request(host: const u8[:], port: i64, method: const u8[:], path: const u8[:],
     if status >= 0 {
         while read_more(60000) {}
         out.append(cbody);
+    }
+    close_request();
+    return status;
+}
+
+// The wait for the head of a response, -1 without a limit.
+var chead_timeout_ms = -1;
+
+// A whole request whose answer comes within timeout_ms between reads: the
+// status (-1 without an answer in time), and the body into out.
+fn request_timed(host: const u8[:], port: i64, method: const u8[:], path: const u8[:], body: const u8[:], out: u8[>..]&,
+                 timeout_ms: i64) -> i64 {
+    chead_timeout_ms = timeout_ms;
+    var status = open_request(host, port, method, path, body, "application/json");
+    chead_timeout_ms = -1;
+    if status >= 0 {
+        while !cdone {
+            guard cfd >= 0 && wait([cfd], timeout_ms) >= 0 else { status = -1; break; }
+            read_more(0);
+        }
+        if status >= 0 { out.append(cbody); }
     }
     close_request();
     return status;

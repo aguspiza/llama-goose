@@ -3004,6 +3004,31 @@ and the MLA output are reshaped. Since then the trace's allocations are
 llama.cpp's one by one, but for a free after the graph's last product (the
 final norm, which llama.cpp keeps), which leaves the buffer's size as it is.
 
+The stream routes go through the router too: it remembers the model of
+each request's `X-Conversation-Id` (before the wait for its model, whose
+request a `DELETE /v1/stream` then cancels), passes `GET /v1/stream` on to
+that model's child (503 while it loads, 404 without one), asks each child
+that serves some of `POST /v1/streams/lookup`'s ids for those alone
+(250 ms each) and puts their answers one after the other, and passes
+`DELETE /v1/stream` on (204 always). A session's request that waited for
+its model reads its child's answer to the end when its client leaves.
+Compared with llama-server's router (`--models-dir` with Qwen3 0.6B and
+Mamba 130M, scratchpad `rstream.py`): 21 requests the same (the errors
+without an id, of an unknown one, of a bad body; a session started with
+the model's load, replayed from 0 and from 50, looked up alone and with
+another, deleted; the stop of a request whose model loads; a `GET` while
+it loads), all but the sessions' `total_bytes`, which follows the length
+of the timings in their events; the router's log lines about them the
+same too.
+
+Found on the way: the timings of a response were the port's clock in ms
+with all its decimals, where llama.cpp subtracts whole microseconds
+(`ggml_time_us`, so `"prompt_ms":19.257`), and `predicted_per_token_ms`
+and `predicted_per_second` counted every token where llama.cpp now
+counts the generation's steps, the first token's coming from the
+prompt's logits (`n_gen_steps`, 0 without a divisor). Both are
+llama.cpp's now.
+
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,
 as `httplib` replaces any 404's body.

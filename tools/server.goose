@@ -1694,7 +1694,6 @@ var stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, pre
 var prompt_text: u8[>..] = [];      // the prompt's tokens as text, for the response
 var streaming = false;              // the response is events, and has begun
 
-fn now_ms() -> f64 { clock_ns() / 1000000.0 }
 fn now_us() -> i64 { ggml::time_us() }       // ggml_time_us, as the metrics' times are
 
 //
@@ -2163,13 +2162,15 @@ fn stats_json(o: u8[>..]&) {
     o.push('{');
     ki(o, "cache_n", stats.cache_n);
     ki(o, "prompt_n", stats.prompt_n);
+    // server_slot_stats: the generation's steps, the first token free (it comes from the prompt's logits); 0 without a divisor
+    let n_steps = if stats.predicted_n > 0 { stats.predicted_n - 1 } else { 0 };
     kd(o, "prompt_ms", stats.prompt_ms);
-    kd(o, "prompt_per_token_ms", stats.prompt_ms / stats.prompt_n);
-    kd(o, "prompt_per_second", 1000.0 / stats.prompt_ms * stats.prompt_n);
+    kd(o, "prompt_per_token_ms", if stats.prompt_n > 0 { stats.prompt_ms / stats.prompt_n } else { 0.0 });
+    kd(o, "prompt_per_second", if stats.prompt_ms > 0.0 { 1e3 / stats.prompt_ms * stats.prompt_n } else { 0.0 });
     ki(o, "predicted_n", stats.predicted_n);
     kd(o, "predicted_ms", stats.predicted_ms);
-    kd(o, "predicted_per_token_ms", stats.predicted_ms / stats.predicted_n);
-    kd(o, "predicted_per_second", 1000.0 / stats.predicted_ms * stats.predicted_n);
+    kd(o, "predicted_per_token_ms", if n_steps > 0 { stats.predicted_ms / n_steps } else { 0.0 });
+    kd(o, "predicted_per_second", if stats.predicted_ms > 0.0 { 1e3 / stats.predicted_ms * n_steps } else { 0.0 });
     if stats.draft_n > 0 {
         ki(o, "draft_n", stats.draft_n);
         ki(o, "draft_n_accepted", stats.draft_n_accepted);
@@ -2349,13 +2350,15 @@ fn send_partial(tok: i32, text: const u8[:]) {
     }
 }
 
-var t_prompt_start = 0.0;
-var t_gen_start = 0.0;
-var t_last = 0.0;
+// us (ggml_time_us): when the prompt began, when its first token came, and the last step
+var t_prompt_start = 0;
+var t_gen_start = 0;
+var t_last = 0;
 
 fn finish_stats() {
     stats.predicted_n = n_gen;
-    stats.predicted_ms = t_last - t_gen_start;
+    // t_gen_ms: at least 1 us once the generation began, the first token can land in the same us as the prompt's end
+    stats.predicted_ms = if n_gen > 0 { max(1, t_last - t_gen_start) / 1000.0 } else { 0.0 };
     if loaded >= 0 {
         stats.draft_n = slots[loaded].n_drafted;
         stats.draft_n_accepted = slots[loaded].n_accepted;
@@ -2429,7 +2432,7 @@ fn process_token(tok: i32, piece0: const u8[:]) -> bool {
     if has_new_line_now {
         has_new_line = true;
         has_new_line_now = false;
-        if stop_type == Stop.None && t_max_predict_ms > 0 && t_last - t_gen_start > t_max_predict_ms {
+        if stop_type == Stop.None && t_max_predict_ms > 0 && max(1, t_last - t_gen_start) / 1000.0 > t_max_predict_ms {
             stop_type = Stop.LimitTime;
             has_next = false;
         }
@@ -3563,7 +3566,7 @@ fn start(prompt: const i32[:]) {
         loaded = s;
         stats = Stats { cache_n: 0, prompt_n: 0, prompt_ms: 0.0, predicted_n: 0, predicted_ms: 0.0, .. };
         prompt_text.clear();
-        t_prompt_start = now_ms();
+        t_prompt_start = now_us();
         t_gen_start = t_prompt_start;
         t_last = t_prompt_start;
         finish_stats();
@@ -3681,7 +3684,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     var text_tokens: i32[>..] = [];
     for t in prompt { if t != vocab::TOKEN_NULL { text_tokens.push(t); } }
     prompt_text.append(detokenize(text_tokens, true));
-    t_prompt_start = now_ms();
+    t_prompt_start = now_us();
     // the images the cache lacks, encoded (process_mtmd_chunk encodes them
     // as the slot reaches them), to be decoded in the steps to come
     for md in t_media {
@@ -4576,7 +4579,7 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         slots[s].replay = true;
         return;
     }
-    t_last = now_ms();
+    t_last = now_us();
     if n_draft > 0 {
         let n_accepted = ids.len - 1;
         speculative::accept(s, n_accepted);
@@ -4596,10 +4599,10 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         slots[s].gen_n = n_gen;
         if n_gen == 1 {
             t_gen_start = t_last;
-            stats.prompt_ms = t_last - t_prompt_start;
+            stats.prompt_ms = (t_last - t_prompt_start) / 1000.0;
         }
         // t_gen_us: at least 1 us, the first token can land in the same us as the prompt's end
-        slots[s].gen_us = max(1, ((t_last - t_gen_start) * 1000.0) as! i64);
+        slots[s].gen_us = max(1, t_last - t_gen_start);
         let text = piece(tok, is_preserved(tok));
         fn body() {
             more = process_token(tok, text);
@@ -10018,19 +10021,71 @@ fn child_line(i: i64, line: const u8[:]) {
     }
 }
 
-// A request waiting for its model to be ready, and one passed on to a child.
-struct RWait { w: Waiting, model: i64, queued: bool = false, saw_loading: bool = false }
+// A request waiting for its model to be ready (with the ticket of its
+// conversation, 0 without one), and one passed on to a child.
+struct RWait { w: Waiting, model: i64, queued: bool = false, saw_loading: bool = false, conv: Run = Run {}, ticket: i64 = 0 }
 var rwaits: RWait[>..] = [];
-struct RProxy { model: i64, flag: i64, thread: i64 }
+struct RProxy { model: i64, flag: i64, thread: i64, counted: bool }
 var rproxies: RProxy[>..] = [];
 
-// proxy_request: a thread passes the request on to the child and its response back
-fn start_proxy(w: Waiting, i: i64, post: bool) {
+// conv_model_tracker: the model that serves each conversation (the
+// X-Conversation-Id of a request passed on), for the stream routes; its
+// ticket, which a stop or a newer request of the id invalidates, cancels a
+// request still waiting for its model.
+struct ConvModel { conv: Run, model: i64, ticket: i64 }
+var conv_models: ConvModel[>..] = [];
+var conv_next_ticket = 1;
+
+fn conv_at(conv: const u8[:]) -> i64 {
+    for e, k in conv_models { if rget(e.conv) == conv { return k; } }
+    return -1;
+}
+// remember: the ticket of this registration, 0 when nothing was registered
+fn conv_remember(conv: const u8[:], i: i64) -> i64 {
+    guard conv.len > 0 else { return 0; }
+    let ticket = conv_next_ticket;
+    conv_next_ticket++;
+    let k = conv_at(conv);
+    if k >= 0 {
+        conv_models[k].model = i;
+        conv_models[k].ticket = ticket;
+    } else {
+        conv_models.push(ConvModel { conv: rkeep(conv), model: i, ticket: ticket });
+    }
+    return ticket;
+}
+fn conv_alive(conv: const u8[:], ticket: i64) -> bool {
+    let k = conv_at(conv);
+    return k >= 0 && conv_models[k].ticket == ticket;
+}
+// lookup: the model of a conversation, -1 none
+fn conv_model(conv: const u8[:]) -> i64 {
+    guard conv.len > 0 else { return -1; }
+    let k = conv_at(conv);
+    return if k >= 0 { conv_models[k].model } else { -1 };
+}
+fn conv_forget(conv: const u8[:]) {
+    let k = conv_at(conv);
+    guard k >= 0 else { return; }
+    rfree(conv_models[k].conv);
+    conv_models[k] = conv_models[conv_models.len - 1];
+    conv_models.pop();
+}
+// resolve_child_for_conv: the model of a conversation if it is loaded, -1 otherwise
+fn conv_owner(conv: const u8[:]) -> i64 {
+    let i = conv_model(conv);
+    return if i >= 0 && rmodels[i].status == RStatus.Loaded { i } else { -1 };
+}
+
+// proxy_request: a thread passes the request on to the child and its
+// response back; counted, it keeps the model busy; detached (a session's
+// request that waited for its model), it goes on when its client leaves
+fn start_proxy(w: Waiting, i: i64, post: bool, counted: bool, detached: bool) {
     if post { rmodels[i].last_used = time_ns() / 1000000; }
-    rmodels[i].req_count++;
+    if counted { rmodels[i].req_count++; }
     let flag = proc::flag_new();
-    let th = thread_spawn(proxy_main, rmodels[i].port, w.reply, w.piece, w.job, flag);
-    rproxies.push(RProxy { model: i, flag: flag, thread: th });
+    let th = thread_spawn(proxy_main, rmodels[i].port, w.reply, w.piece, w.job, flag, detached);
+    rproxies.push(RProxy { model: i, flag: flag, thread: th, counted: counted });
 }
 
 // the proxies done: their threads joined
@@ -10041,7 +10096,7 @@ fn reap_proxies() {
             thread_wait(rproxies[k].thread);
             proc::flag_free(rproxies[k].flag);
             let i = rproxies[k].model;
-            if rmodels[i].req_count > 0 {
+            if rproxies[k].counted && rmodels[i].req_count > 0 {
                 rmodels[i].req_count--;
                 if rmodels[i].req_count == 0 { q_tick(); }
             }
@@ -10064,7 +10119,17 @@ fn serve_rwaits() {
         var done = false;
         if st == RStatus.Loaded || st == RStatus.Sleeping {
             if rwaits[k].queued { q_leave(i); }
-            start_proxy(rwaits[k].w, i, true);
+            let conv = rget(rwaits[k].conv);
+            if rwaits[k].ticket != 0 && !conv_alive(conv, rwaits[k].ticket) {
+                srv_log("operator()", str("request for conv_id=", conv, " cancelled while model name=", rname(i), " was loading"));
+                reply_to = rwaits[k].w.reply;
+                reply_piece = rwaits[k].w.piece;
+                reply_job = rwaits[k].w.job;
+                respond_error(ErrorKind.InvalidRequest, "request cancelled by a stop while the model was loading");
+                http::shared_release(blob_of(rwaits[k].w.job));
+            } else {
+                start_proxy(rwaits[k].w, i, true, true, rwaits[k].ticket != 0);
+            }
             done = true;
         } else if st == RStatus.Loading {
             rwaits[k].saw_loading = true;
@@ -10085,6 +10150,7 @@ fn serve_rwaits() {
             q_tick();
         }
         if done {
+            rfree(rwaits[k].conv);
             rwaits[k] = rwaits[rwaits.len - 1];
             rwaits.pop();
         } else {
@@ -10111,9 +10177,13 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     if !authorized() { respond_error(ErrorKind.Authentication, "Invalid API Key"); return false; }
     let get = method == "GET";
     let post = method == "POST";
+    let del = method == "DELETE";
     var keep = false;
     fn body() {
         if get && (path == "/models" || path == "/v1/models") { route_router_models(); }
+        else if get && path == "/v1/stream" { keep = route_router_stream_get(w); }
+        else if post && path == "/v1/streams/lookup" { route_router_streams_lookup(); }
+        else if del && path == "/v1/stream" { route_router_stream_delete(); }
         else if get && path == "/props" && query_param("model").len == 0 { route_router_props(); }
         else if get && path == "/models/sse" { keep = route_models_sse(w); }
         else if post && path == "/models/load" { route_models_load(); }
@@ -10157,19 +10227,127 @@ fn route_proxy(w: Waiting, post: bool) -> bool {
     let i = find_model(name);
     guard i >= 0 else { fail(ErrorKind.InvalidRequest, str("model '", name, "' not found")); return false; }
     if !autoload && !is_running(i) { fail(ErrorKind.InvalidRequest, "model is not loaded"); return false; }
+    // the model that serves the conversation, remembered before the wait so that a stop can cancel it
+    let conv = if post { net::header("X-Conversation-Id") } else { "" };
+    let ticket = if post { conv_remember(conv, i) } else { 0 };
     let st = rmodels[i].status;
     if autoload && st != RStatus.Loaded && st != RStatus.Sleeping {
         // ensure_model_ready: an unloaded model queued, its requests waiting for it
         let queued = st == RStatus.Unloaded;
         if queued { q_join(i); q_tick(); }
         srv_log("ensure_model_ready", str("waiting until model name=", rname(i), " is fully loaded..."));
-        rwaits.push(RWait { w: w, model: i, queued: queued });
+        rwaits.push(RWait { w: w, model: i, queued: queued, conv: rkeep(conv), ticket: ticket });
         return true;
     }
     guard is_running(i) else { fail(ErrorKind.InvalidRequest, str("model name=", rname(i), " is not running")); return false; }
-    start_proxy(w, i, post);
+    start_proxy(w, i, post, true, false);
     return true;
 }
+
+// GET /v1/stream?conv_id=<id>&from=N: passed on to the child that serves
+// the conversation; a retry later while its model loads
+fn route_router_stream_get(w: Waiting) -> bool {
+    let conv = url_decode(query_param("conv_id"));
+    guard conv.len > 0 else { fail(ErrorKind.InvalidRequest, "Missing conversation id in path"); return false; }
+    let i = conv_owner(conv);
+    if i < 0 {
+        let t = conv_model(conv);
+        if t >= 0 && rmodels[t].status == RStatus.Loading {
+            fail(ErrorKind.Unavailable, "Stream owner model is loading, retry later");
+        }
+        fail(ErrorKind.NotFound, "Stream not found or expired");
+        return false;
+    }
+    start_proxy(w, i, false, false, false);
+    return true;
+}
+
+// POST /v1/streams/lookup: each id asked of the child that serves it, the
+// children's answers one after the other
+fn route_router_streams_lookup() {
+    jdoc::reset();
+    var o: u8[>..] = [];
+    o.push('[');
+    guard jdoc::parse_error_of(net::body).len == 0 else { o.push(']'); respond_json(o); return; }
+    let body = jdoc::parse(net::body);
+    // the children that serve the ids, in the order of their first id
+    var ports: i64[>..] = [];
+    var owners: i64[>..] = [];         // each id's child's port, 0 none
+    let arr = jdoc::get(body, "conversation_ids");
+    let n_ids = if jdoc::is_obj(body) && jdoc::is_arr(arr) { jdoc::len(arr) } else { 0 };
+    for j in n_ids {
+        let v = jdoc::at(arr, j);
+        let i = if jdoc::is_str(v) && jdoc::str_of(v).len > 0 { conv_owner(jdoc::str_of(v)) } else { -1 };
+        let port = if i >= 0 { rmodels[i].port } else { 0 };
+        owners.push(port);
+        if port > 0 && !ports.contains(port) { ports.push(port); }
+    }
+    for p in ports {
+        var req: u8[>..] = [];
+        req.append("{\"conversation_ids\":[");
+        for j in n_ids {
+            guard owners[j] == p else { continue; }
+            if req.len > 21 { req.push(','); }
+            jdoc::put_str(req, jdoc::str_of(jdoc::at(arr, j)));
+        }
+        req.append("]}");
+        var answer: u8[>..] = [];
+        let status = net::request_timed(CHILD_ADDR, p, "POST", "/v1/streams/lookup", req, answer, STREAM_LOOKUP_TIMEOUT_MS);
+        guard status == 200 else { continue; }
+        child_entries(o, answer);
+    }
+    o.push(']');
+    respond_json(o);
+}
+let STREAM_LOOKUP_TIMEOUT_MS = 250;
+
+// the objects of a child's array of sessions appended to out's
+fn child_entries(out: u8[>..]&, answer: const u8[:]) {
+    jdoc::reset();
+    guard jdoc::parse_error_of(answer).len == 0 else { return; }
+    let a = jdoc::parse(answer);
+    guard jdoc::is_arr(a) else { return; }
+    for j in jdoc::len(a) {
+        let e = jdoc::at(a, j);
+        guard jdoc::is_obj(e) else { continue; }
+        if out.len > 1 { out.push(','); }
+        jdoc::dump(out, e);
+    }
+}
+
+// DELETE /v1/stream?conv_id=<id>: passed on to the child that serves the
+// conversation; its model still loading, the request waiting for it cancelled
+fn route_router_stream_delete() {
+    let conv = url_decode(query_param("conv_id"));
+    guard conv.len > 0 else { fail(ErrorKind.InvalidRequest, "Missing conversation id in path"); return; }
+    let i = conv_owner(conv);
+    if i >= 0 {
+        var answer: u8[>..] = [];
+        net::request_timed(CHILD_ADDR, rmodels[i].port, "DELETE", str("/v1/stream?conv_id=", encode_qs(conv)), "", answer,
+                           STREAM_LOOKUP_TIMEOUT_MS);
+    } else if conv_model(conv) >= 0 {
+        srv_log("operator()", str("router stop for conv_id=", conv, " while model name=", rname(conv_model(conv)),
+                                  " is loading, cancelling the pending request"));
+    } else {
+        srv_log("operator()", str("router stop for unknown conv_id=", conv, ", no owning child in the conv map"));
+    }
+    conv_forget(conv);
+    respond_with(204, "application/json", "");
+}
+
+// encode_qs: a query's value with all but the unreserved characters %-escaped
+fn encode_qs(v: const u8[:]) -> u8[>..] {
+    var out: u8[>..] = [];
+    for c in v {
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+            out.push(c);
+        } else {
+            format(out, "%", hex_digit(c >> 4), hex_digit(c & 15));
+        }
+    }
+    return out;
+}
+fn hex_digit(d: u8) -> u8 { if d < 10 { '0' + d } else { 'A' + d - 10 } }
 
 // POST /models/load
 fn route_models_load() {
@@ -10248,7 +10426,7 @@ fn lower_ascii(s: const u8[:]) -> u8[>..] {
 
 // A proxied request's thread: the request to the child (without the
 // browser's origin fields), the child's response to the worker as it comes.
-thread_fn proxy_main(port: i64, reply: http::MailAddress, piece: i64, job: Job, flag: i64) {
+thread_fn proxy_main(port: i64, reply: http::MailAddress, piece: i64, job: Job, flag: i64, detached: bool) {
     let req = blob_of(job);
     var raw: u8[>..] = [];
     http::shared_append(req, 0, http::shared_len(req), raw);
@@ -10256,11 +10434,11 @@ thread_fn proxy_main(port: i64, reply: http::MailAddress, piece: i64, job: Job, 
     reply_to = reply;
     reply_piece = piece;
     reply_job = job;
-    proxy_to(port, raw);
+    proxy_to(port, raw, detached);
     proc::flag_done(flag);
 }
 
-fn proxy_to(port: i64, raw: const u8[:]) {
+fn proxy_to(port: i64, raw: const u8[:], detached: bool) {
     let end = find(raw, "\r\n\r\n");
     guard end > 0 else { respond_error(ErrorKind.Server, "bad request"); return; }
     let head = raw[..end];
@@ -10333,6 +10511,7 @@ fn proxy_to(port: i64, raw: const u8[:]) {
     var left = if chunked { -1 } else { length };
     var chunk_left = 0;
     var sent_end = false;
+    var gone = false;           // the client left: a detached request reads on to the end
     loop {
         var data: u8[>..] = [];
         if chunked {
@@ -10365,12 +10544,15 @@ fn proxy_to(port: i64, raw: const u8[:]) {
             rest.clear();
             if left >= 0 { left -= data.len; if left <= 0 { sent_end = true; } }
         }
-        if data.len > 0 || sent_end {
-            if !reply_part(data, sent_end) { break; }
+        if (data.len > 0 || sent_end) && !gone {
+            if !reply_part(data, sent_end) {
+                guard detached else { break; }
+                gone = true;
+            }
         }
         guard !sent_end else { break; }
         let n = net::recv(fd, buf);
-        if n <= 0 { reply_part("", true); break; }
+        if n <= 0 { if !gone { reply_part("", true); } break; }
         rest.append(buf[..n]);
     }
     net::close(fd);

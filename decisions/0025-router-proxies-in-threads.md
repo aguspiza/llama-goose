@@ -55,9 +55,17 @@ its model's measure, or for an idle model to unload, waits in the engine,
 which polls the children meanwhile: the other requests wait with it, where
 llama-server blocks only the request's thread.
 
+The stream routes: `GET /v1/stream` is passed on by a proxy thread like
+any request, though not counted as the model's work, as llama-server does
+not count it. `POST /v1/streams/lookup` and `DELETE /v1/stream` ask the
+children from the engine, each answer awaited at most 250 ms (llama-server's
+`STREAM_LOOKUP_TIMEOUT_MS`), rather than from a thread of their own: a
+child answers them from its own engine without decoding, and the router's
+other requests wait at most that long per child asked.
+
 Not ported yet:
 
 - the router's downloads;
 - `POST` and `DELETE /models`;
-- the service socket and the stream routes;
+- the service socket;
 - the capabilities read from a model's mmproj.
