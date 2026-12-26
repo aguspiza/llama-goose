@@ -311,7 +311,7 @@ fn main() {
     }
 
     var c = context::Context { .. };
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     let n_ctx = if p.n_ctx > 0 { p.n_ctx } else { m.hp.n_ctx_train as i64 };
     c.n_ubatch = min(min(n_ctx, p.n_batch), p.n_ubatch);

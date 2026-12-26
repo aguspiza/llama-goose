@@ -674,12 +674,15 @@ fn reset_task(res_type: ResponseKind) {
     t_n_indent = 0;
     t_max_predict_ms = -1;
     t_sp = base_sp;
-    t_ignore_eos = false;
+    t_sp.logit_bias.clear();    // the request's, in t_logit_bias, are applied to the logits
+    t_ignore_eos = base_sp.ignore_eos;
     t_post_probs = false;
     chat_n_probs = -1;
     t_stops.clear();
     t_stops.append(base_stops);
+    // the command line's (-l, and --ignore-eos's end-of-generation tokens)
     t_logit_bias.clear();
+    for lb in base_sp.logit_bias { t_logit_bias.push(LogitBias { token: lb.token, bias: lb.bias }); }
     t_grammar.clear();
     t_grammar.append(base_grammar);
     t_grammar_type = base_grammar_type;
@@ -996,7 +999,15 @@ fn eval_params(data: i64, chat_rb: bool = false) {
         }
     }
 
-    t_ignore_eos = flag(data, t_ignore_eos, "ignore_eos");
+    {
+        // ignore_eos: true adds the end-of-generation tokens' biases (-inf) to the list, again
+        // when the defaults have them
+        let v, name = field(data, "ignore_eos");
+        t_ignore_eos = flag(data, t_ignore_eos, "ignore_eos");
+        if v >= 0 && t_ignore_eos {
+            for id in vocab::eog_ids { t_logit_bias.push(LogitBias { token: id, bias: -F_INF }); }
+        }
+    }
 
     {
         let v, name = field(data, "stop");
@@ -3085,7 +3096,21 @@ var user_starts: i64[>..] = [];     // slot * n_ctx + the position of a user mes
 
 // A model whose cache a slot cannot cut back is checkpointed: one with
 // sliding-window layers, or a recurrent state.
-fn checkpointing() -> bool { n_ctx_checkpoints > 0 && (c.n_swa_cells > 0 || context::any_recurrent(m)) }
+// (the sliding-window cache's: not with --swa-full, which can remove part of a sequence, but
+// deepseek4's, which cannot)
+fn checkpointing() -> bool {
+    let swa = c.n_swa_cells > 0 && (!c.swa_full || m.hp.arch == model::Arch.Deepseek4 || m.hp.arch == model::Arch.Deepseek41);
+    return n_ctx_checkpoints > 0 && (swa || context::any_recurrent(m));
+}
+
+// llama_model_n_swa: deepseek4's window cannot roll back, as if it had none
+fn model_n_swa() -> i64 {
+    guard m.hp.arch != model::Arch.Deepseek4 && m.hp.arch != model::Arch.Deepseek41 else { return 0; }
+    return m.hp.n_swa as i64;
+}
+
+// the server's n_swa: 0 with --swa-full, as a model without a sliding window
+fn server_n_swa() -> i64 { if c.swa_full { 0 } else { model_n_swa() } }
 
 // A state kept in a ggml CPU buffer, off the data stack, which holds 2 GB
 // at most (ADR 0016).
@@ -3493,7 +3518,7 @@ fn start(prompt: const i32[:]) {
     ch.has_grammar = false;
     if t_grammar.len > 0 {
         // ignore_eos bans the end-of-generation tokens as llama.cpp's logit biases do
-        var banned = t_ignore_eos;
+        var banned = false;
         for lb in t_logit_bias { if lb.bias == -F_INF && vocab::is_eog(lb.token) { banned = true; } }
         if banned { fail(ErrorKind.InvalidRequest, "Failed to initialize samplers: EOG tokens cannot be banned when a grammar is set"); }
     }
@@ -3671,7 +3696,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     var pos_next = n_past;
     if n_past > 0 {
         // n_swa_reuse: 0 with a recurrent state, which holds one position only
-        let n_swa = if m.hp.swa_type != model::Swa.None && !context::any_recurrent(m) { m.hp.n_swa as i64 } else { 0 };
+        let n_swa = if m.hp.swa_type != model::Swa.None && !context::any_recurrent(m) { server_n_swa() } else { 0 };
         let pos_eval = n_past - (if n_past < prompt.len { 0 } else { 1 });
         let thold = max(0, if n_swa > 0 { pos_eval - n_swa + 2 } else { pos_eval });
         if context::memory_seq_pos_min(c, m, s) >= thold {
@@ -4043,7 +4068,7 @@ fn unpack_bytes(w: const i64[:], n: i64, out: u8[>..]&) {
 struct DraftInit {
     path: u8[..1024], n_ctx: i64, n_seq: i64, unified: bool, n_ubatch: i64, n_threads: i32, ngl: i64,
     flash_attn: bool, flash_attn_auto: bool, v_trans: bool, n_max: i64, n_min: i64, p_min: f32, n_vocab_tgt: i64,
-    stages: u8[..64],
+    stages: u8[..64], swa_full: bool, n_threads_batch: i32,
 }
 // what the server checks the draft model with
 struct DraftInfo {
@@ -4149,12 +4174,14 @@ fn draft_serve(init: DraftInit) -> bool {
     model::load_reporting(dm, init.path, spec_progress);
     var dc = context::Context { n_ubatch: init.n_ubatch, .. };
     dc.n_threads = init.n_threads;
+    dc.n_threads_batch = init.n_threads_batch;
     dc.unified = init.unified;
     dc.n_seq_max = init.n_seq;
     dc.n_outputs_max = init.n_seq;
     dc.flash_attn = init.flash_attn;
     dc.flash_attn_auto = init.flash_attn_auto;
     dc.v_trans = init.v_trans;
+    dc.swa_full = init.swa_full;
     context::init(dc, dm, init.n_ctx);
     qput(DraftInfo {
         vtype: vocab::vtype, add_bos: vocab::add_bos, bos: vocab::special_bos_id, add_eos: vocab::add_eos,
@@ -4303,7 +4330,8 @@ fn start_draft(n_slots: i64) {
         n_threads: if p.draft_threads > 0 { p.draft_threads as! i32 } else { c.n_threads }, ngl: p.draft_ngl,
         flash_attn: c.flash_attn, flash_attn_auto: c.flash_attn_auto, v_trans: c.v_trans,
         n_max: max(0, p.draft_n_max), n_min: p.draft_n_min, p_min: p.draft_p_min, n_vocab_tgt: vocab::n_tokens(),
-        stages: load_stages,
+        stages: load_stages, swa_full: c.swa_full,
+        n_threads_batch: if p.draft_threads_batch > 0 { p.draft_threads_batch as! i32 } else { c.n_threads_batch },
     };
     spec_progress(0.0);
     qput(dl);
@@ -4546,10 +4574,8 @@ fn final_probs() -> const TokProb[:] {
 fn sample_row(s: i64, row: const f32[:], forced: i32, spec: bool) -> i32, bool {
     var logits: f32[>..] = [];
     logits.append(row);
-    for lb in t_logit_bias { logits[lb.token] += lb.bias; }
-    if t_ignore_eos {
-        for id in vocab::eog_ids { logits[id] = -F_INF; }
-    }
+    // the logit-bias sampler's: a token outside the vocabulary (-l takes any) matches none
+    for lb in t_logit_bias { if lb.token >= 0 && lb.token < logits.len { logits[lb.token] += lb.bias; } }
     var cands: sampler::Cand[>..] = [];
     grammar::soft_fail = true;
     grammar::refused = false;
@@ -6123,7 +6149,7 @@ fn disk_compat_of() -> u8[>..] {
     }
     put_u(b, arg::params.control_vector_layer_start, 4);
     put_u(b, arg::params.control_vector_layer_end, 4);
-    b.push(0);                  // swa_full
+    b.push(if arg::params.swa_full { 1 } else { 0 });
     var h: u8[..32] = [];
     h.resize(32, 0);
     mtmd::c_sha256(b, h);
@@ -9028,7 +9054,7 @@ fn load_target(resume: bool) {
     text_progress(0.0);
     c.n_threads = n_threads_cfg;
     c.n_ubatch = min(n_batch, p.n_ubatch);
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.unified = unified_kv && n_slots > 1;
     c.n_seq_max = n_slots;
     // a token of each slot, and its draft (server_output_limits)
@@ -9111,13 +9137,18 @@ fn load_target(resume: bool) {
             write_stderr("warning: cache_reuse is not supported by this context, it will be disabled\n");
         }
     }
+    if model_n_swa() == 0 && c.swa_full {
+        arg::params.swa_full = false;
+        c.swa_full = false;
+        write_stderr("warning: swa_full is not supported by this model, it will be disabled\n");
+    }
     // prompt sharing: the copy shares cells between two slots, which a shift would move for both
     {
         let reason: const u8[:] = if n_slots < 2 { "single slot" }
             else if !unified_kv { "it needs --kv-unified" }
             else if ctx_shift { "not compatible with --context-shift" }
             else if base_n_cache_reuse > 0 { "not compatible with --cache-reuse" }
-            else if m.hp.n_swa > 0 { "not supported with a sliding window, it needs --swa-full" }
+            else if server_n_swa() > 0 { "not supported with a sliding window, it needs --swa-full" }
             else if !context::uses_kv_rows(c, m) { "the model does not use KV rows" }
             else if has_draft && !draft_kv_rows { "the draft model does not use KV rows" }
             else { "" };
@@ -11091,7 +11122,7 @@ fn measure_main() -> i32 {
     model::n_gpu_layers = p.n_gpu_layers;
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     c.n_ubatch = min(p.n_batch, p.n_ubatch);
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.unified = kv_unified && n_slots > 1;
     c.n_seq_max = n_slots;
     c.n_outputs_max = p.n_batch;            // common_context_params_to_llama's: n_batch

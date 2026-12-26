@@ -209,6 +209,9 @@ enum Kind {
 // drew (pending_token_id), pf that token's probability before the transform
 struct Sampler { kind: Kind, a: f32, b: f32, c: f32, k: i64, min_keep: i64, rng: Mt19937, seed: u32, n: i64, mu: f32, pf: f32 }
 
+// A token's logit bias (llama_logit_bias).
+struct Bias { token: i32, bias: f32 }
+
 // The parameters common_params_sampling gives, with its defaults.
 struct Params {
     seed: u32 = 0xFFFFFFFF,
@@ -245,6 +248,9 @@ struct Params {
     // the parameters the user gave (USER_* bits): the model's own
     // recommendations (general.sampling.*) do not override them
     user_set: u64 = 0,
+    // -l's biases, then with --ignore-eos the end-of-generation tokens' (-inf)
+    logit_bias: Bias[..1024] = [],
+    ignore_eos: bool = false,
 }
 
 let USER_SAMPLERS: u64 = 1;
@@ -313,6 +319,27 @@ fn apply_model_defaults(p: Params&, meta: gguf::Ctx) {
     get_int("general.sampling.mirostat", p.mirostat, USER_MIROSTAT);
     get_float("general.sampling.mirostat_tau", p.mirostat_tau, USER_MIROSTAT_TAU);
     get_float("general.sampling.mirostat_eta", p.mirostat_eta, USER_MIROSTAT_ETA);
+    // then common_init_result's --ignore-eos: the end-of-generation tokens banned by logit biases
+    if p.ignore_eos && vocab::special_eos_id == vocab::TOKEN_NULL {
+        write_stderr("cmn  common_init_: vocab does not have an EOS token, ignoring --ignore-eos\n");
+        p.ignore_eos = false;
+    }
+    if p.ignore_eos {
+        for i in vocab::n_tokens() {
+            if vocab::is_eog(i as i32) { add_bias(p, Bias { token: i as i32, bias: NEG_INF }); }
+        }
+    }
+}
+
+// An end-of-generation token banned (-inf), which common_sampler_init refuses with a grammar.
+fn eog_banned(p: Params&) -> bool {
+    for lb in p.logit_bias { if lb.bias == NEG_INF && vocab::is_eog(lb.token) { return true; } }
+    return false;
+}
+
+fn add_bias(p: Params&, b: Bias) {
+    guard p.logit_bias.len < p.logit_bias.cap else { abort("more than 1024 logit biases: not supported"); }
+    p.logit_bias.push(b);
 }
 
 // common_sampler_types_from_names, with its alternative names (the canonical
@@ -371,6 +398,7 @@ struct Chain {
     prev: i32[..4096],           // the last penalty_last_n accepted tokens, oldest first
     counts: Count[..4096],
     dry_last: i32[..4096],       // the last dry_penalty_last_n accepted tokens, oldest first
+    biases: Bias[..1536],        // the logit-bias sampler's: the parameters', then the model's suppressed tokens (-inf)
     has_grammar: bool = false,   // the tokens are checked against the grammar (llama/grammar.goose)
     grammar_lazy: bool = false,  // the grammar waits for a trigger
     rb: Budget,                  // the reasoning budget, when rb.on
@@ -686,8 +714,14 @@ fn init(ch: Chain&, p: Params) {
     ch.rb.on = false;
     ch.prev.clear();
     ch.counts.clear();
-    // the model's suppressed tokens, as a logit bias of -inf
-    if vocab::suppress_tokens.len > 0 { ch.samplers.push(new_sampler(Kind.LogitBias)); }
+    // the logit biases: the user's, then the model's suppressed tokens (-inf)
+    ch.biases.clear();
+    ch.biases.append(p.logit_bias);
+    for t in vocab::suppress_tokens {
+        guard ch.biases.len < ch.biases.cap else { abort("more than 1536 logit biases: not supported"); }
+        ch.biases.push(Bias { token: t, bias: NEG_INF });
+    }
+    if ch.biases.len > 0 { ch.samplers.push(new_sampler(Kind.LogitBias)); }
     ch.dry_last.clear();
     guard p.penalty_last_n <= 4096 else { abort("penalty_last_n above 4096: not supported"); }
     if p.mirostat == 1 || p.mirostat == 2 {
@@ -760,12 +794,19 @@ fn penalties_disabled(s: Sampler&) -> bool { s.k == 0 || (s.a == 1.0 && s.b == 0
 fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
     match s.kind {
         LogitBias => {
-            for t in vocab::suppress_tokens {
-                if t >= 0 && a.size > t && c[a.start + t].id == t {
-                    c[a.start + t].logit += NEG_INF;
+            // the candidates still at their token's index first, then a search for the rest,
+            // each candidate taking the first of those that names it
+            var to_search: Bias[>..] = [];
+            for lb in ch.biases {
+                if lb.token >= 0 && a.size > lb.token && c[a.start + lb.token].id == lb.token {
+                    c[a.start + lb.token].logit += lb.bias;
                 } else {
-                    for &x in view(c, a) { if x.id == t { x.logit += NEG_INF; break; } }
+                    to_search.push(lb);
                 }
+            }
+            guard to_search.len > 0 else { return; }
+            for &x in view(c, a) {
+                for lb in to_search { if x.id == lb.token { x.logit += lb.bias; break; } }
             }
         },
         Penalties => {

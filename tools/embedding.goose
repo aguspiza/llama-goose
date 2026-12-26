@@ -91,7 +91,7 @@ fn main() {
     }
 
     var c = context::Context { .. };
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.unified = true;
     c.n_seq_max = min(p.n_parallel, 64);
     c.n_pool = max(64, p.n_parallel);

@@ -1130,6 +1130,49 @@ greedy (12 tokens) and sampled at temperature 1 (40 tokens after a
 the rotation turned off on the port's side alone (`LLAMA_ATTN_ROT_DISABLE=1`)
 changes deepseek4's text in 5 of 6 runs, so the comparison sees it. Every tiny model with q4_0 both and `-fa on`: 170 of 170 the same.
 
+### Common options: -l, --ignore-eos, --swa-full, -tb
+
+`-l TOKEN_ID(+/-)BIAS` is read as llama.cpp's stringstream reads it (an
+int, the sign, the rest by `std::stof`; anything else is `invalid input
+format`), and `--ignore-eos` adds, after the model's recommended sampling,
+a bias of -inf for each end-of-generation token (common_init_result; a
+vocabulary without EOS ignores it, with llama.cpp's warning). The logit-bias
+sampler applies them, then the model's suppressed tokens, in llama.cpp's
+two passes (the candidates still at their token's index, then a search in
+which each candidate takes the first bias that names it). `--ignore-eos`
+with a grammar is refused when the arguments are parsed; an EOG banned by
+`-l` with a grammar ends llama-completion as its uncaught exception does
+(`terminate`, exit status 3). The server takes them as each request's
+defaults: a request's `logit_bias` replaces the list, `ignore_eos: true`
+appends the EOG biases to it again (shown twice in `generation_settings`
+when the defaults have them, as llama-server shows them).
+`--swa-full` makes the sliding-window layers' cache as large as the base
+one (its warning, `llama_kv_cache_iswa` or `_dsa_iswa`); the server then
+counts the model as one without a window (no checkpoints for it, prompt
+sharing allowed; deepseek4's still checkpoints, as its cache cannot remove
+part of a sequence), and turns it off with llama-server's warning for a
+model without a window. `-tb` and `-tbd` give a ubatch of more than one
+token its own thread count and threadpool (`graph_compute`'s batched),
+the draft's defaulting to the main context's.
+
+Compared with `llama-completion` (`scripts/compare-completion.sh`):
+Qwen3 0.6B sampled with biases (one, three of them, a token outside the
+vocabulary), `--ignore-eos` on a chat prompt that ends (195 bytes against
+93 without it), 7 malformed `-l` values, and both refusals with a grammar:
+the same. `--swa-full -ub 64` on every tiny model, 24 tokens sampled after
+a 269-token prompt with `-c 1024`: 166 of 170 the same; the 4 diffusion
+models refuse the prompt on both sides (a model without memory decodes as
+`encode`, in one ubatch: the port split it before, now it fails as
+llama.cpp with `failed to eval`), but llama-completion's stdout at that
+exit depends on its log thread (511 bytes with stderr to the null device,
+502 to a file), the port's is the 511. `-tb` with five sets of `-t` and
+`-tb` (Qwen3, 64 tokens sampled after the long prompt): the same, and
+`-t 1 -tb 8` evaluates the prompt in a third of `-t 1`'s time. The server
+(`llama-server`, Qwen3) with `-l 15043+1.5 --ignore-eos`, a bias outside
+the vocabulary, and none: 7 requests each (`ignore_eos` true, false and
+absent, a request's `logit_bias`, a grammar with and without biases),
+the same content and `generation_settings`.
+
 ### Session files (--prompt-cache)
 
 `--prompt-cache FILE` loads the session file when there is one: its tokens

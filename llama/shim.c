@@ -185,6 +185,22 @@ struct ggml_threadpool * lg_use_threadpool(ggml_backend_t backend, int n_threads
     return pool;
 }
 
+// The batch's own threadpool (common_init's threadpool_batch) when n_threads > 0, else none;
+// the old one freed.
+struct ggml_threadpool * lg_batch_threadpool(int n_threads, struct ggml_threadpool * old) {
+    struct ggml_threadpool * pool = NULL;
+    if (n_threads > 0) {
+        struct ggml_threadpool_params params = ggml_threadpool_params_default(n_threads);
+        pool = ggml_threadpool_new(&params);
+    }
+    if (old) { ggml_threadpool_free(old); }
+    return pool;
+}
+
+void lg_set_threadpool(ggml_backend_t backend, struct ggml_threadpool * pool) {
+    ggml_backend_cpu_set_threadpool(backend, pool);
+}
+
 //
 // the memory a model and a context would take, for --fit (common/fit)
 //

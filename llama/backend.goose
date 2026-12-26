@@ -11,6 +11,8 @@ extern fn default_threads() -> i32 = "lg_default_threads";
 // The backend's threads kept between graphs, not started at each one: a new
 // pool, the backend's last one (old, 0 for none) freed.
 extern fn use_threadpool(b: ggml::Backend, n_threads: i32, old: u64) -> u64 = "lg_use_threadpool";
+extern fn batch_threadpool(n_threads: i32, old: u64) -> u64 = "lg_batch_threadpool";
+extern fn set_threadpool(b: ggml::Backend, pool: u64) = "lg_set_threadpool";
 extern fn set_quiet(q: i32) = "lg_set_quiet";
 extern fn stderr_unbuffered() = "lg_stderr_unbuffered";
 

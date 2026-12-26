@@ -46,6 +46,7 @@ struct Context {
     n_ctx: i64,                  // the cells of all the streams (llama_n_ctx)
     n_ctx_seq: i64,              // those of one stream: the context of a sequence (llama_n_ctx_seq)
     n_threads: i32 = 0,          // 0: llama::default_threads()
+    n_threads_batch: i32 = 0,    // a ubatch of more than one token's (-tb); 0: n_threads
     type_k: i32 = 1,             // the cache's ggml types (-ctk, -ctv), f16 by default
     type_v: i32 = 1,
     kv_ctx: ggml::Ctx,
@@ -78,6 +79,7 @@ struct Context {
     lid_rot: ggml::Tensor,       // and their Hadamard rotation, [n_rot, n_rot], f32
     n_past: i64,                 // sequence 0's next position: its last + 1
     unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
+    swa_full: bool = false,      // the sliding-window layers' cache as large as the base one (--swa-full)
                                  // cells' rows when fused_kv_rows; else each has a stream of its own
     fused_kv_rows: bool = true,  // resolved by init: the cache's device runs attention over rows
     fused_conv_2d_dw: bool = true,   // resolved by init: the layers' device runs the direct depthwise conv (qwen4exp's PLE)
@@ -128,6 +130,9 @@ fn pools(c: Context&) -> bool {
 var embd_seq: f32[>..] = [];
 var embd_seq_n = 0;
 var embd_seq_has: u64 = 0;
+// the last decode_seqs failed (llama_decode's error return): a model without memory, whose
+// batch is encode's, given more than a ubatch
+var decode_failed = false;
 
 // llama_get_embeddings_seq: sequence s's row, empty if the last decode had none.
 fn embeddings_seq(s: i64) -> const f32[:] {
@@ -182,6 +187,11 @@ fn make_cache(c: Context&, m: model::Model&, n_ctx: i64) {
     if m.hp.swa_type != model::Swa.None && m.hp.arch != model::Arch.T5 {
         let n_seq = if c.unified { c.n_seq_max } else { 1 };
         c.n_swa_cells = pad_to(min(c.n_ctx_seq, m.hp.n_swa * n_seq + c.n_ubatch), 256);
+        if c.swa_full {
+            let who = if model::dsa_attention(m.hp) { "llama_kv_cache_dsa_iswa" } else { "llama_kv_cache_iswa" };
+            write_stderr(str(who, ": using full-size SWA cache (ref: https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)\n"));
+            c.n_swa_cells = c.n_ctx_seq;
+        }
     }
     for il in n_layer {
         // keys and values for attention, a state for a recurrent layer; falcon-h1's layers have both
@@ -523,6 +533,8 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     warn_v_padding(c, m);
     if c.n_threads <= 0 { c.n_threads = llama::default_threads(); }
     m.threadpool = llama::use_threadpool(m.backend, c.n_threads, m.threadpool);
+    if c.n_threads_batch <= 0 { c.n_threads_batch = c.n_threads; }
+    m.threadpool_batch = llama::batch_threadpool(if c.n_threads_batch != c.n_threads { c.n_threads_batch } else { 0 }, m.threadpool_batch);
     drop_graph();
     if m.gpu >= 0 {
         // the cache of the offloaded layers on the GPU (offload_kqv); the
@@ -1967,14 +1979,18 @@ fn build_t5_enc(b: Build&, m: model::Model&) -> ggml::Tensor {
 // causal mask, and keeps its output for the decoder's cross attention
 // (llama_encode); false, with llama.cpp's error, when they are more than a
 // ubatch (the encoder reads them in one pass).
+// encode's batch, read in one pass: false (with llama.cpp's error) when it exceeds a ubatch
+fn encoder_fits(c: Context&, n_tokens: i64) -> bool {
+    guard n_tokens > c.n_ubatch else { return true; }
+    write_stderr(str("encode: the encoder reads the batch in one pass, n_tokens = ", n_tokens, " > n_ubatch = ", c.n_ubatch,
+                     ", increase n_ubatch (-ub)\n"));
+    return false;
+}
+
 fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     let n_tokens = tokens.len;
     guard n_tokens > 0 else { abort("encode: no tokens"); }
-    if n_tokens > c.n_ubatch {
-        write_stderr(str("encode: the encoder reads the batch in one pass, n_tokens = ", n_tokens, " > n_ubatch = ", c.n_ubatch,
-                         ", increase n_ubatch (-ub)\n"));
-        return false;
-    }
+    guard encoder_fits(c, n_tokens) else { return false; }
     let n_kv = pad_to(n_tokens, 256);
     drop_graph();
     let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
@@ -2029,7 +2045,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     for j in n_tokens { for i in n_tokens { buckets.push(relative_position_bucket(i, j, m.hp.n_rel_attn_bkts, true)); } }
     ggml::backend_set_i32(b.inp.pos_bucket, buckets);
 
-    guard compute_graph(c, m, b.gf) else { abort("encode: graph compute failed"); }
+    guard compute_graph(c, m, b.gf, tokens.len > 1) else { abort("encode: graph compute failed"); }
     c.embd_enc.clear();
     c.embd_enc.resize(ggml::nelements(out), 0.0);
     ggml::backend_get_f32(out, c.embd_enc, 0);
@@ -11372,7 +11388,7 @@ fn apply_shift(c: Context&, m: model::Model&) {
                 }
                 lo += n;
             }
-            guard compute_graph(c, m, gf) else { abort("decode: K-shift compute failed"); }
+            guard compute_graph(c, m, gf, false) else { abort("decode: K-shift compute failed"); }
         }
         ggml::free(gctx);
     }
@@ -11696,6 +11712,8 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
                logits: f32[>..]&, outputs: const i32[:] = [], n_ubatch: i64 = 512) {
     guard tokens.len > 0 else { abort("decode: no tokens"); }
     embd_seq_has = 0;
+    decode_failed = model::is_diffusion(m) && !encoder_fits(c, tokens.len);
+    guard !decode_failed else { return; }
     if m.hp.arch == model::Arch.T5 {
         for s in seqs { guard s == 1 else { abort("decode: this model's cache holds one sequence"); } }
     }
@@ -11971,11 +11989,20 @@ fn alloc_graph(c: Context&, g: ggml::Graph) -> bool {
     return ggml::gallocr_alloc_graph(c.galloc, g);
 }
 
-// Runs graph g (allocated by alloc_graph), the CPU's part on c.n_threads.
-fn compute_graph(c: Context&, m: model::Model&, g: ggml::Graph) -> bool {
-    ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
+// Runs graph g (allocated by alloc_graph), the CPU's part on c.n_threads, or for a batch
+// (more than one token) on c.n_threads_batch.
+fn compute_graph(c: Context&, m: model::Model&, g: ggml::Graph, batched: bool) -> bool {
+    use_threads(c, m, batched);
     if c.sched.p != 0 { return ggml::sched_graph_compute(c.sched, g) == 0; }
     return ggml::backend_graph_compute(m.backend, g) == 0;
+}
+
+// The CPU backend's threads for a graph: the batch's pool and count for more than one token
+// (graph_compute's batched)
+fn use_threads(c: Context&, m: model::Model&, batched: bool) {
+    let batch = batched && c.n_threads_batch > 0;
+    llama::set_threadpool(m.backend, if batch && m.threadpool_batch != 0 { m.threadpool_batch } else { m.threadpool });
+    ggml::backend_cpu_set_n_threads(m.backend, if batch { c.n_threads_batch } else { c.n_threads });
 }
 
 // The scheduler forgets the last graph's backends before one is built,
@@ -12599,7 +12626,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     // with the GPU, as llama_context::decode: the graph run and its outputs
     // read into the pinned buffer without waiting, then one wait for both
     if c.sched.p != 0 && m.host_buft.p != 0 && !b.tracing {
-        ggml::backend_cpu_set_n_threads(m.backend, c.n_threads);
+        use_threads(c, m, n_tokens > 1);
         guard ggml::sched_graph_compute_async(c.sched, b.gf) == 0 else { abort("decode: graph compute failed"); }
         if sh.pooled {
             ggml::sched_synchronize(c.sched);
@@ -12624,7 +12651,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         }
         return;
     }
-    guard compute_graph(c, m, b.gf) else { abort("decode: graph compute failed"); }
+    guard compute_graph(c, m, b.gf, n_tokens > 1) else { abort("decode: graph compute failed"); }
 
     print_traced(b);
     logits.clear();
@@ -12681,7 +12708,7 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         for i0 in n_kv { mask.push(if i0 < n_tokens && ctz(seqs[i0]) == s1 { 0.0 } else { NEG_INF }); }
     }
     set_mask(b.inp.mask, mask);
-    guard compute_graph(c, m, b.gf) else { abort("decode: graph compute failed"); }
+    guard compute_graph(c, m, b.gf, tokens.len > 1) else { abort("decode: graph compute failed"); }
     logits.clear();
     logits.resize(n_logits_read(c, out, outputs.len), 0.0);
     ggml::backend_get_f32(out, logits, 0);

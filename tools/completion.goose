@@ -112,7 +112,7 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     n_ctx = fit::apply(c, model_path, n_ctx);
     model::load(m, model_path);
     // the LoRA adapters, before the context (common_init_result): without them, no context
@@ -132,6 +132,11 @@ fn main() {
     }
 
     sampler::apply_model_defaults(sp, m.meta);
+    if grammar_text.len > 0 && sampler::eog_banned(sp) {
+        // common_sampler_init's exception, which nothing catches
+        write_stderr("terminate called after throwing an instance of 'std::invalid_argument'\n  what():  EOG tokens cannot be banned when a grammar is set\n");
+        exit(3);
+    }
     var ch = sampler::Chain { .. };
     sampler::init(ch, sp);
     if grammar_text.len > 0 && !sampler::set_grammar(ch, grammar_text, "root") {
@@ -446,19 +451,29 @@ fn main() {
                 // before its last token, which a later run decodes again for its logits
                 let save_now = session_do_save && n_consumed >= embd_inp.len;
                 session_tokens.append(embd);
+                // llama_process's error: common_prompt_batch_decode's message, and the program ends
+                fn eval_ok(what: const u8[:]) {
+                    guard context::decode_failed else { return; }
+                    write_stderr(str("cmn  common_promp: failed to eval", what, "\n"));
+                    console::cleanup();
+                    exit(1);
+                }
                 if save_now && embd.len > 1 {
                     context::decode(c, m, embd[..embd.len - 1], logits);
+                    eval_ok("");
                     n_past += embd.len - 1;
                     context::state_save_file(c, m, path_session, session_tokens);
                     write_stderr(str("common_prompt_batch_decode: saved session before last token to ", path_session,
                                      ", n_new = ", session_tokens.len, "\n"));
                     context::decode(c, m, embd[embd.len - 1..], logits);
+                    eval_ok(" last token");
                     n_past++;
                 } else {
                     var start = 0;
                     while start < embd.len {
                         let end = min(start + n_batch, embd.len);
                         context::decode(c, m, embd[start..end], logits);
+                        eval_ok("");
                         start = end;
                     }
                     n_past += embd.len;

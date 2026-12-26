@@ -61,7 +61,7 @@ fn main() {
     var m = model::Model { .. };
     model::n_gpu_layers = p.n_gpu_layers;
     var c = context::Context { .. };
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.n_ubatch = min(p.n_ubatch, p.n_batch);
     c.n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };
     let n_ctx = fit::apply(c, p.model_path, p.n_ctx);

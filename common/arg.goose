@@ -33,15 +33,18 @@ import .jdoc;
 
 namespace arg;
 
-// common_context_params_to_llama's flash_attn_type: -fa on, off, or auto
-// (which context::init resolves as llama.cpp's resolve_fused_ops does).
-fn context_flash_attn(c: context::Context&) {
+// common_context_params_to_llama, for what the programs share: flash_attn_type (-fa on,
+// off, or auto, which context::init resolves as llama.cpp's resolve_fused_ops does), the
+// cache's types, --swa-full and the batch's threads.
+fn context_params(c: context::Context&) {
     c.flash_attn = params.flash_attn != FaType.Disabled;
     c.flash_attn_auto = params.flash_attn == FaType.Auto;
     // the V cache made transposed when it is off from the start (attn_v_trans)
     c.v_trans = params.flash_attn == FaType.Disabled;
     c.type_k = params.cache_type_k;
     c.type_v = params.cache_type_v;
+    c.swa_full = params.swa_full;
+    if params.n_threads_batch > 0 { c.n_threads_batch = params.n_threads_batch as! i32; }
 }
 
 // kv_cache_types: the types a KV cache may have, by their ggml names
@@ -88,6 +91,7 @@ root struct Params {
     grp_attn_n: i64 = 1,
     grp_attn_w: i64 = 512,
     n_threads: i64 = -1,             // cpuparams.n_threads
+    n_threads_batch: i64 = -1,       // cpuparams_batch.n_threads, -t's when not given
     n_gpu_layers: i64 = -1,
     flash_attn: FaType = FaType.Auto,
     sampling: sampler::Params = sampler::Params { .. },
@@ -126,6 +130,7 @@ root struct Params {
     show_timings: bool = true,
     ctx_shift: bool = false,
     kv_unified: bool = false,
+    swa_full: bool = false,            // --swa-full: the sliding-window cache as large as the base one
     cache_ram_mib: i64 = 8192,          // --cache-ram: the server's prompt cache in RAM, -1 no limit, 0 none
     cache_disk_path: u8[>..] = [],      // --cache-disk: the directory of its prompt cache on disk, empty = none
     cache_disk_max_size_mib: i64 = -1,  // -1 = no limit
@@ -689,6 +694,10 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             params.n_threads = n;
             if params.n_threads <= 0 { params.n_threads = cpu_count(); }
         },
+        ThreadsBatch => {
+            params.n_threads_batch = n;
+            if params.n_threads_batch <= 0 { params.n_threads_batch = cpu_count(); }
+        },
         CtxSize => {
             params.n_ctx = n;
             fit::ctx_flag(n);
@@ -814,6 +823,9 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Mirostat => { params.sampling.mirostat = n; params.sampling.user_set |= sampler::USER_MIROSTAT; },
         MirostatLr => { params.sampling.mirostat_eta = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_ETA; },
         MirostatEnt => { params.sampling.mirostat_tau = stof(v); params.sampling.user_set |= sampler::USER_MIROSTAT_TAU; },
+        IgnoreEos => { params.sampling.ignore_eos = true; },
+        SwaFull => { params.swa_full = true; },
+        LogitBias => { logit_bias(v); },
         Grammar => { params.grammar.clear(); params.grammar.append(v); user_grammar(); },
         GrammarFile => { read_into(v, params.grammar); user_grammar(); },
         JsonSchema => { schema_grammar(v); },
@@ -1249,6 +1261,10 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             spec.draft_threads = n;
             if spec.draft_threads <= 0 { spec.draft_threads = cpu_count(); }
         },
+        SpecDraftThreadsBatch => {
+            spec.draft_threads_batch = n;
+            if spec.draft_threads_batch <= 0 { spec.draft_threads_batch = cpu_count(); }
+        },
         SpecDraftNgl => {
             if v == "auto" { spec.draft_ngl = -1; }
             else if v == "all" { spec.draft_ngl = -2; }
@@ -1305,6 +1321,29 @@ fn schema_grammar(schema: const u8[:]) {
     params.grammar_type = GrammarType.OutputFormat;
     params.json_schema.clear();
     params.json_schema.append(schema);
+}
+
+// -l TOKEN_ID(+/-)BIAS, read as a stringstream does: an int (blanks before it), a
+// character that must be the sign, the rest by std::stof
+fn logit_bias(v: const u8[:]) {
+    var i = 0;
+    while i < v.len && ascii::is_space(v[i]) { i += 1; }
+    let neg = i < v.len && v[i] == '-';
+    if i < v.len && (v[i] == '+' || v[i] == '-') { i += 1; }
+    let d0 = i;
+    var key: i64 = 0;
+    while i < v.len && v[i] >= '0' && v[i] <= '9' && key <= 2147483648 { key = key * 10 + (v[i] - '0'); i += 1; }
+    if neg { key = -key; }
+    guard i > d0 && key >= -2147483648 && key <= 2147483647 else { invalid("invalid input format"); }
+    while i < v.len && ascii::is_space(v[i]) { i += 1; }
+    guard i + 1 < v.len && (v[i] == '+' || v[i] == '-') else { invalid("invalid input format"); }
+    let sign = v[i];
+    var used = 0;
+    let f = c_stof(v[i + 1..], used);
+    guard used > 0 else { invalid("invalid input format"); }
+    let bias = f * (if sign == '-' { -1.0 } else { 1.0 });
+    guard params.sampling.logit_bias.len < params.sampling.logit_bias.cap else { abort("more than 1024 logit biases: not supported"); }
+    params.sampling.logit_bias.push(sampler::Bias { token: key as i32, bias: bias });
 }
 
 fn user_grammar() {
@@ -1502,6 +1541,9 @@ fn parse_ex(args: const u8[:][>..]&, ex: Example) {
 
     if params.prompt_cache_all && (params.interactive || params.interactive_first) {
         invalid("error: --prompt-cache-all not supported in interactive mode yet\n");
+    }
+    if params.sampling.ignore_eos && params.grammar.len > 0 {
+        invalid("error: --ignore-eos is not supported with --grammar or --json-schema\n");
     }
 
     // the model and its download

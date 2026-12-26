@@ -100,7 +100,7 @@ fn main() {
     }
 
     var c = context::Context { n_threads: n_threads, n_ubatch: min(n_batch, p.n_ubatch), .. };
-    arg::context_flash_attn(c);
+    arg::context_params(c);
     c.unified = p.kv_unified;
     c.n_seq_max = n_seq;
     context::init(c, m, n_seq * n_ctx);

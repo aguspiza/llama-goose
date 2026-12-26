@@ -69,6 +69,7 @@ root struct Params {
     draft_p_min: f32 = 0.0,         // and the least probability of its tokens
     draft_ngl: i64 = -1,            // its model's layers on the GPU, threads and ubatch (0: the main model's)
     draft_threads: i64 = -1,
+    draft_threads_batch: i64 = -1,    // -tbd: the main context's batch threads when not given
     draft_n_ubatch: i64 = 0,
     lookup_static: u8[>..] = [],    // the files of ngram-cache
     lookup_dynamic: u8[>..] = [],
