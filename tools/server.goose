@@ -9234,6 +9234,9 @@ struct RModel {
     stopping: bool = false,
     stop_at: i64 = 0,               // when it was asked to exit (ms)
     hidden: bool = false,
+    // removed (DELETE /models): erased from the mapping, its slot kept so that the
+    // indices the router holds (waits, queues, conversations) stay those of the others
+    gone: bool = false,
     n_ctx_train: i64 = 0,
     // its architecture's modalities (server_model_architecture_json), JSON arrays; "" ["text"]
     arch_in: Run = Run {},
@@ -9548,8 +9551,9 @@ fn is_failed(i: i64) -> bool { rmodels[i].status == RStatus.Unloaded && rmodels[
 // get_meta: a model by its name or one of its aliases
 fn find_model(name: const u8[:]) -> i64 {
     guard name.len > 0 else { return -1; }
-    for i in rmodels.len { if rname(i) == name { return i; } }
+    for i in rmodels.len { if !rmodels[i].gone && rname(i) == name { return i; } }
     for i in rmodels.len {
+        guard !rmodels[i].gone else { continue; }
         var hit = false;
         each_split(rget(rmodels[i].aliases), 0) { if it == name { hit = true; } };
         if hit { return i; }
@@ -9604,7 +9608,7 @@ fn route_router_models() {
     o.append("{\"data\":[");
     var first = true;
     for i in rmodels.len {
-        guard !rmodels[i].hidden else { continue; }
+        guard !rmodels[i].hidden && !rmodels[i].gone else { continue; }
         if !first { o.push(','); }
         first = false;
         o.push('{');
@@ -9635,13 +9639,73 @@ fn route_router_models() {
         let cl = if ctx_len > 0 { ctx_len } else { slot_context_length(i) };
         if cl > 0 { ki(o, "context_length", cl); }
         if memory_enabled() { kraw(o, "memory", mem_info_json(i)); }
-        if rmodels[i].source == RSource.Cache { kraw(o, "sidecars", "[]"); }
+        // the sidecars on disk of a model from a HF repo, and those of its unfinished download not there yet
+        let hf_repo = model_hf_repo(i);
+        if hf_repo.len > 0 {
+            let cached = cached_sidecars(hf_repo);
+            k(o, "sidecars");
+            names_json(o, cached);
+            let u = unfinished_find(rname(i));
+            if u >= 0 {
+                var inc: u8[>..] = [];
+                let pa = download::split_nul(rget(unfinished[u].partials));
+                var j = 0;
+                while j + 1 < pa.len {
+                    let kind = pa[j];
+                    if kind.len > 0 && !download::split_nul(inc).contains(kind) && !download::split_nul(cached).contains(kind) {
+                        inc.append(kind);
+                        inc.push(0);
+                    }
+                    j += 2;
+                }
+                if inc.len > 0 { k(o, "incomplete_sidecars"); names_json(o, inc); }
+            }
+        }
         // the child's own fields, those not there yet
         if is_running(i) && rmodels[i].info.len > 0 { merge_info(o, rget(rmodels[i].info)); }
         o.push('}');
     }
+    // a download that never finished has no instance: incomplete, so that it can be resumed
+    for d in unfinished {
+        guard find_model(rget(d.model)) < 0 else { continue; }
+        if !first { o.push(','); }
+        first = false;
+        o.push('{');
+        ks(o, "id", rget(d.model));
+        kraw(o, "aliases", "[]");
+        kraw(o, "tags", "[]");
+        ks(o, "object", "model");
+        ks(o, "owned_by", "llamacpp");
+        ki(o, "created", t);
+        kraw(o, "status", "{\"value\":\"incomplete\",\"args\":[]}");
+        kraw(o, "architecture", "{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}");
+        ks(o, "source", "cache");
+        kb(o, "can_remove", true);
+        k(o, "sidecars");
+        names_json(o, rget(d.sidecars));
+        o.push('}');
+    }
     o.append("],\"object\":\"list\"}");
     respond_json(o);
+}
+
+// model_hf_repo: the HF repo a model resolves from, its preset's, or a cached model's name
+fn model_hf_repo(i: i64) -> u8[>..] {
+    var v: u8[>..] = [];
+    if preset::get_option(rmodels[i].p, "LLAMA_ARG_HF_REPO", v) && v.len > 0 { return v; }
+    return if rmodels[i].source == RSource.Cache { str(rname(i)) } else { str("") };
+}
+
+// cached_sidecars: the sidecar kinds of a HF repo on disk, as the offline plan resolves them, NUL-ended
+fn cached_sidecars(hf_repo: const u8[:]) -> u8[>..] {
+    var repo: u8[>..] = [];
+    var tag: u8[>..] = [];
+    download::split_repo_tag(hf_repo, repo, tag);
+    let plan = download::cached_plan(repo, tag, [true, true, true, true, true]);
+    var out: u8[>..] = [];
+    for k, n in plan.side { if k >= 0 { out.append(download::SIDECAR_NAMES[n]); out.push(0); } }
+    download::files.clear();
+    return out;
 }
 
 // loaded_info's meta.n_ctx
@@ -9947,7 +10011,7 @@ fn measure_unmeasured() {
 }
 
 fn enqueue_measure(i: i64, front: bool) {
-    guard memory_enabled() && rmodels[i].mem_status == MemStatus.Unmeasured else { return; }
+    guard memory_enabled() && !rmodels[i].gone && rmodels[i].mem_status == MemStatus.Unmeasured else { return; }
     var at = -1;
     for q, k in meas_queue { if q == i { at = k; } }
     if at >= 0 {
@@ -10607,6 +10671,7 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
         else if get && path == "/models/sse" { keep = route_models_sse(w); }
         else if post && path == "/models/load" { route_models_load(); }
         else if post && path == "/models/unload" { route_models_unload(); }
+        else if del && path == "/models" { keep = route_models_delete(w); }
         else if is_proxied(method, path) { keep = route_proxy(w, post); }
         else if is_disabled_feature(method, path) { respond_disabled(); }
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
@@ -10803,15 +10868,223 @@ fn route_models_unload() {
     respond_json("{\"success\":true}");
 }
 
+// server_unfinished_downloads: the downloads of the router not finished, by
+// their tag, with the sidecars asked for and their partial files (kind, path),
+// kept in the cache (unfinished-downloads.json) across runs
+struct Unfinished { model: Run = Run {}, sidecars: Run = Run {}, partials: Run = Run {} }   // NUL-ended; partials kind and path
+var unfinished: Unfinished[>..] = [];
+
+fn unfinished_path() -> u8[>..] { str(download::cache_dir(), "/unfinished-downloads.json") }
+
+fn unfinished_load() {
+    var raw: u8[>..] = [];
+    guard read_file(unfinished_path(), raw) else { return; }
+    let root = jdoc::parse(raw);
+    guard root >= 0 else {
+        write_stderr(str("failed to read unfinished downloads: ", jdoc::err, "\n"));
+        return;
+    }
+    let ds = jdoc::get(root, "downloads");
+    guard jdoc::is_arr(ds) else { return; }
+    for k in jdoc::len(ds) {
+        let d = jdoc::at(ds, k);
+        let model = jdoc::get_str(d, "model", "");
+        guard model.len > 0 else { continue; }
+        var sc: u8[>..] = [];
+        let ss = jdoc::get(d, "sidecars");
+        if jdoc::is_arr(ss) { for j in jdoc::len(ss) { let x = jdoc::at(ss, j); if jdoc::is_str(x) { sc.append(jdoc::str_of(x)); sc.push(0); } } }
+        var pa: u8[>..] = [];
+        let ps = jdoc::get(d, "partials");
+        if jdoc::is_arr(ps) {
+            for j in jdoc::len(ps) {
+                let x = jdoc::at(ps, j);
+                pa.append(jdoc::get_str(x, "kind", "")); pa.push(0);
+                pa.append(jdoc::get_str(x, "path", "")); pa.push(0);
+            }
+        }
+        unfinished.push(Unfinished { model: rkeep(model), sidecars: rkeep(sc), partials: rkeep(pa) });
+    }
+}
+
+// save: as nlohmann dumps it, the keys sorted
+fn unfinished_save() {
+    var o: u8[>..] = [];
+    o.append("{\"downloads\":[");
+    for d, k in unfinished {
+        if k > 0 { o.push(','); }
+        o.append("{\"model\":");
+        jdoc::put_str(o, rget(d.model));
+        o.append(",\"partials\":[");
+        let pa = download::split_nul(rget(d.partials));
+        var j = 0;
+        while j + 1 < pa.len {
+            if j > 0 { o.push(','); }
+            o.append("{\"kind\":");
+            jdoc::put_str(o, pa[j]);
+            o.append(",\"path\":");
+            jdoc::put_str(o, pa[j + 1]);
+            o.push('}');
+            j += 2;
+        }
+        o.append("],\"sidecars\":[");
+        for x, n in download::split_nul(rget(d.sidecars)) { if n > 0 { o.push(','); } jdoc::put_str(o, x); }
+        o.append("]}");
+    }
+    o.append("]}");
+    if !write_file_atomic(unfinished_path(), o) { write_stderr("failed to record unfinished downloads\n"); }
+}
+
+fn unfinished_find(model: const u8[:]) -> i64 {
+    for d, k in unfinished { if rget(d.model) == model { return k; } }
+    return -1;
+}
+
+// delete_partials: the partial files (kind and path pairs) no other download shares
+fn unfinished_delete_partials(parts: const u8[:]) {
+    let pa = download::split_nul(parts);
+    var j = 0;
+    while j + 1 < pa.len {
+        var shared = false;
+        for d in unfinished {
+            let q = download::split_nul(rget(d.partials));
+            var n = 1;
+            while n < q.len { if q[n] == pa[j + 1] { shared = true; } n += 2; }
+        }
+        if !shared { delete_file(pa[j + 1]); }
+        j += 2;
+    }
+}
+
+fn unfinished_remove(model: const u8[:]) -> bool {
+    let k = unfinished_find(model);
+    guard k >= 0 else { return false; }
+    let parts = str(rget(unfinished[k].partials));
+    unfinished.remove_at(k);
+    unfinished_save();
+    unfinished_delete_partials(parts);
+    return true;
+}
+
+fn unfinished_remove_sidecar(model: const u8[:], kind: const u8[:]) -> bool {
+    let k = unfinished_find(model);
+    guard k >= 0 && download::split_nul(rget(unfinished[k].sidecars)).contains(kind) else { return false; }
+    var sc: u8[>..] = [];
+    for x in download::split_nul(rget(unfinished[k].sidecars)) { if x != kind { sc.append(x); sc.push(0); } }
+    var kept: u8[>..] = [];
+    var dropped: u8[>..] = [];
+    let pa = download::split_nul(rget(unfinished[k].partials));
+    var j = 0;
+    while j + 1 < pa.len {
+        if pa[j] == kind { dropped.append(pa[j]); dropped.push(0); dropped.append(pa[j + 1]); dropped.push(0); }
+        else { kept.append(pa[j]); kept.push(0); kept.append(pa[j + 1]); kept.push(0); }
+        j += 2;
+    }
+    unfinished[k].sidecars = rkeep(sc);
+    unfinished[k].partials = rkeep(kept);
+    unfinished_save();
+    unfinished_delete_partials(dropped);
+    return true;
+}
+
+// check_sidecar: a sidecar kind a download can pull
+fn check_sidecar(kind: const u8[:]) {
+    guard !download::SIDECAR_NAMES.contains(kind) else { return; }
+    var kinds: u8[>..] = [];
+    for n, k in download::SIDECAR_NAMES { if k > 0 { kinds.append(", "); } kinds.append(n); }
+    fail(ErrorKind.InvalidRequest, str("unknown sidecar '", kind, "', expected one of ", kinds));
+}
+
+// DELETE /models?model=X[&sidecar=Y]: a sidecar's files alone, an unfinished
+// download's (no model by that name), or the model, from the mapping and the cache
+// once its instance or download is gone; true while the request waits
+struct RDel { w: Waiting, model: i64 }
+var rdels: RDel[>..] = [];
+
+fn route_models_delete(w: Waiting) -> bool {
+    let name = url_decode(query_param("model"));
+    guard name.len > 0 else { fail(ErrorKind.InvalidRequest, "model must be a non-empty string"); return false; }
+    let sidecar = url_decode(query_param("sidecar"));
+    if sidecar.len > 0 {
+        check_sidecar(sidecar);
+        // remove_sidecar: not while the model is in use
+        for i in rmodels.len {
+            guard !rmodels[i].gone && rname(i) == name else { continue; }
+            if is_running(i) { fail(ErrorKind.InvalidRequest, str("model '", name, "' is in use, unload it first")); return false; }
+        }
+        var ok = unfinished_remove_sidecar(name, sidecar);
+        var want = [false, false, false, false, false];
+        for n, k in download::SIDECAR_NAMES { if n == sidecar { want[k] = true; } }
+        ok = download::remove_sidecars(name, want) || ok;
+        srv_log("remove_sidecar", str("removing sidecar ", sidecar, " of model name=", name, " (", if ok { "succeeded" } else { "nothing cached" }, ")"));
+        respond_json(if ok { "{\"success\":true}" } else { "{\"success\":false}" });
+        return false;
+    }
+    if find_model(name) < 0 {
+        // unfinished_downloads_remove: a download listed from an earlier run
+        guard unfinished_remove(name) else { fail(ErrorKind.Server, str("model name=", name, " is not found")); return false; }
+        let ok = download::remove(name);
+        srv_log("unfinished_downloads_remove", str("removing unfinished download name=", name, " (", if ok { "succeeded" } else { "nothing cached" }, ")"));
+        notify_sse("model_remove", name, "");
+        respond_json("{\"success\":true}");
+        return false;
+    }
+    // remove: the exact name, not an alias
+    var i = -1;
+    for k in rmodels.len { if !rmodels[k].gone && rname(k) == name { i = k; } }
+    guard i >= 0 else { fail(ErrorKind.Server, str("model name=", name, " is not found")); return false; }
+    guard rmodels[i].source == RSource.Cache else { fail(ErrorKind.Server, str("model name=", name, " is not removable (not from cache)")); return false; }
+    if is_running(i) {
+        srv_log("remove", str("stopping model instance name=", name));
+        if rmodels[i].status == RStatus.Loading && rmodels[i].child >= 0 {
+            proc::child_terminate(rmodels[i].child);
+            rmodels[i].stopping = true;
+            rmodels[i].stop_at = time_ns() / 1000000;
+        } else {
+            request_stop(i);
+        }
+        rdels.push(RDel { w: w, model: i });
+        return true;
+    }
+    finish_remove(i);
+    respond_json("{\"success\":true}");
+    return false;
+}
+
+fn finish_remove(i: i64) {
+    let name = str(rname(i));
+    rmodels[i].gone = true;
+    unfinished_remove(name);
+    let ok = download::remove(name);
+    srv_log("remove", str("removing model name=", name, " from cache (", if ok { "succeeded" } else { "nothing cached" }, ")"));
+    notify_sse("model_remove", name, "");
+}
+
+// The removals waiting for their instance to exit.
+fn serve_rdels() {
+    var k = 0;
+    while k < rdels.len {
+        let i = rdels[k].model;
+        guard rmodels[i].child < 0 && rmodels[i].status == RStatus.Unloaded else { k++; continue; }
+        finish_remove(i);
+        reply_to = rdels[k].w.reply;
+        reply_piece = rdels[k].w.piece;
+        reply_job = rdels[k].w.job;
+        respond_json("{\"success\":true}");
+        http::shared_release(blob_of(rdels[k].w.job));
+        rdels.remove_at(k);
+    }
+}
+
 // The engine's loop in router mode.
 fn router_engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     while !http::mail_stopped(box) {
-        let busy = rwaits.len > 0 || rproxies.len > 0 || any_child();
+        let busy = rwaits.len > 0 || rproxies.len > 0 || rdels.len > 0 || any_child();
         http::mail_wait(box, if busy { 20 } else { -1 });
         http::mail_take(box) { key, tag, bytes => plod::lane_job(jobs, bytes) { u, a => router_run(u, a); }; };
         poll_children();
         serve_rwaits();
+        serve_rdels();
         reap_proxies();
     }
     end_sse();
@@ -11012,6 +11285,7 @@ fn router_main() -> u8[>..] {
     bin_path = proc::exe_path();
     base_env = proc::environment();
     router_port = arg::params.port;
+    unfinished_load();
     return load_models();
 }
 

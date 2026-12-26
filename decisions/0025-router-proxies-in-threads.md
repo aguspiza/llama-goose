@@ -66,5 +66,5 @@ other requests wait at most that long per child asked.
 Not ported yet:
 
 - the router's downloads;
-- `POST` and `DELETE /models`;
+- `POST /models` (`DELETE /models` is ported);
 - the service socket.

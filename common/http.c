@@ -337,6 +337,46 @@ int64_t common_file_size(http_text path) {
     return size;
 }
 
+// The file a symbolic link at path leads to, its full path, into out (the
+// length; 0 when path is not a link), so that two links to one blob compare equal.
+int64_t common_link_target(http_text path, http_buf out) {
+    char * p = cstr(path);
+    int64_t n = 0;
+    if (p) {
+#ifdef _WIN32
+        DWORD attr = GetFileAttributesA(p);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            HANDLE h = CreateFileA(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                                   FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                char buf[4096];
+                DWORD len = GetFinalPathNameByHandleA(h, buf, sizeof buf, 0);
+                CloseHandle(h);
+                if (len > 0 && len < sizeof buf) {
+                    const char * s = strncmp(buf, "\\\\?\\", 4) == 0 ? buf + 4 : buf;
+                    n = (int64_t) strlen(s);
+                    if (n > out.len) n = out.len;
+                    memcpy(out.data, s, (size_t) n);
+                }
+            }
+        }
+#else
+        struct stat st;
+        if (lstat(p, &st) == 0 && S_ISLNK(st.st_mode)) {
+            char * r = realpath(p, NULL);
+            if (r) {
+                n = (int64_t) strlen(r);
+                if (n > out.len) n = out.len;
+                memcpy(out.data, r, (size_t) n);
+                free(r);
+            }
+        }
+#endif
+    }
+    free(p);
+    return n;
+}
+
 // A symbolic link at link to target (relative to the link's directory):
 // 1 when it was made.
 int64_t common_symlink(http_text target, http_text link) {

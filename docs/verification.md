@@ -3241,6 +3241,27 @@ file (Mamba 130M) and a directory (Qwen3 0.6B), plus the download cache's
   same lines but for the samples in between, whose number and values
   depend on the time the reads take.
 
+`DELETE /models?model=<repo:tag>` removes a model of the download cache
+(server_models::remove): its instance stopped first (the request waits for
+it to exit), the entry gone from the list (its slot kept, marked, so that
+the indices of the router's waits and queues stay), and its files with
+`common_download_remove`: the snapshot entries of its tag that no other
+tag's plan loads, then the blobs no entry leads to (the whole repository
+without a tag). `&sidecar=<kind>` removes that sidecar's files alone, and a
+name with no model but an unfinished download (`unfinished-downloads.json`
+in the cache, kept as llama.cpp keeps it) removes that and its partial
+files. `GET /models` now lists each model's `sidecars` on disk as the
+offline plan resolves them, an unfinished download's `incomplete_sidecars`,
+and each unfinished download with no model as `incomplete`. Compared with
+llama-server's router, `--offline`, each over its own copy of a cache with
+LFM2.5 230M (two tags), gemma 3 270M, a model with an mmproj and an
+unfinished download: 13 steps (the errors of a model not named, not found,
+without a tag, an unknown sidecar; a tag of a repository holding another
+one; a sidecar twice; an unfinished download twice; a loaded model; the
+model of the sidecar), the same responses, the same `GET /models` after
+each (but for the times, the program's path and the children's ports),
+the same files left in each cache and the same `unfinished-downloads.json`.
+
 A child's log reaches the router as it is written: every program now
 writes stderr unbuffered, as llama.cpp's logger flushes each message, where
 the C runtime had held it back until the program ended when stderr is a

@@ -23,6 +23,7 @@ extern fn c_headers(out: u8[:]) -> i64 = "common_http_headers";
 extern fn c_error(out: u8[:]) -> i64 = "common_http_error";
 extern fn c_file_size(path: const u8[:]) -> i64 = "common_file_size";
 extern fn c_symlink(target: const u8[:], link: const u8[:]) -> i64 = "common_symlink";
+extern fn c_link_target(path: const u8[:], out: u8[:]) -> i64 = "common_link_target";
 
 let PARTIAL_SUFFIX = ".downloadInProgress";
 
@@ -385,6 +386,220 @@ fn cached_mmproj(repo_tag: const u8[:]) -> u8[>..] {
     return path;
 }
 
+// common_download_sidecars: what a download pulls beside a model, by name, the
+// keyword of its files, and whether it is a draft (which resolves at the tag)
+let SIDECAR_NAMES = ["mmproj", "mtp", "dflash", "eagle3", "dspark"];
+let SIDECAR_KEYWORDS = ["mmproj", "mtp-", "dflash-", "eagle3-", "dspark-"];
+let SIDECAR_DRAFT = [false, true, true, true, true];
+
+// common_download_split_repo_tag: repo[:tag]
+fn split_repo_tag(repo_tag: const u8[:], repo: u8[>..]&, tag: u8[>..]&) {
+    repo.clear();
+    tag.clear();
+    let c = rfind(repo_tag, ":");
+    if c >= 0 { repo.append(repo_tag[..c]); tag.append(repo_tag[c + 1..]); } else { repo.append(repo_tag); }
+}
+
+// common_download_get_hf_plan over the cache (offline) of repo, into files:
+// preset.ini when there is one, else the model of the tag (its split parts,
+// the first first) and each sidecar wanted.
+struct Plan { preset: i64 = -1, primary: i64 = -1, side: i64[5] = [-1, -1, -1, -1, -1], parts: i64[>..] = [] }
+
+fn cached_plan(repo: const u8[:], tag: const u8[:], want: const bool[:]) -> Plan {
+    var plan = Plan {};
+    files.clear();
+    text.clear();
+    cached_files(str(cache_dir(), "/", repo_folder(repo)));
+    guard files.len > 0 else { return plan; }
+    for f, i in files { if get(f.path) == "preset.ini" { plan.preset = i; return plan; } }
+    plan.primary = best_model(tag);
+    var want_draft = false;
+    for w, k in want { if w && SIDECAR_DRAFT[k] { want_draft = true; } }
+    if plan.primary < 0 && !want_draft {
+        write_stderr(str("common_download_get_hf_plan: no GGUF files found in repository ", repo, "\n"));
+        list_ggufs();
+        return plan;
+    }
+    let primary_path = if plan.primary >= 0 { get(files[plan.primary].path) } else { "" };
+    if plan.primary >= 0 {
+        let sp = split_info(primary_path);
+        if sp.count <= 1 {
+            plan.parts.push(plan.primary);
+        } else {
+            for f, i in files {
+                let si = split_info(get(f.path));
+                if si.count == sp.count && get(si.prefix) == get(sp.prefix) { plan.parts.push(i); }
+            }
+        }
+    }
+    for w, k in want {
+        guard w else { continue; }
+        if SIDECAR_DRAFT[k] { plan.side[k] = best_sibling(primary_path, SIDECAR_KEYWORDS[k], tag); }
+        else if plan.primary >= 0 { plan.side[k] = best_sibling(primary_path, SIDECAR_KEYWORDS[k]); }
+    }
+    var has_draft = false;
+    for k in 5 { if SIDECAR_DRAFT[k] && plan.side[k] >= 0 { has_draft = true; } }
+    if plan.primary < 0 && !has_draft {
+        write_stderr(str("common_download_get_hf_plan: no GGUF files found in repository ", repo, "\n"));
+        list_ggufs();
+    }
+    return plan;
+}
+
+// The full path a symbolic link at path leads to, "" when it is not one.
+fn link_target(path: const u8[:]) -> u8[>..] {
+    var buf: u8[>..] = [];
+    buf.resize(4096, 0);
+    let n = c_link_target(path, buf);
+    buf.resize(n, 0);
+    return buf;
+}
+
+// fs::remove_all: path and all it holds (a link, not what it leads to); the
+// number of entries removed. The directories found are emptied deepest first.
+fn remove_all(path: const u8[:]) -> i64 {
+    var n = 0;
+    guard is_dir(path) && link_target(path).len == 0 else { return if delete_file(path) { 1 } else { 0 }; }
+    var todo: u8[>..] = [];       // the directories still to list, NUL-ended
+    var dirs: u8[>..] = [];       // every directory, parents before children
+    todo.append(path);
+    todo.push(0);
+    while todo.len > 0 {
+        var start = todo.len - 1;
+        while start > 0 && todo[start - 1] != 0 { start -= 1; }
+        let dir = str(todo[start..todo.len - 1]);
+        todo.resize(start, 0);
+        dirs.append(dir);
+        dirs.push(0);
+        var names: u8[>..] = [];
+        guard list_dir(dir, names) else { continue; }
+        each_split(names, '\n') {
+            if it.len > 0 {
+                let full = str(dir, "/", it);
+                if is_dir(full) && link_target(full).len == 0 { todo.append(full); todo.push(0); }
+                else if delete_file(full) { n++; }
+            }
+        };
+    }
+    let all = split_nul(dirs);
+    var k = all.len;
+    while k > 0 {
+        k--;
+        if delete_dir(all[k]) { n++; }
+    }
+    return n;
+}
+
+// hf_cache::remove_cached_repo: the repository's folder
+fn remove_cached_repo(repo: const u8[:]) -> bool {
+    guard is_valid_repo_id(repo) else {
+        write_stderr(str("remove_cached_repo: invalid repository: ", repo, "\n"));
+        return false;
+    }
+    return remove_all(str(cache_dir(), "/", repo_folder(repo))) > 0;
+}
+
+// remove_snapshot_entries: the snapshot entries of repo (each NUL-ended in
+// entries), then the blobs no remaining entry leads to
+fn remove_snapshot_entries(repo: const u8[:], entries: const u8[:]) -> bool {
+    var blobs: u8[>..] = [];
+    for e in split_nul(entries) {
+        let t = link_target(e);
+        if t.len > 0 { blobs.append(t); blobs.push(0); }
+    }
+    for e in split_nul(entries) {
+        if !delete_file(e) { write_stderr(str("remove_snapshot_entries: failed to remove ", e, "\n")); }
+    }
+    guard blobs.len > 0 else { return true; }
+    var referenced: u8[>..] = [];
+    files.clear();
+    text.clear();
+    cached_files(str(cache_dir(), "/", repo_folder(repo)));
+    for f in files {
+        let t = link_target(get(f.local));
+        if t.len > 0 { referenced.append(t); referenced.push(0); }
+    }
+    files.clear();
+    let still = split_nul(referenced);
+    for b in split_nul(blobs) {
+        if !still.contains(b) && !delete_file(b) { write_stderr(str("remove_snapshot_entries: failed to remove blob ", b, "\n")); }
+    }
+    return true;
+}
+
+// The NUL-ended strings of s.
+fn split_nul(s: const u8[:]) -> const u8[:][>..] {
+    var out: const u8[:][>..] = [];
+    var start = 0;
+    for c, i in s { if c == 0 { out.push(s[start..i]); start = i + 1; } }
+    return out;
+}
+
+// common_download_remove: a model's files in the cache, its whole repository
+// without a tag; with one, the files of that tag that no other tag loads
+fn remove(repo_tag: const u8[:]) -> bool {
+    var repo: u8[>..] = [];
+    var tag: u8[>..] = [];
+    split_repo_tag(repo_tag, repo, tag);
+    guard tag.len > 0 else { return remove_cached_repo(repo); }
+    let tag_upper = upper(tag);
+    let repo_path = str(cache_dir(), "/", repo_folder(repo));
+    files.clear();
+    text.clear();
+    cached_files(repo_path);
+    guard files.len > 0 else { return false; }
+    // files_in_use: what the other tags' plans load, with every sidecar
+    var others: u8[>..] = [];
+    for f in files {
+        let sp = split_info(get(f.path));
+        guard is_listed(sp) && get(sp.tag) != tag_upper else { continue; }
+        let t = str(get(sp.tag));
+        guard !split_nul(others).contains(t[..]) else { continue; }
+        others.append(t);
+        others.push(0);
+    }
+    var used: u8[>..] = [];
+    let all = [true, true, true, true, true];
+    for t in split_nul(others) {
+        let plan = cached_plan(repo, t, all);
+        for i in plan.parts { used.append(get(files[i].local)); used.push(0); }
+        for k in plan.side { if k >= 0 { used.append(get(files[k].local)); used.push(0); } }
+    }
+    files.clear();
+    text.clear();
+    cached_files(repo_path);
+    var entries: u8[>..] = [];
+    for f in files {
+        let sp = split_info(get(f.path));
+        let local = get(f.local);
+        if get(sp.tag) == tag_upper && !split_nul(used).contains(local) { entries.append(local); entries.push(0); }
+    }
+    files.clear();
+    guard entries.len > 0 else { return false; }
+    return remove_snapshot_entries(repo, entries);
+}
+
+// common_download_remove_sidecars: the files of the sidecars named in want
+fn remove_sidecars(repo_tag: const u8[:], want: const bool[:]) -> bool {
+    var repo: u8[>..] = [];
+    var tag: u8[>..] = [];
+    split_repo_tag(repo_tag, repo, tag);
+    let plan = cached_plan(repo, tag, want);
+    var entries: u8[>..] = [];
+    for k in plan.side { if k >= 0 { entries.append(get(files[k].local)); entries.push(0); } }
+    files.clear();
+    guard entries.len > 0 else { return false; }
+    return remove_snapshot_entries(repo, entries);
+}
+
+// is_listed_model: the first of its split, with a tag, not a sidecar
+fn is_listed(sp: Split) -> bool {
+    let prefix = get(sp.prefix);
+    guard sp.index == 1 && sp.tag.n > 0 else { return false; }
+    for kw in SIDECAR_KEYWORDS { if find(prefix, kw) >= 0 { return false; } }
+    return true;
+}
+
 // A GGUF file name's split parts and quant: llama.cpp's gguf_split_info.
 struct Split { prefix: Span, tag: Span, index: i64 = 0, count: i64 = 0 }
 
@@ -490,14 +705,17 @@ fn best_model(tag: const u8[:]) -> i64 {
     return -1;
 }
 
-// The model's mmproj: in its directory or one above it (the deepest),
-// then the closest quant. -1 if none.
-fn best_sibling(model: const u8[:], keyword: const u8[:]) -> i64 {
-    let model_bits = quant_bits(model);
+// A sidecar of the model (find_best_sibling): in its directory or one above
+// it (the deepest), then, with a tag (a draft's), the file of that tag, then the
+// closest quant. -1 if none.
+fn best_sibling(model: const u8[:], keyword: const u8[:], tag: const u8[:] = "") -> i64 {
+    let tag_upper = upper(tag);
+    let model_bits = if tag_upper.len > 0 { tag_bits(tag_upper) } else { quant_bits(model) };
     let model_dir = parent(model);
     var best = -1;
     var best_depth = 0;
     var best_diff = 0;
+    var best_exact = false;
     for f, i in files {
         let p = get(f.path);
         guard ends_with(p, ".gguf") && find(p, keyword) >= 0 else { continue; }
@@ -508,10 +726,13 @@ fn best_sibling(model: const u8[:], keyword: const u8[:]) -> i64 {
         for c in dir { if c == '/' { depth += 1; } }
         var diff = quant_bits(p) - model_bits;
         if diff < 0 { diff = -diff; }
-        if best < 0 || depth > best_depth || (depth == best_depth && diff < best_diff) {
+        let exact = tag_upper.len > 0 && find(upper(p), str("-", tag_upper, ".")) >= 0;
+        if best < 0 || depth > best_depth || (depth == best_depth && exact && !best_exact) ||
+           (depth == best_depth && exact == best_exact && diff < best_diff) {
             best = i;
             best_depth = depth;
             best_diff = diff;
+            best_exact = exact;
         }
     }
     return best;
