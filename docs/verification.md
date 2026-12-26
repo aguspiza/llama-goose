@@ -1782,6 +1782,20 @@ from 100 tasks. Compared with llama-perplexity over
 150 tasks (and the final score), Qwen3 with 120, LFM2.5 with `-np 16 -b
 64`, and a file that is not that CSV: the same stdout and score.
 
+`--multiple-choice` (`--multiple-choice-tasks`, all by default) reads the
+binary datasets of ikawrakow/validation-datasets-for-llama.cpp from `-bf`
+(now ported: the file as it is, its size told on stderr): the tasks'
+offsets, each task's question and answers (u32-sized strings) and labels,
+all of them or some picked at random with llama.cpp's float arithmetic
+over mt19937, seeking to each; each answer after the question, the
+answers sharing their prefix in a sequence each (`-np` at least as many,
+else llama.cpp's error), scored by the mean float log-probability of its
+tokens; the progress dots, the running accuracy, then the final result
+and random chance. Compared with llama-perplexity (LFM2.5 230M): all of
+ARC-Challenge's validation tasks with `-np 4` (the error at its first task
+of 5 answers) and `-np 8`, 120 random tasks of TruthfulQA with `-np 16`,
+and all 817 of TruthfulQA's with `-np 16` (the tasks prepared at once past 500): the same stdout and final lines.
+
 `--ppl-stride N` is perplexity_v2: the context half a stride larger,
 windows of the context's size every N tokens, each token output and the
 last N of each scored by a float softmax and a float log; no BOS (llama.cpp

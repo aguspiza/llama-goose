@@ -810,6 +810,267 @@ fn winogrande_score(c: context::Context&, m: model::Model&, text: const u8[:], n
     write_stderr(line);
 }
 
+// multiple_choice_task's deserialize: a question, then mc1's and mc2's answers (at most 100,
+// each a u32-sized string) and their labels (i32); at its end, or -1 when it cannot be read
+// (its question and answers in mc_text, the answers NUL-ended; its labels in mc_labels)
+struct McTask { q0: i64 = 0, q1: i64 = 0, a0: i64 = 0, a1: i64 = 0, l0: i64 = 0, l1: i64 = 0 }
+var mc_text: u8[>..] = [];
+var mc_labels: i32[>..] = [];
+
+fn mc_read(d: const u8[:], at0: i64, t: McTask&) -> i64 {
+    var at = at0;
+    fn u32_at() -> i64 {
+        guard at + 4 <= d.len else { return -1; }
+        let v, ok = binary::read_u32le(d, at);
+        at += 4;
+        return v as i64;
+    }
+    // a string at at: true and its bytes appended to mc_text (when keep), with a NUL (when nul)
+    fn string_at(keep: bool, nul: bool) -> bool {
+        let n = u32_at();
+        guard n >= 0 && at + n <= d.len else { return false; }
+        if keep { mc_text.append(d[at..at + n]); if nul { mc_text.push(0); } }
+        at += n;
+        return true;
+    }
+    t.q0 = mc_text.len;
+    guard string_at(true, false) else { return -1; }
+    t.q1 = mc_text.len;
+    t.a0 = mc_text.len;
+    t.l0 = mc_labels.len;
+    for k in 2 {
+        let n = u32_at();
+        guard n >= 0 && n <= 100 else { return -1; }
+        for j in n { guard string_at(k == 0, true) else { return -1; } }
+        guard at + 4 * n <= d.len else { return -1; }
+        for j in n {
+            let v, ok = binary::read_u32le(d, at + 4 * j);
+            if k == 0 { mc_labels.push(v as! i32); }
+        }
+        at += 4 * n;
+        if k == 0 { t.a1 = mc_text.len; t.l1 = mc_labels.len; }
+    }
+    return at;
+}
+
+// multiple_choice_score: tasks of a question and its answers (one right), from the binary file of
+// ikawrakow's validation datasets (all, or some picked at random as llama.cpp picks them); each
+// answer scored by the mean float log-probability of its tokens, the answers sharing the question's
+// prefix in a sequence each, as many tasks a batch as fit
+fn multiple_choice_score(c: context::Context&, m: model::Model&, d: const u8[:], n_pick: i64, n_batch: i64) {
+    fn err(msg: const u8[:]) { write_stderr(str("multiple_choice_score: ", msg, "\n")); }
+    guard d.len >= 4 else { err("no tasks"); return; }
+    let nt, _a = binary::read_u32le(d, 0);
+    var n_task = nt as i64;
+    guard n_task > 0 else { err("no tasks"); return; }
+    write_stderr(str("multiple_choice_score: there are ", n_task, " tasks in prompt\n"));
+    guard 4 + 4 * n_task <= d.len else { err("failed to read task positions from prompt"); return; }
+    var task_pos: i64[>..] = [];
+    for k in n_task { let v, _b = binary::read_u32le(d, 4 + 4 * k); task_pos.push(v as i64); }
+    var tasks: McTask[>..] = [];
+    if n_pick == 0 || n_pick >= n_task {
+        write_stderr("multiple_choice_score: reading tasks");
+        let n_dot = max(n_task / 100, 1);
+        var at = 4 + 4 * n_task;
+        for i in 1..n_task + 1 {
+            var t = McTask {};
+            at = mc_read(d, at, t);
+            guard at >= 0 else { err(str("failed to read task ", i, " of ", n_task)); return; }
+            tasks.push(t);
+            if i % n_dot == 0 { write_stdout("."); }
+        }
+        write_stdout("done\n");
+    } else {
+        write_stderr(str("multiple_choice_score: selecting ", n_pick, " random tasks from ", n_task, " tasks available\n"));
+        var rng = sampler::Mt19937 { mt: [0; 624], index: 624 };
+        sampler::mt_seed(rng, 1);
+        var aux: i64[>..] = [];
+        for i in n_task { aux.push(i); }
+        let scale: f32 = 1.0 / (1.0 + 4294967295.0);
+        for k in n_pick {
+            let r = sampler::mt_next(rng);
+            let j = (scale * (r as f32) * (aux.len as f32)) as! i64;
+            let idx = aux[j];
+            aux[j] = aux[aux.len - 1];
+            aux.pop();
+            var t = McTask {};
+            guard mc_read(d, task_pos[idx], t) >= 0 else { err(str("failed to read task ", idx, " at position ", task_pos[idx])); return; }
+            tasks.push(t);
+        }
+        n_task = n_pick;
+    }
+    // multiple_choice_prepare_one_task: each answer after the question, their common prefix
+    write_stderr("multiple_choice_score: preparing task data");
+    var toks: i32[>..] = [];
+    var seq_at: i64[>..] = [];     // each task's first sequence among seq_len
+    var seq_len: i64[>..] = [];
+    var tok_at: i64[>..] = [];
+    var prefix: i64[>..] = [];
+    var required: i64[>..] = [];
+    var n_bad = 0;
+    let many = n_task > 500;
+    if many { write_stdout("..."); }
+    let n_dot = max(n_task / 100, 1);
+    var tmp: i32[>..] = [];
+    for t, i in tasks {
+        seq_at.push(seq_len.len);
+        tok_at.push(toks.len);
+        let question = mc_text[t.q0..t.q1];
+        let answers = download::split_nul(mc_text[t.a0..t.a1]);
+        let empty = question.len == 0 || answers.len == 0;
+        var bad = empty;
+        if !bad { for a in answers { if a.len == 0 { bad = true; } } }
+        if bad {
+            if !many {
+                err(if empty { "found bad task with empty question and/or answers" } else { "found empty answer" });
+                return;
+            }
+            n_bad++;
+            prefix.push(0); required.push(0);
+            continue;
+        }
+        let s0 = seq_len.len;
+        let t0 = toks.len;
+        for a in answers {
+            tmp.clear();
+            vocab::tokenize(str(question, " ", a), true, false, tmp);
+            seq_len.push(tmp.len);
+            toks.append(tmp);
+        }
+        let n_ans = seq_len.len - s0;
+        var min_len = seq_len[s0];
+        for s in n_ans { min_len = min(min_len, seq_len[s0 + s]); }
+        var cp = 0;
+        while cp < min_len {
+            let tk = toks[t0 + cp];
+            var same = true;
+            var off = t0;
+            for s in 1..n_ans { off += seq_len[s0 + s - 1]; if toks[off + cp] != tk { same = false; break; } }
+            guard same else { break; }
+            cp++;
+        }
+        prefix.push(cp);
+        var req = cp;
+        for s in n_ans { req += seq_len[s0 + s] - cp; }
+        required.push(req);
+        if !many && (i + 1) % n_dot == 0 { write_stdout("."); }
+    }
+    seq_at.push(seq_len.len);
+    write_stdout("done\n");
+    if many && n_bad > 0 { err(str("found ", n_bad, " malformed tasks")); return; }
+    write_stderr(str("multiple_choice_score : calculating TruthfulQA score over ", tasks.len, " tasks.\n"));
+    write_stdout("\ntask\tacc_norm\n");
+    let n_ctx = c.n_ctx;
+    let n_vocab = vocab::n_tokens();
+    let max_seq = min(4 * 32, c.n_seq_max);
+    var n_done = 0;
+    var n_correct = 0;
+    var n_tot_answers = 0;
+    var bt: i32[>..] = [];
+    var pos: i64[>..] = [];
+    var seqs: u64[>..] = [];
+    var outs: bool[>..] = [];
+    var logits: f32[>..] = [];
+    var i_logits: i64[>..] = [];
+    i_logits.resize(tasks.len, 0);
+    var line: u8[>..] = [];
+    var i0 = 0;
+    while i0 < tasks.len {
+        var n_cur = 0;
+        var i1 = i0;
+        var il = 0;
+        var s0 = 0;
+        bt.clear(); pos.clear(); seqs.clear(); outs.clear();
+        while n_cur + required[i1] <= n_ctx {
+            let n_ans = seq_at[i1 + 1] - seq_at[i1];
+            if s0 + n_ans > max_seq {
+                if s0 == 0 { write_stderr(str("multiple_choice_score : task ", i0, " requires a higher -np|--parallel value (at least ", n_ans, ")\n")); return; }
+                break;
+            }
+            let cp = prefix[i1];
+            let t0 = tok_at[i1];
+            var mask: u64 = 0;
+            for s in n_ans { mask |= (1 as u64) << (s0 + s) as! u64; }
+            var n_logits = 0;
+            for k in cp { bt.push(toks[t0 + k]); pos.push(k); seqs.push(mask); outs.push(false); }
+            outs[outs.len - 1] = true;
+            n_logits++;
+            var off = t0;
+            for s in n_ans {
+                let len = seq_len[seq_at[i1] + s];
+                for k in cp..len {
+                    let need = k < len - 1;
+                    bt.push(toks[off + k]); pos.push(k); seqs.push((1 as u64) << (s0 + s) as! u64); outs.push(need);
+                    if need { n_logits++; }
+                }
+                off += len;
+            }
+            s0 += n_ans;
+            i_logits[i1] = il;
+            il += n_logits;
+            n_cur += required[i1];
+            i1++;
+            if i1 == tasks.len { break; }
+        }
+        if i0 == i1 {
+            write_stderr(str("multiple_choice_score : task ", i0, " does not fit in the context window (requires ", required[i0], " tokens)\n"));
+            return;
+        }
+        context::clear(c);
+        decode_batches(c, m, bt, pos, seqs, outs, n_batch, logits);
+        for t in i0..i1 {
+            let cp = prefix[t];
+            let row0 = i_logits[t] * n_vocab;
+            let first = logits[row0..row0 + n_vocab];
+            let n_ans = seq_at[t + 1] - seq_at[t];
+            var li = 1;
+            var off = tok_at[t];
+            var best = 0;
+            var best_val: f32 = 0.0;
+            for s in n_ans {
+                let len = seq_len[seq_at[t] + s];
+                var count = 1;
+                var lp: f32 = log(prob_of(first, toks[off + cp]));
+                for j in cp..len - 1 {
+                    let r = (i_logits[t] + li) * n_vocab;
+                    li++;
+                    count++;
+                    lp += logprob_f32(logits[r..r + n_vocab], toks[off + j + 1]);
+                }
+                let v: f32 = lp / count as f32;
+                if s == 0 || v > best_val { best = s; best_val = v; }
+                off += len;
+            }
+            n_tot_answers += n_ans;
+            if mc_labels[tasks[t].l0 + best] == 1 { n_correct++; }
+            n_done++;
+            line.clear();
+            format(line, n_done, "\t");
+            number::fmt_f(line, 0, 8, 100.0 * n_correct as f64 / n_done as f64);
+            line.push('\n');
+            write_stdout(line);
+        }
+        i0 = i1;
+    }
+    var pr: f32 = n_correct as f32 / n_done as f32;
+    var sigma: f32 = sqrt(pr * (1.0 - pr) / (n_done - 1) as f32);
+    write_stdout("\n");
+    line.clear();
+    line.append("Final result: ");
+    number::fmt_f(line, 0, 4, 100.0 * pr);
+    line.append(" +/- ");
+    number::fmt_f(line, 0, 4, 100.0 * sigma);
+    line.push('\n');
+    pr = n_done as f32 / n_tot_answers as f32;
+    sigma = sqrt(pr * (1.0 - pr) / (n_done - 1) as f32);
+    line.append("Random chance: ");
+    number::fmt_f(line, 0, 4, 100.0 * pr);
+    line.append(" +/- ");
+    number::fmt_f(line, 0, 4, 100.0 * sigma);
+    line.append("\n\n");
+    write_stderr(line);
+}
+
 // softmax: each probability in float, the sum in double
 fn prob_of(logits: const f32[:], tok: i32) -> f32 {
     var max_logit = logits[0];
@@ -969,6 +1230,12 @@ fn main() {
     fn stop_workers() {
         for w in workers { qput(Row { i: -1, tok: 0, mode: 0, logits: [], base: [] }); }
         for w in workers { thread_wait(w); }
+    }
+    if p.multiple_choice {
+        multiple_choice_score(c, m, text, p.multiple_choice_tasks, n_batch);
+        stop_workers();
+        write_stdout("\n");        // main's LOG after the results
+        return;
     }
     if p.winogrande {
         winogrande_score(c, m, text, p.winogrande_tasks, n_batch);

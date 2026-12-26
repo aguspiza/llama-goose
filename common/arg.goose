@@ -766,6 +766,14 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             params.prompt_file.append(v);
             if params.prompt.len > 0 && params.prompt[params.prompt.len - 1] == '\n' { params.prompt.resize(params.prompt.len - 1, 0); }
         },
+        BinaryFile => {
+            // read as it is (std::ios::binary), its size told on stderr
+            params.prompt.clear();
+            if !read_file(v, params.prompt) { runtime(str("error: failed to open file '", v, "'\n")); }
+            params.prompt_file.clear();
+            params.prompt_file.append(v);
+            write_stderr(str("Read ", params.prompt.len, " bytes from binary file ", v, "\n"));
+        },
         Escape => { params.escape = b; },
         ReversePrompt => { params.antiprompt.append(v); params.antiprompt.push(0); },
         Special => { params.special = true; },
