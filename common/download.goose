@@ -392,12 +392,19 @@ let SIDECAR_NAMES = ["mmproj", "mtp", "dflash", "eagle3", "dspark"];
 let SIDECAR_KEYWORDS = ["mmproj", "mtp-", "dflash-", "eagle3-", "dspark-"];
 let SIDECAR_DRAFT = [false, true, true, true, true];
 
-// common_download_split_repo_tag: repo[:tag]
-fn split_repo_tag(repo_tag: const u8[:], repo: u8[>..]&, tag: u8[>..]&) {
+// common_download_split_repo_tag: repo[:tag], the repository before the first ':', the tag after
+// the last; false (llama.cpp's invalid_argument) unless the repository is two parts at a '/'
+let INVALID_REPO = "error: invalid HF repo format, expected <user>/<model>[:quant]\n";
+
+fn split_repo_tag(repo_tag: const u8[:], repo: u8[>..]&, tag: u8[>..]&) -> bool {
     repo.clear();
     tag.clear();
-    let c = rfind(repo_tag, ":");
-    if c >= 0 { repo.append(repo_tag[..c]); tag.append(repo_tag[c + 1..]); } else { repo.append(repo_tag); }
+    let first = find(repo_tag, ":");
+    let last = rfind(repo_tag, ":");
+    if first >= 0 { repo.append(repo_tag[..first]); tag.append(repo_tag[last + 1..]); } else { repo.append(repo_tag); }
+    var slashes = 0;
+    for c in repo { if c == '/' { slashes++; } }
+    return slashes == 1;
 }
 
 // common_download_get_hf_plan over the cache (offline) of repo, into files:
@@ -405,11 +412,16 @@ fn split_repo_tag(repo_tag: const u8[:], repo: u8[>..]&, tag: u8[>..]&) {
 // the first first) and each sidecar wanted.
 struct Plan { preset: i64 = -1, primary: i64 = -1, side: i64[5] = [-1, -1, -1, -1, -1], parts: i64[>..] = [] }
 
-fn cached_plan(repo: const u8[:], tag: const u8[:], want: const bool[:]) -> Plan {
+fn cached_plan(repo: const u8[:], tag: const u8[:], want: const bool[:]) -> Plan { plan_of(repo, tag, want, false) }
+
+// common_download_get_hf_plan: the Hub's files when online (the cache's if it cannot be reached), else the cache's
+fn plan_of(repo: const u8[:], tag: const u8[:], want: const bool[:], online: bool) -> Plan {
     var plan = Plan {};
     files.clear();
     text.clear();
-    cached_files(str(cache_dir(), "/", repo_folder(repo)));
+    let repo_path = str(cache_dir(), "/", repo_folder(repo));
+    if online { repo_files(repo, repo_path); }
+    if files.len == 0 { cached_files(repo_path); }
     guard files.len > 0 else { return plan; }
     for f, i in files { if get(f.path) == "preset.ini" { plan.preset = i; return plan; } }
     plan.primary = best_model(tag);
@@ -540,7 +552,7 @@ fn split_nul(s: const u8[:]) -> const u8[:][>..] {
 fn remove(repo_tag: const u8[:]) -> bool {
     var repo: u8[>..] = [];
     var tag: u8[>..] = [];
-    split_repo_tag(repo_tag, repo, tag);
+    guard split_repo_tag(repo_tag, repo, tag) else { return false; }
     guard tag.len > 0 else { return remove_cached_repo(repo); }
     let tag_upper = upper(tag);
     let repo_path = str(cache_dir(), "/", repo_folder(repo));
@@ -583,7 +595,7 @@ fn remove(repo_tag: const u8[:]) -> bool {
 fn remove_sidecars(repo_tag: const u8[:], want: const bool[:]) -> bool {
     var repo: u8[>..] = [];
     var tag: u8[>..] = [];
-    split_repo_tag(repo_tag, repo, tag);
+    guard split_repo_tag(repo_tag, repo, tag) else { return false; }
     let plan = cached_plan(repo, tag, want);
     var entries: u8[>..] = [];
     for k in plan.side { if k >= 0 { entries.append(get(files[k].local)); entries.push(0); } }

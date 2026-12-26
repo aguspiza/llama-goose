@@ -9205,7 +9205,7 @@ fn load_target(resume: bool) {
 // back as it comes.
 //
 
-enum RStatus { Unloaded, Loading, Loaded, Sleeping }
+enum RStatus { Unloaded, Loading, Loaded, Sleeping, Downloading, Downloaded }
 enum RSource { Preset, ModelsDir, Cache, Spawned }
 let DEFAULT_STOP_TIMEOUT = 10;
 let CHILD_ADDR = "127.0.0.1";
@@ -9237,6 +9237,8 @@ struct RModel {
     // removed (DELETE /models): erased from the mapping, its slot kept so that the
     // indices the router holds (waits, queues, conversations) stay those of the others
     gone: bool = false,
+    dl_stop: bool = false,          // its download asked to stop (download_stop_requested)
+    no_preset: bool = false,        // a download's entry: its meta has no preset to list
     n_ctx_train: i64 = 0,
     // its architecture's modalities (server_model_architecture_json), JSON arrays; "" ["text"]
     arch_in: Run = Run {},
@@ -9464,6 +9466,21 @@ fn add_model(p: preset::Preset, source: RSource) {
 
 // load_models: the presets of every source, the router's own options over each
 fn load_models() -> u8[>..] {
+    var final_list: preset::Preset[>..] = [];
+    var sources: RSource[>..] = [];
+    let e = collect_presets(final_list, sources);
+    guard e.len == 0 else { return e; }
+    for p, k in final_list {
+        add_model(preset::merge(p, base_preset), sources[k]);
+    }
+    apply_stop_timeout();
+    log_available_models();
+    measure_unmeasured();
+    return "";
+}
+
+// load_models' first phase: the presets of every source, cascaded, the custom ones over the others
+fn collect_presets(final_list: preset::Preset[>..]&, sources: RSource[>..]&) -> u8[>..] {
     var cached: preset::Preset[>..] = [];
     preset::load_from_cache(cached);
     var local: preset::Preset[>..] = [];
@@ -9480,8 +9497,6 @@ fn load_models() -> u8[>..] {
     let c1 = preset::cascade_over(global, cached);
     let c2 = preset::cascade_over(global, local);
     let c3 = preset::cascade_over(global, custom);
-    var final_list: preset::Preset[>..] = [];
-    var sources: RSource[>..] = [];
     fn put_src(p: preset::Preset, src: RSource) {
         let k = preset::index_of(final_list, preset::name_of(p));
         if k >= 0 { final_list[k] = p; sources[k] = src; return; }
@@ -9499,10 +9514,12 @@ fn load_models() -> u8[>..] {
         if k >= 0 { final_list[k] = preset::merge(final_list[k], p); sources[k] = RSource.Preset; }
         else { put_src(p, RSource.Preset); }
     }
-    for p, k in final_list {
-        add_model(preset::merge(p, base_preset), sources[k]);
-    }
+    return "";
+}
+
+fn apply_stop_timeout() {
     for i in rmodels.len {
+        guard !rmodels[i].gone else { continue; }
         var v: u8[>..] = [];
         if preset::get_option(rmodels[i].p, preset::STOP_TIMEOUT, v) {
             let n, ok = stoi(v);
@@ -9513,11 +9530,24 @@ fn load_models() -> u8[>..] {
             }
         }
     }
-    srv_log("operator()", str("Available models (", rmodels.len, "):"));
-    if rmodels.len == 0 {
+}
+
+// The models of the mapping (a std::map), in the order of their names.
+fn by_name() -> i64[>..] {
+    var order: i64[>..] = [];
+    for i in rmodels.len { if !rmodels[i].gone { order.push(i); } }
+    stable_sort(order) { a, b => compare(rname(a), rname(b)) < 0 };
+    return order;
+}
+
+fn log_available_models() {
+    var n = 0;
+    for r in rmodels { if !r.gone { n++; } }
+    srv_log("operator()", str("Available models (", n, "):"));
+    if n == 0 {
         srv_log("operator()", "  no models found on the system (visit https://llama.app/models for suggestions)");
     }
-    for i in rmodels.len {
+    for i in by_name() {
         let src = source_name(rmodels[i].source);
         var info: u8[>..] = [];
         if rmodels[i].aliases.len > 0 { info.append(str(" (aliases: ", joined(rget(rmodels[i].aliases)), ")")); }
@@ -9527,8 +9557,47 @@ fn load_models() -> u8[>..] {
         padded.append(src);
         srv_log("operator()", str("  [", padded, "] ", rname(i), info));
     }
+}
+
+// load_models' reload (need_reload, after a download): the downloaded entries erased, the models no
+// longer in a source erased, the presets of the others not running updated, the new ones added.
+// (The running models whose source changed are not unloaded here.)
+var need_reload = false;
+
+fn reload_models() {
+    need_reload = false;
+    var final_list: preset::Preset[>..] = [];
+    var sources: RSource[>..] = [];
+    let e = collect_presets(final_list, sources);
+    guard e.len == 0 else { srv_log("load_models", e); return; }
+    for i in rmodels.len {
+        guard !rmodels[i].gone && rmodels[i].status != RStatus.Downloading && !is_running(i) else { continue; }
+        if rmodels[i].status == RStatus.Downloaded { rmodels[i].gone = true; continue; }
+        if preset::index_of(final_list, rname(i)) < 0 {
+            srv_log("operator()", str("(reload) removing model name=", rname(i), " (no longer in source)"));
+            rmodels[i].gone = true;
+        }
+    }
+    for i in rmodels.len {
+        guard !rmodels[i].gone && !is_running(i) && rmodels[i].status != RStatus.Downloading else { continue; }
+        let k = preset::index_of(final_list, rname(i));
+        guard k >= 0 else { continue; }
+        rmodels[i].p = preset::merge(final_list[k], base_preset);
+        rmodels[i].aliases = rkeep(name_set(rmodels[i].p, "LLAMA_ARG_ALIAS"));
+        rmodels[i].tags = rkeep(name_set(rmodels[i].p, "LLAMA_ARG_TAGS"));
+        rmodels[i].exit_code = 0;
+        update_args(i);
+        update_caps(i);
+    }
+    for p, k in final_list {
+        var have = false;
+        for r in rmodels { if !r.gone && preset::name_of(r.p) == preset::name_of(p) { have = true; } }
+        if !have { add_model(preset::merge(p, base_preset), sources[k]); }
+    }
+    apply_stop_timeout();
     measure_unmeasured();
-    return "";
+    log_available_models();
+    notify_sse("models_reload", "*", "");
 }
 
 fn joined(names: const u8[:]) -> u8[>..] {
@@ -9542,10 +9611,11 @@ fn source_name(s: RSource) -> const u8[:] {
 }
 
 fn status_name(s: RStatus) -> const u8[:] {
-    return match s { Unloaded => "unloaded", Loading => "loading", Loaded => "loaded", Sleeping => "sleeping" };
+    return match s { Unloaded => "unloaded", Loading => "loading", Loaded => "loaded", Sleeping => "sleeping",
+                     Downloading => "downloading", Downloaded => "downloaded" };
 }
 
-fn is_running(i: i64) -> bool { rmodels[i].status != RStatus.Unloaded }
+fn is_running(i: i64) -> bool { [RStatus.Loading, RStatus.Loaded, RStatus.Sleeping].contains(rmodels[i].status) }
 fn is_failed(i: i64) -> bool { rmodels[i].status == RStatus.Unloaded && rmodels[i].exit_code != 0 }
 
 // get_meta: a model by its name or one of its aliases
@@ -9607,8 +9677,8 @@ fn route_router_models() {
     var o: u8[>..] = [];
     o.append("{\"data\":[");
     var first = true;
-    for i in rmodels.len {
-        guard !rmodels[i].hidden && !rmodels[i].gone else { continue; }
+    for i in by_name() {
+        guard !rmodels[i].hidden else { continue; }
         if !first { o.push(','); }
         first = false;
         o.push('{');
@@ -9625,11 +9695,13 @@ fn route_router_models() {
         ks(o, "value", status_name(rmodels[i].status));
         k(o, "args");
         names_json(o, rget(rmodels[i].args));
-        var shown = unset_reserved(rmodels[i].p, false);
-        for env in ["LLAMA_ARG_HOST", "LLAMA_ARG_PORT", "LLAMA_ARG_ALIAS", "LLAMA_ARG_TAGS"] { shown = preset::unset_option(shown, env); }
-        var ini: u8[>..] = [];
-        preset::to_ini(shown, ini);
-        ks(o, "preset", ini);
+        if !rmodels[i].no_preset {
+            var shown = unset_reserved(rmodels[i].p, false);
+            for env in ["LLAMA_ARG_HOST", "LLAMA_ARG_PORT", "LLAMA_ARG_ALIAS", "LLAMA_ARG_TAGS"] { shown = preset::unset_option(shown, env); }
+            var ini: u8[>..] = [];
+            preset::to_ini(shown, ini);
+            ks(o, "preset", ini);
+        }
         if is_failed(i) { ki(o, "exit_code", rmodels[i].exit_code); kb(o, "failed", true); }
         o.push('}');
         kraw(o, "architecture", arch_json(i));
@@ -9641,7 +9713,11 @@ fn route_router_models() {
         if memory_enabled() { kraw(o, "memory", mem_info_json(i)); }
         // the sidecars on disk of a model from a HF repo, and those of its unfinished download not there yet
         let hf_repo = model_hf_repo(i);
-        if hf_repo.len > 0 {
+        let dl = unfinished_find(rname(i));
+        if dl >= 0 && rmodels[i].status == RStatus.Downloading {
+            k(o, "sidecars");
+            names_json(o, rget(unfinished[dl].sidecars));
+        } else if hf_repo.len > 0 {
             let cached = cached_sidecars(hf_repo);
             k(o, "sidecars");
             names_json(o, cached);
@@ -9700,7 +9776,7 @@ fn model_hf_repo(i: i64) -> u8[>..] {
 fn cached_sidecars(hf_repo: const u8[:]) -> u8[>..] {
     var repo: u8[>..] = [];
     var tag: u8[>..] = [];
-    download::split_repo_tag(hf_repo, repo, tag);
+    guard download::split_repo_tag(hf_repo, repo, tag) else { return ""; }
     let plan = download::cached_plan(repo, tag, [true, true, true, true, true]);
     var out: u8[>..] = [];
     for k, n in plan.side { if k >= 0 { out.append(download::SIDECAR_NAMES[n]); out.push(0); } }
@@ -9732,7 +9808,6 @@ fn merge_info(o: u8[>..]&, info: const u8[:]) {
     }
 }
 
-fn reload_models() {}
 
 // GET /props in router mode, without ?model=
 fn route_router_props() {
@@ -10419,6 +10494,16 @@ fn poll_children() -> bool {
         if closed < 2 { continue; }
         let code = proc::child_join(c);
         srv_log("run", str("instance name=", rname(i), " exited with status ", code));
+        if rmodels[i].status == RStatus.Downloading || rmodels[i].status == RStatus.Downloaded {
+            // the download worker is cleaned up on the next reload; one that ended with no
+            // result failed (download::fail exits)
+            rmodels[i].child = -1;
+            rmodels[i].stopping = false;
+            if rmodels[i].status == RStatus.Downloading { download_done(i, false); }
+            rset(rmodels[i].out, "");
+            rset(rmodels[i].err, "");
+            continue;
+        }
         rmodels[i].child = -1;
         rmodels[i].status = RStatus.Unloaded;
         rmodels[i].exit_code = code;
@@ -10496,6 +10581,12 @@ fn child_line(i: i64, line: const u8[:]) {
         if payload >= 0 && !jdoc::is_null(payload) { d.append(",\"progress\":"); jdoc::dump(d, payload); }
         d.push('}');
         notify_sse("status_change", rname(i), d);
+    } else if state == "downloading" {
+        let result = jdoc::get_str(payload, "result", "");
+        if result == "download_finished" || result == "download_failed" {
+            download_done(i, result == "download_finished");
+            if rmodels[i].child >= 0 { proc::child_write(rmodels[i].child, str(CMD_ROUTER_TO_CHILD_EXIT, "\n")); }
+        }
     } else if state == "sleeping" {
         rmodels[i].status = RStatus.Sleeping;
         mem_release(i);     // on_sleeping
@@ -10662,6 +10753,8 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     let post = method == "POST";
     let del = method == "DELETE";
     var keep = false;
+    // get_meta, get_all_meta: the list reloaded once a download is done
+    if need_reload { reload_models(); }
     fn body() {
         if get && (path == "/models" || path == "/v1/models") { route_router_models(); }
         else if get && path == "/v1/stream" { keep = route_router_stream_get(w); }
@@ -10672,6 +10765,7 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
         else if post && path == "/models/load" { route_models_load(); }
         else if post && path == "/models/unload" { route_models_unload(); }
         else if del && path == "/models" { keep = route_models_delete(w); }
+        else if post && path == "/models" { route_models_post(); }
         else if is_proxied(method, path) { keep = route_proxy(w, post); }
         else if is_disabled_feature(method, path) { respond_disabled(); }
         else { respond_error(ErrorKind.NotFound, "File Not Found"); }
@@ -10994,6 +11088,147 @@ fn check_sidecar(kind: const u8[:]) {
     fail(ErrorKind.InvalidRequest, str("unknown sidecar '", kind, "', expected one of ", kinds));
 }
 
+// POST /models {"model": repo[:tag], "sidecars": [...]}: the model downloaded into the cache by a
+// child of its own (post_router_models), once its plan resolves something to download
+fn route_models_post() {
+    let b = body_json();
+    let mv = jdoc::get(b, "model");
+    let name = if mv >= 0 && jdoc::is_str(mv) { str(jdoc::str_of(mv)) } else { str("") };
+    guard name.len > 0 else { fail(ErrorKind.InvalidRequest, "model must be a non-empty string"); return; }
+    // parse_sidecars: by default those -hf pulls without a draft type
+    var sidecars: u8[>..] = [];
+    let sv = jdoc::get(b, "sidecars");
+    var given = false;
+    if sv >= 0 && jdoc::is_arr(sv) {
+        var all_str = true;
+        for j in jdoc::len(sv) { if !jdoc::is_str(jdoc::at(sv, j)) { all_str = false; } }
+        if all_str {
+            given = true;
+            for j in jdoc::len(sv) { sidecars.append(jdoc::str_of(jdoc::at(sv, j))); sidecars.push(0); }
+        }
+    }
+    if !given { for n, k in download::SIDECAR_NAMES { if !download::SIDECAR_DRAFT[k] { sidecars.append(n); sidecars.push(0); } } }
+    for kind in download::split_nul(sidecars) { check_sidecar(kind); }
+    var want = [false, false, false, false, false];
+    for n, k in download::SIDECAR_NAMES { if download::split_nul(sidecars).contains(n) { want[k] = true; } }
+    // validated by its plan, which the download follows
+    var repo: u8[>..] = [];
+    var tag: u8[>..] = [];
+    guard download::split_repo_tag(name, repo, tag) else { fail(ErrorKind.InvalidRequest, download::INVALID_REPO); return; }
+    let plan = download::plan_of(repo, tag, want, true);
+    var any = plan.preset >= 0 || plan.primary >= 0;
+    for k in plan.side { if k >= 0 { any = true; } }
+    // the partial files the download writes: those not in the snapshot yet, kind and path
+    var partials: u8[>..] = [];
+    fn add_partial(kind: const u8[:], f: i64) {
+        let local = download::get(download::files[f].local);
+        guard local.len > 0 && local != download::get(download::files[f].final) else { return; }
+        partials.append(kind); partials.push(0);
+        partials.append(str(local, download::PARTIAL_SUFFIX)); partials.push(0);
+    }
+    if plan.preset >= 0 { add_partial("preset", plan.preset); }
+    for f in plan.parts { add_partial("model", f); }
+    for k, n in plan.side { if k >= 0 { add_partial(download::SIDECAR_NAMES[n], k); } }
+    download::files.clear();
+    guard any else { fail(ErrorKind.InvalidRequest, str("model '", name, "' resolves no file to download")); return; }
+    srv_log("operator()", str("starting download for model '", name, "'"));
+    let e = start_download(name, sidecars, partials);
+    guard e.len == 0 else { fail(ErrorKind.InvalidRequest, e); return; }
+    respond_json("{\"success\":true}");
+}
+
+// server_models::load with the download role: over an existing entry only a cached
+// model that is idle (its download resumed), then a child that pulls it; "" or the error
+fn start_download(name: const u8[:], sidecars: const u8[:], partials: const u8[:]) -> u8[>..] {
+    var i = -1;
+    for k in rmodels.len { if !rmodels[k].gone && rname(k) == name { i = k; } }
+    if i >= 0 {
+        if rmodels[i].status == RStatus.Downloading { return str("model '", name, "' is already downloading"); }
+        if is_running(i) { return str("model '", name, "' is running, unload it first"); }
+        if rmodels[i].source != RSource.Cache { return str("model '", name, "' already exists"); }
+        srv_log("load", str("resuming download for model '", name, "'"));
+    }
+    // two downloads writing the same partial would interleave their bytes
+    for d in unfinished {
+        guard rget(d.model) != name else { continue; }
+        let other = find_model(rget(d.model));
+        guard other >= 0 && rmodels[other].status == RStatus.Downloading else { continue; }
+        let q = download::split_nul(rget(d.partials));
+        let mine = download::split_nul(partials);
+        var n = 1;
+        while n < q.len {
+            var m = 1;
+            while m < mine.len {
+                if mine[m] == q[n] {
+                    return str("model '", name, "' shares files with the download of '", rget(d.model), "' on its way, retry once it is done");
+                }
+                m += 2;
+            }
+            n += 2;
+        }
+    }
+    // a fresh entry of the cache, with no preset but its name
+    let p = preset::Preset { name: preset::keep(name) };
+    if i < 0 {
+        rmodels.push(RModel { p: p, source: RSource.Cache, .. });
+        i = rmodels.len - 1;
+    } else {
+        rmodels[i] = RModel { p: p, source: RSource.Cache, .. };
+    }
+    rmodels[i].port = free_port();
+    guard rmodels[i].port > 0 else { return "failed to get a port number"; }
+    srv_log("load", str("spawning server instance with name=", name, " on port ", rmodels[i].port));
+    update_args(i);
+    rmodels[i].no_preset = true;
+    var env = copy(base_env);
+    set_child_env(env, ENV_ROUTER_PORT, str(router_port));
+    set_child_env(env, "LLAMA_SERVER_CHILD_ROLE", "download");
+    set_child_env(env, "LLAMA_ARG_HF_REPO", name);
+    // the sidecars as -hf would pull them: the drafts as spec types, the mmproj by its switch
+    var mmproj = false;
+    var spec: u8[>..] = [];
+    for n, k in download::SIDECAR_NAMES {
+        guard download::split_nul(sidecars).contains(n) else { continue; }
+        if download::SIDECAR_DRAFT[k] { if spec.len > 0 { spec.push(','); } spec.append(str("draft-", n)); } else { mmproj = true; }
+    }
+    set_child_env(env, "LLAMA_ARG_MMPROJ_AUTO", if mmproj { "1" } else { "0" });
+    set_child_env(env, "LLAMA_ARG_SPEC_TYPE", if spec.len > 0 { spec[..] } else { "none" });
+    srv_log("load", "spawning server instance with args:");
+    each_split(rget(rmodels[i].args), 0) { if it.len > 0 { srv_log("load", str("  ", it)); } };
+    let child = proc::child_spawn(rget(rmodels[i].args), env, "");
+    guard child >= 0 else { return "failed to spawn server instance"; }
+    rmodels[i].child = child;
+    rmodels[i].status = RStatus.Downloading;
+    rmodels[i].last_used = time_ns() / 1000000;
+    // remember the download: the partial files carry a content hash, not the name
+    let u = unfinished_find(name);
+    var stale: u8[>..] = [];
+    if u >= 0 {
+        stale.append(rget(unfinished[u].partials));
+        unfinished[u] = Unfinished { model: rkeep(name), sidecars: rkeep(sidecars), partials: rkeep(partials) };
+    } else {
+        unfinished.push(Unfinished { model: rkeep(name), sidecars: rkeep(sidecars), partials: rkeep(partials) });
+    }
+    unfinished_save();
+    unfinished_delete_partials(stale);
+    notify_sse("model_status", name, "{\"status\":\"downloading\"}");
+    return "";
+}
+
+// update_download_progress, done: the entry downloaded (erased on the next reload), the
+// clients told; a failed download keeps its record, its partial files resumable
+fn download_done(i: i64, ok: bool) {
+    rmodels[i].status = RStatus.Downloaded;
+    need_reload = true;
+    if ok {
+        let u = unfinished_find(rname(i));
+        if u >= 0 { unfinished.remove_at(u); unfinished_save(); }
+        notify_sse("download_finished", rname(i), "");
+    } else {
+        notify_sse("download_failed", rname(i), if rmodels[i].dl_stop { "{\"stopped\":true}" } else { "" });
+    }
+}
+
 // DELETE /models?model=X[&sidecar=Y]: a sidecar's files alone, an unfinished
 // download's (no model by that name), or the model, from the mapping and the cache
 // once its instance or download is gone; true while the request waits
@@ -11009,7 +11244,7 @@ fn route_models_delete(w: Waiting) -> bool {
         // remove_sidecar: not while the model is in use
         for i in rmodels.len {
             guard !rmodels[i].gone && rname(i) == name else { continue; }
-            if is_running(i) { fail(ErrorKind.InvalidRequest, str("model '", name, "' is in use, unload it first")); return false; }
+            if is_running(i) || rmodels[i].status == RStatus.Downloading { fail(ErrorKind.InvalidRequest, str("model '", name, "' is in use, unload it first")); return false; }
         }
         var ok = unfinished_remove_sidecar(name, sidecar);
         var want = [false, false, false, false, false];
@@ -11033,6 +11268,13 @@ fn route_models_delete(w: Waiting) -> bool {
     for k in rmodels.len { if !rmodels[k].gone && rname(k) == name { i = k; } }
     guard i >= 0 else { fail(ErrorKind.Server, str("model name=", name, " is not found")); return false; }
     guard rmodels[i].source == RSource.Cache else { fail(ErrorKind.Server, str("model name=", name, " is not removable (not from cache)")); return false; }
+    if rmodels[i].status == RStatus.Downloading {
+        srv_log("remove", str("cancelling download for model name=", name));
+        rmodels[i].dl_stop = true;
+        if rmodels[i].child >= 0 && !proc::child_write(rmodels[i].child, str(CMD_ROUTER_TO_CHILD_EXIT, "\n")) { proc::child_terminate(rmodels[i].child); }
+        rdels.push(RDel { w: w, model: i });
+        return true;
+    }
     if is_running(i) {
         srv_log("remove", str("stopping model instance name=", name));
         if rmodels[i].status == RStatus.Loading && rmodels[i].child >= 0 {
@@ -11064,7 +11306,7 @@ fn serve_rdels() {
     var k = 0;
     while k < rdels.len {
         let i = rdels[k].model;
-        guard rmodels[i].child < 0 && rmodels[i].status == RStatus.Unloaded else { k++; continue; }
+        guard rmodels[i].child < 0 && (rmodels[i].status == RStatus.Unloaded || rmodels[i].status == RStatus.Downloaded) else { k++; continue; }
         finish_remove(i);
         reply_to = rdels[k].w.reply;
         reply_piece = rdels[k].w.piece;
@@ -11444,6 +11686,20 @@ fn measure_main() -> i32 {
     return 0;
 }
 
+// server_run_download: a router's child that pulls its model into the cache (-hf), says how it
+// went, and waits for the router's exit command; a failed download ends it (download::fail)
+fn download_main() -> i32 {
+    let p = arg::params;
+    model_path.append(p.model_path);
+    mmproj_path.append(p.mmproj_path);
+    download::resolve(model_path, mmproj_path, !p.no_mmproj);
+    notify_to_router("downloading", "{\"result\":\"download_finished\"}");
+    var line: u8[>..] = [];
+    while read_line(line) { if find(line, CMD_ROUTER_TO_CHILD_EXIT) >= 0 { break; } }
+    log("srv  server_run_d: download completed successfully");
+    return 0;
+}
+
 // server_role::setup's thread: the router's exit command stops the server, the end of stdin ends it
 thread_fn watch_router_stdin() {
     log("srv    operator(): child server monitoring thread started, waiting for EOF on stdin...");
@@ -11469,6 +11725,7 @@ fn main() {
     // a router's child that measures its model (LLAMA_SERVER_CHILD_ROLE=measure)
     var role: u8[>..] = [];
     if managed && env("LLAMA_SERVER_CHILD_ROLE", role) && role == "measure" { exit(measure_main()); }
+    if managed && role == "download" { exit(download_main()); }
     // the first address of --host
     for ch0 in arg::params.hostname { if ch0 == ',' { break; } cfg.address.push(ch0); }
     cfg.port = arg::params.port as! i32;

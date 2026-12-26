@@ -3262,6 +3262,37 @@ model of the sidecar), the same responses, the same `GET /models` after
 each (but for the times, the program's path and the children's ports),
 the same files left in each cache and the same `unfinished-downloads.json`.
 
+`POST /models {"model": "<repo:tag>", "sidecars": [...]}` downloads a model
+of the Hub into the cache (post_router_models): its repository's format
+checked, its plan (the Hub's files, the cache's when the Hub cannot be
+reached) resolving something, then a child of the download role (the
+server itself, `LLAMA_SERVER_CHILD_ROLE=download`, the repository in
+`LLAMA_ARG_HF_REPO`, the mmproj and the drafts by `LLAMA_ARG_MMPROJ_AUTO`
+and `LLAMA_ARG_SPEC_TYPE`) pulls it as `-hf` does and reports how it went.
+The entry is `downloading`, then `downloaded`; the next request reloads
+the list (load_models' reload: the downloaded entry erased, the sources
+read again, the new models added, `models_reload` sent), and the model
+is the cache's again. A download over a model already there is a resume,
+refused for one downloading, running, or not from the cache; `DELETE` of
+one downloading cancels it. The list follows the mapping's order (by
+name) after a reload as before. Compared with llama-server's router over
+copies of the cache, `--offline` and `HF_ENDPOINT` at an address that
+does not answer (so that nothing is downloaded; the plans come from the
+cache): 12 steps (the errors: no model, not a string, a repository
+without '/', one that resolves nothing, an unknown sidecar; a download
+of a cached model twice, with and without sidecars, of a model loaded,
+of a tag removed before), the same responses, the same `GET /models`
+after each but for the times, the program's path and the ports, the same
+files in each cache; and the same `/models/sse` events for a download and
+a removal (`model_status` downloading, `download_finished`,
+`models_reload`, `model_remove`). The router's earlier comparisons (18
+requests, the stream routes' 21) are still the same. Not yet: the
+download's progress events (`download_progress`: the port's downloads
+report no progress), a child that fails is told by its exit rather than
+by its report (the same `download_failed` event and state), and `-hf`'s
+draft sidecars (`mtp`, `dflash`, `eagle3`, `dspark`), which the port's
+downloads do not pull yet.
+
 A child's log reaches the router as it is written: every program now
 writes stderr unbuffered, as llama.cpp's logger flushes each message, where
 the C runtime had held it back until the program ended when stderr is a
