@@ -369,6 +369,22 @@ fn cached_path(repo_tag: const u8[:]) -> u8[>..] {
     return path;
 }
 
+// The mmproj the cache holds beside the model of a repo (and tag) for
+// llama.cpp's offline -hf: "" without one.
+fn cached_mmproj(repo_tag: const u8[:]) -> u8[>..] {
+    var repo = str(repo_tag);
+    var tag: u8[>..] = [];
+    let c = rfind(repo_tag, ":");
+    if c >= 0 { repo.resize(c, 0); tag.append(repo_tag[c + 1..]); }
+    files.clear();
+    cached_files(str(cache_dir(), "/", repo_folder(repo)));
+    let i = best_model(tag);
+    let m = if i >= 0 { best_sibling(get(files[i].path), "mmproj") } else { -1 };
+    let path = if m >= 0 { str(get(files[m].local)) } else { str("") };
+    files.clear();
+    return path;
+}
+
 // A GGUF file name's split parts and quant: llama.cpp's gguf_split_info.
 struct Split { prefix: Span, tag: Span, index: i64 = 0, count: i64 = 0 }
 

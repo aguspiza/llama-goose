@@ -3031,6 +3031,20 @@ it loads), all but the sessions' `total_bytes`, which follows the length
 of the timings in their events; the router's log lines about them the
 same too.
 
+Each model's `architecture` in `/models` comes from its files, read
+without a download, as `update_caps` reads them: the input modalities from
+its mmproj (`clip.has_vision_encoder`, `has_audio_encoder`; the one of
+`--models-dir`'s folder, of its preset, or the one the download cache
+holds beside a cached model, none with `--no-mmproj`), the output ones
+from its `decision.type` and whether it speaks; a loaded model's child then
+gives its own. Compared with llama-server's router (`--models-dir` with
+SmolVLM 256M and gemma-3 4B in folders with their mmproj, Qwen3 0.6B, and
+the download cache's models; scratchpad `capstest.py`): every model's the
+same at startup (`image` for the two), and through a load and an unload of
+SmolVLM and of Qwen3 but for `video`, which llama-server's child adds and
+the port's does not read (see the images' notes). The cache's mmproj is
+not exercised: none of the cached models has one.
+
 Found on the way: the timings of a response were the port's clock in ms
 with all its decimals, where llama.cpp subtracts whole microseconds
 (`ggml_time_us`, so `"prompt_ms":19.257`), and `predicted_per_token_ms`

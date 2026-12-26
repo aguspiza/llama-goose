@@ -67,5 +67,4 @@ Not ported yet:
 
 - the router's downloads;
 - `POST` and `DELETE /models`;
-- the service socket;
-- the capabilities read from a model's mmproj.
+- the service socket.

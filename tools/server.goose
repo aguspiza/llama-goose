@@ -8915,6 +8915,9 @@ struct RModel {
     stop_at: i64 = 0,               // when it was asked to exit (ms)
     hidden: bool = false,
     n_ctx_train: i64 = 0,
+    // its architecture's modalities (server_model_architecture_json), JSON arrays; "" ["text"]
+    arch_in: Run = Run {},
+    arch_out: Run = Run {},
     req_count: i64 = 0,             // its proxied requests at work
     args: Run = Run {},             // its command line, each argument NUL-ended
     info: Run = Run {},             // what it gave when it was ready (loaded_info), a JSON object
@@ -9028,21 +9031,103 @@ fn model_file(p: preset::Preset) -> u8[>..] {
     return download::cached_path(repo);
 }
 
-// update_caps: the trained context from the model file's metadata
+// update_caps: the modalities of the model's mmproj (offline, without a
+// download) and of its file's metadata, and its trained context
 fn update_caps(i: i64) {
     rmodels[i].n_ctx_train = 0;
+    rset(rmodels[i].arch_in, "");
+    rset(rmodels[i].arch_out, "");
     let path = model_file(rmodels[i].p);
-    guard path.len > 0 else { return; }
-    let g = gguf::init_from_file(path);
-    guard g.p != 0 else { return; }
-    let a = gguf::find_key(g, "general.architecture");
-    if a >= 0 && gguf::get_kv_type(g, a) == gguf::STRING {
-        var arch: u8[>..] = [];
-        gguf::get_val_str(g, a, arch);
-        let k = gguf::find_key(g, str(arch, ".context_length"));
-        if k >= 0 && gguf::get_kv_type(g, k) == gguf::UINT32 { rmodels[i].n_ctx_train = gguf::get_val_u32(g, k); }
+    // --no-mmproj applies to the child models and keeps the projectors found for them off
+    var no_mmproj = arg::params.no_mmproj;
+    var v: u8[>..] = [];
+    if preset::get_option(rmodels[i].p, "LLAMA_ARG_MMPROJ_AUTO", v) { no_mmproj = !arg::is_truthy(v); }
+    var mmproj: u8[>..] = [];
+    if !preset::get_option(rmodels[i].p, "LLAMA_ARG_MMPROJ", mmproj) && !no_mmproj {
+        var repo: u8[>..] = [];
+        if preset::get_option(rmodels[i].p, "LLAMA_ARG_HF_REPO", repo) { mmproj.append(download::cached_mmproj(repo)); }
     }
-    gguf::free(g);
+    var inp_image = false;
+    var inp_audio = false;
+    var gen_audio = false;
+    if !no_mmproj && mmproj.len > 0 {
+        // mtmd_get_cap_from_file
+        let g = gguf::init_from_file(mmproj);
+        if g.p != 0 {
+            inp_image = gguf_flag(g, "clip.has_vision_encoder");
+            inp_audio = gguf_flag(g, "clip.has_audio_encoder");
+            gen_audio = gguf_flag(g, "clip.has_gen_audio_encoder");
+            gguf::free(g);
+        } else {
+            log(str("mtmd_get_cap_from_file: failed to get capabilities from file '", mmproj, "': mtmd_model_loader: failed to load mmproj model from ",
+                    mmproj, ". Does this file exist?\n"));
+        }
+    }
+    var out: u8[>..] = [];
+    out.append("[\"text\"]");
+    if path.len > 0 {
+        // common_get_gguf_info
+        var decision: u8[>..] = [];
+        var has_chat_tmpl = false;
+        let g = gguf::init_from_file(path);
+        if g.p != 0 {
+            let a = gguf::find_key(g, "general.architecture");
+            if a >= 0 && gguf::get_kv_type(g, a) == gguf::STRING {
+                var arch: u8[>..] = [];
+                gguf::get_val_str(g, a, arch);
+                if arch.len > 0 {
+                    let d = gguf::find_key(g, str(arch, ".decision.type"));
+                    if d < 0 { decision.append("none"); }
+                    else if gguf::get_kv_type(g, d) == gguf::STRING { gguf::get_val_str(g, d, decision); }
+                    let k = gguf::find_key(g, str(arch, ".context_length"));
+                    if k >= 0 && gguf::get_kv_type(g, k) == gguf::UINT32 { rmodels[i].n_ctx_train = gguf::get_val_u32(g, k); }
+                    has_chat_tmpl = gguf::find_key(g, "tokenizer.chat_template") >= 0;
+                }
+            }
+            gguf::free(g);
+        }
+        // same rule as mtmd_helper_get_capabilities()
+        out = output_modalities(decision, !gen_audio || has_chat_tmpl, gen_audio);
+    }
+    var inp: u8[>..] = [];
+    inp.append("[\"text\"");
+    if inp_image { inp.append(",\"image\""); }
+    if inp_audio { inp.append(",\"audio\""); }
+    inp.push(']');
+    rset(rmodels[i].arch_in, inp);
+    rset(rmodels[i].arch_out, out);
+}
+
+fn gguf_flag(g: gguf::Ctx, key: const u8[:]) -> bool {
+    let k = gguf::find_key(g, key);
+    return k >= 0 && gguf::get_val_bool(g, k);
+}
+
+// server_model_output_modalities: a decision model's decisions (granite-switch's with text); text unless the
+// model only speaks; and audio when it does. decision: the file's decision.type, "none" without one
+fn output_modalities(decision: const u8[:], has_cap_chat: bool, has_cap_tts: bool) -> u8[>..] {
+    var out: u8[>..] = [];
+    out.push('[');
+    if decision == "granite-switch" {
+        out.append("\"text\",\"decisions\"");
+    } else if ["openjev", "lev", "kev", "nimble", "laya", "clef", "pplx-decider", "vllm-decision2", "vllm-d3", "lfm2-d1", "lfm2-d1-omni",
+               "h2o-lightning", "nvidia-nemotron-decision", "openbmb-minicpm-ocr-jev", "lfm3-d1", "lfm3-d1-omni",
+               "cloudflare-clef-omni"].contains(decision) {
+        out.append("\"decisions\"");
+    } else if has_cap_chat || !has_cap_tts {
+        out.append("\"text\"");
+    }
+    if has_cap_tts { out.append(if out.len > 1 { ",\"audio\"" } else { "\"audio\"" }); }
+    out.push(']');
+    return out;
+}
+
+// the architecture of /models' entry
+fn arch_json(i: i64) -> u8[>..] {
+    let inp = rget(rmodels[i].arch_in);
+    let out = rget(rmodels[i].arch_out);
+    return str("{\"input_modalities\":", if inp.len > 0 { inp } else { "[\"text\"]" },
+               ",\"output_modalities\":", if out.len > 0 { out } else { "[\"text\"]" }, "}");
 }
 
 fn add_model(p: preset::Preset, source: RSource) {
@@ -9223,7 +9308,7 @@ fn route_router_models() {
         ks(o, "preset", ini);
         if is_failed(i) { ki(o, "exit_code", rmodels[i].exit_code); kb(o, "failed", true); }
         o.push('}');
-        kraw(o, "architecture", "{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}");
+        kraw(o, "architecture", arch_json(i));
         ks(o, "source", source_name(rmodels[i].source));
         kb(o, "can_remove", rmodels[i].source == RSource.Cache);
         let ctx_len = if is_running(i) && rmodels[i].info.len > 0 { info_n_ctx(i) } else { 0 };
@@ -9996,6 +10081,20 @@ fn child_line(i: i64, line: const u8[:]) {
             }
             o.push('}');
             rset(rmodels[i].info, o);
+            // the child replaces both arrays in full; a bad or missing value changes nothing
+            let ca = jdoc::get(payload, "architecture");
+            if ca >= 0 && jdoc::is_obj(ca) {
+                for key, n in ["input_modalities", "output_modalities"] {
+                    let arr = jdoc::get(ca, key);
+                    guard arr >= 0 && jdoc::is_arr(arr) else { continue; }
+                    var valid = true;
+                    for j in jdoc::len(arr) { if !jdoc::is_str(jdoc::at(arr, j)) { valid = false; } }
+                    guard valid else { continue; }
+                    var a: u8[>..] = [];
+                    jdoc::dump(a, arr);
+                    if n == 0 { rset(rmodels[i].arch_in, a); } else { rset(rmodels[i].arch_out, a); }
+                }
+            }
             // the child's memory report, given on to the clients (server_model_memory)
             var mem: u8[>..] = [];
             let mv = jdoc::get(payload, "memory");
