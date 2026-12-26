@@ -8607,19 +8607,19 @@ thread_fn worker(cfg: http::Config, lanes: App) {
 // startup
 //
 
-// llama_ftype_name
-fn ftype_of(ft: i64) -> const u8[:] {
-    return match ft {
-        0 => "all F32", 1 => "F16", 32 => "BF16", 2 => "Q4_0", 3 => "Q4_1", 8 => "Q5_0", 9 => "Q5_1", 7 => "Q8_0",
-        38 => "MXFP4 MoE", 10 => "Q2_K - Medium", 21 => "Q2_K - Small", 11 => "Q3_K - Small", 12 => "Q3_K - Medium",
-        13 => "Q3_K - Large", 14 => "Q4_K - Small", 15 => "Q4_K - Medium", 16 => "Q5_K - Small", 17 => "Q5_K - Medium",
-        18 => "Q6_K", 36 => "TQ1_0 - 1.69 bpw ternary", 37 => "TQ2_0 - 2.06 bpw ternary", 143 => "PTQ1_0 - 1.75 bpw ternary",
-        19 => "IQ2_XXS - 2.0625 bpw",
-        20 => "IQ2_XS - 2.3125 bpw", 28 => "IQ2_S - 2.5 bpw", 29 => "IQ2_M - 2.7 bpw", 22 => "IQ3_XS - 3.3 bpw",
-        23 => "IQ3_XXS - 3.0625 bpw", 24 => "IQ1_S - 1.5625 bpw", 31 => "IQ1_M - 1.75 bpw", 25 => "IQ4_NL - 4.5 bpw",
-        30 => "IQ4_XS - 4.25 bpw", 26 => "IQ3_S - 3.4375 bpw", 27 => "IQ3_S mix - 3.66 bpw",
-        _ => "unknown, may not work",
-    };
+// common_get_gguf_info's is_enc_dec: the model file has "<arch>.decoder_start_token_id"
+fn is_enc_dec_file(path: const u8[:]) -> bool {
+    let g = gguf::init_from_file(path);
+    guard g.p != 0 else { return false; }
+    var yes = false;
+    let a = gguf::find_key(g, "general.architecture");
+    if a >= 0 && gguf::get_kv_type(g, a) == gguf::STRING {
+        var arch: u8[>..] = [];
+        gguf::get_val_str(g, a, arch);
+        yes = arch.len > 0 && gguf::find_key(g, str(arch, ".decoder_start_token_id")) >= 0;
+    }
+    gguf::free(g);
+    return yes;
 }
 
 // The engine's startup: the arguments, the model, its context and templates.
@@ -8685,15 +8685,10 @@ fn setup() {
     // the slots: llama-server's 4 by default, in one cache unified for them; those
     // of -np, a stream of the cache each unless -kvu (the model measured,
     // before the context is fitted to it)
-    var one_seq = false;
-    {
-        var peek = model::Model { .. };
-        fit::load_measured(peek, model_path);
-        one_seq = peek.hp.arch == model::Arch.T5;
-        model::free(peek);
-    }
-    if one_seq {
-        if n_slots > 1 { write_stderr("warning: this model's cache holds one sequence: one slot\n"); }
+    // server_prepare_params: an encoder-decoder model (common_get_gguf_info: its file names a decoder
+    // start token) gets one slot; not one downloaded (-hf), which load_target refuses after loading it
+    if p.model_path.len > 0 && n_slots != 1 && is_enc_dec_file(model_path) {
+        srv_log("server_prepare_params", "encoder-decoder model, using n_parallel = 1");
         n_slots = 1;
     }
     if n_slots <= 0 {
@@ -8711,8 +8706,7 @@ fn setup() {
 
     // the model's numbers for /models
     {
-        let ftv = gguf::find_key(m.meta, "general.file_type");
-        ftype_name.append(ftype_of(if ftv >= 0 { gguf::get_val_u32(m.meta, ftv) as i64 } else { -1 }));
+        model::ftype_name(model::ftype(m), ftype_name);     // llama_ftype_name(llama_model_ftype), maybe guessed
         model_size = model::size(m);
         n_params = model::n_params(m);
     }
@@ -8796,6 +8790,11 @@ fn load_target(resume: bool) {
     lora_disk.append(lora_global);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
     context::init(c, m, n_ctx_fit);
+    if model::has_encoder(m) && n_slots != 1 {
+        write_stderr("srv    load_model: encoder-decoder models only support one slot (-np 1)\n");
+        write_stderr("srv          main: exiting due to model loading error\n");
+        exit(1);
+    }
     // the control vectors (common_init_from_params); when they cannot be set, it returns with the
     // context as it is, before the adapters are applied and its warmup, and the server goes on without them
     if cvec::apply(m) {
@@ -10677,9 +10676,13 @@ fn measure_main() -> i32 {
     mmproj_path.append(p.mmproj_path);
     download::resolve(model_path, mmproj_path, !p.no_mmproj);
     if model_path.len == 0 { die("--model is required"); }
-    // server_prepare_params: 4 slots in one cache unified for them, unless -np
+    // server_prepare_params: an encoder-decoder model gets one slot; 4 in one cache unified for them, unless -np
     var n_slots = p.n_parallel;
     var kv_unified = p.kv_unified;
+    if p.model_path.len > 0 && n_slots != 1 && is_enc_dec_file(model_path) {
+        srv_log("server_prepare_params", "encoder-decoder model, using n_parallel = 1");
+        n_slots = 1;
+    }
     if n_slots < 0 {
         n_slots = 4;
         kv_unified = true;

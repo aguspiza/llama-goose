@@ -2875,7 +2875,17 @@ in their order; the others (`/props`, `/tokenize`, ...) are served between
 steps. At each step the main thread checks whether each client is still
 there, and frees the slot of one that is not. When the cache is full, a slot
 not at work gives up its cells, as in llama-server. A recurrent model
-has a state per slot (see tools/batched and tools/parallel).
+has a state per slot (see tools/batched and tools/parallel). A model whose
+file names a decoder start token (`<arch>.decoder_start_token_id`, as
+`common_get_gguf_info`'s `is_enc_dec` checks it) gets one slot, with
+llama-server's warning; an encoder-decoder model downloaded with `-hf` and
+more than one slot stops after its load, as llama-server's `load_model`
+does. The tiny models of test-llama-archs all have that key: through
+`scripts/compare-server.sh` (llama-dense and mistral-large4, `-np 4 -kvu`)
+they gave 26 of 31 requests the same before, the slot chosen apart and the
+file type `unknown, may not work` where llama-server guesses it (`(guessed)
+all F32`, now `llama_model_ftype`'s as the port's loader guesses it), and
+31 of 31 now.
 
 `scripts/compare-server.py` sends 29 requests to it and to llama.cpp's
 `llama-server`, both with their 4 slots, and compares the responses, less
