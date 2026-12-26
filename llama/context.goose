@@ -472,10 +472,11 @@ fn uses_kv_rows(c: Context&, m: model::Model&) -> bool {
 }
 
 // Whether a model's attention reads a unified cache's rows: not T5's, nor
-// DSA's (a mask over the cells, llm_graph_input_attn_k_dsa), nor inkling2's
-// (a bias per cell), in every graph, the reserved ones too.
+// DSA's (a mask over the cells, llm_graph_input_attn_k_dsa), nor MLA's (the
+// K-only cache's input, llm_graph_input_attn_k, has a dense mask), nor
+// inkling2's (a bias per cell), in every graph, the reserved ones too.
 fn reads_rows(m: model::Model&) -> bool {
-    return m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 && m.hp.arch != model::Arch.Inkling2;
+    return m.hp.arch != model::Arch.T5 && m.hp.indexer_top_k == 0 && !model::is_mla(m.hp) && m.hp.arch != model::Arch.Inkling2;
 }
 
 // The fused ops resolve_probe checks: flash attention over the whole
@@ -2109,7 +2110,7 @@ fn build_rda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     q = ggml::l2_norm(ctx, q, 1e-6);
     k = ggml::l2_norm(ctx, k, 1e-6);
     var g2 = mm(b, ly.ssm_g, cur);
-    var out = kda_recurrent(b, m, c, il, q, k, v, g1, beta);
+    var out = ggml::cont(ctx, kda_recurrent(b, m, c, il, q, k, v, g1, beta));
     g2 = ggml::reshape_3d(ctx, g2, head_dim, n_head, n_tokens);
     out = build_norm_rms(b, m, ggml::reshape_3d(ctx, out, head_dim, n_head, n_tokens), ly.ssm_norm, il);
     out = ggml::mul(ctx, out, ggml::sigmoid(ctx, g2));
@@ -5711,7 +5712,7 @@ fn kda_recurrent(b: Build&, m: model::Model&, c: Context&, il: i64, q: ggml::Ten
     ggml::build_forward_expand(b.gf, ggml::cpy(ctx, new_state,
                                                ggml::view_2d(ctx, states_all, model::n_embd_s(hp), n_seqs, ggml::nb(states_all, 1),
                                                              b.rs_head * ggml::nb(states_all, 1))));
-    return ggml::cont(ctx, output);
+    return output;
 }
 
 // A kimi delta attention layer: Q, K, V convolved, a gate per element
@@ -5779,14 +5780,18 @@ fn build_kda(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur: gg
     let eps: f32 = if hp.arch == model::Arch.Glm5Next { 1e-6 } else { hp.f_norm_rms_eps };
     let q = ggml::scale(ctx, ggml::rms_norm(ctx, q0, eps / n_k), 1.0 / sqrt(n_k));
     let k = ggml::scale(ctx, ggml::rms_norm(ctx, k0, eps / n_k), 1.0 / sqrt(n_k));
+    // bailingmoe3 reshapes the delta net's output and the gated one where
+    // the others copy them (cont): the same values, fewer compute buffers
+    let bm3 = hp.arch == model::Arch.Bailingmoe3;
     var out = kda_recurrent(b, m, c, il, q, k, v, gate, beta);
+    if !bm3 { out = ggml::cont(ctx, out); }
     var out_gate = mm(b, ly.ssm_g_a, cur);
     if ly.ssm_g_b.p != 0 { out_gate = mm(b, ly.ssm_g_b, out_gate); }    // kimi-linear
     out_gate = ggml::reshape_3d(ctx, out_gate, head_dim, n_head, n_tokens);
     out = ggml::reshape_3d(ctx, out, head_dim, n_head, n_tokens);
     out = build_norm_rms(b, m, out, ly.ssm_norm, il);
     out = ggml::mul(ctx, out, ggml::sigmoid(ctx, out_gate));
-    return mm(b, ly.wo, ggml::cont_2d(ctx, out, d_inner, n_tokens));
+    return mm(b, ly.wo, if bm3 { ggml::reshape_2d(ctx, out, d_inner, n_tokens) } else { ggml::cont_2d(ctx, out, d_inner, n_tokens) });
 }
 
 // bailingmoe3's MLA attention layer (deepseek2's, without YaRN's mscale), a
@@ -5838,7 +5843,7 @@ fn build_bm3_mla(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, cur
     attn_gate = ggml::sigmoid(ctx, ggml::reshape_3d(ctx, attn_gate, 1, n_head, n_tokens));
     o = ggml::reshape_3d(ctx, o, v_head_dim, n_head, n_tokens);
     o = ggml::mul(ctx, o, attn_gate);
-    return mm(b, ly.wo, ggml::cont_2d(ctx, o, v_head_dim * n_head, n_tokens));
+    return mm(b, ly.wo, ggml::reshape_2d(ctx, o, v_head_dim * n_head, n_tokens));
 }
 
 // metis16's mean of the streams of x, [n_s, n_embd, nt] -> [n_embd, nt]

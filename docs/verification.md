@@ -2980,10 +2980,8 @@ download cache's 7 models, `-c 2048 --models-memory-margin 512`):
   `-np 2` and `-np 3` with and without `-kvu`, `-c 8192`, `-c 0`, `-fit
   off`);
 - the router's lines about the measures, the `model_memory` events and
-  `/models`' `memory` through a load and an unload, for all the models but
-  Ling-3.0-tiny (bailingmoe3), whose compute buffer the port measures
-  32 KiB larger (339787808 bytes against 339755040), though its text is
-  llama.cpp's (see the architectures' notes): not found yet.
+  `/models`' `memory` through a load and an unload, for the 7 models,
+  Ling-3.0-tiny (bailingmoe3) too since the fix below.
 
 The reference here is built for the CPU, where only the host's memory is
 reported and nothing limits a load. On the iGPU (Vulkan) the port alone
@@ -2994,7 +2992,17 @@ with a warning, as llama-server's `make_room` does.
 Fixed on the way: the worst-case graph of a context with several streams
 counted one output per token rounded to a multiple of the streams, where
 llama.cpp counts the tokens before rounding (a compute buffer 0.6 MiB too
-large with `-np 3`).
+large with `-np 3`). And with a unified cache over several sequences
+(`-np` auto, or `-np 4 -kvu`), Ling-3.0-tiny's compute buffer was 32 KiB
+larger: ggml-alloc's trace on both sides (as a test, reverted) showed an
+input more, the list of each sequence's cache rows (`flash_attn_ext_rows`),
+which llama.cpp never builds for MLA's K-only cache
+(`llm_graph_input_attn_k`, a dense mask over the cache); `reads_rows` now
+says so. The trace showed too three copies (`cont`) per layer that
+bailingmoe3's graph does not make: its delta net's output, the gated one
+and the MLA output are reshaped. Since then the trace's allocations are
+llama.cpp's one by one, but for a free after the graph's last product (the
+final norm, which llama.cpp keeps), which leaves the buffer's size as it is.
 
 Every 404 now has the body of llama-server's error handler,
 `{"error":{"message":"File Not Found","type":"not_found_error","code":404}}`,
