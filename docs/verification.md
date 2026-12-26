@@ -13,7 +13,7 @@ has the summary.
 | Unicode, pre-tokenizer splits | ported | `tests/unicode` (llama.cpp's test-unicode): every type's split of 3864 texts byte for byte as llama.cpp's, see [The pre-tokenizers](#the-pre-tokenizers) |
 | SPM and BPE tokenizers | ported | all 15 SPM/BPE test vocabs give identical tokens (`tests/tokenizer_0`); `tools/tokenize` on the 68 models of the regression list |
 | UGM, RWKV, PLaMo2 and PLaMo3 tokenizers | ported | through `tools/simple` with T5, RWKV and PLaMo 2 and 3 models |
-| WPM tokenizer | loads, does not tokenize yet | |
+| WPM tokenizer | ported | `tools/tokenize` on bge-small-en-v1.5 and nomic-embed-text-v1.5: 11 texts (accents, case, punctuation, CJK, emoji, a word with no tokens, ligatures, the special tokens) each with and without special tokens and BOS, ids and pieces: 66 the same |
 | model loading, KV cache (unified for several sequences, as `-kvu`, or a stream per sequence), recurrent states, decode; T5's encoder | ported for 65 architectures (see [Architectures](../README.md#architectures)); a recurrent state per sequence; T5 holds one sequence | `tools/simple`, `tools/perplexity`, `tools/batched`, `tools/parallel` |
 | other architectures | not yet (see [Architectures](../README.md#architectures)) | |
 | sampling: penalties, DRY, top-k, typical, top-p, min-p, XTC, top-n-sigma, temperature (dynamic too), mirostat 1 and 2, adaptive-p, infill, greedy, dist; the model's recommended settings | ported | `tools/completion` |
@@ -2162,6 +2162,29 @@ prints the same scores as llama-embedding, as text and raw. With another
 normalization llama-embedding normalizes n_embd floats from a row of
 `n_cls_out` (past its end); the port normalizes the scores.
 
+
+The encoders bert and nomic-bert (models/bert.cpp) have no memory, as
+llama.cpp's create_memory makes none for them: a decode reads its ubatch on
+its own, each token seeing the others of its sequence (the path of the
+diffusion models), with the pooling of the other models, and the hidden
+states as the output, there being no head. bert adds the embeddings of the
+first token type and of the positions (those made first in the graph, as
+ggml_build_forward_order puts them), nomic-bert ropes Q and K and has a
+SwiGLU feed-forward without biases. Their attention is not causal
+(`attention.causal`), so that, as llama_context sizes it, the batch is not
+cut to the context, nor the ubatch. Compared with llama-embedding on
+bge-small-en-v1.5 Q8_0 (cls pooling) and nomic-embed-text-v1.5 Q4_K_M
+(mean): three sentences and 16 lines of 783 tokens (past bge's context of
+512), each with the model's pooling, `--pooling` mean, cls, last and none,
+`--embd-normalize` 0, -1 and 1, the json, json+ and array formats, `-b 256`,
+`-ub 64` and another separator: 56 the same, stdout byte for byte. And the
+server (`--embedding`): `/v1/embeddings` of a text, a list, 300 words,
+tokens, base64 and an empty input, `/embedding` of one and of a list,
+`/tokenize` with pieces, `/detokenize`, and `/completion` and `/infill`,
+which llama-server refuses for a model without memory ("the current context
+does not support logits computation"; the port's diffusion models are now
+refused so too): 13 the same on each model. Not yet: a reranker's
+classifier head (refused at load), jina-bert, modern-bert, nomic-bert-moe.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

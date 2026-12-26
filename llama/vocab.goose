@@ -1,7 +1,7 @@
 // The vocabulary and the tokenizers. One vocabulary per process: a draft
 // model for speculative decoding shares its target's.
-// So far SPM, BPE, UGM, RWKV and PLaMo2 tokenize; WPM, PLaMo3 and the test
-// tokenizer load but abort when asked to tokenize.
+// SPM, BPE, WPM, UGM, RWKV, PLaMo2 and 3 and the test tokenizer tokenize; the
+// BPE ones of hybriddna and whitespace abort when asked to.
 // port-of: src/llama-vocab.cpp src/llama-vocab.h
 import std;
 import math;
@@ -1414,6 +1414,20 @@ fn tokenize(raw_text: const u8[:], add_special: bool, parse_special: bool, out: 
                 out.push(special_eos_id);
             }
         },
+        Wpm => {
+            if add_special {
+                assert(special_bos_id != TOKEN_NULL);
+                out.push(special_bos_id);
+            }
+            for f in frags {
+                if f.token == -1 { wpm_tokenize(raw_text[f.offset..f.offset + f.length], out); }
+                else { out.push(f.token); }
+            }
+            if add_special {
+                assert(special_sep_id != TOKEN_NULL);
+                out.push(special_sep_id);
+            }
+        },
         Rwkv => {
             for f in frags {
                 if f.token == -1 { rwkv_tokenize(raw_text[f.offset..f.offset + f.length], out); }
@@ -1701,6 +1715,78 @@ fn ugm_normalize(input: const u8[:], normalized: u8[>..]&) {
         offset += consumed;
     }
     if shall_append_space { normalized.append(space); }
+}
+
+// llm_tokenizer_wpm_session: the text split into words (at whitespace; each punctuation
+// mark, ASCII symbol and CJK ideograph a word of its own; with NFD, accents dropped and
+// lowercase as the normalizer says), each word after a phantom space as the longest
+// tokens that make it up, the unknown token for a word they cannot
+fn wpm_tokenize(text: const u8[:], out: i32[>..]&) {
+    let raw = unicode::cpts_from_utf8(text);
+    let cpts = if normalizer_strip_accents { unicode::normalize_nfd(raw) } else { copy(raw) };
+    var word: u8[>..] = [];
+    for cpt in cpts {
+        let fl = unicode::flags(cpt);
+        if fl & unicode::WHITESPACE != 0 {
+            wpm_word(word, out);
+            word.clear();
+            continue;
+        }
+        if cpt == 0 || cpt == 0xFFFD || fl & unicode::CONTROL != 0 { continue; }
+        if normalizer_strip_accents && fl & unicode::ACCENT_MARK != 0 { continue; }
+        let c = if normalizer_lowercase { unicode::tolower(cpt) } else { cpt };
+        if fl & unicode::PUNCTUATION != 0 || (cpt < 0x7F && fl & unicode::SYMBOL != 0) || is_chinese_char(cpt) {
+            wpm_word(word, out);
+            word.clear();
+            unicode::cpt_to_utf8(word, c);
+            wpm_word(word, out);
+            word.clear();
+        } else {
+            unicode::cpt_to_utf8(word, c);
+        }
+    }
+    wpm_word(word, out);
+}
+
+fn wpm_word(word: const u8[:], out: i32[>..]&) {
+    guard word.len > 0 else { return; }
+    var w1: u8[>..] = [];
+    w1.append("\xe2\x96\x81");
+    w1.append(word);
+    let n = w1.len;
+    let current = out.len;
+    var i = 0;
+    while i < n {
+        var matched = false;
+        var j = min(n, i + max_token_len + 1);
+        while j > i {
+            let id = text_to_token(w1[i..j]);
+            if id != TOKEN_NULL {
+                out.push(id);
+                matched = true;
+                i = j - 1;
+                break;
+            }
+            j--;
+        }
+        if !matched {
+            out.resize(current, 0);
+            break;
+        }
+        i++;
+    }
+    if out.len == current { out.push(special_unk_id); }
+}
+
+fn is_chinese_char(cpt: u32) -> bool {
+    return (cpt >= 0x04E00 && cpt <= 0x09FFF) ||
+           (cpt >= 0x03400 && cpt <= 0x04DBF) ||
+           (cpt >= 0x20000 && cpt <= 0x2A6DF) ||
+           (cpt >= 0x2A700 && cpt <= 0x2B73F) ||
+           (cpt >= 0x2B740 && cpt <= 0x2B81F) ||
+           (cpt >= 0x2B920 && cpt <= 0x2CEAF) ||    // 0x2B820 would be right, but HF's Rust code has 0x2B920
+           (cpt >= 0x0F900 && cpt <= 0x0FAFF) ||
+           (cpt >= 0x2F800 && cpt <= 0x2FA1F);
 }
 
 fn ugm_tokenize(text: const u8[:], out: i32[>..]&) {

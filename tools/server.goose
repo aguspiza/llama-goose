@@ -3609,6 +3609,12 @@ fn start(prompt: const i32[:]) {
         finish(s);
         return;
     }
+    // a model without memory (an encoder, a diffusion model) gives no logits to sample from
+    if (t_kind == TaskKind.Completion || t_kind == TaskKind.Infill) && model::no_memory(m) {
+        slots[s].used_at = clock_ns();
+        n_tasks++;
+        fail(ErrorKind.Server, "the current context does not support logits computation. skipping");
+    }
     if prompt.len >= n_ctx_slot() {
         slots[s].used_at = clock_ns();      // the slot took the request, and released it
         n_tasks++;

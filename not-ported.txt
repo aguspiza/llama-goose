@@ -50,7 +50,6 @@ src/models/clef2.cpp                not ported: no tiny model of test-llama-arch
 src/models/cohere-asr-v2.cpp        not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/nemochonk.cpp            not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/arwkv7.cpp                not ported yet
-src/models/bert.cpp                  not ported yet
 src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/clip.cpp                  not ported yet
@@ -73,7 +72,6 @@ src/models/llama-embed.cpp           not ported yet
 src/models/modern-bert.cpp           not ported yet
 src/models/neo-bert.cpp              not ported yet
 src/models/nomic-bert-moe.cpp        not ported yet
-src/models/nomic-bert.cpp            not ported yet
 src/models/plm.cpp                   not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
 src/models/sensenova-u1.cpp          not ported yet

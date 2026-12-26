@@ -108,9 +108,11 @@ fn main() {
         exit(1);
     }
     c.pooling = context::resolve_pooling(p.pooling_type, m.hp);
-    // the context's (llama_context): its batch no larger than the context, its ubatch than that
+    // the context's (llama_context): its batch no larger than the context, its ubatch than
+    // that, with a causal attention (cparams.causal_attn: the model's, unless --attention)
     let n_ctx_req = if n_ctx > 0 { n_ctx } else { m.hp.n_ctx_train as i64 };
-    c.n_ubatch = min(n_ctx_req, c.n_ubatch);
+    let causal = if p.attention_type < 0 { m.hp.causal_attn } else { p.attention_type == 0 };
+    if causal { c.n_ubatch = min(n_ctx_req, c.n_ubatch); }
     if !adapters::context_ok(c, m) {
         adapters::no_context();
         exit(1);
