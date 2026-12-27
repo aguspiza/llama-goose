@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/gemma-embedding.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/gemma-embedding.cpp src/models/gemma-embedding2.cpp (its text encoder: not its mmproj) src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
 import std;
 import math;
 import os;
@@ -3378,6 +3378,74 @@ fn build_modern_bert(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let out = build_norm_ln(b, m, inpL, m.output_norm, ggml::NONE, -1);
     b.t_embd = out;
     return out;
+}
+
+// models/gemma-embedding2.cpp: gemma4's dense layers without causality, their per-layer inputs
+// projected from the embeddings; the hidden states normed and projected (output) are the output
+fn build_gemma_embedding2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let n_embd_f: f32 = hp.n_embd;
+    let n_epl = hp.n_embd_per_layer as i64;
+    var inpL = inp_embd(b, m, sqrt(n_embd_f));
+    // build_inp_per_layer
+    var inp_per_layer = mm(b, m.per_layer_model_proj, inpL);
+    inp_per_layer = ggml::scale(ctx, inp_per_layer, 1.0 / sqrt(n_embd_f));
+    inp_per_layer = ggml::reshape_3d(ctx, inp_per_layer, n_epl, n_layer, n_tokens);
+    inp_per_layer = build_norm_rms(b, m, inp_per_layer, m.per_layer_proj_norm, -1);
+    inp_per_layer = ggml::cont(ctx, ggml::permute(ctx, inp_per_layer, 0, 2, 1, 3));
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_embd_head = model::head_k(hp, il);
+        let n_head = hp.n_head[il] as i64;
+        let n_head_kv = hp.n_head_kv[il] as i64;
+        let freq_base = if hp.is_swa[il] { hp.rope_freq_base_train_swa } else { b.cp.freq_base };
+        let freq_scale = if hp.is_swa[il] { hp.rope_freq_scale_train_swa } else { b.cp.freq_scale };
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        var q = mm(b, ly.wq, cur);
+        var k = mm(b, ly.wk, cur);
+        var v = mm(b, ly.wv, cur);
+        q = ggml::reshape_3d(ctx, q, n_embd_head, n_head, n_tokens);
+        k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_tokens);
+        v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_tokens);
+        q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+        k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+        v = ggml::rms_norm(ctx, v, hp.f_norm_rms_eps);
+        let n_rot_l = model::rot(hp, il);
+        q = rope(b, m, q, freq_base, freq_scale, ggml::NONE, n_rot_l);
+        k = rope(b, m, k, freq_base, freq_scale, ggml::NONE, n_rot_l);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, hp.f_attention_scale);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+        }
+        cur = build_norm_rms(b, m, cur, ly.attn_post_norm, il);
+        let attn_out = ggml::add(ctx, cur, inpL);
+        cur = build_norm_rms(b, m, attn_out, ly.ffn_norm, il);
+        let up = mm(b, ly.ffn_up, cur);
+        let gate = mm(b, ly.ffn_gate, cur);
+        cur = mm(b, ly.ffn_down, ggml::geglu_split(ctx, gate, up));
+        cur = build_norm_rms(b, m, cur, ly.ffn_post_norm, -1);
+        cur = ggml::add(ctx, cur, attn_out);
+        // the per-layer input, gated by the layer's output
+        let pe_in = cur;
+        cur = ggml::gelu(ctx, mm(b, ly.per_layer_inp_gate, cur));
+        var inp_this = ggml::view_2d(ctx, inp_per_layer, ggml::ne(inp_per_layer, 0), ggml::ne(inp_per_layer, 1),
+                                     ggml::nb(inp_per_layer, 1), il * ggml::nb(inp_per_layer, 2));
+        if il == n_layer - 1 { inp_this = ggml::get_rows(ctx, inp_this, b.inp.out_ids); }
+        cur = ggml::mul(ctx, cur, inp_this);
+        cur = mm(b, ly.per_layer_proj, cur);
+        cur = build_norm_rms(b, m, cur, ly.per_layer_post_norm, il);
+        cur = ggml::add(ctx, pe_in, cur);
+        cur = ggml::mul(ctx, cur, ly.out_scale);
+        inpL = l_out(b, cur, il);
+    }
+    var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    cur = mm(b, m.output, cur);
+    b.t_embd = cur;
+    return cur;
 }
 
 // models/neo-bert.cpp: llama's layers without causality (RMS pre-norms, rope), a SwiGLU in
@@ -12529,6 +12597,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Bert, NomicBert, JinaBertV2, NomicBertMoe, JinaBertV3 => build_bert(b, m, c),
         ModernBert => build_modern_bert(b, m, c),
         GemmaEmbedding => build_gemma3(b, m, c),
+        GemmaEmbedding2 => build_gemma_embedding2(b, m, c),
         NeoBert => build_neo_bert(b, m, c),
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },

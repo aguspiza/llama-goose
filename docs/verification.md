@@ -2269,8 +2269,19 @@ n_embd), which it left at zero. embeddinggemma-300M Q8_0 (SPM) against
 llama-embedding: three sentences, 595 tokens in 16 lines and one text of
 1628 tokens (past the window of 512), mean, cls, none, `--embd-normalize
 -1`, json, `-b 256`, `-fa on` and `off`: 24 the same; the server's 13
-requests, the same. Not yet: eurobert, for which no GGUF was found to
-compare with.
+requests, the same.
+
+gemma-embedding2 (EmbeddingGemma 2, its text): gemma4's dense layers as an
+encoder (the window symmetric, a head size and a rope size for each kind
+of layer, KV heads per layer, Q and K normed, V RMS-normed, no scaling but
+the norms'), the per-layer inputs projected from the embeddings alone,
+gated by each layer's output, the layer's output scale; the output normed
+and projected to `embedding_length_out`. embeddinggemma-2 Q8_0 (gemma4's
+tokenizer) against llama-embedding: three sentences, 16 lines and one text
+of about 6000 characters (past the window of 1024), mean, cls, none,
+`--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 24 the same; the
+server's 13 requests, the same. Not yet: its mmproj (images), eurobert,
+for which no GGUF was found to compare with.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
