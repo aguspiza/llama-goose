@@ -9117,8 +9117,8 @@ fn load_target(resume: bool) {
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
-        if mtmd::n_mmproj_embd(clip) != m.hp.n_embd {
-            write_stderr(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
+        if mtmd::n_mmproj_embd(clip) != model::n_embd_inp(m.hp) {
+            write_stderr(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
             write_stderr("hint: you may be using wrong mmproj\n");
             die(str("failed to load multimodal model, '", mmproj_path, "'"));
         }

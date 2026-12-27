@@ -279,6 +279,8 @@ fn dsa_attention(hp: HParams&) -> bool {
 }
 
 // llama_hparams::n_embd_out: the size of the embeddings a context gives
+// llama_model_n_embd_inp: qwen3vl takes its deepstack features beside each input embedding
+fn n_embd_inp(hp: HParams&) -> i64 { hp.n_embd as i64 * (1 + hp.n_deepstack_layers as i64) }
 fn n_embd_out(hp: HParams&) -> i64 { if hp.n_embd_out_key > 0 { hp.n_embd_out_key as i64 } else { hp.n_embd as i64 } }
 
 fn n_embd_k_gqa(hp: HParams&, il: i64) -> i64 { head_k(hp, il) * hp.n_head_kv[il] }

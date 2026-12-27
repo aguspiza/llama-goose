@@ -12326,8 +12326,7 @@ fn split_equal_plan(seqs: const u64[:], n_ubatch: i64, sequential: bool, ubs: i6
 fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64[:], s: i64, logits: f32[>..]&,
                n_ubatch: i64 = 512, causal: bool = true, planes: const i64[:] = []) {
     let n = pos.len;
-    // llama_model_n_embd_inp: qwen3vl's deepstack features beside each embedding
-    let n_embd = m.hp.n_embd * (1 + m.hp.n_deepstack_layers as i64);
+    let n_embd = model::n_embd_inp(m.hp);
     guard n > 0 && embd.len == n * n_embd else { abort("decode: embeddings and positions do not match"); }
     guard causal || n <= n_ubatch else { abort("decode: non-causal embeddings must fit in one ubatch"); }
     var seqs: u64[>..] = [];

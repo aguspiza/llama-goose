@@ -90,8 +90,8 @@ fn main() {
     var clip = mtmd::Clip { .. };
     clip.flash_attn = p.flash_attn != arg::FaType.Disabled;
     mtmd::load_clip(clip, mmproj_path, n_threads, p.mmproj_use_gpu);
-    guard mtmd::n_mmproj_embd(clip) == m.hp.n_embd else {
-        fail(str("mismatch between text model (n_embd = ", m.hp.n_embd, ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")"));
+    guard mtmd::n_mmproj_embd(clip) == model::n_embd_inp(m.hp) else {
+        fail(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")"));
     }
 
     // the chat template (common_chat_templates_init), as --jinja
