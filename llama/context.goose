@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/gemma-embedding.cpp src/models/gemma-embedding2.cpp (its text encoder: not its mmproj) src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/gemma-embedding.cpp src/models/gemma-embedding2.cpp (its text encoder: not its mmproj) src/models/arwkv7.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
 import std;
 import math;
 import os;
@@ -4524,6 +4524,52 @@ fn build_rwkv(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         inpL = l_out(b, cur, il);
     }
     let cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
+    return lm_head(b, m, cur);
+}
+
+// models/arwkv7.cpp: rwkv7's time mix on the RMS-normed input, its shift (one row) kept
+// in the state; qwen's SwiGLU feed-forward
+fn build_arwkv7(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_embd = hp.n_embd as i64;
+    let n_tokens = b.n_tokens;
+    let n_seqs = b.n_seqs;
+    let n_seq_tokens = n_tokens / n_seqs;
+    var v_first = ggml::NONE;
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        inpL = ggml::reshape_3d(ctx, inpL, n_embd, n_seq_tokens, n_seqs);
+        // build_rwkv_token_shift_load
+        var token_shift = build_rs(b, c.r[il], model::n_embd_r(hp));
+        token_shift = ggml::reshape_3d(ctx, token_shift, n_embd, hp.token_shift_count, n_seqs);
+        let att_norm = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        let x_prev = ggml::concat(ctx, token_shift,
+                                  ggml::view_3d(ctx, att_norm, n_embd, n_seq_tokens - 1, n_seqs, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2), 0), 1);
+        var cur = build_rwkv7_time_mix(b, m, c, ly, att_norm, x_prev, v_first, il);
+        // build_rwkv_token_shift_store
+        token_shift = ggml::view_3d(ctx, att_norm, n_embd, 1, n_seqs, ggml::nb(att_norm, 1), ggml::nb(att_norm, 2),
+                                    (n_seq_tokens - 1) * n_embd * ggml::element_size(att_norm));
+        ggml::build_forward_expand(b.gf, ggml::cpy(ctx, ggml::view_1d(ctx, token_shift, n_embd * n_seqs * hp.token_shift_count, 0),
+                                                   ggml::view_1d(ctx, c.r[il], model::n_embd_r(hp) * n_seqs,
+                                                                 model::n_embd_r(hp) * b.rs_head * ggml::element_size(c.r[il]))));
+        var ffn_inp = ggml::add(ctx, cur, inpL);
+        cur = ggml::reshape_2d(ctx, cur, n_embd, n_tokens);
+        ffn_inp = ggml::reshape_2d(ctx, ffn_inp, n_embd, n_tokens);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            ffn_inp = ggml::get_rows(ctx, ffn_inp, b.inp.out_ids);
+        }
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        let up = mm(b, ly.ffn_up, cur);
+        let gate = mm(b, ly.ffn_gate, cur);
+        cur = mm(b, ly.ffn_down, ggml::swiglu_split(ctx, gate, up));
+        cur = ggml::add(ctx, cur, ffn_inp);
+        inpL = l_out(b, cur, il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     return lm_head(b, m, cur);
 }
 
@@ -12568,6 +12614,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         FalconH1, GraniteHybrid, Jamba => build_hybrid(b, m, c),
         Plamo2 => build_plamo2(b, m, c),
         Rwkv6, Rwkv7 => build_rwkv(b, m, c),
+        Arwkv7 => build_arwkv7(b, m, c),
         Minicpm3 => build_minicpm3(b, m, c),
         Qwen2vl, Qwen3vl, Qwen3vlmoe, Qwen3tts, Dots1, Bailingmoe2 => build_qwen(b, m, c),
         NemotronH, NemotronHMoe => build_nemotron_h(b, m, c),

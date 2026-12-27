@@ -1916,7 +1916,10 @@ granite-hybrid, jamba and nemotron-h), the gated delta nets (qwen35,
 qwen3next, zonos3, clover), KDA (kimi, bailingmoe3), plamo2, raon1, zaya1,
 qwen4exp's PLE convolution, inkling2's convolutions, minimax-01's lightning
 attention (its decays per sequence, written at each sequence's index in
-the ubatch as llama.cpp writes them), and rwkv6 and rwkv7. A batch splits as
+the ubatch as llama.cpp writes them), rwkv6, rwkv7 and arwkv7 (rwkv7's time
+mix with one row of shift, RMS norms and qwen's SwiGLU: ARWKV-R1-1B5 Q4_K_M,
+the three prompts, a prompt of 2000 characters in ubatches of 64 and
+perplexity at `-c 128`, the same). A batch splits as
 llama.cpp splits it: `split_equal`, sequential for a pure recurrent memory
 and for a hybrid with a stream per sequence, not for a hybrid's unified
 cache; `split_seq` with embeddings. A model without attention layers has no
