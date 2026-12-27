@@ -20,7 +20,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/modern-bert.cpp (its encoder: not a decision model's head nor a classifier, GEGLU alone)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
 // port-of: src/llama-arch.cpp (the architectures' names, their tensors' names)
 import std;
 import math;
@@ -61,6 +61,8 @@ struct HParams {
     arch: Arch,
     pooling_type: i64 = -1,      // the model's pooling (llama_pooling_type), -1 unspecified
     causal_attn: bool = true,    // attention.causal: false for an encoder (bert)
+    cls_pool_mean: bool = false, // rank pooling over the mean of the tokens (classifier.pooling_type mean)
+    cls_act: i32 = 0,            // act_cls, after the classifier's dense layer: 0 tanh, 1 GELU (erf), 2 SiLU
     n_cls_out: i64 = 1,          // a classifier's outputs: its labels', else one
     n_embd_out_key: u32 = 0,     // embedding_length_out: the embeddings' size when not n_embd (n_embd_out)
     n_ctx_train: u32,
@@ -611,6 +613,7 @@ struct Model {
     output_b: ggml::Tensor,
     cls: ggml::Tensor,           // a classifier's dense layer before the output (bert's), and its bias
     cls_b: ggml::Tensor,
+    cls_norm: ggml::Tensor,      // modern-bert: a LayerNorm after it (the classifier's head norm)
     cls_out: ggml::Tensor,       // a classifier's (a reranker's) output projection, and its bias
     cls_out_b: ggml::Tensor,
     res_scale_in: ggml::Tensor,  // zaya1: the embeddings' scale and bias
@@ -1236,6 +1239,14 @@ fn load_hparams(m: Model&) {
         var pt: u32 = 0;
         if get_u32(m, "pooling_type", pt, false) { hp.pooling_type = pt; }
         vocab::get_bool(m.meta, akey(m, "attention.causal"), hp.causal_attn);
+        var cpt: u32 = 0;
+        if get_u32(m, "classifier.pooling_type", cpt, false) { hp.cls_pool_mean = cpt == 1; }
+        var act: u8[>..] = [];
+        if vocab::get_str(m.meta, akey(m, "classifier.activation"), act) {
+            // LLM_CLS_ACT_TYPES_FROM_STRING
+            hp.cls_act = if act == "gelu" { 1 } else if act == "silu" { 2 } else if act == "tanh" { 0 }
+                         else { abort("unsupported classifier activation"); 0 };
+        }
         let n_labels = arr_len(m, "classifier.output_labels");
         if n_labels > 0 { hp.n_cls_out = n_labels; }
     }
@@ -3563,6 +3574,11 @@ fn load_hparams_modern_bert(m: Model&) {
     if vocab::get_str(m.meta, akey(m, "hidden_act"), act) && act != "geglu_erf" { abort(str("modern-bert: hidden_act ", act, ": not ported yet")); }
     var n_dec: u32 = 0;
     if get_u32(m, "decision_block_count", n_dec, false) && n_dec > 0 { abort("modern-bert: a decision model: not ported yet"); }
+    // a reranker: the mean of the tokens unless said otherwise, GELU after the dense layer
+    var cpt: u32 = 0;
+    if !get_u32(m, "classifier.pooling_type", cpt, false) { hp.cls_pool_mean = true; }
+    var act: u8[>..] = [];
+    if !vocab::get_str(m.meta, akey(m, "classifier.activation"), act) { hp.cls_act = 1; }
     hp.rope_type = ggml::ROPE_TYPE_NEOX;
 }
 
@@ -3580,7 +3596,10 @@ fn load_tensors_modern_bert(m: Model&) {
         ly.ffn_norm = layer_tensor(m, il, "ffn_norm");
         m.layers.push(ly);
     }
-    if tensor(m, "cls.output.weight", false).p != 0 || tensor(m, "cls.weight", false).p != 0 { abort("modern-bert: a classifier head: not ported yet"); }
+    m.cls_out = tensor(m, "cls.output.weight", false);
+    m.cls_out_b = tensor(m, "cls.output.bias", false);
+    m.cls = tensor(m, "cls.weight", false);
+    m.cls_norm = tensor(m, "cls.norm.weight", false);
 }
 
 // models/neo-bert.cpp: RMS pre-norms, a fused QKV without bias, a SwiGLU feed-forward in
@@ -3623,8 +3642,6 @@ fn load_tensors_bert(m: Model&) {
         m.cls_b = tensor(m, "cls.bias", false);
         m.cls_out = tensor(m, "cls.output.weight", false);
         m.cls_out_b = tensor(m, "cls.output.bias", false);
-        var act: u8[>..] = [];
-        if vocab::get_str(m.meta, akey(m, "classifier.activation"), act) && act != "tanh" { abort(str("classifier activation ", act, ": not ported yet")); }
     }
     if jina {
         m.cls = tensor(m, "cls.weight", false);

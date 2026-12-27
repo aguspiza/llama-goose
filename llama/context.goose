@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/modern-bert.cpp (its encoder: not a decision model's head nor a classifier, GEGLU alone)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
 import std;
 import math;
 import os;
@@ -12540,13 +12540,22 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         } else if c.pooling == Pooling.Rank {
             // a row per sequence of the ubatch, its last token's (a causal reranker), through
             // the classifier's head; qwen3's scores are a softmax
-            b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, sh.n_rank);
-            ggml::set_input(b.inp.pool_cls);
-            var cur = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
+            var cur = ggml::NONE;
+            if m.hp.cls_pool_mean {
+                // modern-bert's: the mean first, then the head (pooling_type_cls mean)
+                b.inp.pool_mean = ggml::new_tensor_2d(b.ctx, ggml::TYPE_F32, sh.n_tokens, sh.n_rank);
+                ggml::set_input(b.inp.pool_mean);
+                cur = ggml::mul_mat(b.ctx, ggml::cont(b.ctx, ggml::transpose(b.ctx, b.t_embd)), b.inp.pool_mean);
+            } else {
+                b.inp.pool_cls = ggml::new_tensor_1d(b.ctx, ggml::TYPE_I32, sh.n_rank);
+                ggml::set_input(b.inp.pool_cls);
+                cur = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
+            }
             if m.cls.p != 0 {
                 cur = mm(b, m.cls, cur);
                 if m.cls_b.p != 0 { cur = ggml::add(b.ctx, cur, m.cls_b); }
-                cur = ggml::tanh(b.ctx, cur);     // act_cls
+                cur = match m.hp.cls_act { 1 => ggml::gelu_erf(b.ctx, cur), 2 => ggml::silu(b.ctx, cur), _ => ggml::tanh(b.ctx, cur) };
+                if m.cls_norm.p != 0 { cur = build_norm_ln(b, m, cur, m.cls_norm, ggml::NONE, -1); }
             }
             if m.cls_out.p != 0 {
                 cur = mm(b, m.cls_out, cur);
@@ -12760,7 +12769,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     }
     if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }   // bloom reads no positions
     if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }   // gemma4 prunes without it
-    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank); }
+    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank, true, m.hp.cls_pool_mean); }
     if ggml::allocated(b.inp.kv_idxs) { ggml::backend_set_i64(b.inp.kv_idxs, idxs); }   // no attention: no cache cells
     if b.inp.kv_idxs_swa.p != 0 && ggml::allocated(b.inp.kv_idxs_swa) { ggml::backend_set_i64(b.inp.kv_idxs_swa, idxs_swa); }
     if b.inp.v_idxs.p != 0 && ggml::allocated(b.inp.v_idxs) {
@@ -12908,7 +12917,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if sh.pooled {
             ggml::sched_synchronize(c.sched);
             logits.clear();
-            read_pooled(b, seqs);
+            read_pooled(b, seqs, if c.pooling == Pooling.Rank { m.hp.n_cls_out } else { 0 });
             return;
         }
         let n_logits = n_logits_read(c, out, n_outputs);
@@ -12933,7 +12942,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     print_traced(b);
     logits.clear();
     if sh.pooled {
-        read_pooled(b, seqs);
+        read_pooled(b, seqs, if c.pooling == Pooling.Rank { m.hp.n_cls_out } else { 0 });
         return;
     }
     logits.resize(n_logits_read(c, out, n_outputs), 0.0);
@@ -13003,11 +13012,11 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         }
         set_mask(b.inp.mask_swa, mask);
     }
-    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank, false); }
+    if sh.pooled { set_pooling(c, b, pos, seqs, sh.n_rank, false, m.hp.cls_pool_mean); }
     guard compute_graph(c, m, b.gf, tokens.len > 1) else { abort("decode: graph compute failed"); }
     logits.clear();
     if sh.pooled {
-        read_pooled(b, seqs);
+        read_pooled(b, seqs, if c.pooling == Pooling.Rank { m.hp.n_cls_out } else { 0 });
         return;
     }
     logits.resize(n_logits_read(c, out, outputs.len), 0.0);
@@ -13023,17 +13032,20 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
 // ubatch: a sequence's row is its place among the ubatch's sequences, in
 // order (seq_idx). Mean weighs each of its tokens by one over their number;
 // cls takes its first position's row, last its last's.
-fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_rank: i64, causal: bool = true) {
+fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_rank: i64, causal: bool = true,
+               rank_mean: bool = false) {
     let n_tokens = seqs.len;
     var all: u64 = 0;
     for bits in seqs { all |= bits; }
     fn seq_idx(s: i64) -> i64 { popcount(all & ((1 << s as! u64) - 1)) }
-    if c.pooling == Pooling.Mean {
+    // (rank pooling over the mean: a column for each of the ubatch's sequences)
+    if c.pooling == Pooling.Mean || (c.pooling == Pooling.Rank && rank_mean) {
+        let n_cols = if c.pooling == Pooling.Rank { n_rank } else { c.n_pool };
         var sums: i64[>..] = [];
-        sums.resize(c.n_pool, 0);
+        sums.resize(n_cols, 0);
         for bits in seqs { for s in 64 { if (bits >> s as! u64) & 1 != 0 { sums[seq_idx(s)]++; } } }
         var data: f32[>..] = [];
-        data.resize(n_tokens * c.n_pool, 0.0);
+        data.resize(n_tokens * n_cols, 0.0);
         for bits, i in seqs {
             for s in 64 {
                 guard (bits >> s as! u64) & 1 != 0 else { continue; }
@@ -13069,8 +13081,10 @@ fn set_pooling(c: Context&, b: Build&, pos: const i64[:], seqs: const u64[:], n_
 }
 
 // Each sequence's row of the pooled output, in embd_seq.
-fn read_pooled(b: Build&, seqs: const u64[:]) {
-    let n = ggml::ne(b.t_pooled, 0);
+// Rank pooling's: n_cls_out floats each, from n_cls_out times its place on (the flat
+// tensor, as llama_context::encode reads it, a row of its own only with a classifier's head).
+fn read_pooled(b: Build&, seqs: const u64[:], n_rank_cols: i64 = 0) {
+    let n = if n_rank_cols > 0 { n_rank_cols } else { ggml::ne(b.t_pooled, 0) };
     var rows: f32[>..] = [];
     rows.resize(ggml::nelements(b.t_pooled), 0.0);
     ggml::backend_get_f32(b.t_pooled, rows, 0);

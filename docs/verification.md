@@ -2225,9 +2225,24 @@ layers in the path without memory. modernbert-embed-base Q8_0 (BPE, the
 modern-bert pre-tokenizer) against llama-embedding: three sentences, 16
 lines of 783 tokens and one text of about 560 tokens (past the window of
 128), mean, cls, none, `--embd-normalize -1`, json, `-b 256`, `-fa on` and
-`off`: 24 the same; the server's 13 requests, the same. Refused at load, as
-not ported: a decision model's head (`decision_block_count`), a classifier
-(a reranker), an activation other than GEGLU (`hidden_act`).
+`off`: 24 the same; the server's 13 requests, the same. Its rerankers: the
+mean of the tokens (`classifier.pooling_type`, mean when not given) through
+the dense layer, its activation (`classifier.activation`: GELU when not
+given; tanh, GELU or SiLU as given), the head's norm (`cls.norm`), then the
+output. gte-reranker-modernbert-base Q8_0 against llama-embedding
+(`--pooling rank`, raw scores) and llama-server (`compare-rerank.py`'s 20
+requests): the same. Refused at load, as not ported: a decision model's
+head (`decision_block_count`), an activation other than GEGLU
+(`hidden_act`).
+
+Rank pooling's scores are read as llama_context::encode reads them:
+`n_cls_out` floats of each sequence from `n_cls_out` times its place on, in
+the flat pooled tensor, a row of its own only with a classifier's head: rank
+pooling of a model without one (bge-small) scores the second sequence with
+the first one's second float, as llama.cpp does, where the port read the
+second row. bge-small, nomic-embed, ms-marco-MiniLM, the XLM-R classifier,
+gte-reranker-modernbert and Qwen3-Reranker (llama-embedding and
+`compare-rerank.py`): the same.
 
 jina-bert-v3 (bert.cpp's graph, roped as nomic-bert, bert's GELU
 feed-forward with biases; UGM): jina-embeddings-v3 Q4_K_M (its task
