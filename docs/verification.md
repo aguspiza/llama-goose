@@ -2227,8 +2227,14 @@ lines of 783 tokens and one text of about 560 tokens (past the window of
 128), mean, cls, none, `--embd-normalize -1`, json, `-b 256`, `-fa on` and
 `off`: 24 the same; the server's 13 requests, the same. Refused at load, as
 not ported: a decision model's head (`decision_block_count`), a classifier
-(a reranker), an activation other than GEGLU (`hidden_act`). Not yet:
-jina-bert-v3, eurobert, neo-bert.
+(a reranker), an activation other than GEGLU (`hidden_act`).
+
+jina-bert-v3 (bert.cpp's graph, roped as nomic-bert, bert's GELU
+feed-forward with biases; UGM): jina-embeddings-v3 Q4_K_M (its task
+adapters are not in the GGUF) against llama-embedding: four sentences and
+783 tokens, mean, cls, none, `--embd-normalize -1`, json, `-b 256`, `-fa
+on` and `off`: 16 the same; the server's 13 requests, the same. Not yet:
+eurobert, neo-bert.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
