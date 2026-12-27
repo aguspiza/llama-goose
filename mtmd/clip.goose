@@ -1,8 +1,9 @@
 // A vision encoder (an mmproj file): its hyperparameters and weights, the
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
-// projectors of gemma3 and idefics3 (SmolVLM).
+// projectors of gemma3 and idefics3 (SmolVLM), and Qwen2-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
+// port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
 import std;
 import math;
@@ -14,7 +15,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Idefics3 }
+enum Projector { Unknown, Gemma3, Idefics3, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -28,6 +29,10 @@ struct ClipLayer {
     ff_up_w: ggml::Tensor, ff_up_b: ggml::Tensor,
     ff_gate_w: ggml::Tensor, ff_gate_b: ggml::Tensor,
     ff_down_w: ggml::Tensor, ff_down_b: ggml::Tensor,
+    qkv_w: ggml::Tensor, qkv_b: ggml::Tensor,           // qwen3vl: q, k and v in one
+    ds_norm_w: ggml::Tensor, ds_norm_b: ggml::Tensor,   // qwen3vl's deepstack, in some layers
+    ds_fc1_w: ggml::Tensor, ds_fc1_b: ggml::Tensor,
+    ds_fc2_w: ggml::Tensor, ds_fc2_b: ggml::Tensor,
 }
 
 struct Clip {
@@ -62,9 +67,25 @@ struct Clip {
     mm_fc_w: ggml::Tensor,                  // idefics3
     mm_input_proj_w: ggml::Tensor,          // gemma3
     mm_soft_emb_norm_w: ggml::Tensor,
+    patch_embd_1: ggml::Tensor,             // qwen-vl: the second frame's patch kernel
+    mm_0_w: ggml::Tensor, mm_0_b: ggml::Tensor,   // qwen-vl's merger
+    mm_1_w: ggml::Tensor, mm_1_b: ggml::Tensor,
+    n_deepstack: i64,                       // qwen3vl: the layers with a deepstack
+    image_min_pixels: i64,                  // qwen-vl: the bounds of a resized image
+    image_max_pixels: i64,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
+}
+
+// projector_type_from_string; qwen2.5o: the vision side of Qwen2.5-Omni (the legacy name)
+fn projector_of(name: const u8[:]) -> Projector {
+    if name == "gemma3" { return Projector.Gemma3; }
+    if name == "idefics3" { return Projector.Idefics3; }
+    if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
+    if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
+    if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
+    return Projector.Unknown;
 }
 
 fn key_u32(c: Clip&, key: const u8[:], required: bool = true) -> i64 {
@@ -125,7 +146,8 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     var id = gguf::find_key(c.meta, "clip.projector_type");
     if id < 0 { id = gguf::find_key(c.meta, "clip.vision.projector_type"); }
     if id >= 0 { gguf::get_val_str(c.meta, id, proj_name); }
-    c.proj = if proj_name == "gemma3" { Projector.Gemma3 } else if proj_name == "idefics3" { Projector.Idefics3 } else { Projector.Unknown };
+    c.proj = projector_of(proj_name);
+    guard c.proj != Projector.Qwen25vl else { abort("mmproj: Qwen2.5-VL's window attention is not ported yet"); }
     guard c.proj != Projector.Unknown else { abort(str("mmproj: projector type '", proj_name, "' is not ported yet")); }
 
     c.n_embd = key_u32(c, "clip.vision.embedding_length");
@@ -140,13 +162,17 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     key_f32x3(c, "clip.vision.image_mean", c.image_mean);
     key_f32x3(c, "clip.vision.image_std", c.image_std);
     let merge = key_u32(c, "clip.vision.projector.scale_factor", false);
-    if c.proj == Projector.Gemma3 {
-        c.n_merge = if merge > 0 { merge } else { 4 };
-        c.resize_algo = Resize.Bilinear;
-    } else {
-        c.n_merge = merge;
-        c.resize_algo = Resize.Lanczos;
-        c.image_longest_edge = key_u32(c, "clip.vision.preproc_image_size", false);
+    match c.proj {
+        Gemma3 => {
+            c.n_merge = if merge > 0 { merge } else { 4 };
+            c.resize_algo = Resize.Bilinear;
+        },
+        Qwen2vl, Qwen25vl, Qwen3vl => load_hparams_qwen_vl(c),
+        _ => {
+            c.n_merge = merge;
+            c.resize_algo = Resize.Lanczos;
+            c.image_longest_edge = key_u32(c, "clip.vision.preproc_image_size", false);
+        },
     }
 
     c.pre_ln_w = get_tensor(c, "v.pre_ln.weight");
@@ -155,6 +181,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     c.post_ln_b = get_tensor(c, "v.post_ln.bias");
     c.patch_bias = get_tensor(c, "v.patch_embd.bias");
     c.patch_embd = get_tensor(c, "v.patch_embd.weight", true);
+    c.patch_embd_1 = get_tensor(c, "v.patch_embd.weight.1");
     c.pos_embd = get_tensor(c, "v.position_embd.weight");
     c.layers.clear();
     for il in c.n_layer {
@@ -168,10 +195,16 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             ff_up_w: layer_tensor(c, il, "ffn_up", "weight", true), ff_up_b: layer_tensor(c, il, "ffn_up", "bias"),
             ff_gate_w: layer_tensor(c, il, "ffn_gate", "weight"), ff_gate_b: layer_tensor(c, il, "ffn_gate", "bias"),
             ff_down_w: layer_tensor(c, il, "ffn_down", "weight", true), ff_down_b: layer_tensor(c, il, "ffn_down", "bias"),
+            qkv_w: layer_tensor(c, il, "attn_qkv", "weight"), qkv_b: layer_tensor(c, il, "attn_qkv", "bias"),
+            ds_norm_w: get_tensor(c, str("v.deepstack.", il, ".norm.weight")), ds_norm_b: get_tensor(c, str("v.deepstack.", il, ".norm.bias")),
+            ds_fc1_w: get_tensor(c, str("v.deepstack.", il, ".fc1.weight")), ds_fc1_b: get_tensor(c, str("v.deepstack.", il, ".fc1.bias")),
+            ds_fc2_w: get_tensor(c, str("v.deepstack.", il, ".fc2.weight")), ds_fc2_b: get_tensor(c, str("v.deepstack.", il, ".fc2.bias")),
         };
-        guard ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0 else { abort("mmproj: a fused QKV is not ported yet"); }
-        // old conversions named up and down the other way round
-        if ggml::ne(ly.ff_down_w, 0) == c.n_embd {
+        let fused = c.proj == Projector.Qwen3vl && ly.qkv_w.p != 0;
+        guard fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
+        if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
+        // old conversions named up and down the other way round (not qwen3vl's)
+        if c.proj != Projector.Qwen3vl && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
             let t = ly.ff_up_w;
             ly.ff_up_w = ly.ff_down_w;
             ly.ff_down_w = t;
@@ -181,11 +214,18 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         }
         c.layers.push(ly);
     }
-    if c.proj == Projector.Idefics3 {
-        c.mm_fc_w = get_tensor(c, "mm.model.fc.weight", true);
-    } else {
-        c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
-        c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+    match c.proj {
+        Idefics3 => { c.mm_fc_w = get_tensor(c, "mm.model.fc.weight", true); },
+        Gemma3 => {
+            c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
+            c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        _ => {
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.2.bias", true);
+        },
     }
 
     c.backend = ggml::backend_cpu_init();
@@ -204,6 +244,26 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     }
     guard gguf::load_tensor_data_reporting(c.meta, c.ctx, path, Progress) else { abort(str("failed to read the tensors of ", path)); }
     c.n_threads = n_threads;
+}
+
+// Qwen-VL's hyperparameters: a 2x2 merge, bicubic resizing to the
+// smart_resize size, and the bounds of its pixels: 8 to 4096 tokens, the
+// file's own if it has them, at most 46 x 46 tokens (set_limit_image_tokens,
+// set_default_max_tokens).
+fn load_hparams_qwen_vl(c: Clip&) {
+    c.n_merge = 2;
+    c.resize_algo = Resize.Bicubic;
+    let merge = key_u32(c, "clip.vision.spatial_merge_size", false);
+    guard merge == 0 || merge == 2 else { abort(str("load_hparams: spatial_merge_size (", merge, ") must be 2")); }
+    let area = c.patch_size * c.patch_size * 4;
+    c.image_min_pixels = 8 * area;
+    c.image_max_pixels = 4096 * area;
+    let lo = key_u32(c, "clip.vision.image_min_pixels", false);
+    if lo > 0 { c.image_min_pixels = lo; }
+    let hi = key_u32(c, "clip.vision.image_max_pixels", false);
+    if hi > 0 { c.image_max_pixels = hi; }
+    if c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
+    c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
 }
 
 // mtmd_select_device: the first GPU, else the first integrated one; -1 for none.
@@ -232,13 +292,29 @@ fn gpu_device() -> i64 {
 
 // The embeddings an image of nx by ny pixels becomes (n_mmproj_embd, n_output_tokens).
 fn n_mmproj_embd(c: Clip&) -> i64 {
-    return if c.proj == Projector.Idefics3 { ggml::ne(c.mm_fc_w, 1) } else { ggml::ne(c.mm_input_proj_w, 0) };
+    return match c.proj {
+        Idefics3 => ggml::ne(c.mm_fc_w, 1),
+        Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
+        _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
+    };
 }
 
 fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
+    if is_qwen_vl(c) { return n_output_tokens_x(c, nx) * n_output_tokens_y(c, ny); }
     let n = (nx / c.patch_size) * (ny / c.patch_size);
     return n / (c.n_merge * c.n_merge);
 }
+
+// An image's tokens across and down: its M-RoPE positions (n_output_tokens_x, _y).
+fn n_output_tokens_x(c: Clip&, nx: i64) -> i64 { nx / (c.patch_size * 2) }
+fn n_output_tokens_y(c: Clip&, ny: i64) -> i64 { ny / (c.patch_size * 2) }
+
+fn is_qwen_vl(c: Clip&) -> bool {
+    return match c.proj { Qwen2vl, Qwen25vl, Qwen3vl => true, _ => false };
+}
+
+// Whether the text model reads an image's tokens at 2D positions (mtmd_decode_use_mrope).
+fn use_mrope(c: Clip&) -> bool { is_qwen_vl(c) }
 
 //
 // the graph (mtmd_graph)
@@ -405,6 +481,141 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
     return inp_raw, cur;
 }
 
+// The 2x2 blocks of patches next to each other (the spatial merge of
+// qwen-vl's input and of its learned positions): [n_embd, n_px, n_py] into
+// [n_embd, n_px * n_py], block after block, each one's four patches in a row.
+fn merge_blocks(g: G&, c: Clip&, x: ggml::Tensor, n_px: i64, n_py: i64) -> ggml::Tensor {
+    let ctx = g.ctx;
+    var cur = ggml::cont_4d(ctx, x, c.n_embd * 2, n_px / 2, n_py, 1);
+    cur = ggml::reshape_4d(ctx, cur, c.n_embd * 2, n_px / 2, 2, n_py / 2);
+    cur = ggml::permute(ctx, cur, 0, 2, 1, 3);
+    return ggml::cont_3d(ctx, cur, c.n_embd, n_px * n_py, 1);
+}
+
+// The projector's MLP (build_ffn without a gate): up, GELU, down.
+fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor, down_w: ggml::Tensor, down_b: ggml::Tensor) -> ggml::Tensor {
+    let ctx = g.ctx;
+    var cur = ggml::mul_mat(ctx, up_w, cur_in);
+    if up_b.p != 0 { cur = ggml::add(ctx, cur, up_b); }
+    cur = ggml::gelu(ctx, cur);
+    cur = ggml::mul_mat(ctx, down_w, cur);
+    if down_b.p != 0 { cur = ggml::add(ctx, cur, down_b); }
+    return cur;
+}
+
+// The graph of Qwen2-VL's and Qwen3-VL's encoders (mtmd_graph_qwen2vl::build,
+// mtmd_graph_qwen3vl::build): the patches of a still image through both
+// frames' kernels, merged 2x2, M-RoPE over each patch's row and column
+// (positions: 4 per patch), and the merger's MLP over each 2x2 block;
+// qwen3vl adds its learned positions, resized, and the deepstack features of
+// some layers beside the merger's output. Returns inp_raw, positions and the embeddings.
+fn build_qwen_vl(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
+    let ctx = g.ctx;
+    let ps = c.patch_size as i32;
+    let n_px = g.nx / c.patch_size;
+    let n_py = g.ny / c.patch_size;
+    let n_pos = n_px * n_py;
+    let d_head = c.n_embd / c.n_head;
+    let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
+    let qwen3 = c.proj == Projector.Qwen3vl;
+    guard g.nx % (c.patch_size * 2) == 0 && g.ny % (c.patch_size * 2) == 0 else { abort("qwen-vl: the image must be a multiple of two patches"); }
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    // build_inp_temporal_merge: a still image is both frames
+    var inp = ggml::add(ctx, ggml::conv_2d(ctx, c.patch_embd, inp_raw, ps, ps, 0, 0, 1, 1),
+                        ggml::conv_2d(ctx, c.patch_embd_1, inp_raw, ps, ps, 0, 0, 1, 1));
+    inp = merge_blocks(g, c, ggml::permute(ctx, inp, 1, 2, 0, 3), n_px, n_py);
+    if qwen3 {
+        inp = ggml::add(ctx, inp, c.patch_bias);
+        // resize_position_embeddings, bilinear with the corners aligned
+        var pe = c.pos_embd;
+        let n_side = sqrt(ggml::ne(pe, 1) as f64) as i64;
+        if n_px != n_side || n_py != n_side {
+            pe = ggml::reshape_3d(ctx, pe, c.n_embd, n_side, n_side);
+            pe = ggml::permute(ctx, pe, 2, 0, 1, 3);
+            pe = ggml::interpolate(ctx, pe, n_px, n_py, c.n_embd, 1, ggml::SCALE_MODE_BILINEAR | ggml::SCALE_FLAG_ALIGN_CORNERS);
+            pe = ggml::permute(ctx, pe, 1, 2, 0, 3);
+            pe = ggml::cont_2d(ctx, pe, c.n_embd, n_px * n_py);
+        }
+        inp = ggml::add(ctx, inp, merge_blocks(g, c, pe, n_px, n_py));
+    }
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let rms = c.proj == Projector.Qwen25vl;
+    let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4];
+    var inpL = inp;
+    if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, rms); }
+    var deepstack = ggml::NONE;
+    for ly in c.layers {
+        var cur = build_norm(g, c, inpL, ly.ln_1_w, ly.ln_1_b, rms);
+        var q = ggml::NONE;
+        var k = ggml::NONE;
+        var v = ggml::NONE;
+        if qwen3 {
+            cur = ggml::add(ctx, ggml::mul_mat(ctx, ly.qkv_w, cur), ly.qkv_b);
+            let row = ggml::row_size(ggml::tensor_type(cur), d_head);
+            q = ggml::view_3d(ctx, cur, d_head, c.n_head, n_pos, row, ggml::nb(cur, 1), 0);
+            k = ggml::view_3d(ctx, cur, d_head, c.n_head, n_pos, row, ggml::nb(cur, 1), ggml::row_size(ggml::tensor_type(cur), c.n_embd));
+            v = ggml::view_3d(ctx, cur, d_head, c.n_head, n_pos, row, ggml::nb(cur, 1), ggml::row_size(ggml::tensor_type(cur), 2 * c.n_embd));
+        } else {
+            q = ggml::reshape_3d(ctx, ggml::add(ctx, ggml::mul_mat(ctx, ly.q_w, cur), ly.q_b), d_head, c.n_head, n_pos);
+            k = ggml::reshape_3d(ctx, ggml::add(ctx, ggml::mul_mat(ctx, ly.k_w, cur), ly.k_b), d_head, c.n_head, n_pos);
+            v = ggml::reshape_3d(ctx, ggml::add(ctx, ggml::mul_mat(ctx, ly.v_w, cur), ly.v_b), d_head, c.n_head, n_pos);
+        }
+        q = ggml::rope_multi(ctx, q, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                             32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+        k = ggml::rope_multi(ctx, k, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                             32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+        cur = build_attn(g, c, ly, q, k, v, kq_scale);
+        cur = ggml::add(ctx, cur, inpL);
+        inpL = cur;
+        cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, rms);
+        cur = build_ffn(g, c, cur, ly);
+        cur = ggml::add(ctx, inpL, cur);
+        if ly.ds_fc1_w.p != 0 {
+            var feat = ggml::reshape_3d(ctx, cur, c.n_embd * 4, n_pos / 4, 1);
+            feat = build_norm(g, c, feat, ly.ds_norm_w, ly.ds_norm_b, false);
+            feat = build_mlp(g, feat, ly.ds_fc1_w, ly.ds_fc1_b, ly.ds_fc2_w, ly.ds_fc2_b);
+            deepstack = if deepstack.p == 0 { feat } else { ggml::concat(ctx, deepstack, feat, 0) };
+        }
+        inpL = cur;
+    }
+    if c.post_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.post_ln_w, c.post_ln_b, rms); }
+    var emb = ggml::reshape_3d(ctx, inpL, c.n_embd * 4, n_pos / 4, 1);
+    emb = build_mlp(g, emb, c.mm_0_w, c.mm_0_b, c.mm_1_w, c.mm_1_b);
+    if deepstack.p != 0 { emb = ggml::concat(ctx, emb, deepstack, 0); }
+    ggml::build_forward_expand(g.gf, emb);
+    return inp_raw, positions, emb;
+}
+
+// Each patch's M-RoPE position, [row, column, row, column], section after
+// section, the patches block after block (mtmd_subcontext's "positions").
+fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, out: i32[>..]&) {
+    let pw = nx / c.patch_size / 2;
+    let ph = ny / c.patch_size / 2;
+    let n = pw * ph * 4;
+    out.clear();
+    out.resize(4 * n, 0);
+    var i = 0;
+    for ty in ph {
+        for tx in pw {
+            for dy in 2 {
+                for dx in 2 {
+                    let y = (ty * 2 + dy) as i32;
+                    let x = (tx * 2 + dx) as i32;
+                    out[i] = y;
+                    out[n + i] = x;
+                    out[2 * n + i] = y;
+                    out[3 * n + i] = x;
+                    i++;
+                }
+            }
+        }
+    }
+}
+
 // The embeddings of one image (mtmd_subcontext::encode): its pixels
 // normalized, [n_mmproj_embd, n_output_tokens] into out.
 // Its graph has memory of its own: init_graph's is the text model's, whose
@@ -412,7 +623,14 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
 fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: img.nx, ny: img.ny };
-    let inp_raw, emb = build_siglip(g, c);
+    var inp_raw = ggml::NONE;
+    var positions = ggml::NONE;
+    var emb = ggml::NONE;
+    if is_qwen_vl(c) {
+        inp_raw, positions, emb = build_qwen_vl(g, c);
+    } else {
+        inp_raw, emb = build_siglip(g, c);
+    }
     if c.sched.p != 0 {
         ggml::sched_reset(c.sched);
         guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
@@ -429,6 +647,11 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         planes[2 * n + i] = img.buf[3 * i + 2];
     }
     ggml::backend_set_f32(inp_raw, planes);
+    if positions.p != 0 {
+        var ids: i32[>..] = [];
+        qwen_vl_positions(c, img.nx, img.ny, ids);
+        ggml::backend_set_i32(positions, ids);
+    }
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
     guard status == 0 else { abort("mtmd: graph compute failed"); }
@@ -469,6 +692,37 @@ fn add_slice(c: Clip&, img: ImageU8&, out: Preproc&) {
 
 fn round_by(x: f32, f: i64) -> i64 { (round(x / f) as i64) * f }
 
+// std::nearbyint: to the nearest integer, a half to the even one.
+fn round_half_even(x: f32) -> f32 {
+    let r = floor(x);
+    let d = x - r;
+    return if d > 0.5 { r + 1.0 } else if d < 0.5 { r } else if (r as i64) % 2 == 0 { r } else { r + 1.0 };
+}
+
+// img_tool::calc_size_preserved_ratio (transformers' smart_resize, rounding
+// half to even): each edge to a multiple of align, scaled into the bounds
+// of the pixels keeping its ratio, in float as llama.cpp computes it; then
+// the long edge cut to fit max_pixels (limit_long_edge).
+fn size_preserved_ratio(width: i64, height: i64, align: i64, min_pixels: i64, max_pixels: i64) -> i64, i64 {
+    let fa: f32 = align;
+    var w = max(align, (round_half_even(width / fa) as i64) * align);
+    var h = max(align, (round_half_even(height / fa) as i64) * align);
+    if max_pixels > 0 && h * w > max_pixels {
+        let beta: f32 = sqrt(height as f32 * width / max_pixels);
+        h = max(align, (floor(height / beta / fa) as i64) * align);
+        w = max(align, (floor(width / beta / fa) as i64) * align);
+    } else if min_pixels > 0 && h * w < min_pixels {
+        let beta: f32 = sqrt(min_pixels / (height as f32 * width));
+        h = (ceil(height * beta / fa) as i64) * align;
+        w = (ceil(width * beta / fa) as i64) * align;
+    }
+    if max_pixels > 0 && w * h > max_pixels {
+        if w > h { w = max(align, max_pixels / h / align * align); }
+        else { h = max(align, max_pixels / w / align * align); }
+    }
+    return w, h;
+}
+
 // The overview and the slices of an image (preprocess).
 fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
     out.has_overview = false;
@@ -481,6 +735,14 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         // mtmd_image_preprocessor_fixed_size
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
         resize_image_padded(img, sz, sz, c.resize_algo, r);
+        add_slice(c, r, out);
+        return;
+    }
+    if is_qwen_vl(c) {
+        // mtmd_image_preprocessor_dyn_size: resized, not padded, to the smart_resize size
+        let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels);
+        var r = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image(img, w, h, c.resize_algo, r);
         add_slice(c, r, out);
         return;
     }

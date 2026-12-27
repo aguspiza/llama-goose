@@ -31,6 +31,9 @@ let ROPE_TYPE_NORMAL = 0;
 let ROPE_TYPE_NEOX = 2;
 let ROPE_TYPE_MROPE = 8;
 let ROPE_TYPE_IMROPE = 40;
+let ROPE_TYPE_VISION = 24;
+let SCALE_MODE_BILINEAR = 1;     // ggml_scale_mode
+let SCALE_FLAG_ALIGN_CORNERS = 256;
 
 let DEFAULT_GRAPH_SIZE = 2048;
 
@@ -160,6 +163,7 @@ let OP_POOL_AVG: i32 = 1;
 extern fn pool_2d(ctx: Ctx, a: Tensor, op: i32, k0: i32, k1: i32, s0: i32, s1: i32, p0: f32, p1: f32) -> Tensor = "ggml_pool_2d";
 extern fn zero_pad(ctx: Ctx, a: Tensor, p0: i32, p1: i32, p2: i32, p3: i32) -> Tensor = "ggml_pad";
 extern fn pad_ext(ctx: Ctx, a: Tensor, p0: i32, p1: i32, p2: i32, p3: i32) -> Tensor = "ggml_pad";
+extern fn interpolate(ctx: Ctx, a: Tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64, mode: u32) -> Tensor = "ggml_interpolate";
 extern fn concat(ctx: Ctx, a: Tensor, b: Tensor, dim: i32) -> Tensor = "ggml_concat";
 extern fn conv_2d_dw_direct(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32) -> Tensor = "ggml_conv_2d_dw_direct";
 extern fn cpy(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_cpy";

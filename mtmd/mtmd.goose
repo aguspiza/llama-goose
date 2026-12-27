@@ -98,13 +98,14 @@ fn add_media(c: Clip&, img: ImageU8&) {
     var pp = Preproc { .. };
     preprocess(c, img, pp);
     let n = pp.slice_nx * pp.slice_ny * 3;
-    if c.proj == Projector.Gemma3 {
-        // <start_of_image> ... <end_of_image>
-        add_text("<start_of_image>", true);
+    if c.proj == Projector.Gemma3 || is_qwen_vl(c) {
+        // <start_of_image> ... <end_of_image>, <|vision_start|> ... <|vision_end|>
+        let qwen = is_qwen_vl(c);
+        add_text(if qwen { "<|vision_start|>" } else { "<start_of_image>" }, true);
         var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
         f.buf.append(pp.slices[..n]);
         add_image(c, f);
-        add_text("<end_of_image>", true);
+        add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
         return;
     }
     // idefics3: the slices first, row after row, each after its row and
@@ -191,3 +192,29 @@ fn markers_mismatch(text: const u8[:], marker: const u8[:]) -> bool {
 
 // Whether a model's image tokens see each other (mtmd_decode_use_non_causal).
 fn use_non_causal(c: Clip&) -> bool { c.proj == Projector.Gemma3 }
+
+// The positions an image chunk takes in the text model (mtmd_input_chunk_get_n_pos):
+// under M-RoPE, as many as its longer side's tokens.
+fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
+    guard use_mrope(c) else { return k.n; }
+    return max(n_output_tokens_x(c, k.nx), n_output_tokens_y(c, k.ny));
+}
+
+// An image chunk's positions in the text model from pos_0 on, one per token
+// (planes 0, t) and, under M-RoPE, its 4 planes, section after section: t,
+// the token's row, its column, 0 (mtmd_image_tokens_get_decoder_pos,
+// set_position_mrope_2d).
+fn chunk_positions(c: Clip&, k: Chunk, pos_0: i64, pos: i64[>..]&, planes: i64[>..]&) {
+    pos.clear();
+    planes.clear();
+    guard use_mrope(c) else {
+        for j in k.n { pos.push(pos_0 + j); }
+        return;
+    }
+    let nx = n_output_tokens_x(c, k.nx);
+    for j in k.n { pos.push(pos_0); }
+    planes.append(pos);
+    for j in k.n { planes.push(pos_0 + j / nx); }
+    for j in k.n { planes.push(pos_0 + j % nx); }
+    for j in k.n { planes.push(0); }
+}

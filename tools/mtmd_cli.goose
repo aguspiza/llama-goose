@@ -166,9 +166,10 @@ fn main() {
                 var embd: f32[>..] = [];
                 mtmd::encode_image(clip, img, embd);
                 var pos: i64[>..] = [];
-                for j in k.n { pos.push(n_past + j); }
-                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, !mtmd::use_non_causal(clip));
-                n_past += k.n;
+                var planes: i64[>..] = [];
+                mtmd::chunk_positions(clip, k, n_past, pos, planes);
+                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, !mtmd::use_non_causal(clip), planes);
+                n_past += mtmd::chunk_n_pos(clip, k);
                 guard !last else { fail("the prompt must end with text"); }
             }
         }

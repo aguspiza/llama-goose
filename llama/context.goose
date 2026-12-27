@@ -654,6 +654,10 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
     cell_shift.resize(n_cells, 0);
     cell_tok.clear();
     cell_tok.resize(n_cells, -1);
+    cell_x.clear();
+    cell_x.resize(n_cells, 0);
+    cell_y.clear();
+    cell_y.resize(n_cells, 0);
     has_shift = false;
     caches.clear();
     for st in n_stream {
@@ -7401,6 +7405,10 @@ fn build_glm5_next(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
 // The token of each cell (llama_kv_cell_ext's tok), for the PLE n-gram
 // hash: those of the base caches, in cell_pos's order.
 var cell_tok: i32[>..] = [];
+// Each cell's 2D position under M-RoPE (llama_kv_cell_ext's x and y): an
+// image token's column and row, a token's own position; 0 without M-RoPE.
+var cell_x: i64[>..] = [];
+var cell_y: i64[>..] = [];
 
 // the token PLE hashes for an embedding: the image token, or EOS (ple_embd_token)
 fn ple_embd_token(m: model::Model&) -> i32 {
@@ -11442,8 +11450,10 @@ fn swa_masked(k: i64, p0: i64, p1: i64) -> bool {
 // 0, or -inf when the cell is empty, of another sequence, in the token's
 // future, or (swa) out of its window. With ALiBi the kept cells hold minus
 // their distance to the token (set_input_attn_mask). Appended to mask.
+// Under M-RoPE (qx, qy: each token's column and row) a cell at the token's
+// own position is in its future when it comes after it in the image.
 fn fill_mask(mask: f32[>..]&, k: i64, n_cols: i64, pos: const i64[:], seqs: const u64[:], rows: const i32[:],
-             n_slices: i64, alibi: bool = false, causal: bool = true) {
+             n_slices: i64, alibi: bool = false, causal: bool = true, qx: const i64[:] = [], qy: const i64[:] = []) {
     let lo = caches[k].lo;
     let swa = caches[k].swa;
     let n_tps = pos.len / n_slices;
@@ -11457,6 +11467,10 @@ fn fill_mask(mask: f32[>..]&, k: i64, n_cols: i64, pos: const i64[:], seqs: cons
             if keep {
                 let p0 = cell_pos[lo + j];
                 keep = (!causal || p0 <= p1) && !swa_masked(k, p0, p1);
+                if keep && causal && qx.len > 0 && p0 == p1 {
+                    let y = cell_y[lo + j];
+                    keep = !(y > qy[t] || (y == qy[t] && cell_x[lo + j] > qx[t]));
+                }
             }
             mask.push(if !keep { NEG_INF } else if alibi { -abs(p1 - cell_pos[lo + j]) as f32 } else { 0.0 });
         }
@@ -11538,6 +11552,8 @@ fn seq_cp(c: Context&, src: i64, dst: i64, p0: i64, p1: i64) {
                 cell_seqs[lo1 + i] = if has { to } else { 0 };
                 cell_shift[lo1 + i] = if has { cell_shift[lo0 + i] } else { 0 };
                 cell_tok[lo1 + i] = if has { cell_tok[lo0 + i] } else { -1 };
+                cell_x[lo1 + i] = if has { cell_x[lo0 + i] } else { 0 };
+                cell_y[lo1 + i] = if has { cell_y[lo0 + i] } else { 0 };
                 if has { caches[k1].n_used++; }
             }
             caches[k1].head = caches[k0].head;
@@ -12305,11 +12321,13 @@ fn split_equal_plan(seqs: const u64[:], n_ubatch: i64, sequential: bool, ubs: i6
 // embeddings, as mtmd's image chunks): pos.len of them, n_embd each, at
 // positions pos, in sequence s, in ubatches of at most n_ubatch. Not causal:
 // they see each other, all of them (mtmd_decode_use_non_causal), and must fit
-// in one ubatch. Writes the last one's logits to logits.
+// in one ubatch. Writes the last one's logits to logits. planes: an
+// image's M-RoPE positions (decode_ubatch's), 4 * pos.len of them.
 fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64[:], s: i64, logits: f32[>..]&,
-               n_ubatch: i64 = 512, causal: bool = true) {
+               n_ubatch: i64 = 512, causal: bool = true, planes: const i64[:] = []) {
     let n = pos.len;
-    let n_embd = m.hp.n_embd as i64;
+    // llama_model_n_embd_inp: qwen3vl's deepstack features beside each embedding
+    let n_embd = m.hp.n_embd * (1 + m.hp.n_deepstack_layers as i64);
     guard n > 0 && embd.len == n * n_embd else { abort("decode: embeddings and positions do not match"); }
     guard causal || n <= n_ubatch else { abort("decode: non-causal embeddings must fit in one ubatch"); }
     var seqs: u64[>..] = [];
@@ -12325,8 +12343,12 @@ fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64
         let end = min(start + n_ubatch, n);
         outs.clear();
         if c.embeddings { for j in end - start { outs.push(j as i32); } } else { outs.push((end - start - 1) as i32); }
+        var ub_planes: i64[>..] = [];
+        if planes.len > 0 {
+            for j in 4 { ub_planes.append(planes[j * n + start..j * n + end]); }
+        }
         decode_ubatch(c, m, [], pos[start..end], seqs[start..end], outs, row,
-                      embd[start * n_embd..end * n_embd], causal);
+                      embd[start * n_embd..end * n_embd], causal, ub_planes);
         if end == n {
             let n_vocab = row.len / outs.len;
             logits.clear();
@@ -12745,8 +12767,11 @@ fn set_mask(t: ggml::Tensor, vals: const f32[:]) {
 }
 
 // One ubatch: its tokens placed in free cells, then run.
+// planes: an image's M-RoPE positions, 4 per token, section after section
+// (t, its row, its column, 0); without, a token at p is at [p, p, p, 0].
 fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                 outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal: bool = true) {
+                 outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal: bool = true,
+                 planes: const i64[:] = []) {
     if model::no_memory(m) {
         guard embd.len == 0 else { abort("decode: embeddings into a model without memory: not ported yet"); }
         decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits);
@@ -12755,6 +12780,19 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     let n_tokens = pos.len;
     let n_outputs = outputs.len;
     apply_shift(c, m);
+    // each token's column and row (llama_ubatch's planes 2 and 1) under M-RoPE
+    let is_2d = n_pos_per_embd(m) > 1;
+    var qx: i64[>..] = [];
+    var qy: i64[>..] = [];
+    if is_2d {
+        if planes.len > 0 {
+            qx.append(planes[2 * n_tokens..3 * n_tokens]);
+            qy.append(planes[n_tokens..2 * n_tokens]);
+        } else {
+            qx.append(pos);
+            qy.append(pos);
+        }
+    }
 
     // with streams: a slice of n_tps tokens for each of the ubatch's, from s0 on
     var n_ub_streams = 1;
@@ -12782,6 +12820,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             // each cell's token (ext.tok), the PLE token standing in for an embedding
             for idx, i in cells {
                 cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else { ple_embd_token(m) };
+                cell_x[caches[k].lo + idx] = if is_2d { qx[a + i] } else { 0 };
+                cell_y[caches[k].lo + idx] = if is_2d { qy[a + i] } else { 0 };
             }
             for i in cells {
                 if kind == 0 { idxs.push(caches[k].row0 + i); } else { idxs_swa.push(caches[k].row0 + i); }
@@ -12888,8 +12928,12 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
 
     var pos32: i32[>..] = [];
     // M-RoPE: a token's position p is [p, p, p, 0], section after section
-    for j in n_pos_per_embd(m) {
-        for t in n_tokens { pos32.push(if j < 3 { pos[t] as i32 } else { 0 }); }
+    if planes.len > 0 {
+        for p in planes { pos32.push(p as i32); }
+    } else {
+        for j in n_pos_per_embd(m) {
+            for t in n_tokens { pos32.push(if j < 3 { pos[t] as i32 } else { 0 }); }
+        }
     }
     if sh.embd { ggml::backend_set_f32(b.inp.embd, embd); }
     else {
@@ -12987,7 +13031,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if ggml::allocated(b.inp.rows) {
             ggml::backend_set_i32(b.inp.rows, rows);
             mask.clear();
-            fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal);
+            fill_mask(mask, base_cache(0), ggml::ne(b.inp.rows, 0), pos, seqs, rows, n_slices, alibi, causal, qx, qy);
             if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
             if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask) {
                 take_mask_rows(mask, ggml::ne(b.inp.rows, 0), take, cut);
@@ -12997,7 +13041,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         if has_swa && ggml::allocated(b.inp.rows_swa) {
             ggml::backend_set_i32(b.inp.rows_swa, rows_swa);
             mask.clear();
-            fill_mask(mask, swa_cache(0), ggml::ne(b.inp.rows_swa, 0), pos, seqs, rows_swa, n_slices, false, causal);
+            fill_mask(mask, swa_cache(0), ggml::ne(b.inp.rows_swa, 0), pos, seqs, rows_swa, n_slices, false, causal, qx, qy);
             set_mask(b.inp.mask_swa, mask);
             if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask_swa) {
                 take_mask_rows(mask, ggml::ne(b.inp.rows_swa, 0), take, cut);
@@ -13008,7 +13052,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         mask.clear();
         for sl in n_ub_streams {
             let a = sl * n_tps;
-            fill_mask(mask, base_cache(s0 + sl), b.n_kv, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, alibi, causal);
+            fill_mask(mask, base_cache(s0 + sl), b.n_kv, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, alibi, causal,
+                      if is_2d { qx[a..a + n_tps] } else { qx[..] }, if is_2d { qy[a..a + n_tps] } else { qy[..] });
         }
         if ggml::allocated(b.inp.mask) { set_mask(b.inp.mask, mask); }
         if b.inp.mask_lid.p != 0 && ggml::allocated(b.inp.mask_lid) { set_mask(b.inp.mask_lid, mask); }
@@ -13035,7 +13080,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             mask.clear();
             for sl in n_ub_streams {
                 let a = sl * n_tps;
-                fill_mask(mask, swa_cache(s0 + sl), b.n_kv_swa, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, false, causal);
+                fill_mask(mask, swa_cache(s0 + sl), b.n_kv_swa, pos[a..a + n_tps], seqs[a..a + n_tps], [], 1, false, causal,
+                          if is_2d { qx[a..a + n_tps] } else { qx[..] }, if is_2d { qy[a..a + n_tps] } else { qy[..] });
             }
             set_mask(b.inp.mask_swa, mask);
             if pruned && take.len > 0 && ggml::allocated(b.inp.out_mask_swa) {
@@ -13359,10 +13405,8 @@ fn kv_state_write(c: Context&, m: model::Model&, kind: i64, s: i64, partial: boo
             }
             put_le(out, n_ids, 4);
             if ext {
-                // the 2D position (x, y) of a text token under M-RoPE is its position
-                let xy = if n_pos_per_embd(m) > 1 { cell_pos[lo + i] } else { 0 };
-                put_le(out, xy, 4);
-                put_le(out, xy, 4);
+                put_le(out, cell_x[lo + i], 4);
+                put_le(out, cell_y[lo + i], 4);
                 put_le(out, cell_tok[lo + i], 4);
             }
             for q in c.n_seq_max {
@@ -13488,6 +13532,8 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
         var pos: i64[>..] = [];
         var seqs: u64[>..] = [];
         var toks: i64[>..] = [];
+        var xs: i64[>..] = [];
+        var ys: i64[>..] = [];
         for _ in n_cells {
             var p: i64 = 0;
             var n_ids: i64 = 0;
@@ -13497,9 +13543,13 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
                 return false;
             }
             var tok: i64 = -1;
+            var x: i64 = 0;
+            var y: i64 = 0;
             if ext {
-                guard get_le(data, at, 4, v) && get_le(data, at, 4, v) && get_le(data, at, 4, tok) else { return false; }
+                guard get_le(data, at, 4, x) && get_le(data, at, 4, y) && get_le(data, at, 4, tok) else { return false; }
             }
+            xs.push(x);
+            ys.push(y);
             var bits: u64 = 0;
             for _ in n_ids {
                 var q: i64 = 0;
@@ -13530,7 +13580,11 @@ fn kv_state_read(c: Context&, m: model::Model&, kind: i64, s: i64, partial: bool
             }
             caches[k].head = 0;
         }
-        for idx, i in idxs { cell_tok[lo + idx] = toks[i] as i32; }
+        for idx, i in idxs {
+            cell_tok[lo + idx] = toks[i] as i32;
+            cell_x[lo + idx] = xs[i];
+            cell_y[lo + idx] = ys[i];
+        }
         var runs: i64[>..] = [];
         cell_runs(idxs, runs);
         var v_trans: i64 = 0;
