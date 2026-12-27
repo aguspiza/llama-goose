@@ -2233,8 +2233,17 @@ jina-bert-v3 (bert.cpp's graph, roped as nomic-bert, bert's GELU
 feed-forward with biases; UGM): jina-embeddings-v3 Q4_K_M (its task
 adapters are not in the GGUF) against llama-embedding: four sentences and
 783 tokens, mean, cls, none, `--embd-normalize -1`, json, `-b 256`, `-fa
-on` and `off`: 16 the same; the server's 13 requests, the same. Not yet:
-eurobert, neo-bert.
+on` and `off`: 16 the same; the server's 13 requests, the same.
+
+neo-bert (models/neo-bert.cpp): llama's layers without causality (RMS
+pre-norms, a fused QKV, the normal rope), a SwiGLU in one up tensor, the
+encoder's final norm (`enc.output_norm`). NeoBERT Q8_0 (WPM, cls pooling)
+against llama-embedding: three sentences and 783 tokens, cls, mean, none,
+`--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the same; the
+server's 13 requests, the same. A bert GGUF of an XLM-R classifier (UGM,
+three labels, published as "EuroBERT"): its default and mean pooling and
+the rank scores with their labels, the same. Not yet: eurobert, for which
+no GGUF was found to compare with.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
