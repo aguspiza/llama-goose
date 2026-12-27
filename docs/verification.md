@@ -2257,8 +2257,20 @@ against llama-embedding: three sentences and 783 tokens, cls, mean, none,
 `--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 16 the same; the
 server's 13 requests, the same. A bert GGUF of an XLM-R classifier (UGM,
 three labels, published as "EuroBERT"): its default and mean pooling and
-the rank scores with their labels, the same. Not yet: eurobert, for which
-no GGUF was found to compare with.
+the rank scores with their labels, the same.
+
+gemma-embedding (EmbeddingGemma): gemma3's graph without its head, its
+window symmetric, its attention not causal, the queries scaled by one over
+the square root of the head; the sentence-transformers' dense projections
+(`dense_2`, `dense_3`) after the pooling (build_dense_out), or of each
+token's row without pooling, which then gives no logits. The path without
+memory now scales the token rows too (`scale_rows`, gemma's square root of
+n_embd), which it left at zero. embeddinggemma-300M Q8_0 (SPM) against
+llama-embedding: three sentences, 595 tokens in 16 lines and one text of
+1628 tokens (past the window of 512), mean, cls, none, `--embd-normalize
+-1`, json, `-b 256`, `-fa on` and `off`: 24 the same; the server's 13
+requests, the same. Not yet: eurobert, for which no GGUF was found to
+compare with.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

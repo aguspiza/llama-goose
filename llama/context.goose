@@ -25,7 +25,7 @@
 // port-of: src/models/qwen3moe.cpp src/models/qwen2moe.cpp src/models/olmoe.cpp src/models/phimoe.cpp
 // port-of: src/models/xverse.cpp src/models/orion.cpp src/models/baichuan.cpp src/models/plamo.cpp src/models/seed-oss.cpp
 // port-of: src/models/command-r.cpp src/models/talkie.cpp src/models/codeshell.cpp src/models/jais2.cpp src/models/falcon.cpp
-// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
+// port-of: src/models/paddleocr.cpp src/models/lfm2moe.cpp src/models/ernie4-5-moe.cpp src/models/dbrx.cpp src/models/grok.cpp src/models/qwen3vlmoe.cpp src/models/deepseek.cpp src/models/dots1.cpp src/models/bailingmoe.cpp src/models/arctic.cpp src/models/hunyuan-moe.cpp src/models/cogvlm.cpp src/models/bienenelfe1.cpp src/models/grovemoe.cpp src/models/flint.cpp src/models/muse-glimmer.cpp src/models/exaone-moe.cpp src/models/maple.cpp src/models/qwen35moe.cpp src/models/bailingmoe2.cpp src/models/glm4-moe.cpp src/models/minimax-m2.cpp src/models/ricursive.cpp src/models/granite-swa.cpp src/models/openai-moe.cpp src/models/deci.cpp src/models/cohere2moe.cpp src/models/muse-spark.cpp src/models/beam.cpp src/models/llama4.cpp src/models/deepseek2.cpp src/models/mistral4.cpp src/models/qwen3next.cpp src/models/hy-v3.cpp src/models/domyn-edge.cpp src/models/maion-coder.cpp src/models/moshi.cpp src/models/pockettts.cpp src/models/laguna.cpp src/models/mellum.cpp src/models/mimo2.cpp src/models/qwen3tts.cpp src/models/zaya1.cpp src/models/zonos3.cpp src/models/clover-moe.cpp src/models/kimi-linear.cpp src/models/kimi-k3.cpp src/models/minimax-01.cpp src/models/deepseek32.cpp (its trunk: not the MTP head) src/models/glm-dsa.cpp (its trunk: not the MTP head) src/models/mistral-large4.cpp src/models/dots3note.cpp (its trunk: not the MTP head) src/models/hy-v4.cpp src/models/kimi-k31.cpp src/models/xing4-0.cpp (its trunk: not the MTP head) src/models/inkling2.cpp src/models/metis16.cpp src/models/minimax-m3.cpp src/models/glm5-next.cpp (its trunk: not the MTP head) src/models/qwen4exp.cpp (its trunk: not the MTP head) src/models/deepseek4.cpp (its trunk: not the MTP head) src/models/deepseek41.cpp src/models/bailingmoe3.cpp (its trunk: not the MTP head) src/models/nemotron-h-moe.cpp (its trunk: not the MTP head) src/models/dream.cpp src/models/llada.cpp src/models/llada-moe.cpp src/models/rnd1.cpp src/models/bert.cpp src/models/nomic-bert.cpp src/models/jina-bert-v2.cpp src/models/nomic-bert-moe.cpp src/models/jina-bert-v3.cpp src/models/neo-bert.cpp src/models/gemma-embedding.cpp src/models/modern-bert.cpp (not a decision model's head; GEGLU alone)
 import std;
 import math;
 import os;
@@ -3028,6 +3028,11 @@ fn build_gemma3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
 
     var cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    // gemma-embedding: no head, the hidden states the output
+    if hp.arch == model::Arch.GemmaEmbedding {
+        b.t_embd = cur;
+        return cur;
+    }
     cur = lm_head(b, m, cur);
     let cap = hp.f_final_logit_softcapping;
     if cap != 0.0 {
@@ -12523,6 +12528,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Gpt2, Starcoder, Gptneox, Starcoder2, Bloom => build_classic(b, m, c),
         Bert, NomicBert, JinaBertV2, NomicBertMoe, JinaBertV3 => build_bert(b, m, c),
         ModernBert => build_modern_bert(b, m, c),
+        GemmaEmbedding => build_gemma3(b, m, c),
         NeoBert => build_neo_bert(b, m, c),
         Openelm => build_openelm(b, m, c),
         _ => { abort("decode: unknown architecture"); },
@@ -12568,8 +12574,14 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
             ggml::set_input(b.inp.pool_cls);
             b.t_pooled = ggml::get_rows(b.ctx, b.t_embd, b.inp.pool_cls);
         }
+        b.t_pooled = dense_out(b, m, b.t_pooled);
         ggml::set_output(b.t_pooled);
         ggml::build_forward_expand(b.gf, b.t_pooled);
+    } else if c.embeddings && m.dense_2_out.p != 0 {
+        // build_dense_out without pooling: the tokens' rows projected are the embeddings, no logits
+        b.t_embd = dense_out(b, m, b.t_embd);
+        ggml::set_output(b.t_embd);
+        ggml::build_forward_expand(b.gf, b.t_embd);
     } else {
         ggml::set_output(out);
         if c.embeddings { ggml::set_output(b.t_embd); }
@@ -12601,6 +12613,14 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     guard alloc_graph(c, b.gf) else { abort("decode: failed to allocate the graph"); }
     kept = Kept { b: b, out: out, shape: sh, live: !tracing };   // a traced graph's sums are of its one run
     return 0;
+}
+
+// build_dense_out: the sentence-transformers' dense projections, after the pooling
+fn dense_out(b: Build&, m: model::Model&, cur_in: ggml::Tensor) -> ggml::Tensor {
+    var cur = cur_in;
+    if m.dense_2_out.p != 0 { cur = mm(b, m.dense_2_out, cur); }
+    if m.dense_3_out.p != 0 { cur = mm(b, m.dense_3_out, cur); }
+    return cur;
 }
 
 // A mask's values into its tensor, F16 or F32.
@@ -12987,6 +13007,12 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
     var pos32: i32[>..] = [];
     for p in pos { pos32.push(p as! i32); }
     ggml::backend_set_i32(b.inp.tokens, tokens);
+    // the token rows scaled (gemma's by the square root of n_embd)
+    if b.inp.scale_rows.p != 0 {
+        var scales: f32[>..] = [];
+        scales.resize(n_tokens, b.tok_scale);
+        ggml::backend_set_f32(b.inp.scale_rows, scales);
+    }
     if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }
     if ggml::allocated(b.inp.out_ids) { ggml::backend_set_i32(b.inp.out_ids, outputs); }
     // a token sees the batch's tokens of its first sequence (seq_id[i][0]), none of the padding;
@@ -13019,8 +13045,11 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         read_pooled(b, seqs, if c.pooling == Pooling.Rank { m.hp.n_cls_out } else { 0 });
         return;
     }
-    logits.resize(n_logits_read(c, out, outputs.len), 0.0);
-    ggml::backend_get_f32(out, logits, 0);
+    // (no logits when dense projections give the embeddings)
+    if ggml::allocated(out) {
+        logits.resize(n_logits_read(c, out, outputs.len), 0.0);
+        ggml::backend_get_f32(out, logits, 0);
+    }
     if c.embeddings {
         embd_out.clear();
         embd_out.resize(ggml::nelements(b.t_embd), 0.0);
