@@ -1154,6 +1154,12 @@ changes deepseek4's text in 5 of 6 runs, so the comparison sees it. Every tiny m
 
 ### Common options: -l, --ignore-eos, --swa-full, -tb
 
+`--no-op-offload` makes the scheduler keep the ops on host tensors on the
+CPU (ggml_backend_sched_new's op_offload): with the GPU in the registry and
+`-ngl 0`, Qwen3 0.6B's prompt of 30 short sentences runs in 5 splits
+instead of 1101, and the text is the same as llama-completion's on the CPU
+build, with the option and without it.
+
 `-l TOKEN_ID(+/-)BIAS` is read as llama.cpp's stringstream reads it (an
 int, the sign, the rest by `std::stof`; anything else is `invalid input
 format`), and `--ignore-eos` adds, after the model's recommended sampling,
@@ -2303,6 +2309,23 @@ and its responses, greedy, are the same as llama-mtmd-cli's with SmolVLM
 flash attention, SmolVLM's responses are the same on that jpeg, a
 quality-80 one, an RGB, a grey and an RGBA PNG (alpha across the width),
 and gemma-3 4B's on the jpeg and the RGBA PNG.
+
+Without `--jinja` (llama-mtmd-cli's default) the prompt goes through the
+built-in template the model's names (common_chat_templates_apply_legacy),
+with `--jinja` through the model's Jinja template: for Qwen2-VL they differ
+by the default system message the Jinja one adds.
+
+Qwen2-VL and Qwen3-VL: patches of both frames' kernels, merged 2x2, rotated
+by `rope_multi` in vision mode, the image resized bicubically to keep its
+ratio within the token limits; Qwen3-VL's learned positions resized and its
+deepstack features beside each embedding (`llama_model_n_embd_inp`). The
+text model reads the image at M-RoPE positions (time, row, column) and its
+cells keep each token's column and row, which the causal mask compares
+within an image. With Qwen2-VL 2B and Qwen3-VL 2B (Q4_K_M, the mmproj Q8_0)
+on the jpeg of llama.cpp's tests, 48 tokens greedy: the same text as
+llama-mtmd-cli at `-t 4` and `-t 8`, `-fa off`, and for Qwen2-VL with
+`--jinja` too; Qwen2-VL's embeddings the same bytes as
+`MTMD_DEBUG_EMBEDDINGS` dumps, with and without flash attention.
 
 ## tools/tts
 

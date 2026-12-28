@@ -83,6 +83,7 @@ struct Context {
     n_past: i64,                 // sequence 0's next position: its last + 1
     unified: bool = false,       // several sequences in one cache (kv_unified), each attending to its own
     swa_full: bool = false,      // the sliding-window layers' cache as large as the base one (--swa-full)
+    op_offload: bool = true,     // ops on host tensors offloaded to the GPU (cparams.op_offload, --no-op-offload)
     rope_in: RopeOverrides,      // --rope-* and --yarn-*
     cp: RopeCparams,             // what the graphs' rope reads (resolve_rope)
                                  // cells' rows when fused_kv_rows; else each has a stream of its own
@@ -617,7 +618,7 @@ fn init(c: Context&, m: model::Model&, n_ctx: i64) {
             ggml::backend_buffer_clear(c.kv_buf_cpu, 0);
         }
         let cpu_buft = if m.host_buft.p != 0 { m.host_buft } else { ggml::backend_get_default_buffer_type(m.backend) };
-        c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, max_nodes());
+        c.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, cpu_buft, max_nodes(), c.op_offload);
         // resolve_fused_ops: a device without attention over rows attends to the
         // whole unified cache with a dense mask
         // (any layer on the GPU then decides it)
@@ -825,6 +826,7 @@ struct Memory {
 // allocated. Before init: it makes the streams.
 fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     var t = Context { type_k: like.type_k, type_v: like.type_v, unified: like.unified, swa_full: like.swa_full,
+                     op_offload: like.op_offload,
                      rope_in: like.rope_in, n_seq_max: like.n_seq_max, n_outputs_max: like.n_outputs_max,
                      n_ubatch: like.n_ubatch, flash_attn: like.flash_attn, flash_attn_auto: like.flash_attn_auto,
                      v_trans: like.v_trans, embeddings: like.embeddings, .. };
@@ -846,7 +848,8 @@ fn measure(like: Context&, m: model::Model&, n_ctx: i64) -> Memory {
     if m.gpu >= 0 {
         if m.i_gpu_start < n_layer { dummy = llama::dummy_alloc(t.kv_ctx, m.gpu_buft, mem.gpu_context); }
         if m.i_gpu_start > 0 { dummy_cpu = llama::dummy_alloc(t.kv_ctx_cpu, cpu_buft, mem.host_context); }
-        t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, max_nodes());
+        t.sched = llama::sched_new(m.gpu_backend, m.backend, m.gpu_buft, if m.host_buft.p != 0 { m.host_buft } else { cpu_buft }, max_nodes(),
+                                   t.op_offload);
         let fa_auto = t.flash_attn_auto;
         resolve_fused_attn(t, m, true);
         if fa_auto && !t.flash_attn && !t.v_trans {

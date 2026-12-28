@@ -41,6 +41,7 @@ extern fn sched_reserve_size(s: ggml::Sched, graph: ggml::Graph, sizes: i64[:]) 
 // whether the i-th device can load weights from a mapping (caps.mmap_support)
 extern fn dev_mmap_support(i: i64) -> bool = "lg_dev_mmap_support";
 // a scheduler over a GPU's backend and the CPU's, with their compute buffer types
-extern fn sched_new(gpu: ggml::Backend, cpu: ggml::Backend, gpu_buft: ggml::Buft, cpu_buft: ggml::Buft, graph_size: i64) -> ggml::Sched = "lg_sched_new";
+extern fn sched_new(gpu: ggml::Backend, cpu: ggml::Backend, gpu_buft: ggml::Buft, cpu_buft: ggml::Buft, graph_size: i64,
+                    op_offload: bool = true) -> ggml::Sched = "lg_sched_new";
 // a scheduler over the CPU's backend alone (for an eval callback)
 extern fn sched_new_cpu(cpu: ggml::Backend, graph_size: i64) -> ggml::Sched = "lg_sched_new_cpu";

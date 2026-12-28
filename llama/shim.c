@@ -299,13 +299,14 @@ static bool lg_trace_node(struct ggml_tensor * t, bool ask, void * user_data) {
 
 // A scheduler over a GPU's backend and the CPU's (ggml_backend_sched_new),
 // with their buffer types for the compute buffers: the GPU's, and its host
-// one for the CPU's part, as llama.cpp's context makes it; ops are offloaded
-// to the GPU (op_offload), with no pipeline parallelism.
+// one for the CPU's part, as llama.cpp's context makes it; ops on host tensors
+// are offloaded to the GPU unless op_offload is false (--no-op-offload), with
+// no pipeline parallelism.
 ggml_backend_sched_t lg_sched_new(ggml_backend_t gpu, ggml_backend_t cpu, ggml_backend_buffer_type_t gpu_buft,
-                                  ggml_backend_buffer_type_t cpu_buft, int64_t graph_size) {
+                                  ggml_backend_buffer_type_t cpu_buft, int64_t graph_size, bool op_offload) {
     ggml_backend_t backends[2] = { gpu, cpu };
     ggml_backend_buffer_type_t bufts[2] = { gpu_buft, cpu_buft };
-    ggml_backend_sched_t s = ggml_backend_sched_new(backends, bufts, 2, (size_t) graph_size, false, true);
+    ggml_backend_sched_t s = ggml_backend_sched_new(backends, bufts, 2, (size_t) graph_size, false, op_offload);
     const char * trace = getenv("LLAMA_GOOSE_TRACE_NODES");
     if (trace && *trace && strcmp(trace, "0") != 0) ggml_backend_sched_set_eval_callback(s, lg_trace_node, NULL);
     return s;

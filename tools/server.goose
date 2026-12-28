@@ -4074,7 +4074,7 @@ fn unpack_bytes(w: const i64[:], n: i64, out: u8[>..]&) {
 struct DraftInit {
     path: u8[..1024], n_ctx: i64, n_seq: i64, unified: bool, n_ubatch: i64, n_threads: i32, ngl: i64,
     flash_attn: bool, flash_attn_auto: bool, v_trans: bool, n_max: i64, n_min: i64, p_min: f32, n_vocab_tgt: i64,
-    stages: u8[..64], swa_full: bool, n_threads_batch: i32, rope_in: context::RopeOverrides,
+    stages: u8[..64], swa_full: bool, op_offload: bool, n_threads_batch: i32, rope_in: context::RopeOverrides,
 }
 // what the server checks the draft model with
 struct DraftInfo {
@@ -4189,6 +4189,7 @@ fn draft_serve(init: DraftInit) -> bool {
     dc.flash_attn_auto = init.flash_attn_auto;
     dc.v_trans = init.v_trans;
     dc.swa_full = init.swa_full;
+    dc.op_offload = init.op_offload;
     context::init(dc, dm, init.n_ctx);
     qput(DraftInfo {
         vtype: vocab::vtype, add_bos: vocab::add_bos, bos: vocab::special_bos_id, add_eos: vocab::add_eos,
@@ -4337,7 +4338,7 @@ fn start_draft(n_slots: i64) {
         n_threads: if p.draft_threads > 0 { p.draft_threads as! i32 } else { c.n_threads }, ngl: p.draft_ngl,
         flash_attn: c.flash_attn, flash_attn_auto: c.flash_attn_auto, v_trans: c.v_trans,
         n_max: max(0, p.draft_n_max), n_min: p.draft_n_min, p_min: p.draft_p_min, n_vocab_tgt: vocab::n_tokens(),
-        stages: load_stages, swa_full: c.swa_full,
+        stages: load_stages, swa_full: c.swa_full, op_offload: c.op_offload,
         n_threads_batch: if p.draft_threads_batch > 0 { p.draft_threads_batch as! i32 } else { c.n_threads_batch },
         rope_in: c.rope_in,
     };
@@ -9126,6 +9127,8 @@ fn load_target(resume: bool) {
         mm = true;
         // its prompt's parts tokenized one by one through mtmd (tokenize_chat_prompt's media path)
         if !chat_input_special { die("--no-chat-input-special with a multimodal model: not ported yet"); }
+        // an image's tokens take max(nx, ny) positions there (server_tokens' n_pos): not the slots' cells
+        if mtmd::use_mrope(clip) { die("an mmproj with M-RoPE positions (Qwen-VL) in the server: not ported yet"); }
         if ctx_shift {
             ctx_shift = false;
             write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");

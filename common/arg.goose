@@ -37,7 +37,7 @@ namespace arg;
 
 // common_context_params_to_llama, for what the programs share: flash_attn_type (-fa on,
 // off, or auto, which context::init resolves as llama.cpp's resolve_fused_ops does), the
-// cache's types, --swa-full, the batch's threads and the rope's overrides.
+// cache's types, --swa-full, --no-op-offload, the batch's threads and the rope's overrides.
 fn context_params(c: context::Context&) {
     c.flash_attn = params.flash_attn != FaType.Disabled;
     c.flash_attn_auto = params.flash_attn == FaType.Auto;
@@ -46,6 +46,7 @@ fn context_params(c: context::Context&) {
     c.type_k = params.cache_type_k;
     c.type_v = params.cache_type_v;
     c.swa_full = params.swa_full;
+    c.op_offload = !params.no_op_offload;
     c.rope_in = params.rope;
     if params.n_threads_batch > 0 { c.n_threads_batch = params.n_threads_batch as! i32; }
     c.cpu = params.cpu;
@@ -152,6 +153,7 @@ root struct Params {
     ctx_shift: bool = false,
     kv_unified: bool = false,
     swa_full: bool = false,            // --swa-full: the sliding-window cache as large as the base one
+    no_op_offload: bool = false,       // --no-op-offload: ops on host tensors stay on the CPU
     rope: context::RopeOverrides,      // --rope-scaling, --rope-scale, --rope-freq-*, --yarn-*
     cache_ram_mib: i64 = 8192,          // --cache-ram: the server's prompt cache in RAM, -1 no limit, 0 none
     cache_disk_path: u8[>..] = [],      // --cache-disk: the directory of its prompt cache on disk, empty = none
@@ -802,6 +804,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         Keep => { params.n_keep = n; },
         CtxCheckpoints => { params.n_ctx_checkpoints = n; },
         KvUnified => { params.kv_unified = b; },
+        OpOffload => { params.no_op_offload = !b; },
         CacheRam => { params.cache_ram_mib = n; },
         SleepIdleSeconds => {
             if n == 0 || n < -1 { invalid("invalid value: cannot be 0 or less than -1"); }

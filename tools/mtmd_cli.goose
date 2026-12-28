@@ -18,6 +18,7 @@ import llama.model;
 import llama.backend;
 import llama.context;
 import llama.sampler;
+import llama.chat;
 import common from "../common";
 import common.jinja;
 import common.chat_apply;
@@ -94,7 +95,8 @@ fn main() {
         fail(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")"));
     }
 
-    // the chat template (common_chat_templates_init), as --jinja
+    // the chat template (common_chat_templates_init): through Jinja with --jinja, else
+    // the built-in one it names (llama-mtmd-cli runs without --jinja by default)
     var tmpl: u8[>..] = [];
     var tool_use: u8[>..] = [];
     if !sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl) { tmpl.clear(); }
@@ -118,6 +120,26 @@ fn main() {
     var n_past = 0;
     var logits: f32[>..] = [];
 
+    // msgs through the built-in template (common_chat_templates_apply_legacy), into out
+    fn legacy_apply(msgs: const chat_apply::Message[:], add_ass: bool, out: u8[>..]&) -> bool {
+        var views: chat::Message[>..] = [];
+        for k in msgs { views.push(chat::Message { role: k.role, content: k.content }); }
+        return chat::apply(tmpl, views, add_ass, out);
+    }
+    // common_chat_format_single with the built-in template: what msg adds to the chat
+    fn legacy_format_single(msg: chat_apply::Message, add_ass: bool, out: u8[>..]&) -> bool {
+        var before: u8[>..] = [];
+        if chat_msgs.len > 0 && !legacy_apply(chat_msgs, false, before) { return false; }
+        var all: chat_apply::Message[>..] = [];
+        all.append(chat_msgs);
+        all.push(msg);
+        var after: u8[>..] = [];
+        if !legacy_apply(all, add_ass, after) { return false; }
+        if add_ass && before.len > 0 && before[before.len - 1] == '\n' { out.push('\n'); }
+        out.append(after[min(before.len, after.len)..]);
+        return true;
+    }
+
     // a message through the template, its chunks evaluated (eval_message)
     fn eval_message(role: const u8[:], text: const u8[:], with_images: bool) {
         let add_bos = chat_msgs.len == 0;
@@ -127,8 +149,12 @@ fn main() {
         chat_text.append(text);
         let msg = chat_apply::Message { role: chat_text[r0..c0], content: chat_text[c0..chat_text.len] };
         var formatted: u8[>..] = [];
-        if !chat_apply::format_single(ts, chat_msgs, msg, role == "user", formatted) {
-            fail(str("failed to apply the chat template: ", chat_apply::err));
+        if p.use_jinja {
+            if !chat_apply::format_single(ts, chat_msgs, msg, role == "user", formatted) {
+                fail(str("failed to apply the chat template: ", chat_apply::err));
+            }
+        } else if !legacy_format_single(msg, role == "user", formatted) {
+            fail("this custom template is not supported, try using --jinja");
         }
         chat_msgs.push(msg);
         mtmd::clear_bitmaps();
