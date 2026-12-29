@@ -124,7 +124,6 @@ tools/mtmd/models/nemotron-transcribe.cpp not ported yet
 tools/mtmd/models/nemotron-v2-vl.cpp not ported yet
 tools/mtmd/models/paddleocr.cpp      not ported yet
 tools/mtmd/models/parakeet.cpp       not ported yet
-tools/mtmd/models/pixtral.cpp        not ported yet
 tools/mtmd/models/pockettts-gen.cpp  not ported yet
 tools/mtmd/models/pockettts-seanet.cpp not ported yet
 tools/mtmd/models/pockettts-spkenc.cpp not ported yet

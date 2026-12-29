@@ -2377,6 +2377,20 @@ give llama-server's bytes, `scripts/compare-server.py` with the 2875x1500
 png 40 of 42 the same (the two `/models`) and `scripts/compare-reuse.py`
 all.
 
+LightOnOCR: Pixtral's ViT (RMS norms, a 2D RoPE of each patch's row and
+column in two halves of each head, the products with the weights asking
+for BF16 accumulation), the merger (an RMS norm, each 2x2 block of patches
+side by side through im2col, a product) and a GELU MLP. An image is
+resized bicubic, padded on black keeping its ratio, to its longest edge
+(at most 1540) rounded up to multiples of 28, within 46x46x4 patches, and
+read between `<|im_start|>` and `<|im_end|>`. With LightOnOCR 1B (Q8_0,
+the mmproj Q8_0), 48 tokens greedy: the same text as llama-mtmd-cli on the
+jpeg of llama.cpp's tests (644x504, 414 tokens) at `-t 4` and `-t 8`,
+`-fa off` and `--jinja`, on a 128x128 png and on a 2875x1500 one; in the
+server, the chat, its follow-up from the cache and `multimodal_data` give
+llama-server's bytes, `scripts/compare-server.py` 40 of 42 the same (the
+two `/models`) and `scripts/compare-reuse.py` all.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

@@ -108,6 +108,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
         return;
     }
+    if c.proj == Projector.Lightonocr {
+        // <|im_start|> the image <|im_end|>
+        add_text("<|im_start|>", true);
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        add_text("<|im_end|>", true);
+        return;
+    }
     if c.proj == Projector.Lfm2 {
         // <|image_start|> the image <|image_end|>, or each tile after its
         // row and column, then <|img_thumbnail|> and the thumbnail
