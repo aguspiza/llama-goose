@@ -109,6 +109,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
         return;
     }
+    if c.proj == Projector.Gemma4v {
+        // <|image> the image <image|>
+        add_text("<|image>", true);
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        add_text("<image|>", true);
+        return;
+    }
     if c.proj == Projector.HunyuanVl {
         // its placeholders 100 and 101 around the image (fullwidth bars, U+2581)
         add_text("<｜hy_place▁holder▁no▁100｜>", true);

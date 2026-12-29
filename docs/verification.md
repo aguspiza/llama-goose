@@ -2425,6 +2425,27 @@ llama-server's bytes, `scripts/compare-server.py` 40 of 42 the same (the
 two `/models`) and `scripts/compare-reuse.py` all. hunyuan_vl's text is so
 checked with a real model too.
 
+gemma4's vision encoder (E2B): the pixels to [-1, 1], the patches with the
+learned positions of their column and of their row (two tables), a ViT with
+RMS norms, Q and K normed per head, V normed, a 2D RoPE in NEOX's order
+(theta 100), the attention unscaled, post norms after the attention and the
+FFN, and every product with a weight clamped at both ends by the file's
+scalars (Gemma4ClippableLinear); then 3x3 average pooling scaled by
+sqrt(n_embd), the standardization, an RMS norm and the projection. The
+image is resized bicubic to smart_resize's size (`std::round`), 70 to 280
+tokens, between `<|image>` and `<image|>`. The text model reads an
+image's rows with the padding token's per-layer embedding for each
+(`[TAG_GEMMA4_IMG_PADDING]`), which the port's gemma4 did not do with
+embeddings in place of tokens. With gemma-4-E2B-it Q4_K_M and its mmproj
+Q8_0, 48 tokens greedy with `--jinja`: the same text as llama-mtmd-cli on
+the jpeg of llama.cpp's tests at `-t 4` and `-t 8`, and `-fa off`, on a
+128x128 png and on a 2875x1500 one; without `--jinja` both stop at the
+same error. In the server, the chat, its follow-up from the cache and
+`multimodal_data` give llama-server's bytes, `scripts/compare-server.py`
+40 of 42 the same (the two `/models`: this mmproj holds an audio encoder
+too, which llama-server lists with video and the port reads neither) and
+`scripts/compare-reuse.py` all.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

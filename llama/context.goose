@@ -1048,6 +1048,8 @@ fn swa_cache(s: i64) -> i64 { if caches.len > n_stream { n_stream + stream_of(s)
 // The inputs of one graph, set after it is allocated.
 struct Inputs {
     tokens: ggml::Tensor,
+    ple_token0: ggml::Tensor = ggml::NONE,   // gemma4 with embeddings: the padding token (id 0), whose
+                                             // per-layer row every row reads ([TAG_GEMMA4_IMG_PADDING])
     embd: ggml::Tensor,          // embeddings in place of tokens: [n_embd, n_tokens] (an image's)
     pos: ggml::Tensor,
     out_ids: ggml::Tensor,
@@ -10820,7 +10822,13 @@ fn build_gemma4(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     // the per-layer inputs first, as llama.cpp
     var inp_per_layer = ggml::NONE;
     if m.per_layer_tok_embd.p != 0 {
-        inp_per_layer = ggml::get_rows(ctx, m.per_layer_tok_embd, b.inp.tokens);
+        var ids = b.inp.tokens;
+        if b.embd_in {
+            b.inp.ple_token0 = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, 1);
+            ggml::set_input(b.inp.ple_token0);
+            ids = b.inp.ple_token0;
+        }
+        inp_per_layer = ggml::get_rows(ctx, m.per_layer_tok_embd, ids);
         ggml::build_forward_expand(b.gf, inp_per_layer);
     }
     var inpL = inp_embd(b, m, sqrt(n_embd_f));
@@ -12527,7 +12535,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         ggml::set_input(b.inp.v_idxs_swa);
     }
     if sh.embd {
-        guard m.per_layer_tok_embd.p == 0 else { abort("decode: embeddings input of a model with per-layer embeddings is not ported yet"); }
+        guard m.per_layer_tok_embd.p == 0 || m.hp.arch == model::Arch.Gemma4 else { abort("decode: embeddings input of a model with per-layer embeddings is not ported yet"); }
         b.embd_in = true;
     }
     ggml::set_input(b.inp.tokens);
@@ -12937,8 +12945,14 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             for t in n_tokens { pos32.push(if j < 3 { pos[t] as i32 } else { 0 }); }
         }
     }
-    if sh.embd { ggml::backend_set_f32(b.inp.embd, embd); }
-    else {
+    if sh.embd {
+        ggml::backend_set_f32(b.inp.embd, embd);
+        if b.inp.ple_token0.p != 0 {
+            let padding: i32[..1] = [0];
+            if m.lazy_ple { llama::prefetch_rows(m.per_layer_tok_embd, padding[..]); }
+            ggml::backend_set_i32(b.inp.ple_token0, padding[..]);
+        }
+    } else {
         // the rows of a lazy per-layer embedding these tokens read, read ahead
         if m.lazy_ple { llama::prefetch_rows(m.per_layer_tok_embd, tokens); }
         ggml::backend_set_i32(b.inp.tokens, tokens);
