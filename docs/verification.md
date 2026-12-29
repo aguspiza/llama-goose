@@ -2339,6 +2339,9 @@ on the jpeg of llama.cpp's tests, 48 tokens greedy: the same text as
 llama-mtmd-cli at `-t 4` and `-t 8`, `-fa off` at both, and `--jinja`; in
 the server, a chat with the image, its follow-up from the cache and
 `multimodal_data` with `n_probs` give llama-server's bytes.
+Qwen2.5-Omni 3B's vision (the mmproj's `qwen2.5o`, read as Qwen2.5-VL's;
+Q4_K_M and the mmproj Q8_0): the same text on the jpeg at `-t 4` and at
+`-t 8 -fa off`.
 
 InternVL: a ViT with a CLS token before the patches (dropped after it) and
 each layer's attention and FFN outputs scaled (`ls1`, `ls2`), the pixel
