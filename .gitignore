@@ -3,3 +3,4 @@ sync-report.md
 ui/
 llama/ggml_build/gen/
 *.dll
+.test-cache/

@@ -26,6 +26,25 @@ avx_fix=$([[ -n $windows ]] && echo '-Wa,-muse-unaligned-vector-move -Wno-attrib
 
 gen_lib=$(dirname "$0")/../llama/ggml_build/gen/lib
 
+# What a link command reads: the command itself, the program's C by content,
+# each object and library by size and time, and each link-cc.rsp by content
+# with the same for the files it names.
+link_key() {
+    local f
+    {
+        echo "$1"
+        for f in $(grep -o '[^ "]*\.c\b' <<< "$1"); do sha1sum "$f"; done
+        for f in $(grep -oE '[^ "@]*\.(o|a|lib)\b' <<< "$1"); do echo "$f $(stat -c '%s %Y' "$f")"; done
+        for f in $(grep -o '@[^ "]*\.rsp' <<< "$1" | cut -c2-); do
+            cat "$f"
+            while read -r obj; do
+                obj=${obj//\"/}
+                if [[ -f $obj ]]; then echo "$obj $(stat -c '%s %Y' "$obj")"; fi
+            done < "$f"
+        done
+    } | sha1sum | cut -c1-40
+}
+
 for program in "$@"; do
     # the dry run checks the program, reports its errors and writes its C;
     # it prints the commands that would compile the packages' C and then
@@ -59,7 +78,16 @@ for program in "$@"; do
         mv "$rsp.new" "$rsp"
     done
     link=${link/ -O2 / -O$opt -march=$march $avx_fix }
-    eval "$link"
+    # the program's C, the command and each file it links (by size and time,
+    # its packages' objects and libraries through their link-cc.rsp) as they
+    # were when this executable was built: nothing to compile again
+    exe=$(grep -o -- ' -o [^ ]*' <<< "$link" | tail -1 | cut -c5- | tr -d '"')
+    stamp=$(dirname "$(grep -o '[^ "]*\.c' <<< "$link" | head -1)")/link.stamp
+    key=$(link_key "$link")
+    if [[ -f $exe && -f $stamp && $(cat "$stamp") == "$key $(stat -c '%s %Y' "$exe")" ]]; then :; else
+        eval "$link"
+        echo "$key $(stat -c '%s %Y' "$exe")" > "$stamp"
+    fi
     # MinGW: the C++ runtime the program links to, beside it, as llama.cpp's
     # programs and the release ship theirs: else Windows loads the first
     # libstdc++-6.dll on PATH (Git's is another gcc's), and ggml-rpc's
