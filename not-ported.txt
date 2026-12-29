@@ -97,7 +97,6 @@ tools/mtmd/models/gemma4v.cpp        not ported yet
 tools/mtmd/models/glm4v.cpp          not ported yet
 tools/mtmd/models/granite-speech.cpp not ported yet
 tools/mtmd/models/granite4-vision.cpp not ported yet
-tools/mtmd/models/hunyuanvl.cpp      not ported yet
 tools/mtmd/models/inkling2v.cpp      not ported yet
 tools/mtmd/models/kimik25.cpp        not ported yet
 tools/mtmd/models/kimivl.cpp         not ported yet

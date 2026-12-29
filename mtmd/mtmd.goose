@@ -19,7 +19,8 @@ enum ChunkKind { Text, Image }
 
 // A piece of the prompt (mtmd_input_chunk): text tokens, chunk_tokens[at..at + n],
 // or an image's pixels, chunk_pixels[at..at + nx * ny * 3], which encode into n
-// tokens; media: the bitmap it comes from (-1 for text).
+// tokens; media: the bitmap it comes from (-1 for text), the image's index
+// among the prompt's (HunyuanVL's XD-RoPE reads it).
 struct Chunk { kind: ChunkKind, at: i64, n: i64, nx: i64, ny: i64, media: i64 }
 
 var chunks: Chunk[>..] = [];
@@ -106,6 +107,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
         f.buf.append(pp.slices[..n]);
         add_image(c, f);
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
+        return;
+    }
+    if c.proj == Projector.HunyuanVl {
+        // its placeholders 100 and 101 around the image (fullwidth bars, U+2581)
+        add_text("<｜hy_place▁holder▁no▁100｜>", true);
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        add_text("<｜hy_place▁holder▁no▁101｜>", true);
         return;
     }
     if c.proj == Projector.Lightonocr || c.proj == Projector.DotsOcr {
@@ -240,9 +250,9 @@ fn markers_mismatch(text: const u8[:], marker: const u8[:]) -> bool {
 fn use_non_causal(c: Clip&) -> bool { c.proj == Projector.Gemma3 }
 
 // The positions an image chunk takes in the text model (mtmd_input_chunk_get_n_pos):
-// under M-RoPE, as many as its longer side's tokens.
+// under M-RoPE, as many as its longer side's tokens; HunyuanVL's, one a token.
 fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
-    guard use_mrope(c) else { return k.n; }
+    guard use_mrope(c) && c.proj != Projector.HunyuanVl else { return k.n; }
     return max(n_output_tokens_x(c, k.nx), n_output_tokens_y(c, k.ny));
 }
 
@@ -255,6 +265,17 @@ fn chunk_positions(c: Clip&, k: Chunk, pos_0: i64, pos: i64[>..]&, planes: i64[>
     planes.clear();
     guard use_mrope(c) else {
         for j in k.n { pos.push(pos_0 + j); }
+        return;
+    }
+    if c.proj == Projector.HunyuanVl {
+        // [BOI] and [EOI] at t in every plane; the rows' tokens and newlines
+        // at their column, their row and the image's index (XD-RoPE)
+        let row_n = k.nx / c.patch_size / c.n_merge + 1;
+        for j in k.n { pos.push(pos_0 + j); }
+        planes.append(pos);
+        for j in k.n { planes.push(if j == 0 || j == k.n - 1 { pos_0 + j } else { (j - 1) % row_n }); }
+        for j in k.n { planes.push(if j == 0 || j == k.n - 1 { pos_0 + j } else { (j - 1) / row_n }); }
+        for j in k.n { planes.push(if j == 0 || j == k.n - 1 { pos_0 + j } else { k.media }); }
         return;
     }
     let nx = n_output_tokens_x(c, k.nx);

@@ -2,10 +2,11 @@
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
 // projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, LightOnOCR's (Pixtral's ViT),
-// dots.ocr's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
+// dots.ocr's, HunyuanOCR's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
+// port-of: tools/mtmd/models/hunyuanvl.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
 import std;
 import math;
@@ -17,7 +18,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -88,6 +89,9 @@ struct Clip {
     mm_input_norm_w: ggml::Tensor, mm_input_norm_b: ggml::Tensor,   // lfm2's projector: norm, mm_1, GELU, mm_2
     mm_2_w: ggml::Tensor, mm_2_b: ggml::Tensor,
     mm_patch_merger_w: ggml::Tensor,        // lightonocr: the merger after the norm mm_input_norm_w
+    mm_model_proj: ggml::Tensor, mm_model_proj_b: ggml::Tensor,   // hunyuanvl's perceiver: its norms,
+    mm_pre_norm_w: ggml::Tensor, mm_post_norm_w: ggml::Tensor,    // the image's begin, end and row ends
+    mm_img_begin: ggml::Tensor, mm_img_end: ggml::Tensor, image_newline: ggml::Tensor,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
@@ -101,6 +105,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "lfm2" { return Projector.Lfm2; }
     if name == "lightonocr" { return Projector.Lightonocr; }
     if name == "dots_ocr" { return Projector.DotsOcr; }
+    if name == "hunyuanvl" { return Projector.HunyuanVl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
@@ -199,6 +204,22 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.max_tiles = max_tiles;
         },
         Lfm2 => load_hparams_lfm2(c, merge),
+        HunyuanVl => {
+            // resized lanczos, not padded, to smart_resize's size (std::round), 256 to
+            // 16384 tokens unless the file says, at most 46 x 46 x 4 patches
+            c.n_merge = 2;
+            if gguf::find_key(c.meta, "clip.vision.spatial_merge_size") >= 0 { c.n_merge = key_u32(c, "clip.vision.spatial_merge_size"); }
+            c.resize_algo = Resize.Lanczos;
+            c.ffn_op = Ffn.Gelu;
+            let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+            c.image_min_pixels = 256 * area;
+            c.image_max_pixels = 16384 * area;
+            if gguf::find_key(c.meta, "clip.vision.image_min_pixels") >= 0 { c.image_min_pixels = key_u32(c, "clip.vision.image_min_pixels"); }
+            if gguf::find_key(c.meta, "clip.vision.image_max_pixels") >= 0 { c.image_max_pixels = key_u32(c, "clip.vision.image_max_pixels"); }
+            let n_max = 46 * 46 * 4 / (c.n_merge * c.n_merge);
+            if c.image_max_pixels <= 0 || c.image_max_pixels > n_max * area { c.image_max_pixels = n_max * area; }
+            c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+        },
         DotsOcr => {
             // resized bicubic, not padded, to smart_resize's size with Python's
             // rounding, within the file's bounds and at most 46 x 46 tokens
@@ -277,6 +298,23 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         Gemma3 => {
             c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
             c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        HunyuanVl => {
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.2.bias", true);
+            c.mm_model_proj = get_tensor(c, "mm.model.fc.weight", true);
+            c.mm_model_proj_b = get_tensor(c, "mm.model.fc.bias", true);
+            c.mm_pre_norm_w = get_tensor(c, "mm.pre_norm.weight", true);
+            c.mm_post_norm_w = get_tensor(c, "mm.post_norm.weight", true);
+            c.mm_img_begin = get_tensor(c, "mm.image_begin", true);
+            c.mm_img_end = get_tensor(c, "mm.image_end", true);
+            c.image_newline = get_tensor(c, "v.image_newline", true);
+            // the learned positions are resampled on the host
+            guard c.pos_embd.p != 0 && ggml::tensor_type(c.pos_embd) == ggml::TYPE_F32 && ggml::ne(c.pos_embd, 0) == c.n_embd else {
+                abort("load_tensors: HunyuanVL requires a 2D F32 v.position_embd.weight");
+            }
         },
         DotsOcr => {
             c.mm_0_w = get_tensor(c, "mm.0.weight", true);
@@ -421,12 +459,19 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
         Internvl => ggml::ne(c.mm_3_w, 1),
         Lfm2, Lightonocr, DotsOcr => ggml::ne(c.mm_2_w, 1),
+        HunyuanVl => ggml::ne(c.mm_model_proj, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
 
 fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
     if is_qwen_vl(c) { return n_output_tokens_x(c, nx) * n_output_tokens_y(c, ny); }
+    if c.proj == Projector.HunyuanVl {
+        // [BOI] each row's tokens and its newline [EOI]
+        let ow = nx / c.patch_size / c.n_merge;
+        let oh = ny / c.patch_size / c.n_merge;
+        return (ow + 1) * oh + 2;
+    }
     let n = (nx / c.patch_size) * (ny / c.patch_size);
     return n / (c.n_merge * c.n_merge);
 }
@@ -440,7 +485,7 @@ fn is_qwen_vl(c: Clip&) -> bool {
 }
 
 // Whether the text model reads an image's tokens at 2D positions (mtmd_decode_use_mrope).
-fn use_mrope(c: Clip&) -> bool { is_qwen_vl(c) }
+fn use_mrope(c: Clip&) -> bool { is_qwen_vl(c) || c.proj == Projector.HunyuanVl }
 
 //
 // the graph (mtmd_graph)
@@ -737,7 +782,8 @@ fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor
 // windows, the mask, inv_window_idx and window_idx.
 struct GraphInputs { inp_raw: ggml::Tensor, positions: ggml::Tensor, emb: ggml::Tensor,
                      window_mask: ggml::Tensor, inv_window_idx: ggml::Tensor, window_idx: ggml::Tensor,
-                     pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE }
+                     pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE,
+                     pos_embd: ggml::Tensor = ggml::NONE }
 
 fn build_qwen_vl(g: G&, c: Clip&) -> GraphInputs {
     let ctx = g.ctx;
@@ -934,6 +980,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_pixtral(g, c);
     } else if c.proj == Projector.DotsOcr {
         q = build_dots_ocr(g, c);
+    } else if c.proj == Projector.HunyuanVl {
+        q = build_hunyuanvl(g, c);
     } else {
         q.inp_raw, q.emb = build_siglip(g, c);
     }
@@ -955,6 +1003,11 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         planes[2 * n + i] = img.buf[3 * i + 2];
     }
     ggml::backend_set_f32(inp_raw, planes);
+    if q.pos_embd.p != 0 {
+        var pe: f32[>..] = [];
+        hunyuanvl_pos_embd(c, img.nx / c.patch_size, img.ny / c.patch_size, pe);
+        ggml::backend_set_f32(q.pos_embd, pe);
+    }
     if q.pos_h.p != 0 {
         // each patch's row and column
         let per_row = img.nx / c.patch_size;
@@ -1047,10 +1100,11 @@ fn round_half_even(x: f32) -> f32 {
 // half to even): each edge to a multiple of align, scaled into the bounds
 // of the pixels keeping its ratio, in float as llama.cpp computes it; then
 // the long edge cut to fit max_pixels (limit_long_edge).
-fn size_preserved_ratio(width: i64, height: i64, align: i64, min_pixels: i64, max_pixels: i64) -> i64, i64 {
+fn size_preserved_ratio(width: i64, height: i64, align: i64, min_pixels: i64, max_pixels: i64, half_even: bool = true) -> i64, i64 {
     let fa: f32 = align;
-    var w = max(align, (round_half_even(width / fa) as i64) * align);
-    var h = max(align, (round_half_even(height / fa) as i64) * align);
+    // even: Python's round; else std::round, half away from zero
+    var w = max(align, ((if half_even { round_half_even(width / fa) } else { round(width / fa) }) as i64) * align);
+    var h = max(align, ((if half_even { round_half_even(height / fa) } else { round(height / fa) }) as i64) * align);
     if max_pixels > 0 && h * w > max_pixels {
         let beta: f32 = sqrt(height as f32 * width / max_pixels);
         h = max(align, (floor(height / beta / fa) as i64) * align);
@@ -1082,9 +1136,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
-    if is_qwen_vl(c) || c.proj == Projector.DotsOcr {
+    if is_qwen_vl(c) || c.proj == Projector.DotsOcr || c.proj == Projector.HunyuanVl {
         // mtmd_image_preprocessor_dyn_size: resized, not padded, to the smart_resize size
-        let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels);
+        let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels,
+                                        c.proj != Projector.HunyuanVl);
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
         resize_image(img, w, h, c.resize_algo, r);
         add_slice(c, r, out);
@@ -1433,4 +1488,92 @@ fn build_dots_ocr(g: G&, c: Clip&) -> GraphInputs {
     ggml::build_forward_expand(g.gf, cur);
     return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
+// The graph of HunyuanVL's encoder (mtmd_graph_hunyuanvl::build): the ViT
+// with its positions resampled on the host, then the perceiver: an RMS norm,
+// a 2x2 convolution, GELU, a 1x1 one, a newline after each row, a product
+// to the text model's width, the image's begin and end around it, an RMS norm.
+fn build_hunyuanvl(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    let m = c.n_merge;
+    let pw = g.nx / c.patch_size;
+    let ph = g.ny / c.patch_size;
+    let pos_embd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, c.n_embd, ph * pw);
+    ggml::set_name(pos_embd, "hunyuanvl_pos_embd");
+    ggml::set_input(pos_embd);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, c.patch_size as i32, c.patch_size as i32, 0, 0, 1, 1);
+    inp = ggml::reshape_3d(ctx, inp, pw * ph, c.n_embd, 1);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    var cur = build_vit(g, c, inp, pw * ph, pos_embd);
+    cur = ggml::mul(ctx, ggml::rms_norm(ctx, cur, c.eps), c.mm_pre_norm_w);
+    cur = ggml::reshape_3d(ctx, cur, c.n_embd, pw, ph);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+    cur = ggml::conv_2d(ctx, c.mm_0_w, cur, m as i32, m as i32, 0, 0, 1, 1);
+    cur = ggml::add(ctx, cur, ggml::reshape_3d(ctx, c.mm_0_b, 1, 1, ggml::ne(c.mm_0_b, 0)));
+    cur = ggml::gelu(ctx, cur);
+    cur = ggml::conv_2d(ctx, c.mm_1_w, cur, 1, 1, 0, 0, 1, 1);
+    cur = ggml::add(ctx, cur, ggml::reshape_3d(ctx, c.mm_1_b, 1, 1, ggml::ne(c.mm_1_b, 0)));
+    let ow = pw / m;
+    let oh = ph / m;
+    let idim = ggml::ne(cur, 2);
+    var nl = ggml::reshape_4d(ctx, c.image_newline, 1, 1, idim, 1);
+    nl = ggml::repeat_4d(ctx, nl, 1, oh, idim, 1);
+    cur = ggml::concat(ctx, cur, nl, 0);
+    cur = ggml::permute(ctx, cur, 1, 2, 0, 3);
+    cur = ggml::cont_2d(ctx, cur, idim, (ow + 1) * oh);
+    cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_model_proj, cur), c.mm_model_proj_b);
+    cur = ggml::concat(ctx, ggml::reshape_2d(ctx, c.mm_img_begin, ggml::ne(c.mm_img_begin, 0), 1), cur, 1);
+    cur = ggml::concat(ctx, cur, ggml::reshape_2d(ctx, c.mm_img_end, ggml::ne(c.mm_img_end, 0), 1), 1);
+    cur = ggml::mul(ctx, ggml::rms_norm(ctx, cur, c.eps), c.mm_post_norm_w);
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw, positions: ggml::NONE, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE, pos_embd: pos_embd };
+}
+
+// HunyuanVL's learned positions (a square grid) resampled on the host to
+// out_w by out_h patches, bilinear with the scale (target + 0.1) / grid and
+// ggml's pixel centers, [n_embd, out_h * out_w] into out.
+fn hunyuanvl_pos_embd(c: Clip&, out_w: i64, out_h: i64, out: f32[>..]&) {
+    let n_embd = ggml::ne(c.pos_embd, 0);
+    let n_pos = ggml::ne(c.pos_embd, 1);
+    let n_grid = round(sqrt(n_pos as f64)) as i64;
+    guard n_grid * n_grid == n_pos else { abort("hunyuanvl: the learned positions are not a square grid"); }
+    var src: f32[>..] = [];
+    src.resize(n_embd * n_pos, 0.0);
+    ggml::backend_get_f32(c.pos_embd, src, 0);
+    out.clear();
+    out.resize(n_embd * out_h * out_w, 0.0);
+    let sx: f32 = (out_w as f32 + 0.1) / n_grid as f32;
+    let sy: f32 = (out_h as f32 + 0.1) / n_grid as f32;
+    for y in out_h {
+        let fy: f32 = (y as f32 + 0.5) / sy - 0.5;
+        let y0 = clamp(floor(fy) as i64, 0, n_grid - 1);
+        let y1 = clamp(floor(fy) as i64 + 1, 0, n_grid - 1);
+        let wy1: f32 = clamp(fy - y0 as f32, 0.0, 1.0);
+        let wy0: f32 = 1.0 - wy1;
+        for x in out_w {
+            let fx: f32 = (x as f32 + 0.5) / sx - 0.5;
+            let x0 = clamp(floor(fx) as i64, 0, n_grid - 1);
+            let x1 = clamp(floor(fx) as i64 + 1, 0, n_grid - 1);
+            let wx1: f32 = clamp(fx - x0 as f32, 0.0, 1.0);
+            let wx0: f32 = 1.0 - wx1;
+            let w00 = wy0 * wx0;
+            let w01 = wy0 * wx1;
+            let w10 = wy1 * wx0;
+            let w11 = wy1 * wx1;
+            let s00 = (y0 * n_grid + x0) * n_embd;
+            let s01 = (y0 * n_grid + x1) * n_embd;
+            let s10 = (y1 * n_grid + x0) * n_embd;
+            let s11 = (y1 * n_grid + x1) * n_embd;
+            let d = (y * out_w + x) * n_embd;
+            for ch in n_embd {
+                out[d + ch] = w00 * src[s00 + ch] + w01 * src[s01 + ch] + w10 * src[s10 + ch] + w11 * src[s11 + ch];
+            }
+        }
+    }
 }

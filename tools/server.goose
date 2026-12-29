@@ -144,8 +144,10 @@ var media_path: u8[>..] = [];           // --media-path, ending with a separator
 // of the request (t_media) are its chunk of mtmd's chunks; those in the
 // slots' tokens (medias) have the embeddings not decoded yet in media_embd
 // (embd_len 0 once they are). n_pos: the positions it takes in the text
-// model (mtmd_input_chunk_get_n_pos), n but under M-RoPE; nx, ny: its size.
-struct Media { slot: i64, at: i64, n: i64, id: u8[..32], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64 }
+// model (mtmd_input_chunk_get_n_pos), n but under M-RoPE; nx, ny: its size;
+// image: its index among its prompt's images (HunyuanVL's XD-RoPE).
+struct Media { slot: i64, at: i64, n: i64, id: u8[..32], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64,
+               image: i64 = 0 }
 var t_media: Media[>..] = [];
 var medias: Media[>..] = [];
 var media_embd = slice_pool<f32> {};
@@ -169,7 +171,7 @@ fn tokens_of_chunks(out: i32[>..]&) {
     for k, ci in mtmd::chunks {
         if k.kind == mtmd::ChunkKind.Text { out.append(mtmd::chunk_text(k)); continue; }
         var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0,
-                         n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny };
+                         n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny, image: k.media };
         md.id.append(mtmd::bitmap_id(k.media));
         t_media.push(md);
         for _ in k.n { out.push(vocab::TOKEN_NULL); }
@@ -3811,7 +3813,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
         mtmd::encode_image(clip, img, embd);
         let run = media_embd.alloc_copy(embd);
         medias.push(Media { slot: s, at: md.at, n: md.n, id: md.id, chunk: -1, embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                            n_pos: md.n_pos, nx: md.nx, ny: md.ny });
+                            n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image });
     }
 }
 
@@ -3931,7 +3933,7 @@ fn step() {
                 // add_mtmd_chunk's positions: under M-RoPE, the image's planes
                 var mpos: i64[>..] = [];
                 var planes: i64[>..] = [];
-                let k = mtmd::Chunk { kind: mtmd::ChunkKind.Image, at: 0, n: md.n, nx: md.nx, ny: md.ny, media: -1 };
+                let k = mtmd::Chunk { kind: mtmd::ChunkKind.Image, at: 0, n: md.n, nx: md.nx, ny: md.ny, media: md.image };
                 mtmd::chunk_positions(clip, k, pos_of(s, md.at), mpos, planes);
                 var mseqs: u64[>..] = [];
                 for _ in md.n { mseqs.push(bit); }
@@ -6689,7 +6691,7 @@ fn route_embeddings(oai: bool) {
         let run = media_embd.alloc_copy(embd);
         embd_medias.push(Media { slot: -1, at: md.at, n: md.n, id: md.id, chunk: -1,
                                  embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny });
+                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image });
     }
     let m0 = embd_medias.len - imgs.len;
     at = 0;

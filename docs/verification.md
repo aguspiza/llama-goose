@@ -2406,6 +2406,25 @@ from the cache and `multimodal_data` give llama-server's bytes,
 wrote the pieces without the special tokens: llama-mtmd-cli writes them
 (`common_token_to_piece`'s default), here `<|endofassistant|>`.
 
+HunyuanOCR: a ViT with its learned positions resampled on the host
+(bilinear, the scale (target + 0.1) / grid), then the perceiver: an RMS
+norm, a 2x2 and a 1x1 convolution with GELU between, a newline embedding
+after each row, a product to the text model's width, the image's begin and
+end embeddings around it, an RMS norm. The image is resized lanczos to
+smart_resize's size (`std::round`), 256 to 2116 tokens, between its
+placeholders 100 and 101. The text model (hunyuan_vl, M-RoPE) reads the
+image as HunyuanVL lays it out: the begin and end at their sequential
+position in every plane, each row's tokens and newline at (position, its
+column, its row, the image's index among the prompt's images), one position
+a token. With HunyuanOCR (Q8_0, the mmproj Q8_0) and the prompt `OCR`, 48
+tokens greedy: the same text as llama-mtmd-cli on the jpeg of llama.cpp's
+tests at `-t 4` and `-t 8`, `-fa off` and `--jinja`, on a 128x128 png and
+with two images in the message (the second one's index 1); in the server,
+the chat, its follow-up from the cache and `multimodal_data` give
+llama-server's bytes, `scripts/compare-server.py` 40 of 42 the same (the
+two `/models`) and `scripts/compare-reuse.py` all. hunyuan_vl's text is so
+checked with a real model too.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
