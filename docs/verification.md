@@ -2308,7 +2308,9 @@ and its responses, greedy, are the same as llama-mtmd-cli's with SmolVLM
 8f3abefc7) and the keys and values cast to F16 before their permutation in
 flash attention, SmolVLM's responses are the same on that jpeg, a
 quality-80 one, an RGB, a grey and an RGBA PNG (alpha across the width),
-and gemma-3 4B's on the jpeg and the RGBA PNG.
+and gemma-3 4B's on the jpeg and the RGBA PNG. granite-docling 258M
+(idefics3's projector, Q8_0 and the mmproj Q8_0) gives llama-mtmd-cli's text
+on the jpeg at `-t 4` and at `-t 8 -fa off`, and on a 2875x1500 png.
 
 Without `--jinja` (llama-mtmd-cli's default) the prompt goes through the
 built-in template the model's names (common_chat_templates_apply_legacy),
