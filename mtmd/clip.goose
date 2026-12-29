@@ -2,13 +2,13 @@
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
 // projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, LightOnOCR's (Pixtral's ViT),
-// dots.ocr's, HunyuanOCR's, gemma4's, LLaVA's MLP projector (granite-vision), and Qwen2-VL's,
-// Qwen2.5-VL's and Qwen3-VL's encoders.
+// dots.ocr's, HunyuanOCR's, gemma4's, LLaVA's MLP projector (granite-vision), MiniCPM-V's resampler
+// (2.5, 2.6), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp
-// port-of: tools/mtmd/models/llava.cpp (the MLP projector)
+// port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
 import std;
 import math;
@@ -22,7 +22,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -110,6 +110,17 @@ struct Clip {
     mm_pre_norm_w: ggml::Tensor, mm_post_norm_w: ggml::Tensor,    // the image's begin, end and row ends
     mm_img_begin: ggml::Tensor, mm_img_end: ggml::Tensor, image_newline: ggml::Tensor,
     std_bias: ggml::Tensor, std_scale: ggml::Tensor,  // gemma4v: the pooled embeddings standardized
+    minicpmv_version: i64,                  // minicpmv: 2 (2.5) or 3 to 6 (2.6's tokens), its resampler's
+    minicpmv_query_num: i64,                // queries, and how many slices at most
+    max_slice_nums: i64,
+    rs_query: ggml::Tensor, rs_kv: ggml::Tensor,   // the resampler: queries, the ViT's output projected,
+    rs_q_w: ggml::Tensor, rs_q_b: ggml::Tensor,    // an attention and three norms
+    rs_k_w: ggml::Tensor, rs_k_b: ggml::Tensor,
+    rs_v_w: ggml::Tensor, rs_v_b: ggml::Tensor,
+    rs_o_w: ggml::Tensor, rs_o_b: ggml::Tensor,
+    rs_ln_q_w: ggml::Tensor, rs_ln_q_b: ggml::Tensor,
+    rs_ln_kv_w: ggml::Tensor, rs_ln_kv_b: ggml::Tensor,
+    rs_ln_post_w: ggml::Tensor, rs_ln_post_b: ggml::Tensor,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
@@ -120,6 +131,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "gemma3" { return Projector.Gemma3; }
     if name == "gemma4v" { return Projector.Gemma4v; }
     if name == "mlp" { return Projector.Mlp; }
+    if name == "resampler" { return Projector.Minicpmv; }
     if name == "idefics3" { return Projector.Idefics3; }
     if name == "internvl" { return Projector.Internvl; }
     if name == "lfm2" { return Projector.Lfm2; }
@@ -242,6 +254,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.max_tiles = max_tiles;
         },
         Lfm2 => load_hparams_lfm2(c, merge),
+        Minicpmv => {
+            // llava-uhd's own slicing (no pinpoints): the overview resized bicubic, the
+            // refined image padded on black; the queries by version unless the file says
+            c.n_merge = 1;
+            c.resize_algo = Resize.Bicubic;
+            c.max_slice_nums = key_u32(c, "clip.vision.max_slice_nums", false);
+            let vid = gguf::find_key(c.meta, "clip.minicpmv_version");
+            c.minicpmv_version = if vid >= 0 { gguf::get_val_i32(c.meta, vid) as i64 } else { 0 };
+            if c.minicpmv_version == 0 { c.minicpmv_version = 2; }
+            guard c.minicpmv_version >= 2 && c.minicpmv_version <= 6 else { abort(str("unsupported minicpmv version: ", c.minicpmv_version)); }
+            c.minicpmv_query_num = key_u32(c, "clip.minicpmv_query_num", false);
+            if c.minicpmv_query_num <= 0 { c.minicpmv_query_num = if c.minicpmv_version == 2 { 96 } else { 64 }; }
+        },
         Mlp => {
             // llava-uhd over the pinpoints, if any: the overview resized bicubic, the
             // refined image padded on black
@@ -357,6 +382,25 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         Gemma3 => {
             c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
             c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        Minicpmv => {
+            c.rs_query = get_tensor(c, "resampler.query", true);
+            c.mm_model_proj = get_tensor(c, "resampler.proj.weight", true);
+            c.rs_kv = get_tensor(c, "resampler.kv.weight", true);
+            c.rs_q_w = get_tensor(c, "resampler.attn.q.weight", true);
+            c.rs_k_w = get_tensor(c, "resampler.attn.k.weight", true);
+            c.rs_v_w = get_tensor(c, "resampler.attn.v.weight", true);
+            c.rs_q_b = get_tensor(c, "resampler.attn.q.bias", true);
+            c.rs_k_b = get_tensor(c, "resampler.attn.k.bias", true);
+            c.rs_v_b = get_tensor(c, "resampler.attn.v.bias", true);
+            c.rs_o_w = get_tensor(c, "resampler.attn.out.weight", true);
+            c.rs_o_b = get_tensor(c, "resampler.attn.out.bias", true);
+            c.rs_ln_q_w = get_tensor(c, "resampler.ln_q.weight", true);
+            c.rs_ln_q_b = get_tensor(c, "resampler.ln_q.bias", true);
+            c.rs_ln_kv_w = get_tensor(c, "resampler.ln_kv.weight", true);
+            c.rs_ln_kv_b = get_tensor(c, "resampler.ln_kv.bias", true);
+            c.rs_ln_post_w = get_tensor(c, "resampler.ln_post.weight", true);
+            c.rs_ln_post_b = get_tensor(c, "resampler.ln_post.bias", true);
         },
         Mlp => {
             c.mm_0_w = get_tensor(c, "mm.0.weight", true);
@@ -537,13 +581,14 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Gemma4v => ggml::ne(c.mm_input_proj_w, 1),
         Internvl => ggml::ne(c.mm_3_w, 1),
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
-        HunyuanVl => ggml::ne(c.mm_model_proj, 1),
+        HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
 
 fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
     if is_qwen_vl(c) { return n_output_tokens_x(c, nx) * n_output_tokens_y(c, ny); }
+    if c.proj == Projector.Minicpmv { return c.minicpmv_query_num; }
     if c.proj == Projector.HunyuanVl {
         // [BOI] each row's tokens and its newline [EOI]
         let ow = nx / c.patch_size / c.n_merge;
@@ -915,7 +960,8 @@ fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor
 struct GraphInputs { inp_raw: ggml::Tensor, positions: ggml::Tensor, emb: ggml::Tensor,
                      window_mask: ggml::Tensor, inv_window_idx: ggml::Tensor, window_idx: ggml::Tensor,
                      pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE,
-                     pos_embd: ggml::Tensor = ggml::NONE, patches: ggml::Tensor = ggml::NONE }
+                     pos_embd: ggml::Tensor = ggml::NONE, patches: ggml::Tensor = ggml::NONE,
+                     omega: ggml::Tensor = ggml::NONE }
 
 fn build_qwen_vl(g: G&, c: Clip&) -> GraphInputs {
     let ctx = g.ctx;
@@ -1118,6 +1164,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_gemma4v(g, c);
     } else if c.proj == Projector.Mlp {
         q = build_llava(g, c);
+    } else if c.proj == Projector.Minicpmv {
+        q = build_minicpmv(g, c);
     } else {
         q.inp_raw, q.emb = build_siglip(g, c);
     }
@@ -1170,6 +1218,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     }
     if q.positions.p != 0 && c.proj == Projector.Mlp {
         // set with the patches above
+    } else if q.positions.p != 0 && c.proj == Projector.Minicpmv {
+        minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
     } else if q.positions.p != 0 && c.proj == Projector.DotsOcr {
         // [row, column, row, column], the patches in raster order
         let pw = img.nx / c.patch_size;
@@ -1304,6 +1354,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
     }
     if c.proj == Projector.Mlp {
         preprocess_llava_uhd(c, img, out);
+        return;
+    }
+    if c.proj == Projector.Minicpmv {
+        preprocess_uhd_dynamic(c, img, out);
         return;
     }
     if c.proj == Projector.Lightonocr {
@@ -1895,4 +1949,176 @@ fn preprocess_llava_uhd(c: Clip&, img: ImageU8&, out: Preproc&) {
     }
     out.grid_x = w / sz;
     out.grid_y = h / sz;
+}
+
+// The graph of MiniCPM-V's encoder (mtmd_graph_minicpmv::build): the ViT with
+// learned positions by bucket, then the resampler: its queries attend over
+// the ViT's output projected and normed, the keys with 2D sincos positions
+// (pos_h, pos_w, omega: inputs), a norm and the projection.
+fn build_minicpmv(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    let n_pos = (g.nx / c.patch_size) * (g.ny / c.patch_size);
+    let n_embd_proj = n_mmproj_embd(c);
+    let omega = ggml::new_tensor_1d(ctx, ggml::TYPE_F32, n_embd_proj / 4);
+    ggml::set_name(omega, "omega");
+    ggml::set_input(omega);
+    let pos_h = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, 1, n_pos);
+    ggml::set_name(pos_h, "pos_h");
+    ggml::set_input(pos_h);
+    let pos_w = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, 1, n_pos);
+    ggml::set_name(pos_w, "pos_w");
+    ggml::set_input(pos_w);
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let learned = ggml::get_rows(ctx, c.pos_embd, positions);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, c.patch_size as i32, c.patch_size as i32, 0, 0, 1, 1);
+    inp = ggml::reshape_3d(ctx, inp, n_pos, c.n_embd, 1);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    let emb = build_vit(g, c, inp, n_pos, learned);
+    var q = c.rs_query;
+    var v = mm(c, ctx, c.rs_kv, emb);
+    q = build_norm(g, c, q, c.rs_ln_q_w, c.rs_ln_q_b, false);
+    v = build_norm(g, c, v, c.rs_ln_kv_w, c.rs_ln_kv_b, false);
+    // sincos: omega times each position, sin then cos, x then y
+    let omega_b = ggml::repeat_4d(ctx, omega, ggml::ne(omega, 0), n_pos, 1, 1);
+    let theta_x = ggml::mul(ctx, omega_b, pos_w);
+    let theta_y = ggml::mul(ctx, omega_b, pos_h);
+    let pe_x = ggml::concat(ctx, ggml::sin(ctx, theta_x), ggml::cos(ctx, theta_x), 0);
+    let pe_y = ggml::concat(ctx, ggml::sin(ctx, theta_y), ggml::cos(ctx, theta_y), 0);
+    let k = ggml::add(ctx, v, ggml::concat(ctx, pe_x, pe_y, 0));
+    let d_head = 128;
+    let n_head = n_embd_proj / d_head;
+    var qq = ggml::add(ctx, mm(c, ctx, c.rs_q_w, q), c.rs_q_b);
+    var kk = ggml::add(ctx, mm(c, ctx, c.rs_k_w, k), c.rs_k_b);
+    var vv = ggml::add(ctx, mm(c, ctx, c.rs_v_w, v), c.rs_v_b);
+    qq = ggml::reshape_3d(ctx, qq, d_head, n_head, c.minicpmv_query_num);
+    kk = ggml::reshape_3d(ctx, kk, d_head, n_head, n_pos);
+    vv = ggml::reshape_3d(ctx, vv, d_head, n_head, n_pos);
+    let rs = ClipLayer { o_w: c.rs_o_w, o_b: c.rs_o_b, .. };
+    var cur = build_attn(g, c, rs, qq, kk, vv, 1.0 / sqrt(d_head as f32));
+    cur = build_norm(g, c, cur, c.rs_ln_post_w, c.rs_ln_post_b, false);
+    cur = mm(c, ctx, c.mm_model_proj, cur);
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE, pos_h: pos_h, pos_w: pos_w, omega: omega };
+}
+
+// MiniCPM-V's inputs (mtmd_subcontext's): the ViT's positions by bucket of
+// 70 a side, each patch's row and column as floats, and omega.
+fn minicpmv_inputs(c: Clip&, pw: i64, ph: i64, q: GraphInputs&) {
+    var positions: i32[>..] = [];
+    for i in ph {
+        for j in pw {
+            let bh = floor(70.0 * i as f64 / ph as f64) as i64;
+            let bw = floor(70.0 * j as f64 / pw as f64) as i64;
+            positions.push((bh * 70 + bw) as i32);
+        }
+    }
+    ggml::backend_set_i32(q.positions, positions);
+    var ph_data: f32[>..] = [];
+    var pw_data: f32[>..] = [];
+    for i in pw * ph {
+        ph_data.push((i / pw) as f32);
+        pw_data.push((i % pw) as f32);
+    }
+    ggml::backend_set_f32(q.pos_h, ph_data);
+    ggml::backend_set_f32(q.pos_w, pw_data);
+    let n4 = n_mmproj_embd(c) / 4;
+    var omega: f32[>..] = [];
+    let base: f32 = 10000.0;
+    for i in n4 { omega.push(1.0 / pow(base, i as f32 / n4 as f32)); }
+    ggml::backend_set_f32(q.omega, omega);
+}
+
+// llava-uhd's ensure_divide: length rounded (std::round) to a multiple of patch, at least one.
+fn ensure_divide(length: i64, patch: i64) -> i64 { max((round(length as f64 / patch as f64) as i64) * patch, patch) }
+
+// get_best_resize: the image scaled to about scale_resolution squared (when
+// larger, or always with allow_upscale), each edge to a multiple of patch,
+// the long edge cut to llava-uhd's bound of the pixels.
+fn get_best_resize(w_in: i64, h_in: i64, scale_resolution: i64, patch: i64, allow_upscale: bool) -> i64, i64 {
+    var w = w_in;
+    var h = h_in;
+    if w * h > scale_resolution * scale_resolution || allow_upscale {
+        let r: f32 = w as f32 / h as f32;
+        h = (scale_resolution as f32 / sqrt(r)) as i64;
+        w = (h as f32 * r) as i64;
+    }
+    let max_pixels = scale_resolution * scale_resolution / 3 * 4 + patch * patch;
+    return limit_long_edge(ensure_divide(w, patch), ensure_divide(h, patch), patch, max_pixels);
+}
+
+// get_best_grid: of the grids of multiple - 1 to multiple + 1 slices (but
+// one, at most max_slice_nums), the one whose ratio's log is closest to the image's.
+fn get_best_grid(max_slice_nums: i64, multiple: i64, log_ratio: f32) -> i64, i64 {
+    var best_w = 1;
+    var best_h = 1;
+    var min_error: f32 = 1.0 / 0.0;
+    for n in [multiple - 1, multiple, multiple + 1] {
+        guard n != 1 && n <= max_slice_nums else { continue; }
+        for m in 1..n + 1 {
+            guard n % m == 0 else { continue; }
+            let error: f32 = abs(log_ratio as f64 - log(m as f64 / (n / m) as f64)) as f32;
+            if error < min_error {
+                best_w = m;
+                best_h = n / m;
+                min_error = error;
+            }
+        }
+    }
+    return best_w, best_h;
+}
+
+// llava-uhd's slicing without pinpoints (MiniCPM-V): a small image's
+// overview a tile resized; a larger one's at get_best_resize's size, and the
+// image refined to the best grid (get_refine_size), padded on black, and
+// cut into its slices, row after row.
+fn preprocess_uhd_dynamic(c: Clip&, img: ImageU8&, out: Preproc&) {
+    let sz = c.image_size;
+    let patch = c.patch_size;
+    var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
+    out.has_overview = true;
+    guard img.nx > sz || img.ny > sz else {
+        resize_image(img, sz, sz, c.resize_algo, overview);
+        to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
+        return;
+    }
+    let ow, oh = get_best_resize(img.nx, img.ny, sz, patch, false);
+    resize_image(img, ow, oh, c.resize_algo, overview);
+    to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
+    let max_slices = if c.max_slice_nums > 0 { c.max_slice_nums } else { 9 };
+    let log_ratio: f32 = log(img.nx as f32 / img.ny as f32 as f64) as f32;
+    let ratio: f32 = (img.nx * img.ny) as f32 / (sz * sz) as f32;
+    let multiple = min(ceil(ratio) as i64, max_slices);
+    let gw, gh = get_best_grid(max_slices, multiple, log_ratio);
+    // get_refine_size: each slice to get_best_resize's size, upscaled if need be
+    let sw, sh = get_best_resize(ensure_divide(img.nx, gw) / gw, ensure_divide(img.ny, gh) / gh, sz, patch, true);
+    let rw = sw * gw;
+    let rh = sh * gh;
+    var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
+    resize_image_padded(img, rw, rh, c.resize_algo, refined);
+    let cell_w = rw / gw;
+    let cell_h = rh / gh;
+    var y = 0;
+    var ic = 0;
+    while y < rh && ic < gh {
+        var x = 0;
+        var jc = 0;
+        while x < rw && jc < gw {
+            var s = ImageU8 { nx: 0, ny: 0, buf: [] };
+            crop_image(refined, x, y, cell_w, cell_h, s);
+            add_slice(c, s, out);
+            x += cell_w;
+            jc++;
+        }
+        y += cell_h;
+        ic++;
+    }
+    out.grid_x = gw;
+    out.grid_y = gh;
 }

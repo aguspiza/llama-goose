@@ -2464,6 +2464,28 @@ from the cache and `multimodal_data` give llama-server's bytes,
 `scripts/compare-server.py` 40 of 42 the same (the two `/models`) and
 `scripts/compare-reuse.py` all.
 
+MiniCPM-V's resampler (2.6; 2.5's tokens too, unchecked): a SigLIP ViT with
+its learned positions picked by bucket (70 a side), then the resampler: the
+file's queries attend (heads of 128) over the ViT's output projected and
+normed, the keys with 2D sincos positions of each patch's row and column,
+then a norm and the projection, 64 tokens a slice. An image larger than a
+tile (448) gets an overview at about a tile's area (multiples of 14) and is
+refined to the grid of up to 9 slices whose ratio's log is closest to its
+own (llava-uhd's `get_best_grid`, `get_refine_size`), padded on black and
+cut; `<image>` the overview `</image>`, then `<slice>` each slice
+`</slice>`, a newline between rows. With MiniCPM-V 2.6 (Q2_K, the mmproj
+F16), 48 tokens greedy: the same text as llama-mtmd-cli on the jpeg of
+llama.cpp's tests (2x1 slices of 364x560) at `-t 4` and `-t 8`, `-fa off`
+and `--jinja`, on a 128x128 png (the overview stretched to a tile), a
+550x368 jpg and a 2875x1500 png. In the server, the chat, its follow-up from
+the cache and `multimodal_data` give llama-server's bytes, and
+`scripts/compare-server.py` with `--cache-ram 0` 40 of 42 the same (the
+two `/models`), `scripts/compare-reuse.py` all. With the RAM prompt cache
+two more differ: llama-server takes a prompt with an image back from it
+(221 of 222 tokens cached, the last one decoded alone) where the port's,
+which keeps no prompt with images, decodes 208, and the last bits of the
+logits change, which a Q2_K model turns into another word.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

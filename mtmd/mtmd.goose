@@ -161,6 +161,29 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text("<|image_end|>", true);
         return;
     }
+    if c.proj == Projector.Minicpmv {
+        // <image> the overview </image>; then 2.6's <slice> each slice </slice>, or
+        // 2.5's <slice> <image> each slice </image> ... </slice>; "\n" between rows
+        add_token(lookup_token("<image>"));
+        add_image(c, pp.overview);
+        add_token(lookup_token("</image>"));
+        guard pp.n_slices > 0 else { return; }
+        let v25 = c.minicpmv_version == 2;
+        if v25 { add_token(lookup_token("<slice>")); }
+        for y in pp.grid_y {
+            for x in pp.grid_x {
+                add_token(lookup_token(if v25 { "<image>" } else { "<slice>" }));
+                let i = y * pp.grid_x + x;
+                var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+                f.buf.append(pp.slices[i * n..(i + 1) * n]);
+                add_image(c, f);
+                add_token(lookup_token(if v25 { "</image>" } else { "</slice>" }));
+            }
+            if y != pp.grid_y - 1 { add_token(lookup_token("\n")); }
+        }
+        if v25 { add_token(lookup_token("</slice>")); }
+        return;
+    }
     if c.proj == Projector.Mlp {
         // llava-uhd: the slices, row after row, then the overview, no tokens around
         for i in pp.n_slices {

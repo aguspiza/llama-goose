@@ -111,6 +111,8 @@ extern fn dsv4_hc_post(ctx: Ctx, x: Tensor, residual: Tensor, post: Tensor, comb
 extern fn dsv4_hc_pre_gated(ctx: Ctx, x: Tensor, gate: Tensor, scale: f32) -> Tensor = "ggml_dsv4_hc_pre_gated";
 extern fn gelu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu";
 extern fn gelu_erf(ctx: Ctx, a: Tensor) -> Tensor = "ggml_gelu_erf";
+extern fn sin(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sin";
+extern fn cos(ctx: Ctx, a: Tensor) -> Tensor = "ggml_cos";
 extern fn geglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_geglu_split";
 extern fn geglu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_geglu";
 extern fn geglu_erf(ctx: Ctx, a: Tensor) -> Tensor = "ggml_geglu_erf";
