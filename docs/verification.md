@@ -2338,6 +2338,23 @@ llama-mtmd-cli at `-t 4` and `-t 8`, `-fa off` at both, and `--jinja`; in
 the server, a chat with the image, its follow-up from the cache and
 `multimodal_data` with `n_probs` give llama-server's bytes.
 
+InternVL: a ViT with a CLS token before the patches (dropped after it) and
+each layer's attention and FFN outputs scaled (`ls1`, `ls2`), the pixel
+shuffle, and a projector of a norm (eps 1e-5) and a GELU MLP. An image
+larger than a tile (448) is resized into the candidate of 1 to 12 tiles
+that keeps most of its pixels and wastes least (llava-uhd's
+`select_best_resolution`, padded keeping its ratio) and cut into tiles;
+the tiles, then the overview, each 256 tokens between `<img>` and `</img>`.
+llama-mtmd-cli encodes the tiles in one batch, the port one by one: the
+same embeddings. With InternVL3 1B (Q8_0, the mmproj Q8_0), 48 tokens
+greedy: the same text as llama-mtmd-cli on the jpeg of llama.cpp's tests
+(2x2 tiles) at `-t 4` and `-t 8`, `-fa off` and `--jinja`, on a 128x128
+png (the overview alone) and on a 2875x1500 one (more tiles); in the
+server, a chat with the image, its follow-up from the cache and
+`multimodal_data` with `n_probs` give llama-server's bytes,
+`scripts/compare-server.py` with the image 40 of 42 the same (the two
+`/models`, video, as for the others) and `scripts/compare-reuse.py` all.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

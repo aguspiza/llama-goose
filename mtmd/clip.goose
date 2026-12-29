@@ -1,9 +1,9 @@
 // A vision encoder (an mmproj file): its hyperparameters and weights, the
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
-// projectors of gemma3 and idefics3 (SmolVLM), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
+// projectors of gemma3 and idefics3 (SmolVLM), InternVL's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
-// port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp
+// port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
 import std;
 import math;
@@ -15,7 +15,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Idefics3, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Idefics3, Internvl, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -33,6 +33,7 @@ struct ClipLayer {
     ds_norm_w: ggml::Tensor, ds_norm_b: ggml::Tensor,   // qwen3vl's deepstack, in some layers
     ds_fc1_w: ggml::Tensor, ds_fc1_b: ggml::Tensor,
     ds_fc2_w: ggml::Tensor, ds_fc2_b: ggml::Tensor,
+    ls_1_w: ggml::Tensor, ls_2_w: ggml::Tensor,         // internvl: the attention's and the FFN's output scaled
 }
 
 struct Clip {
@@ -75,6 +76,10 @@ struct Clip {
     image_max_pixels: i64,
     n_wa_pattern: i64,                      // qwen2.5-vl: every n_wa_pattern-th layer attends to the whole
                                             // image, the others within windows
+    class_embd: ggml::Tensor,               // internvl: the CLS token before the patches
+    mm_3_w: ggml::Tensor, mm_3_b: ggml::Tensor,   // internvl's projector: norm (mm_0), up (mm_1), down (mm_3)
+    min_tiles: i64,                         // internvl: the bounds of the tiles an image is sliced to
+    max_tiles: i64,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
@@ -84,6 +89,7 @@ struct Clip {
 fn projector_of(name: const u8[:]) -> Projector {
     if name == "gemma3" { return Projector.Gemma3; }
     if name == "idefics3" { return Projector.Idefics3; }
+    if name == "internvl" { return Projector.Internvl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
@@ -169,6 +175,18 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.resize_algo = Resize.Bilinear;
         },
         Qwen2vl, Qwen25vl, Qwen3vl => load_hparams_qwen_vl(c),
+        Internvl => {
+            // llava-uhd's slicing over the tiles' sizes (older files have no bounds)
+            c.n_merge = merge;
+            c.resize_algo = Resize.Bicubic;
+            var min_tiles = key_u32(c, "clip.vision.preproc_min_tiles", false);
+            var max_tiles = key_u32(c, "clip.vision.preproc_max_tiles", false);
+            if gguf::find_key(c.meta, "clip.vision.preproc_min_tiles") < 0 { min_tiles = 1; }
+            if gguf::find_key(c.meta, "clip.vision.preproc_max_tiles") < 0 { max_tiles = 12; }
+            guard min_tiles <= max_tiles else { abort("load_hparams: preproc_min_tiles > preproc_max_tiles"); }
+            c.min_tiles = min_tiles;
+            c.max_tiles = max_tiles;
+        },
         _ => {
             c.n_merge = merge;
             c.resize_algo = Resize.Lanczos;
@@ -184,6 +202,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     c.patch_embd = get_tensor(c, "v.patch_embd.weight", true);
     c.patch_embd_1 = get_tensor(c, "v.patch_embd.weight.1");
     c.pos_embd = get_tensor(c, "v.position_embd.weight");
+    c.class_embd = get_tensor(c, "v.class_embd");
     c.layers.clear();
     for il in c.n_layer {
         var ly = ClipLayer {
@@ -200,6 +219,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             ds_norm_w: get_tensor(c, str("v.deepstack.", il, ".norm.weight")), ds_norm_b: get_tensor(c, str("v.deepstack.", il, ".norm.bias")),
             ds_fc1_w: get_tensor(c, str("v.deepstack.", il, ".fc1.weight")), ds_fc1_b: get_tensor(c, str("v.deepstack.", il, ".fc1.bias")),
             ds_fc2_w: get_tensor(c, str("v.deepstack.", il, ".fc2.weight")), ds_fc2_b: get_tensor(c, str("v.deepstack.", il, ".fc2.bias")),
+            ls_1_w: layer_tensor(c, il, "ls1", "weight"), ls_2_w: layer_tensor(c, il, "ls2", "weight"),
         };
         let fused = c.proj == Projector.Qwen3vl && ly.qkv_w.p != 0;
         guard fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
@@ -220,6 +240,14 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         Gemma3 => {
             c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
             c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        Internvl => {
+            c.mm_0_w = get_tensor(c, "mm.model.mlp.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.model.mlp.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.model.mlp.1.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.model.mlp.1.bias", true);
+            c.mm_3_w = get_tensor(c, "mm.model.mlp.3.weight", true);
+            c.mm_3_b = get_tensor(c, "mm.model.mlp.3.bias", true);
         },
         _ => {
             c.mm_0_w = get_tensor(c, "mm.0.weight", true);
@@ -302,6 +330,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
     return match c.proj {
         Idefics3 => ggml::ne(c.mm_fc_w, 1),
         Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
+        Internvl => ggml::ne(c.mm_3_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -420,10 +449,12 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64) -> ggml::Tensor 
         k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, 1);
         v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, 1);
         cur = build_attn(g, c, ly, q, k, v, kq_scale);
+        if ly.ls_1_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_1_w); }
         cur = ggml::add(ctx, cur, inpL);
         inpL = cur;
         cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, false);
         cur = build_ffn(g, c, cur, ly);
+        if ly.ls_2_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_2_w); }
         cur = ggml::add(ctx, inpL, cur);
         inpL = cur;
     }
@@ -470,6 +501,27 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
     inp = ggml::reshape_3d(ctx, inp, n_patches, c.n_embd, 1);
     inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
     if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    if c.proj == Projector.Internvl {
+        // mtmd_graph_internvl::build: the CLS token first, dropped after the
+        // ViT; the pixel shuffle; the projector's norm (eps 1e-5) and MLP
+        let cls = ggml::repeat_4d(ctx, c.class_embd, ggml::ne(c.class_embd, 0), 1, 1, 1);
+        inp = ggml::concat(ctx, cls, inp, 1);
+        var cur = build_vit(g, c, inp, n_patches + 1);
+        cur = ggml::view_3d(ctx, cur, c.n_embd, n_patches, 1, ggml::nb(cur, 1), ggml::nb(cur, 1) * (n_patches + 1), ggml::nb(cur, 1));
+        cur = ggml::cont(ctx, cur);
+        let sf = c.n_merge;
+        guard sf > 0 else { abort("internvl: scale_factor must be > 0"); }
+        cur = ggml::reshape_4d(ctx, cur, c.n_embd * sf, n_py / sf, n_px, 1);
+        cur = ggml::permute(ctx, cur, 0, 2, 1, 3);
+        cur = ggml::cont_4d(ctx, cur, c.n_embd * sf * sf, n_py / sf, n_px / sf, 1);
+        cur = ggml::permute(ctx, cur, 0, 2, 1, 3);
+        cur = ggml::cont_3d(ctx, cur, c.n_embd * sf * sf, ggml::ne(cur, 1) * ggml::ne(cur, 2), ggml::ne(cur, 3));
+        cur = ggml::norm(ctx, cur, 1e-5);
+        cur = ggml::add(ctx, ggml::mul(ctx, cur, c.mm_0_w), c.mm_0_b);
+        cur = build_mlp(g, cur, c.mm_1_w, c.mm_1_b, c.mm_3_w, c.mm_3_b);
+        ggml::build_forward_expand(g.gf, cur);
+        return inp_raw, cur;
+    }
     var cur = build_vit(g, c, inp, n_patches);
     if c.proj == Projector.Gemma3 {
         guard n_px == n_py else { abort("gemma3: the image must be square"); }
@@ -845,6 +897,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
+    if c.proj == Projector.Internvl {
+        preprocess_internvl(c, img, out);
+        return;
+    }
     // mtmd_image_preprocessor_idefics3
     var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
     var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
@@ -888,4 +944,65 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
             add_slice(c, s, out);
         }
     }
+}
+
+// llava-uhd's select_best_resolution over set_internvl_dhr_res_candidates'
+// sizes (a by b tiles, a and b from min_tiles to max_tiles, a * b within
+// them, in that order): the candidate that keeps most of the image's pixels,
+// resized into it keeping its ratio, then wastes least.
+fn select_best_resolution(c: Clip&, nx: i64, ny: i64) -> i64, i64 {
+    var best_w = 0;
+    var best_h = 0;
+    var min_wasted = (1 << 31) - 1;
+    var max_effective = 0;
+    for a in c.min_tiles..c.max_tiles + 1 {
+        let b_lo = max((c.min_tiles + a - 1) / a, c.min_tiles);
+        let b_hi = min(c.max_tiles / a, c.max_tiles);
+        for b in b_lo..b_hi + 1 {
+            let cw = a * c.image_size;
+            let ch = b * c.image_size;
+            let scale = min(cw as f32 / nx, ch as f32 / ny);
+            let tw = (nx * scale) as i64;
+            let th = (ny * scale) as i64;
+            let effective = min(tw * th, nx * ny);
+            let wasted = cw * ch - effective;
+            if effective > max_effective || (effective == max_effective && wasted < min_wasted) {
+                max_effective = effective;
+                min_wasted = wasted;
+                best_w = cw;
+                best_h = ch;
+            }
+        }
+    }
+    return best_w, best_h;
+}
+
+// mtmd_image_preprocessor_internvl: an image larger than a tile resized
+// into the best candidate (padded, keeping its ratio) and cut into tiles,
+// row after row; the overview, the whole image resized to a tile, last.
+fn preprocess_internvl(c: Clip&, img: ImageU8&, out: Preproc&) {
+    guard c.min_tiles >= 1 else { abort("internvl: no resolution candidates"); }
+    let sz = c.image_size;
+    if img.nx > sz || img.ny > sz {
+        let w, h = select_best_resolution(c, img.nx, img.ny);
+        var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image_padded(img, w, h, c.resize_algo, refined);
+        out.grid_x = w / sz;
+        out.grid_y = h / sz;
+        var y = 0;
+        while y < h {
+            var x = 0;
+            while x < w {
+                var s = ImageU8 { nx: 0, ny: 0, buf: [] };
+                crop_image(refined, x, y, min(sz, w - x), min(sz, h - y), s);
+                add_slice(c, s, out);
+                x += sz;
+            }
+            y += sz;
+        }
+    }
+    var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
+    resize_image(img, sz, sz, c.resize_algo, overview);
+    out.has_overview = true;
+    to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
 }

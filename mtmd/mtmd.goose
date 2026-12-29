@@ -108,6 +108,18 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
         return;
     }
+    if c.proj == Projector.Internvl {
+        // <img> the slices, row after row, then the overview </img>
+        add_text("<img>", true);
+        for i in pp.n_slices {
+            var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+            f.buf.append(pp.slices[i * n..(i + 1) * n]);
+            add_image(c, f);
+        }
+        add_image(c, pp.overview);
+        add_text("</img>", true);
+        return;
+    }
     // idefics3: the slices first, row after row, each after its row and
     // column, a new line between rows; then the overview
     for y in pp.grid_y {
