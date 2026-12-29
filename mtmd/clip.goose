@@ -1,7 +1,7 @@
 // A vision encoder (an mmproj file): its hyperparameters and weights, the
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
-// projectors of gemma3 and idefics3 (SmolVLM), InternVL's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
+// projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
@@ -15,7 +15,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Idefics3, Internvl, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Idefics3, Internvl, Lfm2, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -78,8 +78,13 @@ struct Clip {
                                             // image, the others within windows
     class_embd: ggml::Tensor,               // internvl: the CLS token before the patches
     mm_3_w: ggml::Tensor, mm_3_b: ggml::Tensor,   // internvl's projector: norm (mm_0), up (mm_1), down (mm_3)
-    min_tiles: i64,                         // internvl: the bounds of the tiles an image is sliced to
+    min_tiles: i64,                         // internvl, lfm2: the bounds of the tiles an image is sliced to
     max_tiles: i64,
+    resize_torch: bool,                     // lfm2: resized with torchvision's weights
+    tile_size: i64,                         // lfm2: a tile's side, and how far past image_max_pixels
+    max_pixels_tolerance: f32,              // an image may go before it is tiled
+    mm_input_norm_w: ggml::Tensor, mm_input_norm_b: ggml::Tensor,   // lfm2's projector: norm, mm_1, GELU, mm_2
+    mm_2_w: ggml::Tensor, mm_2_b: ggml::Tensor,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
@@ -90,6 +95,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "gemma3" { return Projector.Gemma3; }
     if name == "idefics3" { return Projector.Idefics3; }
     if name == "internvl" { return Projector.Internvl; }
+    if name == "lfm2" { return Projector.Lfm2; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
@@ -187,6 +193,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.min_tiles = min_tiles;
             c.max_tiles = max_tiles;
         },
+        Lfm2 => load_hparams_lfm2(c, merge),
         _ => {
             c.n_merge = merge;
             c.resize_algo = Resize.Lanczos;
@@ -240,6 +247,14 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         Gemma3 => {
             c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
             c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        Lfm2 => {
+            c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight");
+            c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias");
+            c.mm_1_w = get_tensor(c, "mm.1.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.1.bias", true);
+            c.mm_2_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_2_b = get_tensor(c, "mm.2.bias", true);
         },
         Internvl => {
             c.mm_0_w = get_tensor(c, "mm.model.mlp.0.weight", true);
@@ -297,6 +312,32 @@ fn load_hparams_qwen_vl(c: Clip&) {
     c.n_wa_pattern = key_u32(c, "clip.vision.n_wa_pattern", c.proj == Projector.Qwen25vl);
 }
 
+// LFM2-VL's hyperparameters: the resizing (torchvision's bilinear for older
+// files), the tiles (2 to 10 of 512 unless the file says) and the bounds of
+// the pixels, 64 to 256 tokens (set_limit_image_tokens).
+fn load_hparams_lfm2(c: Clip&, merge: i64) {
+    var algo: u8[>..] = [];
+    let id = gguf::find_key(c.meta, "clip.vision.image_resize_algo");
+    if id >= 0 { gguf::get_val_str(c.meta, id, algo); } else { algo.append("bilinear"); }
+    if algo == "bilinear" { c.resize_algo = Resize.Bilinear; c.resize_torch = true; }
+    else if algo == "bicubic" { c.resize_algo = Resize.Bicubic; c.resize_torch = true; }
+    else if algo == "lanczos" { c.resize_algo = Resize.Lanczos; }
+    else { abort(str("load_hparams: unsupported image resize algo: ", algo)); }
+    c.n_merge = merge;
+    c.min_tiles = 2;
+    c.max_tiles = 10;
+    c.tile_size = 512;
+    c.max_pixels_tolerance = 2.0;
+    if gguf::find_key(c.meta, "clip.vision.preproc_min_tiles") >= 0 { c.min_tiles = key_u32(c, "clip.vision.preproc_min_tiles"); }
+    if gguf::find_key(c.meta, "clip.vision.preproc_max_tiles") >= 0 { c.max_tiles = key_u32(c, "clip.vision.preproc_max_tiles"); }
+    if gguf::find_key(c.meta, "clip.vision.preproc_tile_size") >= 0 { c.tile_size = key_u32(c, "clip.vision.preproc_tile_size"); }
+    if gguf::find_key(c.meta, "clip.vision.preproc_max_pixels_tolerance") >= 0 { c.max_pixels_tolerance = key_f32(c, "clip.vision.preproc_max_pixels_tolerance"); }
+    guard c.min_tiles >= 1 && c.min_tiles <= c.max_tiles else { abort("load_hparams: lfm2's tile bounds"); }
+    let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+    c.image_min_pixels = 64 * area;
+    c.image_max_pixels = 256 * area;
+}
+
 // Qwen2.5-VL's attention windows: 112 pixels a side (attn_window_size, which
 // its mmproj does not set), in merged tokens.
 let QWEN25VL_WINDOW = 112;
@@ -331,6 +372,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Idefics3 => ggml::ne(c.mm_fc_w, 1),
         Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
         Internvl => ggml::ne(c.mm_3_w, 1),
+        Lfm2 => ggml::ne(c.mm_2_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -426,14 +468,14 @@ fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::
     return cur;
 }
 
-// The vision transformer (build_vit): inp [n_embd, n_pos], learned
-// positions added; the output [n_embd, n_pos].
-fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64) -> ggml::Tensor {
+// The vision transformer (build_vit): inp [n_embd, n_pos], the learned
+// positions pos_embd, if any, added; the output [n_embd, n_pos].
+fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::Tensor) -> ggml::Tensor {
     let ctx = g.ctx;
     let d_head = c.n_embd / c.n_head;
     let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
     var inp = inp_in;
-    if c.pos_embd.p != 0 { inp = ggml::add(ctx, inp, c.pos_embd); }
+    if pos_embd.p != 0 { inp = ggml::add(ctx, inp, pos_embd); }
     inp = ggml::reshape_2d(ctx, inp, c.n_embd, n_pos);
     var inpL = inp;
     if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, false); }
@@ -463,6 +505,21 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64) -> ggml::Tensor 
 }
 
 fn align_to(x: i64, n: i64) -> i64 { (x + n - 1) / n * n }
+
+// The learned positions, a square grid, resized to the image's patches,
+// bilinear with antialiasing (resize_position_embeddings).
+fn resize_pos_embd(g: G&, c: Clip&) -> ggml::Tensor {
+    let ctx = g.ctx;
+    let height = g.ny / c.patch_size;
+    let width = g.nx / c.patch_size;
+    let n_side = sqrt(ggml::ne(c.pos_embd, 1) as f64) as i64;
+    guard height != n_side || width != n_side else { return c.pos_embd; }
+    var pe = ggml::reshape_3d(ctx, c.pos_embd, c.n_embd, n_side, n_side);
+    pe = ggml::permute(ctx, pe, 2, 0, 1, 3);
+    pe = ggml::interpolate(ctx, pe, width, height, c.n_embd, 1, ggml::SCALE_MODE_BILINEAR | ggml::SCALE_FLAG_ANTIALIAS);
+    pe = ggml::permute(ctx, pe, 1, 2, 0, 3);
+    return ggml::cont_2d(ctx, pe, c.n_embd, width * height);
+}
 
 // The pixel shuffle (build_patch_merge_permute): each scale x scale block of
 // patches into one, its embeddings side by side.
@@ -506,7 +563,7 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
         // ViT; the pixel shuffle; the projector's norm (eps 1e-5) and MLP
         let cls = ggml::repeat_4d(ctx, c.class_embd, ggml::ne(c.class_embd, 0), 1, 1, 1);
         inp = ggml::concat(ctx, cls, inp, 1);
-        var cur = build_vit(g, c, inp, n_patches + 1);
+        var cur = build_vit(g, c, inp, n_patches + 1, c.pos_embd);
         cur = ggml::view_3d(ctx, cur, c.n_embd, n_patches, 1, ggml::nb(cur, 1), ggml::nb(cur, 1) * (n_patches + 1), ggml::nb(cur, 1));
         cur = ggml::cont(ctx, cur);
         let sf = c.n_merge;
@@ -522,7 +579,16 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
         ggml::build_forward_expand(g.gf, cur);
         return inp_raw, cur;
     }
-    var cur = build_vit(g, c, inp, n_patches);
+    var cur = build_vit(g, c, inp, n_patches, if c.proj == Projector.Lfm2 { resize_pos_embd(g, c) } else { c.pos_embd });
+    if c.proj == Projector.Lfm2 {
+        // the pixel unshuffle, the optional norm (nn.LayerNorm's eps), the MLP
+        cur = build_patch_merge_permute(g, c, cur, c.n_merge);
+        if c.mm_input_norm_w.p != 0 { cur = ggml::mul(ctx, ggml::norm(ctx, cur, 1e-5), c.mm_input_norm_w); }
+        if c.mm_input_norm_b.p != 0 { cur = ggml::add(ctx, cur, c.mm_input_norm_b); }
+        cur = build_mlp(g, cur, c.mm_1_w, c.mm_1_b, c.mm_2_w, c.mm_2_b);
+        ggml::build_forward_expand(g.gf, cur);
+        return inp_raw, cur;
+    }
     if c.proj == Projector.Gemma3 {
         guard n_px == n_py else { abort("gemma3: the image must be square"); }
         let k = c.n_merge as i32;
@@ -901,6 +967,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         preprocess_internvl(c, img, out);
         return;
     }
+    if c.proj == Projector.Lfm2 {
+        preprocess_lfm2(c, img, out);
+        return;
+    }
     // mtmd_image_preprocessor_idefics3
     var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
     var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
@@ -1003,6 +1073,137 @@ fn preprocess_internvl(c: Clip&, img: ImageU8&, out: Preproc&) {
     }
     var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
     resize_image(img, sz, sz, c.resize_algo, overview);
+    out.has_overview = true;
+    to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
+}
+
+// std::nearbyint of a double: to the nearest integer, a half to the even one.
+fn nearbyint(x: f64) -> f64 {
+    let r = floor(x);
+    let d = x - r;
+    return if d > 0.5 { r + 1.0 } else if d < 0.5 { r } else if (r as i64) % 2 == 0 { r } else { r + 1.0 };
+}
+
+// img_tool::limit_long_edge: the long edge cut so that the image fits max_pixels.
+fn limit_long_edge(w: i64, h: i64, align: i64, max_pixels: i64) -> i64, i64 {
+    guard w * h > max_pixels else { return w, h; }
+    if w > h { return max(align, max_pixels / h / align * align), h; }
+    return w, max(align, max_pixels / w / align * align);
+}
+
+// Lfm2VlImageProcessor.smart_resize: each edge to a multiple of the merged
+// patch, in doubles with Python's rounding, scaled into the pixels' bounds.
+fn lfm2_smart_resize(c: Clip&, nx: i64, ny: i64) -> i64, i64 {
+    let align = c.patch_size * c.n_merge;
+    let height: f64 = ny;
+    let width: f64 = nx;
+    var h = max(align, (nearbyint(height / align) as i64) * align);
+    var w = max(align, (nearbyint(width / align) as i64) * align);
+    if (h * w) as f64 > c.image_max_pixels as f64 {
+        let beta = sqrt(height * width / c.image_max_pixels);
+        h = max(align, (floor(height / beta / align) as i64) * align);
+        w = max(align, (floor(width / beta / align) as i64) * align);
+    } else if (h * w) as f64 < c.image_min_pixels as f64 {
+        let beta = sqrt(c.image_min_pixels / (height * width));
+        h = (ceil(height * beta / align) as i64) * align;
+        w = (ceil(width * beta / align) as i64) * align;
+    }
+    return limit_long_edge(w, h, align, c.image_max_pixels);
+}
+
+// should_tile: the image, rounded to merged patches, larger than the bound
+// of the pixels by more than the tolerance.
+fn lfm2_should_tile(c: Clip&, nx: i64, ny: i64) -> bool {
+    let align = c.patch_size * c.n_merge;
+    let h = max(c.patch_size, (nearbyint(ny as f32 as f64 / align) as i64) * align);
+    let w = max(c.patch_size, (nearbyint(nx as f32 as f64 / align) as i64) * align);
+    return c.max_tiles > 1 && h as f64 * w as f64 > c.image_max_pixels as f64 * c.max_pixels_tolerance;
+}
+
+// get_grid_layout: of the grids of min_tiles to max_tiles tiles, by number
+// of tiles (get_target_ratios), the one whose ratio is closest to the
+// image's; on a tie, the later one if the image covers half of it
+// (find_closest_aspect_ratio). The grids of one number of tiles keep their
+// order (a stable sort: std::sort's order among them matters only on such a tie).
+fn lfm2_grid(c: Clip&, nx: i64, ny: i64) -> i64, i64 {
+    var ratios: i64[>..] = [];   // width, height pairs
+    for n in c.min_tiles..c.max_tiles + 1 {
+        for w in 1..n + 1 {
+            for h in 1..n + 1 {
+                guard w * h >= c.min_tiles && w * h <= c.max_tiles else { continue; }
+                var found = false;
+                var i = 0;
+                while i < ratios.len {
+                    if ratios[i] == w && ratios[i + 1] == h { found = true; }
+                    i += 2;
+                }
+                if !found { ratios.push(w); ratios.push(h); }
+            }
+        }
+    }
+    // insertion sort by area, stable
+    var i = 2;
+    while i < ratios.len {
+        let w = ratios[i];
+        let h = ratios[i + 1];
+        var j = i;
+        while j >= 2 && ratios[j - 2] * ratios[j - 1] > w * h {
+            ratios[j] = ratios[j - 2];
+            ratios[j + 1] = ratios[j - 1];
+            j -= 2;
+        }
+        ratios[j] = w;
+        ratios[j + 1] = h;
+        i += 2;
+    }
+    let aspect: f64 = nx as f64 / ny;
+    let area: f64 = nx as f64 * ny;
+    var best_diff = 1.7976931348623157e308;
+    var best_w = 1;
+    var best_h = 1;
+    var k = 0;
+    while k < ratios.len {
+        let rw = ratios[k];
+        let rh = ratios[k + 1];
+        let diff = abs(aspect - rw as f64 / rh);
+        if diff < best_diff {
+            best_diff = diff;
+            best_w = rw;
+            best_h = rh;
+        } else if diff == best_diff {
+            let target_area = (c.tile_size * c.tile_size * rw * rh) as f64;
+            if area > 0.5 * target_area { best_w = rw; best_h = rh; }
+        }
+        k += 2;
+    }
+    return best_w, best_h;
+}
+
+// mtmd_image_preprocessor_lfm2: an image within the bound of the pixels
+// (with the tolerance) resized to smart_resize's size, alone; a larger one
+// stretched to its grid of tiles and cut, row after row, with the whole
+// image at smart_resize's size as the thumbnail.
+fn preprocess_lfm2(c: Clip&, img: ImageU8&, out: Preproc&) {
+    let ow, oh = lfm2_smart_resize(c, img.nx, img.ny);
+    var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
+    resize_image(img, ow, oh, c.resize_algo, overview, c.resize_torch);
+    if !lfm2_should_tile(c, img.nx, img.ny) {
+        add_slice(c, overview, out);
+        return;
+    }
+    let gw, gh = lfm2_grid(c, img.nx, img.ny);
+    let ts = c.tile_size;
+    var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
+    resize_image(img, ts * gw, ts * gh, c.resize_algo, refined, c.resize_torch);
+    for row in gh {
+        for col in gw {
+            var s = ImageU8 { nx: 0, ny: 0, buf: [] };
+            crop_image(refined, col * ts, row * ts, ts, ts, s);
+            add_slice(c, s, out);
+        }
+    }
+    out.grid_x = gw;
+    out.grid_y = gh;
     out.has_overview = true;
     to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
 }

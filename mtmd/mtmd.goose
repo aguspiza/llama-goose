@@ -108,6 +108,30 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
         return;
     }
+    if c.proj == Projector.Lfm2 {
+        // <|image_start|> the image <|image_end|>, or each tile after its
+        // row and column, then <|img_thumbnail|> and the thumbnail
+        add_text("<|image_start|>", true);
+        if pp.has_overview {
+            for y in pp.grid_y {
+                for x in pp.grid_x {
+                    add_text(str("<|img_row_", y + 1, "_col_", x + 1, "|>"), true);
+                    let i = y * pp.grid_x + x;
+                    var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+                    f.buf.append(pp.slices[i * n..(i + 1) * n]);
+                    add_image(c, f);
+                }
+            }
+            add_token(lookup_token("<|img_thumbnail|>"));
+            add_image(c, pp.overview);
+        } else {
+            var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+            f.buf.append(pp.slices[..n]);
+            add_image(c, f);
+        }
+        add_text("<|image_end|>", true);
+        return;
+    }
     if c.proj == Projector.Internvl {
         // <img> the slices, row after row, then the overview </img>
         add_text("<img>", true);

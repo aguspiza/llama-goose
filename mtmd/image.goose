@@ -55,8 +55,10 @@ fn clip8(v: i64) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 }
 
 // The filter of one dimension (precompute_weights): for each output pixel,
 // its first input pixel and how many, in bounds, and their fixed-point
-// weights, ksize each, in weights; returns ksize.
-fn precompute_weights(algo: Resize, in_size: i64, out_size: i64, bounds: i64[>..]&, weights: i64[>..]&) -> i64 {
+// weights, ksize each, in weights; returns ksize. torch: torchvision's
+// weights (RESIZE_ALGO_FLAG_TORCH), rounded to int16 with as many fractional
+// bits as the largest weight allows, then scaled back to PRECISION_BITS.
+fn precompute_weights(algo: Resize, in_size: i64, out_size: i64, bounds: i64[>..]&, weights: i64[>..]&, torch: bool = false) -> i64 {
     let filter_support = if algo == Resize.Bilinear { 1.0 } else if algo == Resize.Bicubic { 2.0 } else { 3.0 };
     let scale: f64 = in_size as f64 / out_size;
     let filterscale = if scale < 1.0 { 1.0 } else { scale };
@@ -86,11 +88,18 @@ fn precompute_weights(algo: Resize, in_size: i64, out_size: i64, bounds: i64[>..
         bounds[xx * 2] = xmin;
         bounds[xx * 2 + 1] = xmax;
     }
-    let fxp_scale = (1 << PRECISION_BITS) as f64;
+    var precision = PRECISION_BITS;
+    if torch {
+        var weight_max = pre[0];
+        for w in pre { weight_max = max(weight_max, w); }
+        precision = 0;
+        while precision < PRECISION_BITS && ((0.5 + weight_max * (1 << (precision + 1)) as f64) as i32) < (1 << 15) { precision++; }
+    }
+    let fxp_scale = (1 << precision) as f64;
     weights.clear();
     for w in pre {
         // Pillow adds or takes 0.5, then truncates toward zero
-        weights.push((w * fxp_scale + (if w < 0.0 { -0.5 } else { 0.5 })) as i32);
+        weights.push(((w * fxp_scale + (if w < 0.0 { -0.5 } else { 0.5 })) as i32) * (1 << (PRECISION_BITS - precision)));
     }
     return ksize;
 }
@@ -142,8 +151,9 @@ fn resample_vertical(src: const u8[:], in_nx: i64, out_ny: i64, ksize: i64,
     }
 }
 
-// img resized to nx by ny (img_tool::resize with PAD_NONE, resize_pillow).
-fn resize_image(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&) {
+// img resized to nx by ny (img_tool::resize with PAD_NONE, resize_pillow);
+// torch: with torchvision's weights.
+fn resize_image(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, torch: bool = false) {
     guard nx > 0 && nx <= 65536 && ny > 0 && ny <= 65536 else { abort(str("resize target ", nx, "x", ny, " is out of range (max 65536)")); }
     dst.nx = nx;
     dst.ny = ny;
@@ -154,8 +164,8 @@ fn resize_image(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&) {
     var wh: i64[>..] = [];
     var bv: i64[>..] = [];
     var wv: i64[>..] = [];
-    let kh = if need_h { precompute_weights(algo, img.nx, nx, bh, wh) } else { 0 };
-    let kv = if need_v { precompute_weights(algo, img.ny, ny, bv, wv) } else { 0 };
+    let kh = if need_h { precompute_weights(algo, img.nx, nx, bh, wh, torch) } else { 0 };
+    let kv = if need_v { precompute_weights(algo, img.ny, ny, bv, wv, torch) } else { 0 };
     if need_h && need_v {
         var tmp: u8[>..] = [];
         resample_horizontal(img.buf, img.nx, img.ny, nx, kh, bh, wh, tmp);

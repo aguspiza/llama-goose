@@ -2357,6 +2357,24 @@ server, a chat with the image, its follow-up from the cache and
 InternVL2.5 1B (Q8_0, the mmproj Q8_0): the same text on the jpeg at
 `-t 4`, and at `-t 8 -fa off`.
 
+LFM2-VL: SigLIP with its learned positions resized to the image's patches
+(bilinear, antialiased), the pixel unshuffle, an optional norm and a GELU
+MLP. An image is resized to `smart_resize`'s size (multiples of 32, 64 to
+256 tokens, Python's rounding in doubles) with torchvision's bilinear
+weights (Pillow's, rounded to int16 as torchvision does); one larger than
+the bound of the pixels by more than the tolerance (2) is also stretched to
+the grid of 2 to 10 tiles of 512 closest to its ratio and cut, each tile
+after `<|img_row_R_col_C|>`, the whole image after `<|img_thumbnail|>`, all
+between `<|image_start|>` and `<|image_end|>`. With LFM2-VL 450M (Q8_0, the
+mmproj Q8_0), 48 tokens greedy: the same text as llama-mtmd-cli on the jpeg
+of llama.cpp's tests (one tile, 234 tokens) at `-t 4` and `-t 8`, `-fa off`
+and `--jinja`, on a 128x128 png (enlarged to 64 tokens' pixels), a 550x368
+jpg, and a 2875x1500 png (4x2 tiles and the thumbnail); in the server, a
+chat with the jpeg, its follow-up from the cache and `multimodal_data`
+give llama-server's bytes, `scripts/compare-server.py` with the 2875x1500
+png 40 of 42 the same (the two `/models`) and `scripts/compare-reuse.py`
+all.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
