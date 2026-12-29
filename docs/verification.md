@@ -3737,6 +3737,21 @@ no checkpoint, but cuts its batch where a checkpoint would go as any other
 step does; the port cut it only in the steps with no image, and the
 different ubatches changed the last bits of the logits.
 
+Qwen2-VL and Qwen3-VL in the server: an image takes max(nx, ny) positions
+of M-RoPE, fewer than its tokens, so a slot's token is at the position of
+`server_tokens::pos_next` (its index, past the positions of the images
+before it), which the batch, the cache's removals and copies and a
+checkpoint's restore get; `size_up_to_pos` goes back from a position to the
+tokens. The image itself is decoded with its planes (`add_mtmd_chunk`).
+With Qwen2-VL 2B and Qwen3-VL 2B (Q4_K_M, the mmproj Q8_0, `-t 4 -c 4096
+-np 1`), on the jpeg of llama.cpp's tests: a chat with the image, its
+follow-up from the cache (455 and 353 tokens cached, the text after the
+image at the shifted positions) and `multimodal_data` with `n_probs` give
+llama-server's text, usage and probabilities, the same bytes. And
+`scripts/compare-server.py` with the image (4 slots, `-c 8192`): 40 of the
+42 requests the same for each, the other two `/models` (video, as above);
+`scripts/compare-reuse.py` all the same.
+
 `/detokenize` with `with_pieces` writes a piece as a string when it is
 whole UTF-8 sequences by their bytes' structure (`is_valid_utf8`, now
 `common/utf8`, which `common_parse_utf8_codepoint`'s readers in the Jinja

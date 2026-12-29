@@ -143,8 +143,9 @@ var media_path: u8[>..] = [];           // --media-path, ending with a separator
 // at, TOKEN_NULL in the prompt's tokens; id, the SHA-256 of its file. Those
 // of the request (t_media) are its chunk of mtmd's chunks; those in the
 // slots' tokens (medias) have the embeddings not decoded yet in media_embd
-// (embd_len 0 once they are).
-struct Media { slot: i64, at: i64, n: i64, id: u8[..32], chunk: i64, embd_at: i64, embd_len: i64 }
+// (embd_len 0 once they are). n_pos: the positions it takes in the text
+// model (mtmd_input_chunk_get_n_pos), n but under M-RoPE; nx, ny: its size.
+struct Media { slot: i64, at: i64, n: i64, id: u8[..32], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64 }
 var t_media: Media[>..] = [];
 var medias: Media[>..] = [];
 var media_embd = slice_pool<f32> {};
@@ -167,11 +168,41 @@ fn media_at(list: const Media[:], s: i64, pos: i64) -> i64 {
 fn tokens_of_chunks(out: i32[>..]&) {
     for k, ci in mtmd::chunks {
         if k.kind == mtmd::ChunkKind.Text { out.append(mtmd::chunk_text(k)); continue; }
-        var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0 };
+        var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0,
+                         n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny };
         md.id.append(mtmd::bitmap_id(k.media));
         t_media.push(md);
         for _ in k.n { out.push(vocab::TOKEN_NULL); }
     }
+}
+
+// server_tokens::pos_next(idx): the position of slot s's token idx, past
+// the positions of the images before it.
+fn pos_of(s: i64, idx: i64) -> i64 {
+    var p = idx;
+    for md in medias { if md.slot == s && md.at < idx { p += md.n_pos - md.n; } }
+    return p;
+}
+
+// server_tokens::size_up_to_pos(pos): how many of slot s's tokens take the
+// positions before pos, an image whole once it starts there (with an mmproj,
+// at least one token).
+fn idx_of(s: i64, pos: i64) -> i64 {
+    guard mm else { return min(pos, slots[s].n); }
+    var idx = 0;
+    var p = 0;
+    while idx < slots[s].n {
+        let j = if slot_tokens[s * c.n_ctx_seq + idx] == vocab::TOKEN_NULL { media_at(medias, s, idx) } else { -1 };
+        if j >= 0 {
+            p += medias[j].n_pos;
+            idx += medias[j].n;
+        } else {
+            p++;
+            idx++;
+        }
+        if p >= pos { break; }
+    }
+    return idx;
 }
 
 // keep_first's rule: the prompt is not cut inside an image, but before it.
@@ -3699,11 +3730,11 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // first token to evaluate (a SWA model), or before that token (others); else the newest
     // checkpoint that does, from which the prompt is evaluated
     let n_prefix = n_past;
-    var pos_next = n_past;
+    var pos_next = pos_of(s, n_past);
     if n_past > 0 {
         // n_swa_reuse: 0 with a recurrent state, which holds one position only
         let n_swa = if m.hp.swa_type != model::Swa.None && !context::any_recurrent(m) { server_n_swa() } else { 0 };
-        let pos_eval = n_past - (if n_past < prompt.len { 0 } else { 1 });
+        let pos_eval = pos_next - (if n_past < prompt.len { 0 } else { 1 });
         let thold = max(0, if n_swa > 0 { pos_eval - n_swa + 2 } else { pos_eval });
         if context::memory_seq_pos_min(c, m, s) >= thold {
             var i = ckpts.len - 1;
@@ -3718,7 +3749,7 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
             } else {
                 let ck = ckpts[i];
                 pos_next = min(pos_next, max(ck.pos_min + 1, ck.pos_max));
-                n_past = min(pos_next, ck.n_tokens);
+                n_past = min(idx_of(s, pos_next), ck.n_tokens);
                 var st: u8[>..] = [];
                 blob_get(ck.data, st);
                 if context::state_seq_set_data(c, m, s, st, true) == 0 { abort("failed to restore context checkpoint"); }
@@ -3779,7 +3810,8 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
         var embd: f32[>..] = [];
         mtmd::encode_image(clip, img, embd);
         let run = media_embd.alloc_copy(embd);
-        medias.push(Media { slot: s, at: md.at, n: md.n, id: md.id, chunk: -1, embd_at: media_embd.items.range_index(run), embd_len: run.len });
+        medias.push(Media { slot: s, at: md.at, n: md.n, id: md.id, chunk: -1, embd_at: media_embd.items.range_index(run), embd_len: run.len,
+                            n_pos: md.n_pos, nx: md.nx, ny: md.ny });
     }
 }
 
@@ -3859,7 +3891,7 @@ fn step() {
         want.push(s);
         for _ in 1 + slots[s].n_draft {
             tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
-            pos.push(slots[s].n_kv);
+            pos.push(pos_of(s, slots[s].n_kv));
             seqs.push(bit);
             slots[s].n_kv++;
         }
@@ -3872,7 +3904,7 @@ fn step() {
                 let bit: u64 = 1 << s;
                 while slots[s].n_kv < slots[s].preempt_n && tokens.len < n_batch {
                     tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
-                    pos.push(slots[s].n_kv);
+                    pos.push(pos_of(s, slots[s].n_kv));
                     seqs.push(bit);
                     slots[s].n_kv++;
                 }
@@ -3896,9 +3928,13 @@ fn step() {
                   slots[s].n_kv != slots[s].n_split {
                 let j = media_at(medias, s, slots[s].n_kv);
                 let md = medias[j];
+                // add_mtmd_chunk's positions: under M-RoPE, the image's planes
                 var mpos: i64[>..] = [];
+                var planes: i64[>..] = [];
+                let k = mtmd::Chunk { kind: mtmd::ChunkKind.Image, at: 0, n: md.n, nx: md.nx, ny: md.ny, media: -1 };
+                mtmd::chunk_positions(clip, k, pos_of(s, md.at), mpos, planes);
                 var mseqs: u64[>..] = [];
-                for k in md.n { mpos.push(md.at + k); mseqs.push(bit); }
+                for _ in md.n { mseqs.push(bit); }
                 if !context::fits(c, m, mpos, mseqs) {
                     load(s);
                     send_error(ErrorKind.Server, "failed to process mtmd chunk");
@@ -3907,7 +3943,7 @@ fn step() {
                 }
                 var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
                 t_decode_start = now_us();
-                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip));
+                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip), planes);
                 draft_decode_media(s, embd_of(md), mpos);
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
@@ -3926,7 +3962,7 @@ fn step() {
                 // the tokens before an aLoRA's invocation end the batch
                 if alora_scale > 0.0 && slots[s].n_kv == slots[s].alora_start - 1 { break; }
                 tokens.push(slot_tokens[s * c.n_ctx_seq + slots[s].n_kv]);
-                pos.push(slots[s].n_kv);
+                pos.push(pos_of(s, slots[s].n_kv));
                 seqs.push(bit);
                 slots[s].n_kv++;
                 guard do_checkpoint else { continue; }
@@ -4133,15 +4169,22 @@ fn draft_decode_media(s: i64, embd: const f32[:], pos: const i64[:]) {
 }
 
 // The memory operations, on the model's cache and the draft model's (server_slot_mem).
+// (their n, p0 and p1 are slot s's token indices, the cells' positions are pos_of's)
 fn keep_first(s: i64, n: i64) -> i64 {
-    draft_op(DraftOp.KeepFirst, s, n);
-    return context::keep_first(c, m, s, n);
+    let p = pos_of(s, n);
+    draft_op(DraftOp.KeepFirst, s, p);
+    let kept = context::keep_first(c, m, s, p);
+    return if kept == p { n } else if kept == 0 { 0 } else { idx_of(s, kept) };
 }
-fn seq_rm(s: i64, p0: i64, p1: i64) {
+fn seq_rm(s: i64, i0: i64, i1: i64) {
+    let p0 = if i0 < 0 { i0 } else { pos_of(s, i0) };
+    let p1 = if i1 < 0 { i1 } else { pos_of(s, i1) };
     draft_op(DraftOp.SeqRm, s, p0, p1);
     context::seq_rm(c, s, p0, p1);
 }
-fn seq_cp(src: i64, dst: i64, p0: i64, p1: i64) {
+fn seq_cp(src: i64, dst: i64, i0: i64, i1: i64) {
+    let p0 = if i0 < 0 { i0 } else { pos_of(src, i0) };
+    let p1 = if i1 < 0 { i1 } else { pos_of(src, i1) };
     draft_op(DraftOp.SeqCp, src, dst, p0, p1);
     context::seq_cp(c, src, dst, p0, p1);
 }
@@ -4430,7 +4473,7 @@ fn make_drafts() {
     // the draft model forgets what it drafted: it decodes the batch of the draft with the model's
     for s in drafting {
         if has_draft && draft_recurrent { restore_spec_dstate(s); }
-        draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
+        draft_op(DraftOp.SeqRm, s, pos_of(s, slots[s].n_kv), -1);
     }
 }
 
@@ -4439,7 +4482,7 @@ fn draft_with_model(i: i64, drafting: const i64[:], n_max: const i64[:]) {
     var cmd = DraftCmd { op: DraftOp.Draft, .. };
     for s, k in drafting {
         guard slots[s].n_draft == 0 else { continue; }
-        cmd.data.append([s, slot_tokens[s * c.n_ctx_seq + slots[s].n - 1], slots[s].n_kv, n_max[k]]);
+        cmd.data.append([s, slot_tokens[s * c.n_ctx_seq + slots[s].n - 1], pos_of(s, slots[s].n_kv), n_max[k]]);
     }
     guard cmd.data.len > 0 else { return; }
     let done = draft_cmd(cmd);
@@ -4649,11 +4692,11 @@ fn sample_slot(s: i64, rows: const f32[:]) {
         sampler_state(after);
         slots[s].n_kv = slots[s].n - 1;
         if !restore_spec_state(s) { abort("failed to restore the state before a draft"); }
-        context::keep_first(c, m, s, slots[s].n_kv);
+        context::keep_first(c, m, s, pos_of(s, slots[s].n_kv));
         // the draft model's too (load_dft, then the memory's seq_rm of both)
         if has_draft {
             if draft_recurrent && !restore_spec_dstate(s) { abort("failed to restore the state before a draft"); }
-            draft_op(DraftOp.SeqRm, s, slots[s].n_kv, -1);
+            draft_op(DraftOp.SeqRm, s, pos_of(s, slots[s].n_kv), -1);
         }
         for tok, i in ids { slot_tokens[at + i] = tok; }
         slots[s].n_draft = ids.len;
@@ -6645,7 +6688,8 @@ fn route_embeddings(oai: bool) {
         mtmd::encode_image(clip, img, embd);
         let run = media_embd.alloc_copy(embd);
         embd_medias.push(Media { slot: -1, at: md.at, n: md.n, id: md.id, chunk: -1,
-                                 embd_at: media_embd.items.range_index(run), embd_len: run.len });
+                                 embd_at: media_embd.items.range_index(run), embd_len: run.len,
+                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny });
     }
     let m0 = embd_medias.len - imgs.len;
     at = 0;
@@ -9127,8 +9171,6 @@ fn load_target(resume: bool) {
         mm = true;
         // its prompt's parts tokenized one by one through mtmd (tokenize_chat_prompt's media path)
         if !chat_input_special { die("--no-chat-input-special with a multimodal model: not ported yet"); }
-        // an image's tokens take max(nx, ny) positions there (server_tokens' n_pos): not the slots' cells
-        if mtmd::use_mrope(clip) { die("an mmproj with M-RoPE positions (Qwen-VL) in the server: not ported yet"); }
         if ctx_shift {
             ctx_shift = false;
             write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");
