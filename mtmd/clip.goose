@@ -1,7 +1,7 @@
 // A vision encoder (an mmproj file): its hyperparameters and weights, the
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
-// projectors of gemma3 and idefics3 (SmolVLM), and Qwen2-VL's and Qwen3-VL's encoders.
+// projectors of gemma3 and idefics3 (SmolVLM), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
@@ -73,6 +73,8 @@ struct Clip {
     n_deepstack: i64,                       // qwen3vl: the layers with a deepstack
     image_min_pixels: i64,                  // qwen-vl: the bounds of a resized image
     image_max_pixels: i64,
+    n_wa_pattern: i64,                      // qwen2.5-vl: every n_wa_pattern-th layer attends to the whole
+                                            // image, the others within windows
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
     layers: ClipLayer[>..],
@@ -147,7 +149,6 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     if id < 0 { id = gguf::find_key(c.meta, "clip.vision.projector_type"); }
     if id >= 0 { gguf::get_val_str(c.meta, id, proj_name); }
     c.proj = projector_of(proj_name);
-    guard c.proj != Projector.Qwen25vl else { abort("mmproj: Qwen2.5-VL's window attention is not ported yet"); }
     guard c.proj != Projector.Unknown else { abort(str("mmproj: projector type '", proj_name, "' is not ported yet")); }
 
     c.n_embd = key_u32(c, "clip.vision.embedding_length");
@@ -264,7 +265,13 @@ fn load_hparams_qwen_vl(c: Clip&) {
     if hi > 0 { c.image_max_pixels = hi; }
     if c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
     c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+    // only 2.5 requires it
+    c.n_wa_pattern = key_u32(c, "clip.vision.n_wa_pattern", c.proj == Projector.Qwen25vl);
 }
+
+// Qwen2.5-VL's attention windows: 112 pixels a side (attn_window_size, which
+// its mmproj does not set), in merged tokens.
+let QWEN25VL_WINDOW = 112;
 
 // mtmd_select_device: the first GPU, else the first integrated one; -1 for none.
 // mtmd_free: the weights, the graphs' allocator or scheduler, the backends
@@ -361,8 +368,10 @@ fn to_f16(ctx: ggml::Ctx, t: ggml::Tensor) -> ggml::Tensor {
 }
 
 // Attention over all the positions (build_attn), with flash attention or,
-// off, KQ, its softmax and KQV; q, k, v: [d_head, n_head, n_pos, 1].
-fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32) -> ggml::Tensor {
+// off, KQ, its softmax and KQV; q, k, v: [d_head, n_head, n_pos, 1]; kq_mask,
+// if any, F16 with flash attention (build_inp_attn_mask).
+fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::Tensor, v_cur: ggml::Tensor, kq_scale: f32,
+              kq_mask: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let ctx = g.ctx;
     ggml::build_forward_order(g.gf, q_cur);
     ggml::build_forward_order(g.gf, k_cur);
@@ -373,13 +382,13 @@ fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::
         // cast before the permutation, none when already F16
         let k = ggml::permute(ctx, to_f16(ctx, k_cur), 0, 2, 1, 3);
         let v = ggml::permute(ctx, to_f16(ctx, v_cur), 0, 2, 1, 3);
-        cur = ggml::flash_attn_ext(ctx, q, k, v, ggml::NONE, kq_scale, 0.0, 0.0);
+        cur = ggml::flash_attn_ext(ctx, q, k, v, kq_mask, kq_scale, 0.0, 0.0);
         ggml::prec_set_acc(cur, ggml::PREC_F32);
         cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
     } else {
         let k = ggml::permute(ctx, k_cur, 0, 2, 1, 3);
         let v = ggml::cont(ctx, ggml::permute(ctx, v_cur, 1, 2, 0, 3));
-        let kq = ggml::soft_max_ext(ctx, ggml::mul_mat(ctx, k, q), ggml::NONE, kq_scale, 0.0);
+        let kq = ggml::soft_max_ext(ctx, ggml::mul_mat(ctx, k, q), kq_mask, kq_scale, 0.0);
         cur = ggml::permute(ctx, ggml::mul_mat(ctx, v, kq), 0, 2, 1, 3);
         cur = ggml::cont_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2) * ggml::ne(cur, 3));
     }
@@ -508,8 +517,15 @@ fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor
 // frames' kernels, merged 2x2, M-RoPE over each patch's row and column
 // (positions: 4 per patch), and the merger's MLP over each 2x2 block;
 // qwen3vl adds its learned positions, resized, and the deepstack features of
-// some layers beside the merger's output. Returns inp_raw, positions and the embeddings.
-fn build_qwen_vl(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
+// some layers beside the merger's output; qwen2.5vl takes the 2x2 blocks
+// window after window (inv_window_idx), attends within them in the layers
+// but every n_wa_pattern-th, and puts the merger's output back in order
+// (window_idx). Returns inp_raw, positions, the embeddings and, with
+// windows, the mask, inv_window_idx and window_idx.
+struct QwenVlInputs { inp_raw: ggml::Tensor, positions: ggml::Tensor, emb: ggml::Tensor,
+                      window_mask: ggml::Tensor, inv_window_idx: ggml::Tensor, window_idx: ggml::Tensor }
+
+fn build_qwen_vl(g: G&, c: Clip&) -> QwenVlInputs {
     let ctx = g.ctx;
     let ps = c.patch_size as i32;
     let n_px = g.nx / c.patch_size;
@@ -547,8 +563,23 @@ fn build_qwen_vl(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
     let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4];
     var inpL = inp;
     if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, rms); }
+    let use_window_attn = c.n_wa_pattern > 0;
+    var window_mask = ggml::NONE;
+    var inv_window_idx = ggml::NONE;
+    if use_window_attn {
+        inv_window_idx = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos / 4);
+        ggml::set_name(inv_window_idx, "inv_window_idx");
+        ggml::set_input(inv_window_idx);
+        window_mask = ggml::new_tensor_2d(ctx, if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, n_pos, n_pos);
+        ggml::set_name(window_mask, "inp_attn_mask");
+        ggml::set_input(window_mask);
+        inpL = ggml::reshape_2d(ctx, inpL, c.n_embd * 4, n_pos / 4);
+        inpL = ggml::get_rows(ctx, inpL, inv_window_idx);
+        inpL = ggml::reshape_3d(ctx, inpL, c.n_embd, n_pos, 1);
+    }
     var deepstack = ggml::NONE;
-    for ly in c.layers {
+    for ly, il in c.layers {
+        let full_attn = !use_window_attn || (il + 1) % c.n_wa_pattern == 0;
         var cur = build_norm(g, c, inpL, ly.ln_1_w, ly.ln_1_b, rms);
         var q = ggml::NONE;
         var k = ggml::NONE;
@@ -568,7 +599,7 @@ fn build_qwen_vl(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
                              32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
         k = ggml::rope_multi(ctx, k, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
                              32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
-        cur = build_attn(g, c, ly, q, k, v, kq_scale);
+        cur = build_attn(g, c, ly, q, k, v, kq_scale, if full_attn { ggml::NONE } else { window_mask });
         cur = ggml::add(ctx, cur, inpL);
         inpL = cur;
         cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, rms);
@@ -586,13 +617,70 @@ fn build_qwen_vl(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor, ggml::Tensor {
     var emb = ggml::reshape_3d(ctx, inpL, c.n_embd * 4, n_pos / 4, 1);
     emb = build_mlp(g, emb, c.mm_0_w, c.mm_0_b, c.mm_1_w, c.mm_1_b);
     if deepstack.p != 0 { emb = ggml::concat(ctx, emb, deepstack, 0); }
+    var window_idx = ggml::NONE;
+    if use_window_attn {
+        window_idx = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos / 4);
+        ggml::set_name(window_idx, "window_idx");
+        ggml::set_input(window_idx);
+        emb = ggml::reshape_2d(ctx, emb, c.projection_dim, n_pos / 4);
+        emb = ggml::get_rows(ctx, emb, window_idx);
+        emb = ggml::reshape_3d(ctx, emb, c.projection_dim, n_pos / 4, 1);
+    }
     ggml::build_forward_expand(g.gf, emb);
-    return inp_raw, positions, emb;
+    return QwenVlInputs { inp_raw: inp_raw, positions: positions, emb: emb,
+                          window_mask: window_mask, inv_window_idx: inv_window_idx, window_idx: window_idx };
+}
+
+// Qwen2.5-VL's windows (mtmd_subcontext's inputs): the merged tokens grouped
+// window after window, idx[token] its place and inv_idx[place] the token,
+// and the mask that keeps each patch to its window's; without windows, idx
+// the tokens in order.
+fn qwen25vl_windows(c: Clip&, nx: i64, ny: i64, idx: i32[>..]&, inv_idx: i32[>..]&, mask: f32[>..]&) {
+    let pw = nx / c.patch_size / 2;
+    let ph = ny / c.patch_size / 2;
+    let n_patches = pw * ph * 4;
+    idx.clear();
+    idx.resize(pw * ph, 0);
+    inv_idx.clear();
+    inv_idx.resize(pw * ph, 0);
+    mask.clear();
+    guard c.n_wa_pattern > 0 else {
+        for i in pw * ph { idx[i] = i as i32; }
+        return;
+    }
+    let grid = QWEN25VL_WINDOW / c.patch_size / 2;
+    mask.resize(n_patches * n_patches, -3.4028234663852886e38);
+    var dst = 0;
+    var row = 0;
+    var y = 0;
+    while y < ph {
+        var x = 0;
+        while x < pw {
+            let win_h = min(grid, ph - y);
+            let win_w = min(grid, pw - x);
+            let dst_0 = dst;
+            for dy in win_h {
+                for dx in win_w {
+                    let src = (y + dy) * pw + (x + dx);
+                    idx[src] = dst as i32;
+                    inv_idx[dst] = src as i32;
+                    dst++;
+                }
+            }
+            for _ in win_h * win_w * 4 {
+                for j in dst_0 * 4..dst * 4 { mask[row * n_patches + j] = 0.0; }
+                row++;
+            }
+            x += grid;
+        }
+        y += grid;
+    }
 }
 
 // Each patch's M-RoPE position, [row, column, row, column], section after
-// section, the patches block after block (mtmd_subcontext's "positions").
-fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, out: i32[>..]&) {
+// section, the patches block after block, the blocks in the order of idx
+// (mtmd_subcontext's "positions").
+fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, idx: const i32[:], out: i32[>..]&) {
     let pw = nx / c.patch_size / 2;
     let ph = ny / c.patch_size / 2;
     let n = pw * ph * 4;
@@ -605,10 +693,11 @@ fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, out: i32[>..]&) {
                 for dx in 2 {
                     let y = (ty * 2 + dy) as i32;
                     let x = (tx * 2 + dx) as i32;
-                    out[i] = y;
-                    out[n + i] = x;
-                    out[2 * n + i] = y;
-                    out[3 * n + i] = x;
+                    let r = idx[i / 4] * 4 + (i % 4) as i32;
+                    out[r] = y;
+                    out[n + r] = x;
+                    out[2 * n + r] = y;
+                    out[3 * n + r] = x;
                     i++;
                 }
             }
@@ -623,14 +712,15 @@ fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, out: i32[>..]&) {
 fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: img.nx, ny: img.ny };
-    var inp_raw = ggml::NONE;
-    var positions = ggml::NONE;
-    var emb = ggml::NONE;
+    var q = QwenVlInputs { inp_raw: ggml::NONE, positions: ggml::NONE, emb: ggml::NONE,
+                           window_mask: ggml::NONE, inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
     if is_qwen_vl(c) {
-        inp_raw, positions, emb = build_qwen_vl(g, c);
+        q = build_qwen_vl(g, c);
     } else {
-        inp_raw, emb = build_siglip(g, c);
+        q.inp_raw, q.emb = build_siglip(g, c);
     }
+    let inp_raw = q.inp_raw;
+    let emb = q.emb;
     if c.sched.p != 0 {
         ggml::sched_reset(c.sched);
         guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
@@ -647,10 +737,19 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         planes[2 * n + i] = img.buf[3 * i + 2];
     }
     ggml::backend_set_f32(inp_raw, planes);
-    if positions.p != 0 {
+    if q.positions.p != 0 {
+        var idx: i32[>..] = [];
+        var inv_idx: i32[>..] = [];
+        var mask: f32[>..] = [];
+        qwen25vl_windows(c, img.nx, img.ny, idx, inv_idx, mask);
+        if q.window_mask.p != 0 {
+            ggml::backend_set_i32(q.window_idx, idx);
+            ggml::backend_set_i32(q.inv_window_idx, inv_idx);
+            if c.flash_attn { ggml::backend_set_f16(q.window_mask, mask); } else { ggml::backend_set_f32(q.window_mask, mask); }
+        }
         var ids: i32[>..] = [];
-        qwen_vl_positions(c, img.nx, img.ny, ids);
-        ggml::backend_set_i32(positions, ids);
+        qwen_vl_positions(c, img.nx, img.ny, idx, ids);
+        ggml::backend_set_i32(q.positions, ids);
     }
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };

@@ -2327,6 +2327,17 @@ llama-mtmd-cli at `-t 4` and `-t 8`, `-fa off`, and for Qwen2-VL with
 `--jinja` too; Qwen2-VL's embeddings the same bytes as
 `MTMD_DEBUG_EMBEDDINGS` dumps, with and without flash attention.
 
+Qwen2.5-VL: Qwen2-VL's encoder with RMS norms, a gated SiLU FFN and window
+attention. Its 2x2 blocks go window after window (112 pixels a side,
+`inv_window_idx`), each patch's M-RoPE position with them, and all layers
+but every `n_wa_pattern`-th attend within their window through a mask (F16
+with flash attention, the lowest float outside); the merger's output goes
+back in order (`window_idx`). With Qwen2.5-VL 3B (Q4_K_M, the mmproj Q8_0)
+on the jpeg of llama.cpp's tests, 48 tokens greedy: the same text as
+llama-mtmd-cli at `-t 4` and `-t 8`, `-fa off` at both, and `--jinja`; in
+the server, a chat with the image, its follow-up from the cache and
+`multimodal_data` with `n_probs` give llama-server's bytes.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
