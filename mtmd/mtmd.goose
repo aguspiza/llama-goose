@@ -161,6 +161,16 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text("<|image_end|>", true);
         return;
     }
+    if c.proj == Projector.Mlp {
+        // llava-uhd: the slices, row after row, then the overview, no tokens around
+        for i in pp.n_slices {
+            var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+            f.buf.append(pp.slices[i * n..(i + 1) * n]);
+            add_image(c, f);
+        }
+        add_image(c, pp.overview);
+        return;
+    }
     if c.proj == Projector.Internvl {
         // <img> the slices, row after row, then the overview </img>
         add_text("<img>", true);

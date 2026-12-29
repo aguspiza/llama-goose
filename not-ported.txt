@@ -104,7 +104,6 @@ tools/mtmd/models/lfm3a.cpp          not ported yet
 tools/mtmd/models/lfm3vl.cpp         not ported yet
 tools/mtmd/models/ling3vl.cpp        not ported yet
 tools/mtmd/models/llama4.cpp         not ported yet
-tools/mtmd/models/llava.cpp          not ported yet
 tools/mtmd/models/magevl.cpp         not ported yet
 tools/mtmd/models/mimo-audio.cpp     not ported yet
 tools/mtmd/models/mimovl.cpp         not ported yet

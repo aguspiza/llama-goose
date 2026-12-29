@@ -2449,6 +2449,21 @@ same error. In the server, the chat, its follow-up from the cache and
 too, which llama-server lists with video and the port reads neither) and
 `scripts/compare-reuse.py` all.
 
+LLaVA's MLP projector (granite-vision 3.2 2B): a SigLIP ViT with learned
+positions read by index (the CLS token, if any, after the patches), its
+layers up to the deepest feature layer, the outputs of the feature layers
+side by side, the patches' rows and a GELU MLP. An image larger than a
+tile (384) is resized into the best of the file's `image_grid_pinpoints`
+(llava-uhd's `select_best_resolution`, padded on black keeping its ratio)
+and cut into tiles, read before the overview, with no tokens around them.
+With granite-vision-3.2-2b Q4_K_M and its mmproj F16, 48 tokens greedy:
+the same text as llama-mtmd-cli on the jpeg of llama.cpp's tests (2x2
+tiles and the overview) at `-t 4` and `-t 8`, `-fa off` and `--jinja`, on
+a 128x128 png (the overview alone) and on a 2875x1500 one; in the server, the chat, its follow-up
+from the cache and `multimodal_data` give llama-server's bytes,
+`scripts/compare-server.py` 40 of 42 the same (the two `/models`) and
+`scripts/compare-reuse.py` all.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
