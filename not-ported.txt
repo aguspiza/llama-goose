@@ -86,7 +86,6 @@ tools/mtmd/models/deepseek4v.cpp     not ported yet
 tools/mtmd/models/deepseekocr.cpp    not ported yet
 tools/mtmd/models/deepseekocr2.cpp   not ported yet
 tools/mtmd/models/dots3note.cpp      not ported yet
-tools/mtmd/models/dotsocr.cpp        not ported yet
 tools/mtmd/models/drama3-gen.cpp     not ported yet
 tools/mtmd/models/exaone4_5.cpp      not ported yet
 tools/mtmd/models/fish-s2-gen.cpp    not ported yet

@@ -2,10 +2,10 @@
 // graph of a vision transformer and its projector, and the encoding of an
 // image into embeddings the text model reads. So far SigLIP with the
 // projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, LightOnOCR's (Pixtral's ViT),
-// and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
+// dots.ocr's, and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
-// port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK])
+// port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
 import std;
 import math;
@@ -17,7 +17,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Idefics3, Internvl, Lfm2, Lightonocr, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Qwen2vl, Qwen25vl, Qwen3vl }
 
 enum Ffn { Gelu, Silu, GeluQuick }
 
@@ -100,6 +100,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "internvl" { return Projector.Internvl; }
     if name == "lfm2" { return Projector.Lfm2; }
     if name == "lightonocr" { return Projector.Lightonocr; }
+    if name == "dots_ocr" { return Projector.DotsOcr; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
@@ -198,6 +199,18 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.max_tiles = max_tiles;
         },
         Lfm2 => load_hparams_lfm2(c, merge),
+        DotsOcr => {
+            // resized bicubic, not padded, to smart_resize's size with Python's
+            // rounding, within the file's bounds and at most 46 x 46 tokens
+            // (set_default_max_tokens)
+            c.n_merge = key_u32(c, "clip.vision.projector.scale_factor");
+            c.resize_algo = Resize.Bicubic;
+            c.image_min_pixels = key_u32(c, "clip.vision.image_min_pixels");
+            c.image_max_pixels = key_u32(c, "clip.vision.image_max_pixels");
+            let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+            if c.image_max_pixels <= 0 || c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
+            c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+        },
         Lightonocr => {
             // resized bicubic, padded, to its longest edge (image_size unless the file says)
             // and to at most 46 x 46 x 4 patches (set_default_max_patches)
@@ -245,7 +258,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             ds_fc2_w: get_tensor(c, str("v.deepstack.", il, ".fc2.weight")), ds_fc2_b: get_tensor(c, str("v.deepstack.", il, ".fc2.bias")),
             ls_1_w: layer_tensor(c, il, "ls1", "weight"), ls_2_w: layer_tensor(c, il, "ls2", "weight"),
         };
-        let fused = c.proj == Projector.Qwen3vl && ly.qkv_w.p != 0;
+        let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr) && ly.qkv_w.p != 0;
         guard fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
         if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
         // old conversions named up and down the other way round (not qwen3vl's)
@@ -264,6 +277,16 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         Gemma3 => {
             c.mm_input_proj_w = get_tensor(c, "mm.input_projection.weight", true);
             c.mm_soft_emb_norm_w = get_tensor(c, "mm.soft_emb_norm.weight", true);
+        },
+        DotsOcr => {
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_2_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+            c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
+            c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias", true);
+            // post_trunk_norm: after all the ViT's blocks, before the merger
+            c.post_ln_w = get_tensor(c, "mm.post_norm.weight", true);
         },
         Lightonocr => {
             c.mm_1_w = get_tensor(c, "mm.1.weight", true);
@@ -397,7 +420,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Idefics3 => ggml::ne(c.mm_fc_w, 1),
         Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
         Internvl => ggml::ne(c.mm_3_w, 1),
-        Lfm2, Lightonocr => ggml::ne(c.mm_2_w, 1),
+        Lfm2, Lightonocr, DotsOcr => ggml::ne(c.mm_2_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -504,7 +527,8 @@ fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::
 // positions pos_embd, if any, added; the output [n_embd, n_pos]. rms: RMS
 // norms; pos_h, pos_w: pixtral's 2D RoPE of each patch's row and column.
 fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::Tensor, rms: bool = false,
-             pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+             pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE,
+             mrope_positions: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
     let ctx = g.ctx;
     let d_head = c.n_embd / c.n_head;
     let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
@@ -515,18 +539,40 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
     if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, rms); }
     for ly in c.layers {
         var cur = build_norm(g, c, inpL, ly.ln_1_w, ly.ln_1_b, rms);
-        var q = mm(c, ctx, ly.q_w, cur);
-        if ly.q_b.p != 0 { q = ggml::add(ctx, q, ly.q_b); }
-        var k = mm(c, ctx, ly.k_w, cur);
-        if ly.k_b.p != 0 { k = ggml::add(ctx, k, ly.k_b); }
-        var v = mm(c, ctx, ly.v_w, cur);
-        if ly.v_b.p != 0 { v = ggml::add(ctx, v, ly.v_b); }
-        q = ggml::reshape_4d(ctx, q, d_head, c.n_head, n_pos, 1);
-        k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, 1);
-        v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, 1);
+        var q = ggml::NONE;
+        var k = ggml::NONE;
+        var v = ggml::NONE;
+        if ly.qkv_w.p != 0 {
+            // fused: q, k and v as views [d_head, n_head, n_pos, 1] of one product
+            cur = mm(c, ctx, ly.qkv_w, cur);
+            if ly.qkv_b.p != 0 { cur = ggml::add(ctx, cur, ly.qkv_b); }
+            let t = ggml::tensor_type(cur);
+            let nb1 = ggml::nb(cur, 1);
+            q = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, 0);
+            k = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, c.n_head * d_head));
+            v = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, 2 * c.n_head * d_head));
+        } else {
+            q = mm(c, ctx, ly.q_w, cur);
+            if ly.q_b.p != 0 { q = ggml::add(ctx, q, ly.q_b); }
+            k = mm(c, ctx, ly.k_w, cur);
+            if ly.k_b.p != 0 { k = ggml::add(ctx, k, ly.k_b); }
+            v = mm(c, ctx, ly.v_w, cur);
+            if ly.v_b.p != 0 { v = ggml::add(ctx, v, ly.v_b); }
+            q = ggml::reshape_4d(ctx, q, d_head, c.n_head, n_pos, 1);
+            k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, 1);
+            v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, 1);
+        }
         if pos_h.p != 0 {
             q = build_rope_2d(ctx, q, pos_h, pos_w, 10000.0);
             k = build_rope_2d(ctx, k, pos_h, pos_w, 10000.0);
+        }
+        if mrope_positions.p != 0 {
+            // dots.ocr: M-RoPE of vision over each patch's row and column
+            let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4];
+            q = ggml::rope_multi(ctx, q, mrope_positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                                 32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+            k = ggml::rope_multi(ctx, k, mrope_positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                                 32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
         }
         cur = build_attn(g, c, ly, q, k, v, kq_scale);
         if ly.ls_1_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_1_w); }
@@ -886,6 +932,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_qwen_vl(g, c);
     } else if c.proj == Projector.Lightonocr {
         q = build_pixtral(g, c);
+    } else if c.proj == Projector.DotsOcr {
+        q = build_dots_ocr(g, c);
     } else {
         q.inp_raw, q.emb = build_siglip(g, c);
     }
@@ -920,7 +968,21 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         ggml::backend_set_i32(q.pos_h, ph);
         ggml::backend_set_i32(q.pos_w, pw);
     }
-    if q.positions.p != 0 {
+    if q.positions.p != 0 && c.proj == Projector.DotsOcr {
+        // [row, column, row, column], the patches in raster order
+        let pw = img.nx / c.patch_size;
+        let ph = img.ny / c.patch_size;
+        let n_pos = pw * ph;
+        var ids: i32[>..] = [];
+        ids.resize(4 * n_pos, 0);
+        for i in n_pos {
+            ids[i] = (i / pw) as i32;
+            ids[n_pos + i] = (i % pw) as i32;
+            ids[2 * n_pos + i] = (i / pw) as i32;
+            ids[3 * n_pos + i] = (i % pw) as i32;
+        }
+        ggml::backend_set_i32(q.positions, ids);
+    } else if q.positions.p != 0 {
         var idx: i32[>..] = [];
         var inv_idx: i32[>..] = [];
         var mask: f32[>..] = [];
@@ -1020,7 +1082,7 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
-    if is_qwen_vl(c) {
+    if is_qwen_vl(c) || c.proj == Projector.DotsOcr {
         // mtmd_image_preprocessor_dyn_size: resized, not padded, to the smart_resize size
         let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels);
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
@@ -1344,4 +1406,31 @@ fn longest_edge_size(c: Clip&, nx: i64, ny: i64) -> i64, i64 {
     }
     guard c.image_max_pixels > 0 else { return w, h; }
     return limit_long_edge(w, h, align, c.image_max_pixels);
+}
+
+// The graph of dots.ocr's encoder (mtmd_graph_dotsocr::build): the ViT with
+// RMS norms, M-RoPE of vision and the post-trunk norm, then the merger: a
+// norm (eps 1e-6), the 2x2 patches side by side, an MLP with the exact GELU.
+fn build_dots_ocr(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    let n_patches = (g.nx / c.patch_size) * (g.ny / c.patch_size);
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_patches * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, c.patch_size as i32, c.patch_size as i32, 0, 0, 1, 1);
+    inp = ggml::reshape_3d(ctx, inp, n_patches, c.n_embd, 1);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    var cur = build_vit(g, c, inp, n_patches, ggml::NONE, true, ggml::NONE, ggml::NONE, positions);
+    cur = ggml::add(ctx, ggml::mul(ctx, ggml::norm(ctx, cur, 1e-6), c.mm_input_norm_w), c.mm_input_norm_b);
+    cur = build_patch_merge_permute(g, c, cur, c.n_merge);
+    cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_0_w, cur), c.mm_0_b);
+    cur = ggml::gelu_erf(ctx, cur);
+    cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_2_w, cur), c.mm_2_b);
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
 }

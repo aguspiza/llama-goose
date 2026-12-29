@@ -212,7 +212,7 @@ fn main() {
         let tok = sampler::sample(ch, cands, logits);
         sampler::accept(ch, tok);
         if vocab::is_eog(tok) { write_stdout("\n"); break; }
-        write_stdout(piece(tok, false));
+        write_stdout(piece(tok, true));    // common_token_to_piece: special tokens written
         flush_stdout();
         let pos: i64[..1] = [n_past];
         let seqs: u64[..1] = [1];

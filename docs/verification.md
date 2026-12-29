@@ -2391,6 +2391,21 @@ server, the chat, its follow-up from the cache and `multimodal_data` give
 llama-server's bytes, `scripts/compare-server.py` 40 of 42 the same (the
 two `/models`) and `scripts/compare-reuse.py` all.
 
+dots.ocr: a ViT with a fused QKV, RMS norms, M-RoPE of vision over each
+patch's row and column and a post-trunk norm, then the merger (a norm, the
+2x2 patches side by side, an MLP with the exact GELU); the image resized as
+Qwen-VL's, within the file's bounds of the pixels and at most 46x46 tokens,
+between `<|img|>` and `<|endofimg|>`. Its text model is qwen2, so the image
+takes positions as tokens. With dots.ocr (Q8_0, the mmproj Q8_0) and the
+prompt `OCR`, 48 tokens greedy: the same text as llama-mtmd-cli on the jpeg
+of llama.cpp's tests at `-t 4` and `-t 8`, `-fa off` and `--jinja`, on a
+128x128 png and on a 2875x1500 one; in the server, the chat, its follow-up
+from the cache and `multimodal_data` give llama-server's bytes,
+`scripts/compare-server.py` 40 of 42 the same (the two `/models`) and
+`scripts/compare-reuse.py` all. The 128x128 png found that `mtmd_cli`
+wrote the pieces without the special tokens: llama-mtmd-cli writes them
+(`common_token_to_piece`'s default), here `<|endofassistant|>`.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
