@@ -2354,6 +2354,8 @@ server, a chat with the image, its follow-up from the cache and
 `multimodal_data` with `n_probs` give llama-server's bytes,
 `scripts/compare-server.py` with the image 40 of 42 the same (the two
 `/models`, video, as for the others) and `scripts/compare-reuse.py` all.
+InternVL2.5 1B (Q8_0, the mmproj Q8_0): the same text on the jpeg at
+`-t 4`, and at `-t 8 -fa off`.
 
 ## tools/tts
 
