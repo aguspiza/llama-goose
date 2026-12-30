@@ -2528,6 +2528,21 @@ differed: llama-server took a prompt with an image back from it (221 of
 and the last bits of the logits changed, which a Q2_K model turned into
 another word.
 
+Audio input (llama.cpp's whisper encoder with Qwen2-Audio's projector,
+`qwen2a`, Qwen2.5-Omni's audio side): a WAV, MP3 or FLAC file decoded by
+miniaudio (llama.cpp's `vendor/miniaudio`, unchanged, configured as
+`mtmd-helper.cpp` does) to mono samples at 16 kHz; their log-mel
+spectrogram as `mtmd_audio_preprocessor_whisper` makes it, the DFT and the
+mel filters as ggml products (`mtmd_audio_log_mel`); a chunk for each 30 s
+between `<|audio_bos|>` and `<|audio_eos|>`, each through two convolutions,
+the transformer, the average pool and the projector, at the same position
+in the four planes of M-RoPE. With Qwen2.5-Omni 3B (Q4_K_M, its mmproj
+Q8_0) the same text as `llama-mtmd-cli`: the mp3 of llama.cpp's tests
+(`-t 4`, `-t 8`, `-fa off`, `--jinja`), a 45 s stereo WAV at 44.1 kHz (two
+chunks, resampled and mixed down), one of 30 s, one of 5 ms, and the mp3
+with the jpeg. Audio given to an mmproj without an audio encoder fails as
+in `llama-mtmd-cli`: `This model does not support audio input`.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

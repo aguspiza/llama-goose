@@ -1,6 +1,6 @@
-// llama.cpp's tools/mtmd/mtmd-cli, its single turn: a prompt and its images,
-// through the model's chat template, then the response.
-//   mtmd_cli -m model.gguf --mmproj mmproj.gguf --image file [--image file ...] -p prompt
+// llama.cpp's tools/mtmd/mtmd-cli, its single turn: a prompt and its images
+// or audio, through the model's chat template, then the response.
+//   mtmd_cli -m model.gguf --mmproj mmproj.gguf --image file [--audio file ...] -p prompt
 // The arguments are llama-mtmd-cli's (common/arg; -h lists them); -hf finds
 // the mmproj beside the model.
 // No -c (or -c 0): the model's context, fitted to the memory with -fit on|off, -fitt MiB, -fitc n: common/fit.
@@ -91,8 +91,12 @@ fn main() {
     var clip = mtmd::Clip { .. };
     clip.flash_attn = p.flash_attn != arg::FaType.Disabled;
     mtmd::load_clip(clip, mmproj_path, n_threads, p.mmproj_use_gpu);
-    guard mtmd::n_mmproj_embd(clip) == model::n_embd_inp(m.hp) else {
-        fail(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")"));
+    if mtmd::load_audio_encoder(clip) {
+        write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
+    }
+    let n_embd_mmproj = if clip.proj != mtmd::Projector.Unknown { mtmd::n_mmproj_embd(clip) } else { mtmd::n_mmproj_embd(mtmd::aclip) };
+    guard n_embd_mmproj == model::n_embd_inp(m.hp) else {
+        fail(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", n_embd_mmproj, ")"));
     }
 
     // the chat template (common_chat_templates_init): through Jinja with --jinja, else
@@ -164,7 +168,7 @@ fn main() {
                 guard b == 0 else { continue; }
                 var bytes: u8[>..] = [];
                 if !read_file(images[start..j], bytes) || !mtmd::add_bitmap(bytes) {
-                    fail(str("failed to load image ", images[start..j]));
+                    fail(str("failed to load image or audio ", images[start..j]));
                 }
                 start = j + 1;
             }
@@ -187,14 +191,19 @@ fn main() {
                     s = e;
                 }
             } else {
-                var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
-                img.buf.append(mtmd::chunk_image(k));
                 var embd: f32[>..] = [];
-                mtmd::encode_image(clip, img, embd);
+                if k.kind == mtmd::ChunkKind.Audio {
+                    mtmd::encode_audio(mtmd::aclip, mtmd::chunk_mel(k), k.nx, embd);
+                } else {
+                    var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
+                    img.buf.append(mtmd::chunk_image(k));
+                    mtmd::encode_image(clip, img, embd);
+                }
                 var pos: i64[>..] = [];
                 var planes: i64[>..] = [];
                 mtmd::chunk_positions(clip, k, n_past, pos, planes);
-                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, !mtmd::use_non_causal(clip), planes);
+                let causal = k.kind == mtmd::ChunkKind.Audio || !mtmd::use_non_causal(clip);
+                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, causal, planes);
                 n_past += mtmd::chunk_n_pos(clip, k);
                 guard !last else { fail("the prompt must end with text"); }
             }

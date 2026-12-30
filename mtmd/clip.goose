@@ -3,13 +3,14 @@
 // image into embeddings the text model reads. So far SigLIP with the
 // projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, LightOnOCR's (Pixtral's ViT),
 // dots.ocr's, HunyuanOCR's, gemma4's, LLaVA's MLP projector (granite-vision), MiniCPM-V's resampler
-// (2.5, 2.6), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders.
+// (2.5, 2.6), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders; an audio
+// encoder: whisper's with Qwen2-Audio's projector (Qwen2.5-Omni).
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
-// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h
+// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a)
 import std;
 import math;
 import ffi;
@@ -22,9 +23,10 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl }
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
+                 Qwen2a }
 
-enum Ffn { Gelu, Silu, GeluQuick }
+enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
 struct ClipLayer {
     q_w: ggml::Tensor, q_b: ggml::Tensor,
@@ -85,7 +87,8 @@ struct Clip {
     pos_embd: ggml::Tensor,
     pre_ln_w: ggml::Tensor, pre_ln_b: ggml::Tensor,
     post_ln_w: ggml::Tensor, post_ln_b: ggml::Tensor,
-    mm_fc_w: ggml::Tensor,                  // idefics3
+    mm_fc_w: ggml::Tensor,                  // idefics3, qwen2a (its bias too)
+    mm_fc_b: ggml::Tensor,
     mm_input_proj_w: ggml::Tensor,          // gemma3
     mm_soft_emb_norm_w: ggml::Tensor,
     patch_embd_1: ggml::Tensor,             // qwen-vl: the second frame's patch kernel
@@ -123,6 +126,15 @@ struct Clip {
     rs_ln_post_w: ggml::Tensor, rs_ln_post_b: ggml::Tensor,
     flash_attn: bool = true,                // mtmd's flash_attn_type: off from -fa off, else on
                                             // (auto finds it supported on the CPU and Vulkan)
+    audio: bool = false,                    // an audio encoder (the mmproj's a. tensors), whose weights,
+    shared: bool = false,                   // file and GPU backend are its vision clip's
+    conv1d_1_w: ggml::Tensor, conv1d_1_b: ggml::Tensor,   // whisper's two convolutions
+    conv1d_2_w: ggml::Tensor, conv1d_2_b: ggml::Tensor,
+    n_mel_bins: i64 = 0,                    // its log-mel spectrogram: the mel bins, the samples' rate,
+    audio_sample_rate: i64 = 0,             // the FFT's size, the window and the hop between frames
+    audio_n_fft: i64 = 0,
+    audio_window_len: i64 = 0,
+    audio_hop_len: i64 = 0,
     layers: ClipLayer[>..],
 }
 
@@ -141,6 +153,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
+    if name == "qwen2a" { return Projector.Qwen2a; }
     return Projector.Unknown;
 }
 
@@ -196,7 +209,7 @@ fn get_tensor(c: Clip&, name: const u8[:], required: bool = false) -> ggml::Tens
 }
 
 fn layer_tensor(c: Clip&, il: i64, name: const u8[:], suffix: const u8[:], required: bool = false) -> ggml::Tensor {
-    return get_tensor(c, str("v.blk.", il, ".", name, ".", suffix), required);
+    return get_tensor(c, str(if c.audio { "a" } else { "v" }, ".blk.", il, ".", name, ".", suffix), required);
 }
 
 // Loads an mmproj file's vision encoder (mtmd_model_load). With use_gpu
@@ -212,7 +225,13 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
     c.ctx = ggml::Ctx { p: 0 };
     c.meta = gguf::init_with_tensors(path, true, c.ctx);
     guard c.meta.p != 0 else { abort(str("failed to load the mmproj ", path)); }
-    guard key_bool(c, "clip.has_vision_encoder") else { abort("mmproj: no vision encoder (audio is not ported yet)"); }
+    c.n_threads = n_threads;
+    if !key_bool(c, "clip.has_vision_encoder") {
+        // the weights of an audio encoder alone, which load_audio takes
+        c.proj = Projector.Unknown;
+        load_weights(c, path, use_gpu, Progress);
+        return;
+    }
     var proj_name: u8[>..] = [];
     var id = gguf::find_key(c.meta, "clip.projector_type");
     if id < 0 { id = gguf::find_key(c.meta, "clip.vision.projector_type"); }
@@ -472,6 +491,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         },
     }
 
+    load_weights(c, path, use_gpu, Progress);
+    clamps.clear();
+    if c.proj == Projector.Gemma4v {
+        for ly in c.layers {
+            for w in [ly.q_w, ly.k_w, ly.v_w, ly.o_w, ly.ff_up_w, ly.ff_gate_w, ly.ff_down_w] { add_clamp(c, w); }
+        }
+        add_clamp(c, c.mm_input_proj_w);
+    }
+}
+
+// The backends, the buffers and the file's weights, all of them (an audio
+// encoder's too, for load_audio).
+fn load_weights<Progress: fn(f32)>(c: Clip&, path: const u8[:], use_gpu: bool) {
     c.backend = ggml::backend_cpu_init();
     let dev = if use_gpu { gpu_device() } else { -1 };
     if dev >= 0 {
@@ -487,14 +519,82 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         c.galloc = ggml::gallocr_new(c.backend);
     }
     guard gguf::load_tensor_data_reporting(c.meta, c.ctx, path, Progress) else { abort(str("failed to read the tensors of ", path)); }
-    clamps.clear();
-    if c.proj == Projector.Gemma4v {
-        for ly in c.layers {
-            for w in [ly.q_w, ly.k_w, ly.v_w, ly.o_w, ly.ff_up_w, ly.ff_gate_w, ly.ff_down_w] { add_clamp(c, w); }
-        }
-        add_clamp(c, c.mm_input_proj_w);
+}
+
+// The audio encoder of the mmproj v holds, if any (mtmd's ctx_a): its
+// hyperparameters and tensors, whose weights v loaded; whisper's frontend.
+// false when the file has none.
+fn load_audio(a: Clip&, v: Clip&) -> bool {
+    guard key_bool(v, "clip.has_audio_encoder") else { return false; }
+    a.meta = v.meta;
+    a.ctx = v.ctx;
+    a.buf = v.buf;
+    a.shared = true;
+    a.audio = true;
+    a.n_threads = v.n_threads;
+    a.flash_attn = v.flash_attn;
+    var proj_name: u8[>..] = [];
+    var id = gguf::find_key(a.meta, "clip.audio.projector_type");
+    if id < 0 { id = gguf::find_key(a.meta, "clip.projector_type"); }
+    if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
+    // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
+    a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
+    guard a.proj == Projector.Qwen2a else { abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet")); }
+    a.n_embd = key_u32(a, "clip.audio.embedding_length");
+    a.n_head = key_u32(a, "clip.audio.attention.head_count");
+    a.n_ff = key_u32(a, "clip.audio.feed_forward_length");
+    a.n_layer = key_u32(a, "clip.audio.block_count");
+    a.projection_dim = key_u32(a, "clip.audio.projection_dim");
+    a.eps = key_f32(a, "clip.audio.attention.layer_norm_epsilon");
+    a.n_mel_bins = key_u32(a, "clip.audio.num_mel_bins");
+    a.image_size = 0;
+    a.patch_size = 1;
+    a.ffn_op = Ffn.GeluErf;
+    // whisper's frontend
+    a.audio_sample_rate = 16000;
+    a.audio_n_fft = 400;
+    a.audio_window_len = 400;
+    a.audio_hop_len = 160;
+    a.post_ln_w = get_tensor(a, "a.post_ln.weight");
+    a.post_ln_b = get_tensor(a, "a.post_ln.bias");
+    a.pos_embd = get_tensor(a, "a.position_embd.weight", true);
+    a.conv1d_1_w = get_tensor(a, "a.conv1d.1.weight", true);
+    a.conv1d_1_b = get_tensor(a, "a.conv1d.1.bias", true);
+    a.conv1d_2_w = get_tensor(a, "a.conv1d.2.weight", true);
+    a.conv1d_2_b = get_tensor(a, "a.conv1d.2.bias", true);
+    a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
+    a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
+    a.layers.clear();
+    for il in a.n_layer {
+        let ly = ClipLayer {
+            q_w: layer_tensor(a, il, "attn_q", "weight", true), q_b: layer_tensor(a, il, "attn_q", "bias", true),
+            k_w: layer_tensor(a, il, "attn_k", "weight", true), k_b: layer_tensor(a, il, "attn_k", "bias"),
+            v_w: layer_tensor(a, il, "attn_v", "weight", true), v_b: layer_tensor(a, il, "attn_v", "bias", true),
+            o_w: layer_tensor(a, il, "attn_out", "weight", true), o_b: layer_tensor(a, il, "attn_out", "bias"),
+            ln_1_w: layer_tensor(a, il, "ln1", "weight", true), ln_1_b: layer_tensor(a, il, "ln1", "bias", true),
+            ln_2_w: layer_tensor(a, il, "ln2", "weight", true), ln_2_b: layer_tensor(a, il, "ln2", "bias", true),
+            ff_up_w: layer_tensor(a, il, "ffn_up", "weight", true), ff_up_b: layer_tensor(a, il, "ffn_up", "bias"),
+            ff_gate_w: layer_tensor(a, il, "ffn_gate", "weight"), ff_gate_b: layer_tensor(a, il, "ffn_gate", "bias"),
+            ff_down_w: layer_tensor(a, il, "ffn_down", "weight", true), ff_down_b: layer_tensor(a, il, "ffn_down", "bias"),
+            qkv_w: ggml::NONE, qkv_b: ggml::NONE,
+            ds_norm_w: ggml::NONE, ds_norm_b: ggml::NONE, ds_fc1_w: ggml::NONE, ds_fc1_b: ggml::NONE,
+            ds_fc2_w: ggml::NONE, ds_fc2_b: ggml::NONE, ls_1_w: ggml::NONE, ls_2_w: ggml::NONE,
+            q_norm_w: ggml::NONE, k_norm_w: ggml::NONE, attn_post_norm_w: ggml::NONE, ff_post_norm_w: ggml::NONE,
+        };
+        guard ly.k_b.p == 0 else { abort("mmproj: whisper's attention has no K bias"); }
+        a.layers.push(ly);
     }
-    c.n_threads = n_threads;
+    // the graphs where v's run: its GPU with the CPU, or the CPU
+    a.backend = ggml::backend_cpu_init();
+    if v.sched.p != 0 {
+        let d = ggml::dev_get(gpu_device());
+        a.gpu_backend = v.gpu_backend;
+        a.sched = llama::sched_new(a.gpu_backend, a.backend, ggml::dev_buffer_type(d),
+                                   ggml::backend_get_default_buffer_type(a.backend), CLIP_MAX_NODES);
+    } else {
+        a.galloc = ggml::gallocr_new(a.backend);
+    }
+    return true;
 }
 
 // Qwen-VL's hyperparameters: a 2x2 merge, bicubic resizing to the
@@ -555,6 +655,12 @@ let QWEN25VL_WINDOW = 112;
 fn free_clip(c: Clip&) {
     if c.sched.p != 0 { ggml::sched_free(c.sched); }
     if c.galloc.p != 0 { ggml::gallocr_free(c.galloc); }
+    if c.shared {
+        // its vision clip's weights, file and GPU backend
+        if c.backend.p != 0 { ggml::backend_free(c.backend); }
+        c = Clip { .. };
+        return;
+    }
     if c.buf.p != 0 { ggml::backend_buffer_free(c.buf); }
     if c.gpu_backend.p != 0 { ggml::backend_free(c.gpu_backend); }
     if c.backend.p != 0 { ggml::backend_free(c.backend); }
@@ -582,6 +688,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Internvl => ggml::ne(c.mm_3_w, 1),
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
+        Qwen2a => ggml::ne(c.mm_fc_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -636,13 +743,15 @@ fn build_ffn(g: G&, c: Clip&, cur_in: ggml::Tensor, ly: ClipLayer) -> ggml::Tens
         cur = match c.ffn_op {
             Silu => ggml::swiglu_split(ctx, cur, tmp),
             Gelu => ggml::geglu_split(ctx, cur, tmp),
-            _ => ggml::geglu_quick_split(ctx, cur, tmp),
+            GeluErf => ggml::geglu_erf_split(ctx, cur, tmp),
+            GeluQuick => ggml::geglu_quick_split(ctx, cur, tmp),
         };
     } else {
         cur = match c.ffn_op {
             Silu => ggml::silu(ctx, cur),
             Gelu => ggml::gelu(ctx, cur),
-            _ => ggml::gelu_quick(ctx, cur),
+            GeluErf => ggml::gelu_erf(ctx, cur),
+            GeluQuick => ggml::gelu_quick(ctx, cur),
         };
     }
     cur = mm(c, ctx, ly.ff_down_w, cur);
@@ -797,6 +906,12 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
         if ly.ls_2_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_2_w); }
         cur = ggml::add(ctx, inpL, cur);
         inpL = cur;
+    }
+    if c.proj == Projector.Qwen2a {
+        // nn.AvgPool1d(2, stride=2) over the frames
+        var cur = ggml::cont(ctx, ggml::transpose(ctx, inpL));
+        cur = ggml::pool_1d(ctx, cur, ggml::OP_POOL_AVG, 2, 2, 0);
+        inpL = ggml::cont(ctx, ggml::transpose(ctx, cur));
     }
     if c.post_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.post_ln_w, c.post_ln_b, rms); }
     return inpL;
@@ -1248,6 +1363,143 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         qwen_vl_positions(c, img.nx, img.ny, idx, ids);
         ggml::backend_set_i32(q.positions, ids);
     }
+    ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
+    let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
+    guard status == 0 else { abort("mtmd: graph compute failed"); }
+    out.clear();
+    out.resize(ggml::nelements(emb), 0.0);
+    ggml::backend_get_f32(emb, out, 0);
+    ggml::free(gctx);
+}
+
+//
+// audio: whisper's log-mel spectrogram and encoder
+//
+
+let LOG_MEL_N_FRAMES = 2048;
+
+// mtmd_audio_log_mel: n_frames frames of the padded samples, a hop apart,
+// through the window and the DFT (sin_vals, cos_vals: a turn in frame_size
+// steps) to their power spectrum, the mel filters and log10; out [n_mel,
+// n_frames], mel after mel. A graph of LOG_MEL_N_FRAMES frames at a time,
+// on the audio encoder's backends (mtmd_log_mel_build).
+fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64, sin_vals: const f32[:], cos_vals: const f32[:],
+           filters: const f32[:], out: f32[:]) {
+    let n_fft_bins = c.audio_n_fft / 2 + 1;
+    let frame_size = (n_fft_bins - 1) * 2;
+    let n_mel = c.n_mel_bins;
+    let hop = c.audio_hop_len;
+    // the DFT matrix with the window folded in, the first n_fft_bins rows the real part
+    var dft: f32[>..] = [];
+    dft.resize(2 * n_fft_bins * frame_size, 0.0);
+    for k in n_fft_bins {
+        for j in frame_size {
+            let q = (j * k) % frame_size;
+            dft[k * frame_size + j] = window[j] * cos_vals[q];
+            dft[(k + n_fft_bins) * frame_size + j] = window[j] * sin_vals[q];
+        }
+    }
+    let gctx = ggml::init(ggml::tensor_overhead() * 32 + ggml::graph_overhead(), true);
+    let gf = ggml::new_graph(gctx);
+    let inp_samples = ggml::new_tensor_1d(gctx, ggml::TYPE_F32, (LOG_MEL_N_FRAMES - 1) * hop + frame_size);
+    let inp_dft = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, frame_size, 2 * n_fft_bins);
+    let inp_filters = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, n_fft_bins, n_mel);
+    ggml::set_input(inp_samples);
+    ggml::set_input(inp_dft);
+    ggml::set_input(inp_filters);
+    var cur = ggml::cont(gctx, ggml::view_2d(gctx, inp_samples, frame_size, LOG_MEL_N_FRAMES, hop * 4, 0));
+    cur = ggml::mul_mat(gctx, inp_dft, cur);
+    ggml::prec_set_src(cur, ggml::PREC_F32, 1);
+    cur = ggml::sqr(gctx, cur);
+    cur = ggml::add(gctx, ggml::view_2d(gctx, cur, n_fft_bins, LOG_MEL_N_FRAMES, ggml::nb(cur, 1), 0),
+                    ggml::view_2d(gctx, cur, n_fft_bins, LOG_MEL_N_FRAMES, ggml::nb(cur, 1), n_fft_bins * 4));
+    cur = ggml::mul_mat(gctx, cur, inp_filters);
+    ggml::prec_set_src(cur, ggml::PREC_F32, 1);
+    // log(max(x, mel_floor)), in log10
+    cur = ggml::clamp(gctx, cur, 5.960464477539063e-08, 3.4028234663852886e38);
+    cur = ggml::log(gctx, cur);
+    let ln10: f32 = log(10.0 as f32);
+    cur = ggml::scale(gctx, cur, 1.0 / ln10);
+    ggml::set_output(cur);
+    ggml::build_forward_expand(gf, cur);
+    if c.sched.p != 0 {
+        ggml::sched_reset(c.sched);
+        guard ggml::sched_alloc_graph(c.sched, gf) else { abort("mtmd_audio_log_mel: failed to allocate compute graph"); }
+    } else {
+        guard ggml::gallocr_alloc_graph(c.galloc, gf) else { abort("mtmd_audio_log_mel: failed to allocate compute graph"); }
+    }
+    ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
+    // the last chunk zero-padded, only its first n_cur frames read back
+    var chunk: f32[>..] = [];
+    chunk.resize(ggml::nelements(inp_samples), 0.0);
+    var row: f32[>..] = [];
+    var off = 0;
+    while off < n_frames {
+        let n_cur = min(LOG_MEL_N_FRAMES, n_frames - off);
+        let n_samples = (n_cur - 1) * hop + frame_size;
+        for i in chunk.len { chunk[i] = 0.0; }
+        for i in n_samples { chunk[i] = samples[off * hop + i]; }
+        ggml::backend_set_f32(inp_samples, chunk);
+        ggml::backend_set_f32(inp_dft, dft);
+        ggml::backend_set_f32(inp_filters, filters);
+        let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, gf) } else { ggml::backend_graph_compute(c.backend, gf) };
+        guard status == 0 else { abort("mtmd_audio_log_mel: graph compute failed"); }
+        row.resize(n_cur, 0.0);
+        for j in n_mel {
+            ggml::backend_get_f32(cur, row, j * (ggml::nb(cur, 1) / 4));
+            for i in n_cur { out[j * n_frames + off + i] = row[i]; }
+        }
+        off += LOG_MEL_N_FRAMES;
+    }
+    ggml::free(gctx);
+}
+
+// The tokens a mel of n_frames frames encodes into: halved by the second
+// convolution, then by the average pool (n_output_tokens).
+fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
+    var n = (n_frames + 1) / 2;
+    if c.proj == Projector.Qwen2a { n /= 2; }
+    return n;
+}
+
+// mtmd_graph_whisper_enc: the mel [n_frames, n_mel] through two
+// convolutions with GELU, the transformer over its learned positions, the
+// average pool (in build_vit) and Qwen2-Audio's projector.
+fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
+    let ctx = g.ctx;
+    let n_frames = g.nx;
+    let n_pos = (n_frames + 1) / 2;
+    guard ggml::ne(c.pos_embd, 1) >= n_pos else { abort("whisper: more frames than positions"); }
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_frames, g.ny, 1, 1);
+    ggml::set_input(inp_raw);
+    var cur = ggml::conv_1d_ph(ctx, c.conv1d_1_w, inp_raw, 1, 1);
+    cur = ggml::add(ctx, cur, c.conv1d_1_b);
+    cur = ggml::gelu_erf(ctx, cur);
+    cur = ggml::conv_1d_ph(ctx, c.conv1d_2_w, cur, 2, 1);
+    cur = ggml::add(ctx, cur, c.conv1d_2_b);
+    cur = ggml::gelu_erf(ctx, cur);
+    let inp = ggml::cont(ctx, ggml::transpose(ctx, cur));
+    let pos = ggml::view_2d(ctx, c.pos_embd, ggml::ne(c.pos_embd, 0), n_pos, ggml::nb(c.pos_embd, 1), 0);
+    cur = build_vit(g, c, inp, n_pos, pos);
+    cur = mm(c, ctx, c.mm_fc_w, cur);
+    cur = ggml::add(ctx, cur, c.mm_fc_b);
+    ggml::build_forward_expand(g.gf, cur);
+    return inp_raw, cur;
+}
+
+// An audio chunk's mel, n_frames by n_mel, into the embeddings the text model
+// reads (n_mmproj_embd per token).
+fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
+    let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
+    var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: n_frames, ny: c.n_mel_bins };
+    let inp_raw, emb = build_whisper(g, c);
+    if c.sched.p != 0 {
+        ggml::sched_reset(c.sched);
+        guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
+    } else {
+        guard ggml::gallocr_alloc_graph(c.galloc, g.gf) else { abort("mtmd: failed to allocate the graph"); }
+    }
+    ggml::backend_set_f32(inp_raw, mel);
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
     guard status == 0 else { abort("mtmd: graph compute failed"); }

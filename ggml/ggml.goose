@@ -84,6 +84,8 @@ extern fn sgn(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sgn";
 extern fn log(ctx: Ctx, a: Tensor) -> Tensor = "ggml_log";
 extern fn ceil(ctx: Ctx, a: Tensor) -> Tensor = "ggml_ceil";
 extern fn pool_1d(ctx: Ctx, a: Tensor, op: i32, k0: i32, s0: i32, p0: i32) -> Tensor = "ggml_pool_1d";
+// conv_1d with a padding of half the kernel
+extern fn conv_1d_ph(ctx: Ctx, a: Tensor, b: Tensor, s: i32, d: i32) -> Tensor = "ggml_conv_1d_ph";
 extern fn sqrt(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sqrt";
 extern fn mean(ctx: Ctx, a: Tensor) -> Tensor = "ggml_mean";
 extern fn argmax(ctx: Ctx, a: Tensor) -> Tensor = "ggml_argmax";
@@ -209,6 +211,7 @@ extern fn rwkv_wkv7(ctx: Ctx, r: Tensor, w: Tensor, k: Tensor, v: Tensor, a: Ten
 extern fn gated_linear_attn(ctx: Ctx, k: Tensor, v: Tensor, q: Tensor, g: Tensor, state: Tensor,
                             scale: f32) -> Tensor = "ggml_gated_linear_attn";
 extern fn prec_set_acc(a: Tensor, prec: i32) -> bool = "ggml_prec_set_acc";
+extern fn prec_set_src(a: Tensor, prec: i32, idx: i32) -> bool = "ggml_prec_set_src";
 // the hint of a matrix multiplication (GGML_HINT_SRC0_IS_HADAMARD: a Walsh-Hadamard rotation as src0)
 extern fn mul_mat_set_hint(a: Tensor, hint: i32) = "ggml_mul_mat_set_hint";
 let HINT_SRC0_IS_HADAMARD: i32 = 1;

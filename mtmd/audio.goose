@@ -1,10 +1,11 @@
-// The audio side of mtmd that generation needs: the FFT and the streaming
-// inverse STFT that turns a codec's spectrum frames into samples
-// (LFM3-Audio's decoder ends there). Audio input (the mel spectrogram, the
-// preprocessors) is not ported yet.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft) tools/mtmd/mtmd-audio.h
+// The audio side of mtmd: for generation, the FFT and the streaming inverse
+// STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
+// decoder ends there); for input, the file decoded and whisper's log-mel
+// spectrogram. Not the other preprocessors.
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper preprocessor) tools/mtmd/mtmd-audio.h
 import std;
 import math;
+import .clip;
 namespace mtmd;
 
 let PI: f64 = 3.14159265358979323846;
@@ -217,4 +218,132 @@ fn istft_flush(s: Istft&, out: f32[>..]&) {
 fn shift_left(buf: f32[>..]&, n: i64) {
     for i in buf.len - n { buf[i] = buf[i + n]; }
     for i in buf.len - n..buf.len { buf[i] = 0.0; }
+}
+
+//
+// audio input: the file decoded (mtmd-helper.cpp's decode_audio_from_buf),
+// whisper's log-mel spectrogram (mtmd_audio_preprocessor_whisper)
+//
+
+extern fn c_audio_decode(buf: const u8[:], sample_rate: i64) -> i64 = "mtmd_audio_decode";
+extern fn c_audio_take(out: f32[:]) = "mtmd_audio_take";
+
+// is_audio_file: a WAV, an MP3 (an ID3 tag or an MPEG sync word) or a FLAC.
+fn is_audio_file(b: const u8[:]) -> bool {
+    guard b.len >= 12 else { return false; }
+    let wav = b[..4] == "RIFF" && b[8..12] == "WAVE";
+    let mp3 = b[..3] == "ID3" || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0);
+    let flac = b[..4] == "fLaC";
+    return wav || mp3 || flac;
+}
+
+// The file's samples, mono at sample_rate (miniaudio's resampler), into out; false if it cannot be decoded.
+fn decode_audio(b: const u8[:], sample_rate: i64, out: f32[>..]&) -> bool {
+    let n = c_audio_decode(b, sample_rate);
+    guard n >= 0 else { return false; }
+    out.clear();
+    out.resize(n, 0.0);
+    c_audio_take(out[..]);
+    return true;
+}
+
+// mtmd_audio_cache::fill_mel_filterbank_matrix, Slaney's scale with its
+// area norm (librosa's default): n_mel triangles over the n_fft / 2 + 1
+// bins, mel after mel.
+fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: i64) {
+    let fmin: f64 = 0.0;
+    let fmax: f64 = (0.5 as f32 * sample_rate) as f64;
+    let min_log_hz: f64 = 1000.0;
+    let lin_slope: f64 = 3.0 / 200.0;
+    let min_log_mel = min_log_hz * lin_slope;
+    let log_step = log(6.4 as f64) / 27.0;
+    fn hz_to_mel(f: f64) -> f64 { if f < min_log_hz { f * lin_slope } else { min_log_mel + log(f / min_log_hz) / log_step } }
+    fn mel_to_hz(m: f64) -> f64 { if m < min_log_mel { m / lin_slope } else { min_log_hz * exp((m - min_log_mel) * log_step) } }
+    let bin_hz_step = sample_rate as f64 / n_fft as f64;
+    let m_lo = hz_to_mel(fmin);
+    let m_hi = hz_to_mel(fmax);
+    var hz_pts: f64[>..] = [];
+    for i in n_mel + 2 { hz_pts.push(mel_to_hz(m_lo + (m_hi - m_lo) * (i as f64 / (n_mel + 1) as f64))); }
+    let n_fft_bins = n_fft / 2 + 1;
+    filters.clear();
+    filters.resize(n_mel * n_fft_bins, 0.0);
+    for m in n_mel {
+        let f_left = hz_pts[m];
+        let f_center = hz_pts[m + 1];
+        let f_right = hz_pts[m + 2];
+        let denom_l = max(1e-30, f_center - f_left);
+        let denom_r = max(1e-30, f_right - f_center);
+        let enorm = 2.0 / max(1e-30, f_right - f_left);
+        for k in n_fft_bins {
+            let f = k as f64 * bin_hz_step;
+            var w: f64 = 0.0;
+            if f >= f_left && f <= f_center {
+                w = (f - f_left) / denom_l;
+            } else if f > f_center && f <= f_right {
+                w = (f_right - f) / denom_r;
+            }
+            filters[m * n_fft_bins + k] = (w * enorm * 1.0) as f32;
+        }
+    }
+}
+
+// whisper's tables (its mtmd_audio_cache), filled for the first audio encoder
+var whisper_sin: f32[>..] = [];
+var whisper_cos: f32[>..] = [];
+var whisper_hann: f32[>..] = [];
+var whisper_filters: f32[>..] = [];
+
+let WHISPER_FRAMES_PER_CHUNK = 3000;
+
+// mtmd_audio_preprocessor_whisper::process: the samples' log-mel spectrogram
+// (log_mel_spectrogram: reflected at the start, 30 s of silence after, clamped
+// to 8 below its peak and scaled), cut into chunks of 3000 frames, the last
+// partial one (silence) dropped; each chunk [n_mel, 3000], mel after mel, into
+// out. The chunks, -1 if the audio is empty.
+fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&) -> i64 {
+    guard samples_in.len > 0 else { return -1; }
+    if whisper_filters.len == 0 {
+        fill_sin_cos_table(whisper_sin, whisper_cos, c.audio_n_fft);
+        fill_hann_window(whisper_hann, c.audio_window_len, true);
+        fill_mel_filterbank(whisper_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+    }
+    // reflection padding needs one sample plus half an FFT window
+    var smpl: f32[>..] = [];
+    smpl.append(samples_in);
+    let min_samples = c.audio_n_fft / 2 + 1;
+    if smpl.len < min_samples { smpl.resize(min_samples, 0.0); }
+    let n = smpl.len;
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let hop = c.audio_hop_len;
+    let pad_end = c.audio_sample_rate * 30;
+    let half = frame_size / 2;
+    var padded: f32[>..] = [];
+    padded.resize(n + pad_end + 2 * half, 0.0);
+    for i in n { padded[half + i] = smpl[i]; }
+    for i in half { padded[i] = smpl[half - i]; }
+    let n_len = (padded.len - frame_size) / hop + 1;
+    let n_mel = c.n_mel_bins;
+    var full: f32[>..] = [];
+    full.resize(n_mel * n_len, 0.0);
+    log_mel(c, padded, whisper_hann, n_len, whisper_sin, whisper_cos, whisper_filters, full);
+    var mmax: f64 = -1e20;
+    for v in full { if v as f64 > mmax { mmax = v as f64; } }
+    mmax -= 8.0;
+    for i in full.len {
+        if (full[i] as f64) < mmax { full[i] = mmax as f32; }
+        full[i] = ((full[i] as f64 + 4.0) / 4.0) as f32;
+    }
+    guard n_len > WHISPER_FRAMES_PER_CHUNK else { abort("whisper: the mel is too short"); }
+    // rounded up, so a partial audio frame is not dropped with the padding
+    let n_audio_frames = (n - 1) / hop + 1;
+    out.clear();
+    var n_chunks = 0;
+    var off = 0;
+    while off < n_audio_frames {
+        guard n_len - off >= WHISPER_FRAMES_PER_CHUNK else { break; }
+        for j in n_mel { out.append(full[j * n_len + off..j * n_len + off + WHISPER_FRAMES_PER_CHUNK]); }
+        n_chunks++;
+        off += WHISPER_FRAMES_PER_CHUNK;
+    }
+    return n_chunks;
 }

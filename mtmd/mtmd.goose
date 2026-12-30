@@ -1,6 +1,6 @@
 // Multimodal input, as llama.cpp's tools/mtmd: a prompt whose media markers
-// become images, each encoded into the embeddings the text model reads in
-// place of tokens, between the tokens its model wraps them in.
+// become images and audio, each encoded into the embeddings the text model
+// reads in place of tokens, between the tokens its model wraps them in.
 // port-of: tools/mtmd/mtmd.cpp tools/mtmd/mtmd-helper.cpp
 import std;
 import llama from "../llama";
@@ -15,33 +15,68 @@ namespace mtmd;
 // mtmd_default_marker
 let MARKER = "<__media__>";
 
-enum ChunkKind { Text, Image }
+enum ChunkKind { Text, Image, Audio }
 
 // A piece of the prompt (mtmd_input_chunk): text tokens, chunk_tokens[at..at + n],
-// or an image's pixels, chunk_pixels[at..at + nx * ny * 3], which encode into n
-// tokens; media: the bitmap it comes from (-1 for text), the image's index
-// among the prompt's (HunyuanVL's XD-RoPE reads it).
+// an image's pixels, chunk_pixels[at..at + nx * ny * 3], or an audio chunk's
+// log-mel spectrogram there (nx frames of ny mels, chunk_mel), which encode
+// into n tokens; media: the bitmap it comes from (-1 for text), the image's
+// index among the prompt's (HunyuanVL's XD-RoPE reads it).
 struct Chunk { kind: ChunkKind, at: i64, n: i64, nx: i64, ny: i64, media: i64 }
 
 var chunks: Chunk[>..] = [];
 var chunk_tokens: i32[>..] = [];
 var chunk_pixels: f32[>..] = [];
 
-// The images given for a prompt (mtmd_bitmap), decoded, in the order of its
-// markers; each one's id, the SHA-256 of its file, in bitmap_ids[32 * i..].
-struct Bitmap { nx: i64, ny: i64, at: i64 }
+// The images and audio given for a prompt (mtmd_bitmap), decoded, in the
+// order of its markers: an image's nx by ny pixels from bitmap_pixels[at..],
+// an audio's nx samples from bitmap_samples[at..]; each one's id, the
+// SHA-256 of its file, in bitmap_ids[32 * i..].
+struct Bitmap { nx: i64, ny: i64, at: i64, audio: bool = false }
 var bitmaps: Bitmap[>..] = [];
 var bitmap_pixels: u8[>..] = [];
+var bitmap_samples: f32[>..] = [];
 var bitmap_ids: u8[>..] = [];
 
 fn clear_bitmaps() {
     bitmaps.clear();
     bitmap_pixels.clear();
+    bitmap_samples.clear();
     bitmap_ids.clear();
 }
 
-// An image file's bytes decoded into the next bitmap; false if they are not an image.
+// The mmproj's audio encoder (ctx_a), which load_audio_encoder loads beside
+// a vision clip; none unless has_audio.
+var aclip = Clip { .. };
+var has_audio = false;
+
+fn load_audio_encoder(v: Clip&) -> bool {
+    if has_audio { free_clip(aclip); }
+    has_audio = load_audio(aclip, v);
+    return has_audio;
+}
+
+// An image or audio file's bytes decoded into the next bitmap
+// (mtmd_helper_bitmap_init_from_buf); false if they are neither, or audio
+// without an audio encoder.
 fn add_bitmap(bytes: const u8[:]) -> bool {
+    if is_audio_file(bytes) {
+        if !has_audio {
+            write_stderr("This model does not support audio input\n");
+            return false;
+        }
+        var pcm: f32[>..] = [];
+        if !decode_audio(bytes, aclip.audio_sample_rate, pcm) {
+            write_stderr("Unable to read WAV audio file from buffer\n");
+            return false;
+        }
+        bitmaps.push(Bitmap { nx: pcm.len, ny: 1, at: bitmap_samples.len, audio: true });
+        bitmap_samples.append(pcm);
+        let at = bitmap_ids.len;
+        bitmap_ids.resize(at + 32, 0);
+        c_sha256(bytes, bitmap_ids[at..at + 32]);
+        return true;
+    }
     var img = ImageU8 { nx: 0, ny: 0, buf: [] };
     guard decode_image(bytes, img) else { return false; }
     bitmaps.push(Bitmap { nx: img.nx, ny: img.ny, at: bitmap_pixels.len });
@@ -88,6 +123,28 @@ fn add_text(text: const u8[:], parse_special: bool) {
 }
 
 fn add_token(t: i32) { add_tokens([t]); }
+
+// An audio's chunks: <|audio_bos|>, a chunk for each 30 s of its log-mel
+// spectrogram, <|audio_eos|> (add_media's audio); false if it is empty.
+fn add_audio(samples: const f32[:]) -> bool {
+    var mels: f32[>..] = [];
+    let n_chunks = whisper_mels(aclip, samples, mels);
+    if n_chunks <= 0 {
+        write_stderr("Unable to preprocess audio\n");
+        return false;
+    }
+    add_text("<|audio_bos|>", true);
+    let n = aclip.n_mel_bins * WHISPER_FRAMES_PER_CHUNK;
+    for i in n_chunks {
+        chunks.push(Chunk { kind: ChunkKind.Audio, at: chunk_pixels.len, n: n_audio_tokens(aclip, WHISPER_FRAMES_PER_CHUNK),
+                            nx: WHISPER_FRAMES_PER_CHUNK, ny: aclip.n_mel_bins, media: cur_media });
+        chunk_pixels.append(mels[i * n..(i + 1) * n]);
+    }
+    add_text("<|audio_eos|>", true);
+    return true;
+}
+
+fn chunk_mel(k: Chunk) -> const f32[:] { chunk_pixels[k.at..k.at + k.nx * k.ny] }
 
 fn add_image(c: Clip&, img: ImageF32&) {
     chunks.push(Chunk { kind: ChunkKind.Image, at: chunk_pixels.len, n: n_output_tokens(c, img.nx, img.ny), nx: img.nx, ny: img.ny, media: cur_media });
@@ -242,10 +299,14 @@ fn tokenize(c: Clip&, text: const u8[:], add_special: bool, marker: const u8[:] 
             if !at_marker { break; }
             guard i_img < bitmaps.len else { return markers_mismatch(text, marker); }
             let bm = bitmaps[i_img];
-            var img = ImageU8 { nx: bm.nx, ny: bm.ny, buf: [] };
-            img.buf.append(bitmap_pixels[bm.at..bm.at + bm.nx * bm.ny * 3]);
             cur_media = i_img;
-            add_media(c, img);
+            if bm.audio {
+                if !add_audio(bitmap_samples[bm.at..bm.at + bm.nx]) { return false; }
+            } else {
+                var img = ImageU8 { nx: bm.nx, ny: bm.ny, buf: [] };
+                img.buf.append(bitmap_pixels[bm.at..bm.at + bm.nx * bm.ny * 3]);
+                add_media(c, img);
+            }
             i_img++;
             i += marker.len;
             start = i;
@@ -294,7 +355,7 @@ fn use_non_causal(c: Clip&) -> bool { c.proj == Projector.Gemma3 }
 // The positions an image chunk takes in the text model (mtmd_input_chunk_get_n_pos):
 // under M-RoPE, as many as its longer side's tokens; HunyuanVL's, one a token.
 fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
-    guard use_mrope(c) && c.proj != Projector.HunyuanVl else { return k.n; }
+    guard k.kind == ChunkKind.Image && use_mrope(c) && c.proj != Projector.HunyuanVl else { return k.n; }
     return max(n_output_tokens_x(c, k.nx), n_output_tokens_y(c, k.ny));
 }
 
@@ -307,6 +368,12 @@ fn chunk_positions(c: Clip&, k: Chunk, pos_0: i64, pos: i64[>..]&, planes: i64[>
     planes.clear();
     guard use_mrope(c) else {
         for j in k.n { pos.push(pos_0 + j); }
+        return;
+    }
+    if k.kind == ChunkKind.Audio {
+        // set_position_mrope_1d: the same position in every plane
+        for j in k.n { pos.push(pos_0 + j); }
+        for _ in 4 { planes.append(pos); }
         return;
     }
     if c.proj == Projector.HunyuanVl {
