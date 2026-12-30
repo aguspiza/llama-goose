@@ -133,6 +133,8 @@ var model_size = 0;
 // --mmproj: images in the prompts, through mtmd (llama-server's mctx)
 var mmproj_path: u8[>..] = [];
 var mm = false;
+// the mmproj's vision encoder (chat_params.allow_image); its audio one is mtmd::has_audio
+fn mm_vision() -> bool { mm && clip.proj != mtmd::Projector.Unknown }
 var clip = mtmd::Clip { .. };
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
 var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
@@ -145,9 +147,10 @@ var media_path: u8[>..] = [];           // --media-path, ending with a separator
 // slots' tokens (medias) have the embeddings not decoded yet in media_embd
 // (embd_len 0 once they are). n_pos: the positions it takes in the text
 // model (mtmd_input_chunk_get_n_pos), n but under M-RoPE; nx, ny: its size;
-// image: its index among its prompt's images (HunyuanVL's XD-RoPE).
+// image: its index among its prompt's images (HunyuanVL's XD-RoPE); audio:
+// an audio chunk, nx frames of ny mels.
 struct Media { slot: i64, at: i64, n: i64, id: u8[..64], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64,
-               image: i64 = 0 }
+               image: i64 = 0, audio: bool = false }
 var t_media: Media[>..] = [];
 var medias: Media[>..] = [];
 var media_embd = slice_pool<f32> {};
@@ -166,12 +169,35 @@ fn media_at(list: const Media[:], s: i64, pos: i64) -> i64 {
     return -1;
 }
 
+// The chunk md stands for, to take its positions (mtmd's, rebuilt).
+fn chunk_of(md: Media) -> mtmd::Chunk {
+    return mtmd::Chunk { kind: if md.audio { mtmd::ChunkKind.Audio } else { mtmd::ChunkKind.Image }, at: 0, n: md.n, nx: md.nx, ny: md.ny,
+                         media: md.image };
+}
+
+// A chunk's pixels or mel (data, as mtmd's chunk holds them) into the embeddings
+// (mtmd_encode_chunk): through the audio encoder for an audio chunk.
+fn encode_media(audio: bool, nx: i64, ny: i64, data: const f32[:], embd: f32[>..]&) {
+    if audio {
+        mtmd::encode_audio(mtmd::aclip, data, nx, embd);
+        return;
+    }
+    var img = mtmd::ImageF32 { nx: nx, ny: ny, buf: [] };
+    img.buf.append(data);
+    mtmd::encode_image(clip, img, embd);
+}
+
+// The data of chunk k (its pixels or mel), and their number for nx by ny.
+fn chunk_data(k: mtmd::Chunk) -> const f32[:] { if k.kind == mtmd::ChunkKind.Audio { mtmd::chunk_mel(k) } else { mtmd::chunk_image(k) } }
+fn data_len(audio: bool, nx: i64, ny: i64) -> i64 { if audio { nx * ny } else { nx * ny * 3 } }
+
 // The prompt's tokens from mtmd's chunks: an image's n tokens TOKEN_NULL, and the image in t_media.
 fn tokens_of_chunks(out: i32[>..]&) {
     for k, ci in mtmd::chunks {
         if k.kind == mtmd::ChunkKind.Text { out.append(mtmd::chunk_text(k)); continue; }
         var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0,
-                         n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny, image: k.media };
+                         n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny, image: k.media,
+                         audio: k.kind == mtmd::ChunkKind.Audio };
         for x in mtmd::bitmap_id(k.media) {
             md.id.push("0123456789abcdef"[x >> 4]);
             md.id.push("0123456789abcdef"[x & 15]);
@@ -311,13 +337,18 @@ fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: Err
 // a part that is no media.
 fn load_media_part(part: i64, ty: const u8[:], decode_kind: ErrorKind) -> bool {
     if ty == "image_url" {
-        if !mm { fail(ErrorKind.Server, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
+        if !mm_vision() { fail(ErrorKind.Server, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
         let iu = jdoc::get(part, "image_url");
         load_media(if jdoc::is_obj(iu) { jdoc::get_str(iu, "url", "") } else { "" }, decode_kind);
         return true;
     }
     if ty == "input_audio" {
-        fail(ErrorKind.Server, "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
+        if !mtmd::has_audio { fail(ErrorKind.Server, "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
+        // its data or url, as an image's url ("format" not needed)
+        let ia = jdoc::get(part, "input_audio");
+        let url = if jdoc::is_obj(ia) { jdoc::get_str(ia, "data", jdoc::get_str(ia, "url", "")) } else { "" };
+        load_media(url, decode_kind);
+        return true;
     }
     if ty == "input_video" || ty == "video_url" {
         fail(ErrorKind.Server, "video input is not supported - hint: if this is unexpected, you may need to provide the mmproj");
@@ -3880,13 +3911,11 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
             continue;
         }
         let k = mtmd::chunks[md.chunk];
-        var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
-        img.buf.append(mtmd::chunk_image(k));
         var embd: f32[>..] = [];
-        mtmd::encode_image(clip, img, embd);
+        encode_media(md.audio, k.nx, k.ny, chunk_data(k), embd);
         let run = media_embd.alloc_copy(embd);
         medias.push(Media { slot: s, at: md.at, n: md.n, id: md.id, chunk: -1, embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                            n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image });
+                            n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio });
     }
 }
 
@@ -4006,8 +4035,7 @@ fn step() {
                 // add_mtmd_chunk's positions: under M-RoPE, the image's planes
                 var mpos: i64[>..] = [];
                 var planes: i64[>..] = [];
-                let k = mtmd::Chunk { kind: mtmd::ChunkKind.Image, at: 0, n: md.n, nx: md.nx, ny: md.ny, media: md.image };
-                mtmd::chunk_positions(clip, k, pos_of(s, md.at), mpos, planes);
+                mtmd::chunk_positions(clip, chunk_of(md), pos_of(s, md.at), mpos, planes);
                 var mseqs: u64[>..] = [];
                 for _ in md.n { mseqs.push(bit); }
                 if !context::fits(c, m, mpos, mseqs) {
@@ -4018,7 +4046,7 @@ fn step() {
                 }
                 var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
                 t_decode_start = now_us();
-                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, !mtmd::use_non_causal(clip), planes);
+                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, md.audio || !mtmd::use_non_causal(clip), planes);
                 draft_decode_media(s, embd_of(md), mpos);
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
@@ -5283,9 +5311,38 @@ let POS_NORMAL = 0;
 let POS_MROPE = 1;
 let POS_HUNYUANVL = 2;
 
+// An entry of a chunk's batch (mtmd_image_f32::serialize): no flags, not
+// tiled, its size nx by ny.
+fn batch_entry_save(out: u8[>..]&, nx: i64, ny: i64) {
+    out.push(0);                // add_viewsep
+    out.push(0);                // add_newline
+    put_u(out, 0, 4);           // lead_pad
+    put_u(out, 0, 4);           // suffix_type
+    for _ in 4 { put_u(out, 0, 4); }    // anyres: not tiled
+    put_u(out, nx, 4);
+    put_u(out, ny, 4);
+    put_u(out, 0, 4);           // audio_n_ctx
+}
+
 // mtmd_input_chunk_save of an image of this projector: its tokens' grid
 // under M-RoPE (HunyuanVL's too), their number else; one entry, its size.
+// An audio chunk: its tokens, its id, its mel's size, no track.
 fn media_chunk_save(md: Media, out: u8[>..]&) {
+    if md.audio {
+        put_u(out, MTMD_SERIALIZATION_VERSION, 8);
+        put_u(out, 2, 4);       // MTMD_INPUT_CHUNK_TYPE_AUDIO
+        put_u(out, 0, 8);       // no text tokens
+        out.push(0);            // no tokens_image
+        out.push(1);            // tokens_audio
+        put_u(out, md.n, 4);
+        put_u(out, md.id.len, 8);
+        out.append(md.id);
+        out.push(1);            // batch_f32: audio
+        put_u(out, 1, 8);       // one entry
+        batch_entry_save(out, md.nx, md.ny);
+        out.push(0);            // no track
+        return;
+    }
     var nx = md.n;
     var ny = 1;
     var pos = POS_NORMAL;
@@ -5315,14 +5372,7 @@ fn media_chunk_save(md: Media, out: u8[>..]&) {
     out.append(md.id);
     out.push(0);                // batch_f32: not audio
     put_u(out, 1, 8);           // one entry
-    out.push(0);                // add_viewsep
-    out.push(0);                // add_newline
-    put_u(out, 0, 4);           // lead_pad
-    put_u(out, 0, 4);           // suffix_type
-    for _ in 4 { put_u(out, 0, 4); }    // anyres: not tiled
-    put_u(out, md.nx, 4);
-    put_u(out, md.ny, 4);
-    put_u(out, 0, 4);           // audio_n_ctx
+    batch_entry_save(out, md.nx, md.ny);
     out.push(0);                // tokens_audio
 }
 
@@ -5374,25 +5424,9 @@ fn rd(b: const u8[:], r: Rd&, n: i64) -> i64 {
     return v;
 }
 
-// mtmd_input_chunk_load of an image (MTMD_POS_TYPE_CANVAS, audio and text
-// chunks are of models not ported): its tokens, positions, size and id
-// into md, or false.
-fn media_chunk_load(b: const u8[:], md: Media&) -> bool {
-    var r = Rd { at: 0, ok: true };
-    let ver = rd(b, r, 8);
-    guard r.ok && ver >= MTMD_SERIALIZATION_VERSION_MIN && ver <= MTMD_SERIALIZATION_VERSION else { return false; }
-    guard rd(b, r, 4) == 1 && rd(b, r, 8) == 0 && rd(b, r, 1) != 0 else { return false; }
-    let nx = rd(b, r, 4);
-    let ny = rd(b, r, 4);
-    let pos = rd(b, r, 4);
-    let image_idx = rd(b, r, 4);
-    let n_temporal_merge = rd(b, r, 4);
-    let id_len = rd(b, r, 8);
-    guard r.ok && pos <= POS_HUNYUANVL && id_len <= 64 && id_len <= b.len - r.at else { return false; }
-    md.id.clear();
-    md.id.append(b[r.at..r.at + id_len]);
-    r.at += id_len;
-    guard rd(b, r, 1) == 0 else { return false; }        // an image's batch, not audio
+// The entries of a chunk's batch (mtmd_image_f32_batch::deserialize), the
+// first one's size into md; false if they are not whole.
+fn batch_load(b: const u8[:], r: Rd&, ver: i64, md: Media&) -> bool {
     let n_entries = rd(b, r, 8);
     guard r.ok && n_entries >= 1 && n_entries <= (b.len - r.at) / 10 else { return false; }
     for e in n_entries {
@@ -5406,6 +5440,49 @@ fn media_chunk_load(b: const u8[:], md: Media&) -> bool {
             md.ny = eny;
         }
     }
+    return r.ok;
+}
+
+// mtmd_input_chunk_load of an image (MTMD_POS_TYPE_CANVAS and text chunks
+// are of models not ported) or an audio chunk (without a track): its
+// tokens, positions, size and id into md, or false.
+fn media_chunk_load(b: const u8[:], md: Media&) -> bool {
+    var r = Rd { at: 0, ok: true };
+    let ver = rd(b, r, 8);
+    guard r.ok && ver >= MTMD_SERIALIZATION_VERSION_MIN && ver <= MTMD_SERIALIZATION_VERSION else { return false; }
+    let typ = rd(b, r, 4);
+    guard (typ == 1 || typ == 2) && rd(b, r, 8) == 0 else { return false; }
+    if typ == 2 {
+        guard rd(b, r, 1) == 0 && rd(b, r, 1) != 0 else { return false; }
+        let n_tokens = rd(b, r, 4);
+        let id_len = rd(b, r, 8);
+        guard r.ok && id_len <= 64 && id_len <= b.len - r.at else { return false; }
+        md.id.clear();
+        md.id.append(b[r.at..r.at + id_len]);
+        r.at += id_len;
+        guard rd(b, r, 1) != 0 && batch_load(b, r, ver, md) else { return false; }
+        if ver >= 4 { guard rd(b, r, 1) == 0 else { return false; } }      // a track's piece: not here
+        guard r.ok else { return false; }
+        md.audio = true;
+        md.n = n_tokens;
+        md.n_pos = n_tokens;
+        return true;
+    }
+    guard rd(b, r, 1) != 0 else { return false; }
+    let nx = rd(b, r, 4);
+    let ny = rd(b, r, 4);
+    let pos = rd(b, r, 4);
+    let image_idx = rd(b, r, 4);
+    let n_temporal_merge = rd(b, r, 4);
+    let id_len = rd(b, r, 8);
+    guard r.ok && pos <= POS_HUNYUANVL && id_len <= 64 && id_len <= b.len - r.at else { return false; }
+    md.id.clear();
+    md.id.append(b[r.at..r.at + id_len]);
+    r.at += id_len;
+    guard rd(b, r, 1) == 0 else { return false; }        // an image's batch, not audio
+    let at_entries = r.at;
+    guard batch_load(b, r, ver, md) else { return false; }
+    let n_entries = get_u(b, at_entries, 8);
     guard rd(b, r, 1) == 0 && r.ok else { return false; }
     // mtmd_image_tokens::n_tokens, mtmd_image_tokens_get_n_pos
     var nz = n_entries;
@@ -6545,7 +6622,8 @@ fn props_json(o: u8[>..]&, asleep: bool) {
     ks(o, "model_alias", model_name);
     ks(o, "model_ftype", ftype_name);
     ks(o, "model_path", model_path);
-    kraw(o, "modalities", if mm { "{\"vision\":true,\"video\":false,\"audio\":false}" } else { "{\"vision\":false,\"video\":false,\"audio\":false}" });
+    kraw(o, "modalities", str("{\"vision\":", if mm_vision() { "true" } else { "false" }, ",\"video\":false,\"audio\":",
+                              if mtmd::has_audio { "true" } else { "false" }, "}"));
     ks(o, "media_marker", media_marker);
     kb(o, "endpoint_slots", arg::params.endpoint_slots);
     kb(o, "endpoint_props", arg::params.endpoint_props);
@@ -6638,8 +6716,8 @@ fn model_info(o: u8[>..]&) {
     each_split(arg::params.model_tags, 0) { if it.len > 0 { es(o, it); } };
     o.push(']');
     ks(o, "object", "model");
-    kraw(o, "architecture", if mm { "{\"input_modalities\":[\"text\",\"image\"],\"output_modalities\":[\"text\"]}" }
-                            else { "{\"input_modalities\":[\"text\"],\"output_modalities\":[\"text\"]}" });
+    kraw(o, "architecture", str("{\"input_modalities\":[\"text\"", if mm_vision() { ",\"image\"" } else { "" },
+                                if mtmd::has_audio { ",\"audio\"" } else { "" }, "],\"output_modalities\":[\"text\"]}"));
     ki(o, "created", unix_time());
     ks(o, "owned_by", "llamacpp");
     k(o, "meta");
@@ -6918,7 +6996,7 @@ fn route_embeddings(oai: bool) {
                     let k = mtmd::chunks[md.chunk];
                     imgs.push(md);
                     img_sizes.append([k.nx, k.ny]);
-                    img_pixels.append(mtmd::chunk_image(k));
+                    img_pixels.append(chunk_data(k));
                 }
                 t_media.clear();
             }
@@ -6982,15 +7060,14 @@ fn route_embeddings(oai: bool) {
     for md, j in imgs {
         let nx = img_sizes[2 * j];
         let ny = img_sizes[2 * j + 1];
-        var img = mtmd::ImageF32 { nx: nx, ny: ny, buf: [] };
-        img.buf.append(img_pixels[px..px + nx * ny * 3]);
-        px += nx * ny * 3;
+        let n_data = data_len(md.audio, nx, ny);
         var embd: f32[>..] = [];
-        mtmd::encode_image(clip, img, embd);
+        encode_media(md.audio, nx, ny, img_pixels[px..px + n_data], embd);
+        px += n_data;
         let run = media_embd.alloc_copy(embd);
         embd_medias.push(Media { slot: -1, at: md.at, n: md.n, id: md.id, chunk: -1,
                                  embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image });
+                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio });
     }
     let m0 = embd_medias.len - imgs.len;
     at = 0;
@@ -8974,6 +9051,10 @@ fn unload_target() {
     if has_draft { qput(DraftCmd { op: DraftOp.Unload, .. }); }
     has_draft = false;
     if mm {
+        if mtmd::has_audio {
+            mtmd::free_clip(mtmd::aclip);
+            mtmd::has_audio = false;
+        }
         mtmd::free_clip(clip);
         mm = false;
     }
@@ -9463,8 +9544,12 @@ fn load_target(resume: bool) {
     if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
-        if mtmd::n_mmproj_embd(clip) != model::n_embd_inp(m.hp) {
-            write_stderr(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", mtmd::n_mmproj_embd(clip), ")\n"));
+        if mtmd::load_audio_encoder(clip) {
+            write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
+        }
+        let n_embd_mmproj = if clip.proj != mtmd::Projector.Unknown { mtmd::n_mmproj_embd(clip) } else { mtmd::n_mmproj_embd(mtmd::aclip) };
+        if n_embd_mmproj != model::n_embd_inp(m.hp) {
+            write_stderr(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", n_embd_mmproj, ")\n"));
             write_stderr("hint: you may be using wrong mmproj\n");
             die(str("failed to load multimodal model, '", mmproj_path, "'"));
         }

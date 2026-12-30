@@ -2543,6 +2543,17 @@ chunks, resampled and mixed down), one of 30 s, one of 5 ms, and the mp3
 with the jpeg. Audio given to an mmproj without an audio encoder fails as
 in `llama-mtmd-cli`: `This model does not support audio input`.
 
+In the server, audio comes as a chat's `input_audio` parts (their `data`,
+or a `url` as an image's) and in `multimodal_data`; `/props` and `/models`
+list the audio modality. Its chunks are kept, shared and saved as an
+image's, serialized as `mtmd_input_chunk_save` writes an audio chunk (its
+tokens, id and mel's size). With Qwen2.5-Omni 3B and the mp3 (one slot): a
+chat and its follow-up from the cache, `multimodal_data` with `n_probs`, a
+`data:audio` url, the same replies, cached tokens and probabilities as
+llama-server, and the same slot file byte for byte; `/props` and `/models`
+differ only in `video`, which llama-server, built with a video decoder,
+lists.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's
