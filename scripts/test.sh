@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Check the port-of lines (scripts/check-port-of.sh), that ggml/ is
 # llama.cpp's (scripts/check-ggml.sh) and that every program of tools/
-# typechecks, then build and run every program in tests/; each exits
-# non-zero on failure.
+# typechecks, then run every program in tests/, built with gcc or run
+# through TinyCC (see `built` below); each exits non-zero on failure.
 # tokenizer_0 runs once per test vocab of llama.cpp (LLAMA_CPP_DIR/models,
 # default ../llama.cpp/models), since a process holds one vocab; arch_logits
 # once per tiny model of tests/data/arch_logits_passing.txt, when
@@ -125,6 +125,13 @@ done
 
 state tests/data
 data=${state_of[tests/data]}
+# The tests built with gcc; the others run through TinyCC (`goose test.goose`),
+# with no gcc: 36 s for them after a change instead of 188 s. Built:
+# arch_logits and tokenizer_0 run once per model or vocab, which TinyCC would
+# compile each time; ggml_smoke and preset call ggml's C, whose packages
+# TinyCC's run links apart (ggml-cpu's DLL misses ggml's symbols); net and
+# proc start threads and processes.
+built=" arch_logits tokenizer_0 ggml_smoke preset net proc "
 for program in "$root"/tests/*.goose; do
     item=test:${program#$root/}
     inputs=()
@@ -138,6 +145,11 @@ for program in "$root"/tests/*.goose; do
     fi
     fingerprint "$program" "$data" "${inputs[@]}"
     if [[ $quick == 1 ]] && passed "$item" "$key"; then skipped=$((skipped + 1)); continue; fi
+    name=$(basename "$program" .goose)
+    if [[ $built != *" $name "* ]]; then
+        if run "$goose" "$program"; then record "$item" "$key"; fi
+        continue
+    fi
     "$root/scripts/build.sh" "$program" > /dev/null
     exe=${program%.goose}
     [[ -e $exe.exe ]] && exe=$exe.exe

@@ -508,6 +508,8 @@ is not compiled again. `scripts/test.sh --quick` skips each typecheck and
 test whose program, imported packages, compiler and data have not changed
 since it last passed ([ADR 0030](decisions/0030-tests-skip-what-has-not-changed.md));
 a commit still takes a full run.
+Most tests run through TinyCC (`goose test.goose`), with no gcc; the six
+that cannot are built ([ADR 0031](decisions/0031-tests-run-through-tinycc.md)).
 
 `.github/workflows/release.yml` builds the tools for Windows x64 at
 `x86-64-v3` (AVX2), ggml's CPU backend too, with the MinGW DLLs they need,
