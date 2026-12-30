@@ -8,7 +8,7 @@
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
-// port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp
+// port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a)
 import std;
@@ -24,7 +24,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Qwen2a }
+                 Qwen2a, Gemma4a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -51,6 +51,23 @@ struct ClipLayer {
 // from the file (each weight's .input_min, ... scalars), unbounded if absent.
 struct Clamp { w: i64, inp_min: f32, inp_max: f32, out_min: f32, out_max: f32 }
 var clamps: Clamp[>..] = [];
+
+// A block of gemma4a's conformer: a half-step FFN, the attention with its
+// relative positions, the convolution module, another half-step FFN and a
+// norm (mtmd_layer's conformer tensors), apart from ClipLayer. The audio
+// encoder's, beside aclip, whose last field grows.
+struct ConformerLayer {
+    ff_norm_w: ggml::Tensor, ff_up_w: ggml::Tensor, ff_down_w: ggml::Tensor, ff_post_norm_w: ggml::Tensor,
+    attn_pre_norm_w: ggml::Tensor, ln_1_w: ggml::Tensor,
+    q_w: ggml::Tensor, k_w: ggml::Tensor, v_w: ggml::Tensor, o_w: ggml::Tensor, o_b: ggml::Tensor,
+    per_dim_scale_w: ggml::Tensor, per_dim_k_scale_w: ggml::Tensor, attn_k_rel_w: ggml::Tensor,
+    attn_post_norm_w: ggml::Tensor,
+    norm_conv_w: ggml::Tensor, conv_pw1_w: ggml::Tensor, conv_dw_w: ggml::Tensor, conv_dw_b: ggml::Tensor,
+    conv_norm_w: ggml::Tensor, conv_pw2_w: ggml::Tensor,
+    ff_norm_1_w: ggml::Tensor, ff_up_1_w: ggml::Tensor, ff_down_1_w: ggml::Tensor, ff_post_norm_1_w: ggml::Tensor,
+    ln_2_w: ggml::Tensor,
+}
+var conformer: ConformerLayer[>..] = [];
 
 // The loaded mmproj's image_grid_pinpoints (width, height pairs: the sizes
 // llava-uhd slices an image to) and feature_layer (the layers whose outputs
@@ -135,6 +152,13 @@ struct Clip {
     audio_n_fft: i64 = 0,
     audio_window_len: i64 = 0,
     audio_hop_len: i64 = 0,
+    mel_magnitude: bool = false,            // the spectrogram's magnitude, not its power, floored at
+    mel_floor: f32 = 0.0,                   // mel_floor before its log, natural or log10
+    mel_natural_log: bool = false,
+    sscp_conv_0_w: ggml::Tensor, sscp_conv_0_b: ggml::Tensor, sscp_norm_0_w: ggml::Tensor,   // gemma4a's
+    sscp_conv_1_w: ggml::Tensor, sscp_conv_1_b: ggml::Tensor, sscp_norm_1_w: ggml::Tensor,   // subsampling,
+    sscp_inp_proj_w: ggml::Tensor, sscp_inp_proj_b: ggml::Tensor,   // its projection and the encoder's
+    audio_out_proj_w: ggml::Tensor, audio_out_proj_b: ggml::Tensor,
     layers: ClipLayer[>..],
 }
 
@@ -154,6 +178,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
     if name == "qwen2a" { return Projector.Qwen2a; }
+    if name == "gemma4a" { return Projector.Gemma4a; }
     return Projector.Unknown;
 }
 
@@ -539,7 +564,9 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    guard a.proj == Projector.Qwen2a else { abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet")); }
+    guard a.proj == Projector.Qwen2a || a.proj == Projector.Gemma4a else {
+        abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
+    }
     a.n_embd = key_u32(a, "clip.audio.embedding_length");
     a.n_head = key_u32(a, "clip.audio.attention.head_count");
     a.n_ff = key_u32(a, "clip.audio.feed_forward_length");
@@ -549,7 +576,25 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     a.n_mel_bins = key_u32(a, "clip.audio.num_mel_bins");
     a.image_size = 0;
     a.patch_size = 1;
+    if a.proj == Projector.Gemma4a { load_gemma4a(a); } else { load_whisper(a); }
+    // the graphs where v's run: its GPU with the CPU, or the CPU
+    a.backend = ggml::backend_cpu_init();
+    if v.sched.p != 0 {
+        let d = ggml::dev_get(gpu_device());
+        a.gpu_backend = v.gpu_backend;
+        a.sched = llama::sched_new(a.gpu_backend, a.backend, ggml::dev_buffer_type(d),
+                                   ggml::backend_get_default_buffer_type(a.backend), CLIP_MAX_NODES);
+    } else {
+        a.galloc = ggml::gallocr_new(a.backend);
+    }
+    return true;
+}
+
+// Whisper's encoder (Qwen2.5-Omni's audio side): its frontend, its
+// convolutions and transformer.
+fn load_whisper(a: Clip&) {
     a.ffn_op = Ffn.GeluErf;
+    a.mel_floor = 5.960464477539063e-08;
     // whisper's frontend
     a.audio_sample_rate = 16000;
     a.audio_n_fft = 400;
@@ -584,17 +629,61 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
         guard ly.k_b.p == 0 else { abort("mmproj: whisper's attention has no K bias"); }
         a.layers.push(ly);
     }
-    // the graphs where v's run: its GPU with the CPU, or the CPU
-    a.backend = ggml::backend_cpu_init();
-    if v.sched.p != 0 {
-        let d = ggml::dev_get(gpu_device());
-        a.gpu_backend = v.gpu_backend;
-        a.sched = llama::sched_new(a.gpu_backend, a.backend, ggml::dev_buffer_type(d),
-                                   ggml::backend_get_default_buffer_type(a.backend), CLIP_MAX_NODES);
-    } else {
-        a.galloc = ggml::gallocr_new(a.backend);
+}
+
+// Gemma 4's audio conformer: its frontend (feature_extraction_gemma4.py: 20
+// ms frames, a 10 ms hop, the magnitude's natural log), the subsampling, the
+// blocks and the embedder; every product's weight clamped (the clamp_info_map
+// of each .weight).
+fn load_gemma4a(a: Clip&) {
+    a.audio_sample_rate = 16000;
+    a.audio_n_fft = 512;
+    a.audio_window_len = 320;
+    a.audio_hop_len = 160;
+    a.mel_magnitude = true;
+    a.mel_floor = 0.001;
+    a.mel_natural_log = true;
+    a.ffn_op = Ffn.Silu;
+    // the files' rms_norm_eps is wrong, all of them use 1e-6
+    a.eps = 1e-6;
+    a.sscp_conv_0_w = get_tensor(a, "a.conv1d.0.weight", true);
+    a.sscp_conv_0_b = get_tensor(a, "a.conv1d.0.bias");
+    a.sscp_norm_0_w = get_tensor(a, "a.conv1d.0.norm.weight");
+    a.sscp_conv_1_w = get_tensor(a, "a.conv1d.1.weight", true);
+    a.sscp_conv_1_b = get_tensor(a, "a.conv1d.1.bias");
+    a.sscp_norm_1_w = get_tensor(a, "a.conv1d.1.norm.weight");
+    a.sscp_inp_proj_w = get_tensor(a, "a.input_projection.weight", true);
+    a.sscp_inp_proj_b = get_tensor(a, "a.input_projection.bias");
+    a.audio_out_proj_w = get_tensor(a, "a.pre_encode.out.weight");
+    a.audio_out_proj_b = get_tensor(a, "a.pre_encode.out.bias");
+    a.mm_soft_emb_norm_w = get_tensor(a, "mm.a.soft_emb_norm.weight");
+    a.mm_input_proj_w = get_tensor(a, "mm.a.input_projection.weight");
+    a.layers.clear();
+    conformer.clear();
+    for il in a.n_layer {
+        // conv_norm and norm_conv are swapped in the files (tensor_mapping.py)
+        let ly = ConformerLayer {
+            ff_norm_w: layer_tensor(a, il, "ffn_norm", "weight", true), ff_up_w: layer_tensor(a, il, "ffn_up", "weight", true),
+            ff_down_w: layer_tensor(a, il, "ffn_down", "weight", true), ff_post_norm_w: layer_tensor(a, il, "ffn_post_norm", "weight"),
+            attn_pre_norm_w: layer_tensor(a, il, "attn_pre_norm", "weight"), ln_1_w: layer_tensor(a, il, "ln1", "weight"),
+            q_w: layer_tensor(a, il, "attn_q", "weight"), k_w: layer_tensor(a, il, "attn_k", "weight"),
+            v_w: layer_tensor(a, il, "attn_v", "weight"), o_w: layer_tensor(a, il, "attn_out", "weight"),
+            o_b: layer_tensor(a, il, "attn_out", "bias"),
+            per_dim_scale_w: layer_tensor(a, il, "per_dim_scale", "weight"), per_dim_k_scale_w: layer_tensor(a, il, "per_dim_k_scale", "weight"),
+            attn_k_rel_w: layer_tensor(a, il, "attn_k_rel", "weight"), attn_post_norm_w: layer_tensor(a, il, "attn_post_norm", "weight"),
+            norm_conv_w: layer_tensor(a, il, "conv_norm", "weight"), conv_pw1_w: layer_tensor(a, il, "conv_pw1", "weight", true),
+            conv_dw_w: layer_tensor(a, il, "conv_dw", "weight", true), conv_dw_b: layer_tensor(a, il, "conv_dw", "bias"),
+            conv_norm_w: layer_tensor(a, il, "norm_conv", "weight"), conv_pw2_w: layer_tensor(a, il, "conv_pw2", "weight", true),
+            ff_norm_1_w: layer_tensor(a, il, "ffn_norm_1", "weight", true), ff_up_1_w: layer_tensor(a, il, "ffn_up_1", "weight", true),
+            ff_down_1_w: layer_tensor(a, il, "ffn_down_1", "weight", true), ff_post_norm_1_w: layer_tensor(a, il, "ffn_post_norm_1", "weight"),
+            ln_2_w: layer_tensor(a, il, "ln2", "weight"),
+        };
+        for w in [ly.q_w, ly.k_w, ly.v_w, ly.o_w, ly.ff_up_w, ly.ff_down_w, ly.ff_up_1_w, ly.ff_down_1_w, ly.conv_pw1_w, ly.conv_pw2_w] {
+            add_clamp(a, w);
+        }
+        conformer.push(ly);
     }
-    return true;
+    for w in [a.sscp_inp_proj_w, a.audio_out_proj_w, a.mm_input_proj_w] { add_clamp(a, w); }
 }
 
 // Qwen-VL's hyperparameters: a 2x2 merge, bicubic resizing to the
@@ -689,6 +778,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Qwen2a => ggml::ne(c.mm_fc_w, 1),
+        Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -760,9 +850,9 @@ fn build_ffn(g: G&, c: Clip&, cur_in: ggml::Tensor, ly: ClipLayer) -> ggml::Tens
 }
 
 // A product with a weight (build_mm): pixtral's graph asks for BF16 accumulation.
-// gemma4v's clamps its input and output.
+// gemma4v's and gemma4a's clamp its input and output.
 fn mm(c: Clip&, ctx: ggml::Ctx, w: ggml::Tensor, x: ggml::Tensor) -> ggml::Tensor {
-    if c.proj == Projector.Gemma4v {
+    if c.proj == Projector.Gemma4v || c.proj == Projector.Gemma4a {
         for k in clamps {
             guard k.w == w.p else { continue; }
             return ggml::clamp(ctx, ggml::mul_mat(ctx, w, ggml::clamp(ctx, x, k.inp_min, k.inp_max)), k.out_min, k.out_max);
@@ -1380,7 +1470,8 @@ let LOG_MEL_N_FRAMES = 2048;
 
 // mtmd_audio_log_mel: n_frames frames of the padded samples, a hop apart,
 // through the window and the DFT (sin_vals, cos_vals: a turn in frame_size
-// steps) to their power spectrum, the mel filters and log10; out [n_mel,
+// steps) to their power spectrum (or its magnitude), the mel filters, floored,
+// and log10 (or the natural log); out [n_mel,
 // n_frames], mel after mel. A graph of LOG_MEL_N_FRAMES frames at a time,
 // on the audio encoder's backends (mtmd_log_mel_build).
 fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64, sin_vals: const f32[:], cos_vals: const f32[:],
@@ -1413,13 +1504,15 @@ fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64,
     cur = ggml::sqr(gctx, cur);
     cur = ggml::add(gctx, ggml::view_2d(gctx, cur, n_fft_bins, LOG_MEL_N_FRAMES, ggml::nb(cur, 1), 0),
                     ggml::view_2d(gctx, cur, n_fft_bins, LOG_MEL_N_FRAMES, ggml::nb(cur, 1), n_fft_bins * 4));
+    if c.mel_magnitude { cur = ggml::sqrt(gctx, cur); }
     cur = ggml::mul_mat(gctx, cur, inp_filters);
     ggml::prec_set_src(cur, ggml::PREC_F32, 1);
-    // log(max(x, mel_floor)), in log10
-    cur = ggml::clamp(gctx, cur, 5.960464477539063e-08, 3.4028234663852886e38);
+    cur = ggml::clamp(gctx, cur, c.mel_floor, 3.4028234663852886e38);
     cur = ggml::log(gctx, cur);
-    let ln10: f32 = log(10.0 as f32);
-    cur = ggml::scale(gctx, cur, 1.0 / ln10);
+    if !c.mel_natural_log {
+        let ln10: f32 = log(10.0 as f32);
+        cur = ggml::scale(gctx, cur, 1.0 / ln10);
+    }
     ggml::set_output(cur);
     ggml::build_forward_expand(gf, cur);
     if c.sched.p != 0 {
@@ -1455,8 +1548,10 @@ fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64,
 }
 
 // The tokens a mel of n_frames frames encodes into: halved by the second
-// convolution, then by the average pool (n_output_tokens).
+// convolution, then by the average pool; gemma4a's by its two strided
+// convolutions (n_output_tokens).
 fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
+    if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
     var n = (n_frames + 1) / 2;
     if c.proj == Projector.Qwen2a { n /= 2; }
     return n;
@@ -1492,14 +1587,23 @@ fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
 fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: n_frames, ny: c.n_mel_bins };
-    let inp_raw, emb = build_whisper(g, c);
+    var q = Gemma4aInputs { inp_raw: ggml::NONE, emb: ggml::NONE, kq_mask: ggml::NONE, pos_emb: ggml::NONE };
+    if c.proj == Projector.Gemma4a {
+        q = build_gemma4a(g, c);
+    } else {
+        let inp_raw, emb = build_whisper(g, c);
+        q.inp_raw = inp_raw;
+        q.emb = emb;
+    }
+    let emb = q.emb;
     if c.sched.p != 0 {
         ggml::sched_reset(c.sched);
         guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
     } else {
         guard ggml::gallocr_alloc_graph(c.galloc, g.gf) else { abort("mtmd: failed to allocate the graph"); }
     }
-    ggml::backend_set_f32(inp_raw, mel);
+    ggml::backend_set_f32(q.inp_raw, mel);
+    if c.proj == Projector.Gemma4a { gemma4a_inputs(c, n_frames, q); }
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
     guard status == 0 else { abort("mtmd: graph compute failed"); }
@@ -1507,6 +1611,296 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     out.resize(ggml::nelements(emb), 0.0);
     ggml::backend_get_f32(emb, out, 0);
     ggml::free(gctx);
+}
+
+// mtmd_graph_gemma4a's attention: blocks of 12 queries, each seeing 12
+// positions back (attention_chunk_size, attention_context_left - 1).
+let GEMMA4A_CHUNK = 12;
+let GEMMA4A_MAX_PAST = 12;
+
+// The positions gemma4a's two stride-2 convolutions leave of n_frames.
+fn gemma4a_n_pos(n_frames: i64) -> i64 {
+    var n = n_frames;
+    for _ in 2 { n = (n - 1) / 2 + 1; }
+    return n;
+}
+
+struct Gemma4aInputs { inp_raw: ggml::Tensor, emb: ggml::Tensor, kq_mask: ggml::Tensor, pos_emb: ggml::Tensor }
+
+// gemma4a's graph's state inputs (state_in_*, list_gemma4a_state_slots),
+// zero without a stream: a cold start
+var gemma4a_state_in: ggml::Tensor[>..] = [];
+
+var gemma4a_state_out: ggml::Tensor[>..] = [];
+
+fn state_out(t: ggml::Tensor, name: const u8[:]) {
+    ggml::set_name(t, str("state_out_", name));
+    gemma4a_state_out.push(t);
+}
+
+fn gemma4a_state(g: G&, name: const u8[:], ne0: i64, ne1: i64) -> ggml::Tensor {
+    let t = ggml::new_tensor_2d(g.ctx, ggml::TYPE_F32, ne0, ne1);
+    ggml::set_name(t, str("state_in_", name));
+    ggml::set_input(t);
+    gemma4a_state_in.push(t);
+    return t;
+}
+
+// mtmd_graph_gemma4a: the mel [n_frames, n_mel] through the subsampling (two
+// stride-2 convolutions, their left context from the state), the conformer
+// blocks (half-step FFN, local attention over blocks with relative
+// positions, a causal depthwise convolution, half-step FFN), the output
+// projection and the embedder. The state's outputs are computed too, before
+// the embeddings, which stay the last node.
+fn build_gemma4a(g: G&, c: Clip&) -> Gemma4aInputs {
+    let ctx = g.ctx;
+    let res_weight: f32 = 0.5;
+    let eps: f32 = 1e-6;
+    let n_head = c.n_head;
+    let d_head = c.n_embd / n_head;
+    let n_mel = c.n_mel_bins;
+    let n_ch = ggml::ne(c.sscp_conv_0_w, 3);
+    gemma4a_state_in.clear();
+    let st_pos = gemma4a_state(g, "pos", 1, 1);
+    let st_sscp_0 = gemma4a_state(g, "sscp_0", n_mel, 1);
+    let st_sscp_1 = gemma4a_state(g, "sscp_1", (n_mel - 1) / 2 + 1, n_ch);
+    var st_k: ggml::Tensor[>..] = [];
+    var st_v: ggml::Tensor[>..] = [];
+    var st_conv: ggml::Tensor[>..] = [];
+    for il in conformer.len {
+        let ly = conformer[il];
+        let has_attn = ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0 && ly.o_w.p != 0;
+        let has_conv = ly.norm_conv_w.p != 0 && ly.conv_pw1_w.p != 0 && ly.conv_dw_w.p != 0 && ly.conv_pw2_w.p != 0;
+        st_k.push(if has_attn { gemma4a_state(g, str("k_", il), ggml::ne(ly.k_w, 1), GEMMA4A_MAX_PAST) } else { ggml::NONE });
+        st_v.push(if has_attn { gemma4a_state(g, str("v_", il), ggml::ne(ly.v_w, 1), GEMMA4A_MAX_PAST) } else { ggml::NONE });
+        st_conv.push(if has_conv { gemma4a_state(g, str("conv_", il), ggml::ne(ly.conv_dw_w, 0) - 1, ggml::ne(ly.conv_dw_w, 1)) } else { ggml::NONE });
+    }
+    gemma4a_state_out.clear();
+
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 1, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var cur = ggml::cont(ctx, ggml::transpose(ctx, inp_raw));
+
+    // the subsampling (padding 1, as PyTorch's); in time the left pad is the state
+    for i in 2 {
+        let st = if i == 0 { st_sscp_0 } else { st_sscp_1 };
+        let conv_w = if i == 0 { c.sscp_conv_0_w } else { c.sscp_conv_1_w };
+        let conv_b = if i == 0 { c.sscp_conv_0_b } else { c.sscp_conv_1_b };
+        let norm_w = if i == 0 { c.sscp_norm_0_w } else { c.sscp_norm_1_w };
+        let left = ggml::reshape_3d(ctx, st, ggml::ne(cur, 0), 1, ggml::ne(cur, 2));
+        cur = ggml::concat(ctx, left, cur, 1);
+        let last = ggml::view_3d(ctx, cur, ggml::ne(cur, 0), 1, ggml::ne(cur, 2), ggml::nb(cur, 1), ggml::nb(cur, 2),
+                                 (ggml::ne(cur, 1) - 1) * ggml::nb(cur, 1));
+        state_out(ggml::reshape_2d(ctx, ggml::cont(ctx, last), ggml::ne(cur, 0), ggml::ne(cur, 2)), str("sscp_", i));
+        cur = ggml::pad_lr(ctx, cur, 0, 0, 0, 1, 0, 0, 0, 0);
+        cur = ggml::conv_2d(ctx, conv_w, cur, 2, 2, 1, 0, 1, 1);
+        if conv_b.p != 0 { cur = ggml::add(ctx, cur, conv_b); }
+        // nn.LayerNorm over the channels
+        if norm_w.p != 0 {
+            cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 2, 0, 3));
+            cur = ggml::norm(ctx, cur, eps);
+            cur = ggml::mul(ctx, cur, norm_w);
+            cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+        }
+        cur = ggml::relu(ctx, cur);
+    }
+    // [freq, time, ch] -> [ch * freq, time]
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 2, 0, 3));
+    cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2));
+    cur = mm(c, ctx, c.sscp_inp_proj_w, cur);
+    if c.sscp_inp_proj_b.p != 0 { cur = ggml::add(ctx, cur, c.sscp_inp_proj_b); }
+
+    let n_pos = ggml::ne(cur, 1);
+    state_out(ggml::scale_bias(ctx, st_pos, 1.0, n_pos), "pos");
+
+    let C = GEMMA4A_CHUNK;
+    let P = GEMMA4A_MAX_PAST;
+    let S = C + P;
+    let R = P + 1;
+    let B = (n_pos + C - 1) / C;
+    let pad_seq = B * C - n_pos;
+    let pos_emb = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_head * d_head, R);
+    ggml::set_name(pos_emb, "pos_emb");
+    ggml::set_input(pos_emb);
+    let kq_mask = ggml::new_tensor_3d(ctx, ggml::TYPE_F32, S, C, B);
+    ggml::set_name(kq_mask, "kq_mask");
+    ggml::set_input(kq_mask);
+
+    for il in conformer.len {
+        let ly = conformer[il];
+        var residual = cur;
+
+        if ly.ff_norm_w.p != 0 && ly.ff_up_w.p != 0 && ly.ff_down_w.p != 0 {
+            cur = build_norm(g, c, cur, ly.ff_norm_w, ggml::NONE, true);
+            cur = build_ffn(g, c, cur, ClipLayer { ff_up_w: ly.ff_up_w, ff_down_w: ly.ff_down_w, .. });
+            if ly.ff_post_norm_w.p != 0 { cur = build_norm(g, c, cur, ly.ff_post_norm_w, ggml::NONE, true); }
+            residual = ggml::add(ctx, residual, ggml::scale(ctx, cur, res_weight));
+        }
+
+        if st_k[il].p != 0 {
+            let q_scale: f32 = (1.0 / sqrt(d_head as f32)) / log(2.0 as f32);
+            let k_scale: f32 = log(1.0 + exp(1.0 as f32)) / log(2.0 as f32);
+            let softcap: f32 = 50.0;
+            let attn_norm_w = if ly.attn_pre_norm_w.p != 0 { ly.attn_pre_norm_w } else { ly.ln_1_w };
+            cur = if attn_norm_w.p != 0 { build_norm(g, c, residual, attn_norm_w, ggml::NONE, true) } else { residual };
+            var q = mm(c, ctx, ly.q_w, cur);
+            var k = mm(c, ctx, ly.k_w, cur);
+            var v = mm(c, ctx, ly.v_w, cur);
+            q = ggml::reshape_3d(ctx, q, d_head, n_head, n_pos);
+            k = ggml::reshape_3d(ctx, k, d_head, n_head, n_pos);
+            v = ggml::reshape_3d(ctx, v, d_head, n_head, n_pos);
+            q = ggml::scale(ctx, q, q_scale);
+            if ly.per_dim_scale_w.p != 0 { q = ggml::mul(ctx, q, ggml::reshape_3d(ctx, ly.per_dim_scale_w, d_head, 1, 1)); }
+            k = ggml::scale(ctx, k, k_scale);
+            if ly.per_dim_k_scale_w.p != 0 { k = ggml::mul(ctx, k, ggml::reshape_3d(ctx, ly.per_dim_k_scale_w, d_head, 1, 1)); }
+
+            // the queries in blocks: [D, H, N] padded to B * C -> [D, C, B, H]
+            q = ggml::zero_pad(ctx, q, 0, 0, pad_seq as i32, 0);
+            q = ggml::reshape_4d(ctx, q, d_head, n_head, C, B);
+            q = ggml::cont(ctx, ggml::permute(ctx, q, 0, 3, 1, 2));
+
+            // each block's keys and values: the P cached positions in front, padded
+            // to S * B, viewed with a stride of C positions between the blocks
+            fn extract_blocks(t_in: ggml::Tensor, st: ggml::Tensor, name: const u8[:]) -> ggml::Tensor {
+                var t = ggml::concat(ctx, ggml::reshape_3d(ctx, st, d_head, n_head, P), t_in, 2);
+                let tail = ggml::view_3d(ctx, t, d_head, n_head, P, ggml::nb(t, 1), ggml::nb(t, 2), n_pos * ggml::nb(t, 2));
+                state_out(ggml::reshape_2d(ctx, ggml::cont(ctx, tail), d_head * n_head, P), name);
+                t = ggml::pad_lr(ctx, t, 0, 0, 0, 0, 0, (S * B - P - n_pos) as i32, 0, 0);
+                t = ggml::view_4d(ctx, t, d_head, n_head, S, B, ggml::nb(t, 1), ggml::nb(t, 2), C * ggml::nb(t, 2), 0);
+                return ggml::cont(ctx, t);
+            }
+            var kblk = extract_blocks(k, st_k[il], str("k_", il));
+            kblk = ggml::cont(ctx, ggml::permute(ctx, kblk, 0, 3, 1, 2));   // [D, S, B, H]
+            var vblk = extract_blocks(v, st_v[il], str("v_", il));
+            vblk = ggml::cont(ctx, ggml::permute(ctx, vblk, 1, 3, 0, 2));   // [S, D, B, H]
+
+            var scores = ggml::mul_mat(ctx, kblk, q);   // [S, C, B, H]
+            if ly.attn_k_rel_w.p != 0 {
+                // the relative positions [n_embd, R] projected -> [D, R, H]
+                var p = ggml::mul_mat(ctx, ly.attn_k_rel_w, pos_emb);
+                p = ggml::reshape_3d(ctx, p, d_head, n_head, R);
+                p = ggml::cont(ctx, ggml::permute(ctx, p, 0, 2, 1, 3));
+                let q_flat = ggml::reshape_3d(ctx, q, d_head, C * B, n_head);
+                var bd = ggml::mul_mat(ctx, p, q_flat);   // [R, C * B, H]
+                bd = ggml::reshape_4d(ctx, bd, R, C, B, n_head);
+                // the blocked relative shift (Transformer-XL's appendix B)
+                bd = ggml::zero_pad(ctx, bd, (S + 1 - R) as i32, 0, 0, 0);
+                bd = ggml::reshape_3d(ctx, bd, (S + 1) * C, B, n_head);
+                bd = ggml::view_3d(ctx, bd, C * S, B, n_head, ggml::nb(bd, 1), ggml::nb(bd, 2), 0);
+                bd = ggml::cont(ctx, bd);
+                bd = ggml::reshape_4d(ctx, bd, S, C, B, n_head);
+                scores = ggml::add(ctx, scores, bd);
+            }
+            scores = ggml::scale(ctx, scores, 1.0 / softcap);
+            scores = ggml::tanh(ctx, scores);
+            scores = ggml::scale(ctx, scores, softcap);
+            scores = ggml::add(ctx, scores, kq_mask);
+            let attn = ggml::soft_max(ctx, scores);
+            var x = ggml::mul_mat(ctx, vblk, attn);   // [D, C, B, H]
+            x = ggml::cont(ctx, ggml::permute(ctx, x, 0, 2, 3, 1));
+            x = ggml::cont_2d(ctx, x, d_head * n_head, C * B);
+            if pad_seq > 0 {
+                x = ggml::view_2d(ctx, x, d_head * n_head, n_pos, ggml::nb(x, 1), 0);
+                x = ggml::cont(ctx, x);
+            }
+            x = mm(c, ctx, ly.o_w, x);
+            if ly.o_b.p != 0 { x = ggml::add(ctx, x, ly.o_b); }
+            if ly.attn_post_norm_w.p != 0 { x = build_norm(g, c, x, ly.attn_post_norm_w, ggml::NONE, true); }
+            residual = ggml::add(ctx, residual, x);
+        }
+
+        if st_conv[il].p != 0 {
+            cur = build_norm(g, c, residual, ly.norm_conv_w, ggml::NONE, true);
+            var x = mm(c, ctx, ly.conv_pw1_w, cur);
+            // GLU
+            let d = ggml::ne(x, 0) / 2;
+            let gate = ggml::sigmoid(ctx, ggml::cont(ctx, ggml::view_2d(ctx, x, d, ggml::ne(x, 1), ggml::nb(x, 1), d * ggml::nb(x, 0))));
+            x = ggml::mul(ctx, ggml::view_2d(ctx, x, d, ggml::ne(x, 1), ggml::nb(x, 1), 0), gate);
+            x = ggml::cont(ctx, ggml::transpose(ctx, x));
+            // the causal depthwise convolution, its left context from the state
+            let d_conv = ggml::ne(ly.conv_dw_w, 0) - 1;
+            x = ggml::concat(ctx, st_conv[il], x, 0);
+            state_out(ggml::cont(ctx, ggml::view_2d(ctx, x, d_conv, ggml::ne(x, 1), ggml::nb(x, 1), n_pos * ggml::nb(x, 0))), str("conv_", il));
+            x = ggml::ssm_conv(ctx, x, ly.conv_dw_w);
+            if ly.conv_dw_b.p != 0 { x = ggml::add(ctx, x, ly.conv_dw_b); }
+            if ly.conv_norm_w.p != 0 {
+                x = ggml::rms_norm(ctx, x, eps);
+                x = ggml::mul(ctx, x, ly.conv_norm_w);
+            }
+            x = ggml::silu(ctx, x);
+            x = mm(c, ctx, ly.conv_pw2_w, x);
+            residual = ggml::add(ctx, residual, x);
+        }
+
+        if ly.ff_norm_1_w.p != 0 && ly.ff_up_1_w.p != 0 && ly.ff_down_1_w.p != 0 {
+            cur = build_norm(g, c, residual, ly.ff_norm_1_w, ggml::NONE, true);
+            cur = build_ffn(g, c, cur, ClipLayer { ff_up_w: ly.ff_up_1_w, ff_down_w: ly.ff_down_1_w, .. });
+            if ly.ff_post_norm_1_w.p != 0 { cur = build_norm(g, c, cur, ly.ff_post_norm_1_w, ggml::NONE, true); }
+            residual = ggml::add(ctx, residual, ggml::scale(ctx, cur, res_weight));
+        }
+
+        cur = if ly.ln_2_w.p != 0 { build_norm(g, c, residual, ly.ln_2_w, ggml::NONE, true) } else { residual };
+    }
+
+    if c.audio_out_proj_w.p != 0 {
+        cur = mm(c, ctx, c.audio_out_proj_w, cur);
+        if c.audio_out_proj_b.p != 0 { cur = ggml::add(ctx, cur, c.audio_out_proj_b); }
+    }
+    // the embedder
+    cur = ggml::rms_norm(ctx, cur, eps);
+    if c.mm_soft_emb_norm_w.p != 0 { cur = ggml::mul(ctx, cur, c.mm_soft_emb_norm_w); }
+    if c.mm_input_proj_w.p != 0 { cur = mm(c, ctx, c.mm_input_proj_w, cur); }
+
+    for t in gemma4a_state_out {
+        ggml::set_output(t);
+        ggml::build_forward_expand(g.gf, t);
+    }
+    ggml::build_forward_expand(g.gf, cur);
+    return Gemma4aInputs { inp_raw: inp_raw, emb: cur, kq_mask: kq_mask, pos_emb: pos_emb };
+}
+
+// gemma4a's inputs without a stream (no cached positions): the blocks'
+// causal mask [S, C, B] and the sinusoidal relative positions 12 .. 0.
+fn gemma4a_inputs(c: Clip&, n_frames: i64, q: Gemma4aInputs) {
+    let n_pos = gemma4a_n_pos(n_frames);
+    let C = GEMMA4A_CHUNK;
+    let P = GEMMA4A_MAX_PAST;
+    let S = C + P;
+    let B = (n_pos + C - 1) / C;
+    var mask: f32[>..] = [];
+    mask.resize(S * C * B, -1e9);
+    for b in B {
+        for qi in C {
+            let gq = b * C + qi;
+            for k in S {
+                let gk = b * C - P + k;
+                if gq < n_pos && gk >= 0 && gk < n_pos && gk <= gq && gq - gk < P { mask[k + qi * S + b * S * C] = 0.0; }
+            }
+        }
+    }
+    ggml::backend_set_f32(q.kq_mask, mask);
+    let n_embd = c.n_embd;
+    let n_ts = n_embd / 2;
+    let inc: f32 = log(10000.0 as f32) / max(n_ts - 1, 1);
+    var pe: f32[>..] = [];
+    pe.resize(n_embd * (P + 1), 0.0);
+    for p in P + 1 {
+        let position: f32 = P - p;
+        for i in n_ts {
+            let inv_ts: f32 = exp(-(i as f32) * inc);
+            let scaled = position * inv_ts;
+            pe[p * n_embd + i] = sin(scaled);
+            pe[p * n_embd + i + n_ts] = cos(scaled);
+        }
+    }
+    ggml::backend_set_f32(q.pos_emb, pe);
+    var zeros: f32[>..] = [];
+    for t in gemma4a_state_in {
+        zeros.clear();
+        zeros.resize(ggml::nelements(t), 0.0);
+        ggml::backend_set_f32(t, zeros);
+    }
 }
 
 //

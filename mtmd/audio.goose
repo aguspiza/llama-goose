@@ -1,8 +1,8 @@
 // The audio side of mtmd: for generation, the FFT and the streaming inverse
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
-// decoder ends there); for input, the file decoded and whisper's log-mel
-// spectrogram. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper preprocessor) tools/mtmd/mtmd-audio.h
+// decoder ends there); for input, the file decoded and whisper's and Gemma
+// 4's log-mel spectrograms. Not the other preprocessors.
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper and gemma4a preprocessors) tools/mtmd/mtmd-audio.h
 import std;
 import math;
 import .clip;
@@ -247,18 +247,24 @@ fn decode_audio(b: const u8[:], sample_rate: i64, out: f32[>..]&) -> bool {
     return true;
 }
 
-// mtmd_audio_cache::fill_mel_filterbank_matrix, Slaney's scale with its
-// area norm (librosa's default): n_mel triangles over the n_fft / 2 + 1
-// bins, mel after mel.
-fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: i64) {
+// mtmd_audio_cache::fill_mel_filterbank_matrix from 0 Hz to half the rate:
+// Slaney's scale with its area norm (librosa's default), or HTK's without:
+// n_mel triangles over the n_fft / 2 + 1 bins, mel after mel.
+fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: i64, htk: bool = false) {
     let fmin: f64 = 0.0;
     let fmax: f64 = (0.5 as f32 * sample_rate) as f64;
     let min_log_hz: f64 = 1000.0;
     let lin_slope: f64 = 3.0 / 200.0;
     let min_log_mel = min_log_hz * lin_slope;
     let log_step = log(6.4 as f64) / 27.0;
-    fn hz_to_mel(f: f64) -> f64 { if f < min_log_hz { f * lin_slope } else { min_log_mel + log(f / min_log_hz) / log_step } }
-    fn mel_to_hz(m: f64) -> f64 { if m < min_log_mel { m / lin_slope } else { min_log_hz * exp((m - min_log_mel) * log_step) } }
+    fn hz_to_mel(f: f64) -> f64 {
+        if htk { return 2595.0 * log10(1.0 + f / 700.0); }
+        return if f < min_log_hz { f * lin_slope } else { min_log_mel + log(f / min_log_hz) / log_step };
+    }
+    fn mel_to_hz(m: f64) -> f64 {
+        if htk { return 700.0 * (pow(10.0, m / 2595.0) - 1.0); }
+        return if m < min_log_mel { m / lin_slope } else { min_log_hz * exp((m - min_log_mel) * log_step) };
+    }
     let bin_hz_step = sample_rate as f64 / n_fft as f64;
     let m_lo = hz_to_mel(fmin);
     let m_hi = hz_to_mel(fmax);
@@ -273,7 +279,7 @@ fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: 
         let f_right = hz_pts[m + 2];
         let denom_l = max(1e-30, f_center - f_left);
         let denom_r = max(1e-30, f_right - f_center);
-        let enorm = 2.0 / max(1e-30, f_right - f_left);
+        let enorm = if htk { 1.0 } else { 2.0 / max(1e-30, f_right - f_left) };
         for k in n_fft_bins {
             let f = k as f64 * bin_hz_step;
             var w: f64 = 0.0;
@@ -299,9 +305,9 @@ let WHISPER_FRAMES_PER_CHUNK = 3000;
 // (log_mel_spectrogram: reflected at the start, 30 s of silence after, clamped
 // to 8 below its peak and scaled), cut into chunks of 3000 frames, the last
 // partial one (silence) dropped; each chunk [n_mel, 3000], mel after mel, into
-// out. The chunks, -1 if the audio is empty.
-fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&) -> i64 {
-    guard samples_in.len > 0 else { return -1; }
+// out, its frames into lens. false if the audio is empty.
+fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples_in.len > 0 else { return false; }
     if whisper_filters.len == 0 {
         fill_sin_cos_table(whisper_sin, whisper_cos, c.audio_n_fft);
         fill_hann_window(whisper_hann, c.audio_window_len, true);
@@ -337,13 +343,72 @@ fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&) -> i64 {
     // rounded up, so a partial audio frame is not dropped with the padding
     let n_audio_frames = (n - 1) / hop + 1;
     out.clear();
-    var n_chunks = 0;
+    lens.clear();
     var off = 0;
     while off < n_audio_frames {
         guard n_len - off >= WHISPER_FRAMES_PER_CHUNK else { break; }
         for j in n_mel { out.append(full[j * n_len + off..j * n_len + off + WHISPER_FRAMES_PER_CHUNK]); }
-        n_chunks++;
+        lens.push(WHISPER_FRAMES_PER_CHUNK);
         off += WHISPER_FRAMES_PER_CHUNK;
     }
-    return n_chunks;
+    return lens.len > 0;
+}
+
+// Gemma 4's tables: a periodic Hann window of window_len in an FFT of n_fft,
+// zeros after it; HTK's mel filters
+var gemma4a_sin: f32[>..] = [];
+var gemma4a_cos: f32[>..] = [];
+var gemma4a_hann: f32[>..] = [];
+var gemma4a_filters: f32[>..] = [];
+
+let GEMMA4A_SEGMENT_SECONDS = 30;
+
+// mtmd_audio_preprocessor_gemma4a::process: each 30 s segment on its own,
+// half a window of zeros before it (semicausal) and as many after as
+// PyTorch's frames need, into its log-mel spectrogram [n_mel, frames], mel
+// after mel, into out, its frames into lens. false if a segment is too short
+// for a frame.
+fn gemma4a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples.len > 0 else { return false; }
+    if gemma4a_filters.len == 0 {
+        fill_sin_cos_table(gemma4a_sin, gemma4a_cos, c.audio_n_fft);
+        gemma4a_hann.clear();
+        gemma4a_hann.resize(c.audio_n_fft, 0.0);
+        let pi: f32 = PI as f32;
+        for i in c.audio_window_len {
+            let a: f32 = 2.0 * pi * i / c.audio_window_len;
+            gemma4a_hann[i] = 0.5 - 0.5 * cos(a);
+        }
+        fill_mel_filterbank(gemma4a_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate, true);
+    }
+    let seg = GEMMA4A_SEGMENT_SECONDS * c.audio_sample_rate;
+    let hop = c.audio_hop_len;
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let pad_left = c.audio_window_len / 2;
+    out.clear();
+    lens.clear();
+    var off = 0;
+    while off < samples.len {
+        let chunk_len = min(seg, samples.len - off);
+        // PyTorch's unfold(frame_length + 1, hop) over the left-padded segment
+        let pt_frames = (chunk_len + pad_left - (c.audio_window_len + 1)) / hop + 1;
+        let n_padded = (pt_frames - 1) * hop + c.audio_n_fft;
+        let total_pad = max(n_padded - chunk_len, pad_left);
+        var padded: f32[>..] = [];
+        padded.resize(total_pad + chunk_len, 0.0);
+        for i in chunk_len { padded[pad_left + i] = samples[off + i]; }
+        let n_len = (padded.len - frame_size) / hop + 1;
+        if n_len <= 0 {
+            write_stderr(str("log_mel_spectrogram: invalid mel dimensions n_mel=", c.n_mel_bins, " n_len=", n_len, "\n"));
+            return false;
+        }
+        let at = out.len;
+        out.resize(at + c.n_mel_bins * n_len, 0.0);
+        log_mel(c, padded, gemma4a_hann, n_len, gemma4a_sin, gemma4a_cos, gemma4a_filters, out[at..]);
+        // PyTorch's frames: the same count, see the padding
+        guard n_len == pt_frames else { abort("gemma4a: the mel's frames"); }
+        lens.push(n_len);
+        off += seg;
+    }
+    return true;
 }

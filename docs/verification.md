@@ -2554,6 +2554,25 @@ llama-server, and the same slot file byte for byte; `/props` and `/models`
 differ only in `video`, which llama-server, built with a video decoder,
 lists.
 
+Gemma 4's audio encoder (`gemma4a`, a conformer): each 30 s of samples on
+its own, half a window of zeros before them, their log-mel spectrogram as
+`mtmd_audio_preprocessor_gemma4a` makes it (a 20 ms Hann window in a 512
+FFT, HTK's mel filters, the magnitude's natural log), between `<|audio>` and
+`<audio|>`; the subsampling's two convolutions, the 12 blocks (half-step
+FFNs, attention over blocks of 12 positions with relative positions and a
+softcap, the depthwise convolution), the products clamped as the file
+says. The encoder's streaming state is not ported: its inputs are zero, as
+llama.cpp's without a stream, and its outputs computed but not read
+([ADR 0033](../decisions/0033-gemma4a-graph-keeps-the-stream-state.md)). With
+gemma-4 E2B (Q4_K_M, its mmproj Q8_0, `--jinja`) all 1556 nodes of the
+encoder have the same sums as `llama-mtmd-cli`'s (`MTMD_DEBUG_GRAPH`
+against the port's node trace, on a CPU scheduler as a test), and the same
+text: the mp3 (its threads, `-t 4`, `-fa off`), the 45 s, 30 s and 5 ms WAVs,
+30 s and 80 samples (a second segment of one frame), and the mp3 with the
+jpeg; 30 s and one sample fails as there (`invalid mel dimensions`). In the
+server, the same as above: replies, cached tokens, probabilities and the
+slot file; `/props` and `/models` apart from `video`.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

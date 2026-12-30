@@ -124,23 +124,29 @@ fn add_text(text: const u8[:], parse_special: bool) {
 
 fn add_token(t: i32) { add_tokens([t]); }
 
-// An audio's chunks: <|audio_bos|>, a chunk for each 30 s of its log-mel
-// spectrogram, <|audio_eos|> (add_media's audio); false if it is empty.
+// An audio's chunks: its begin marker, a chunk for each 30 s of its log-mel
+// spectrogram, its end marker (add_media's audio; Qwen2.5-Omni's
+// <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and <audio|>); false if
+// it cannot be preprocessed.
 fn add_audio(samples: const f32[:]) -> bool {
     var mels: f32[>..] = [];
-    let n_chunks = whisper_mels(aclip, samples, mels);
-    if n_chunks <= 0 {
+    var lens: i64[>..] = [];
+    let g4 = aclip.proj == Projector.Gemma4a;
+    let ok = if g4 { gemma4a_mels(aclip, samples, mels, lens) } else { whisper_mels(aclip, samples, mels, lens) };
+    if !ok {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    add_text("<|audio_bos|>", true);
-    let n = aclip.n_mel_bins * WHISPER_FRAMES_PER_CHUNK;
-    for i in n_chunks {
-        chunks.push(Chunk { kind: ChunkKind.Audio, at: chunk_pixels.len, n: n_audio_tokens(aclip, WHISPER_FRAMES_PER_CHUNK),
-                            nx: WHISPER_FRAMES_PER_CHUNK, ny: aclip.n_mel_bins, media: cur_media });
-        chunk_pixels.append(mels[i * n..(i + 1) * n]);
+    add_text(if g4 { "<|audio>" } else { "<|audio_bos|>" }, true);
+    var at = 0;
+    for nx in lens {
+        let n = aclip.n_mel_bins * nx;
+        chunks.push(Chunk { kind: ChunkKind.Audio, at: chunk_pixels.len, n: n_audio_tokens(aclip, nx),
+                            nx: nx, ny: aclip.n_mel_bins, media: cur_media });
+        chunk_pixels.append(mels[at..at + n]);
+        at += n;
     }
-    add_text("<|audio_eos|>", true);
+    add_text(if g4 { "<audio|>" } else { "<|audio_eos|>" }, true);
     return true;
 }
 
