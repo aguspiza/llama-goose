@@ -562,10 +562,15 @@ without the pause llama-server removed a file the port kept.
 The same runs found the RAM cache's warning about a state over its limit
 printing bytes; it now prints MiB as llama-server's does.
 
-Not ported: `/metrics` and its disk cache counters, a draft model's
-state, and prompts with images. A prompt with images is not kept (the
-RAM cache keeps it): its file would hold mtmd's chunks serialized. A file of llama-server's with images is skipped and still
-counts towards the size limit.
+A prompt with images is kept too, its images serialized as in the slot
+files, its name the hash of its tokens and its images' starts, tokens and
+ids (`server_tokens::get_hash`). One slot, `--cache-ram 5` (SmolVLM 256M)
+and `--cache-ram 16` (Qwen2-VL 2B), two chats with different images, a
+text prompt, the chats again; then a restart and the chats once more: the
+same replies, cached tokens and lines of the disk cache (two files saved,
+loaded back, counted at the start) and the same files byte for byte.
+
+Not ported: a draft model's state.
 
 `tool_choice` takes, as llama.cpp at 8f3abefc7 does, a function by name
 (`{"type": "function", "function": {"name": ...}}`) or a subset of the
@@ -970,7 +975,7 @@ options, and the statistics llama-server logs at `-lv 4`.
 
 `POST /slots/:id?action=save` with `{"filename": ...}` writes what
 llama-server writes: the slot's tokens (serialized as `server_tokens`
-does: a marker, its version, the tokens, no media) and its sequence's state
+does: a marker, its version, the tokens, each image's start and chunk) and its sequence's state
 (`llama_state_seq_save_file`), then its context checkpoints (`SCKP`, each
 one's token count, positions and partial state). `restore` reads them
 back, the checkpoints too, and `erase` empties the slot. A slot id past the
@@ -985,8 +990,25 @@ tokens evaluated after the restore, with Qwen3 0.6B, LFM2.5 230M (a hybrid,
 its checkpoints in the file) and gemma-3 270M (its sliding-window cells).
 `scripts/warm-start.py demo` (a 3989-token system prompt, LFM2.5) gives on
 `tools/server` what it gives on llama-server: a file of 49364332 bytes, and
-513 tokens evaluated after the restore, 3473 from the cache. Not ported:
-saving a slot that holds images.
+513 tokens evaluated after the restore, 3473 from the cache.
+
+A slot that holds images saves them as `mtmd_input_chunk_save` does: each
+image's tokens (their grid under M-RoPE and HunyuanVL's XD-RoPE, their
+number else), position type, temporal merge, index, id (the SHA-256 of its
+file in hex) and one entry of its preprocessed size, no pixels ([ADR 0032](../decisions/0032-image-chunks-serialized-from-the-projector.md)); a restore
+reads them back (`mtmd_input_chunk_load`, `server_tokens::validate`), and
+a file with images fails without `--mmproj` as llama-server's: `Cannot
+restore media tokens without an mmproj`. After a chat with the jpeg of
+llama.cpp's tests, the slot files are llama-server's byte for byte with
+SmolVLM 256M, Qwen2-VL 2B, Qwen2.5-VL 3B, Qwen3-VL 2B, InternVL3 1B,
+LFM2-VL 450M, LightOnOCR 1B, dots.ocr, HunyuanOCR, gemma-3 4B, gemma-4 E2B,
+granite-vision 3.2 2B, MiniCPM-V 2.6 and granite-docling 258M; with
+SmolVLM, Qwen2-VL, HunyuanOCR and LFM2-VL, a restore of the file and the
+chat and its follow-up after it give the same replies and cached tokens,
+and so does the error without the mmproj. The same files found the KV
+cells of an image's tokens keeping the PLE token where llama.cpp keeps
+`LLAMA_TOKEN_NULL` (a model without PLE): the cells' token is in the
+state of a model whose cells keep their 2D positions (M-RoPE).
 
 On GitHub (`regression.yml` with `scripts/compare-slots.sh`, `-c 4096`) the
 first run over the 68 models found three things the server did otherwise,

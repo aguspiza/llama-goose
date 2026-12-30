@@ -12828,8 +12828,9 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             find_slot(k, n_tps, cells);
             apply_slot(k, cells, pos[a..a + n_tps], seqs[a..a + n_tps]);
             // each cell's token (ext.tok), the PLE token standing in for an embedding
+            // (LLAMA_TOKEN_NULL without PLE)
             for idx, i in cells {
-                cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else { ple_embd_token(m) };
+                cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else if m.hp.ple_n_heads > 0 { ple_embd_token(m) } else { -1 };
                 cell_x[caches[k].lo + idx] = if is_2d { qx[a + i] } else { 0 };
                 cell_y[caches[k].lo + idx] = if is_2d { qy[a + i] } else { 0 };
             }

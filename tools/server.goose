@@ -146,7 +146,7 @@ var media_path: u8[>..] = [];           // --media-path, ending with a separator
 // (embd_len 0 once they are). n_pos: the positions it takes in the text
 // model (mtmd_input_chunk_get_n_pos), n but under M-RoPE; nx, ny: its size;
 // image: its index among its prompt's images (HunyuanVL's XD-RoPE).
-struct Media { slot: i64, at: i64, n: i64, id: u8[..32], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64,
+struct Media { slot: i64, at: i64, n: i64, id: u8[..64], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64,
                image: i64 = 0 }
 var t_media: Media[>..] = [];
 var medias: Media[>..] = [];
@@ -172,7 +172,10 @@ fn tokens_of_chunks(out: i32[>..]&) {
         if k.kind == mtmd::ChunkKind.Text { out.append(mtmd::chunk_text(k)); continue; }
         var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0,
                          n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny, image: k.media };
-        md.id.append(mtmd::bitmap_id(k.media));
+        for x in mtmd::bitmap_id(k.media) {
+            md.id.push("0123456789abcdef"[x >> 4]);
+            md.id.push("0123456789abcdef"[x & 15]);
+        }
         t_media.push(md);
         for _ in k.n { out.push(vocab::TOKEN_NULL); }
     }
@@ -5266,15 +5269,214 @@ let SLOT_DRAFT_MAGIC = 0x54464453;     // "SDFT"
 let SLOT_DRAFT_VERSION = 1;
 let SLOT_CKPT_VERSION = 1;
 
-// server_tokens::serialize, of text: a marker, the version, the tokens,
-// and no media.
-fn slot_tokens_packed(s: i64, out: i32[>..]&) {
-    out.push(vocab::TOKEN_NULL);
-    out.push(1);
-    out.push(slots[s].n_kv as! i32);
-    for t in slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] { out.push(t); }
-    out.push(0);
+//
+// server_tokens' serialization: a marker, the version, the tokens, the
+// start of each image, then each image's chunk as mtmd_input_chunk_save
+// writes it (its fields, no pixels: a placeholder once read), padded to
+// whole tokens
+//
+
+let MTMD_SERIALIZATION_VERSION = 5;
+let MTMD_SERIALIZATION_VERSION_MIN = 2;
+// mtmd_pos_type in the file, the ones here
+let POS_NORMAL = 0;
+let POS_MROPE = 1;
+let POS_HUNYUANVL = 2;
+
+// mtmd_input_chunk_save of an image of this projector: its tokens' grid
+// under M-RoPE (HunyuanVL's too), their number else; one entry, its size.
+fn media_chunk_save(md: Media, out: u8[>..]&) {
+    var nx = md.n;
+    var ny = 1;
+    var pos = POS_NORMAL;
+    var n_temporal_merge = 1;
+    var image_idx = 0;
+    if mtmd::is_qwen_vl(clip) {
+        nx = mtmd::n_output_tokens_x(clip, md.nx);
+        ny = mtmd::n_output_tokens_y(clip, md.ny);
+        pos = POS_MROPE;
+        n_temporal_merge = 2;
+    } else if clip.proj == mtmd::Projector.HunyuanVl {
+        nx = md.nx / clip.patch_size / clip.n_merge;
+        ny = md.ny / clip.patch_size / clip.n_merge;
+        pos = POS_HUNYUANVL;
+        image_idx = md.image;
+    }
+    put_u(out, MTMD_SERIALIZATION_VERSION, 8);
+    put_u(out, 1, 4);           // MTMD_INPUT_CHUNK_TYPE_IMAGE
+    put_u(out, 0, 8);           // no text tokens
+    out.push(1);                // tokens_image
+    put_u(out, nx, 4);
+    put_u(out, ny, 4);
+    put_u(out, pos, 4);
+    put_u(out, image_idx, 4);
+    put_u(out, n_temporal_merge, 4);
+    put_u(out, md.id.len, 8);
+    out.append(md.id);
+    out.push(0);                // batch_f32: not audio
+    put_u(out, 1, 8);           // one entry
+    out.push(0);                // add_viewsep
+    out.push(0);                // add_newline
+    put_u(out, 0, 4);           // lead_pad
+    put_u(out, 0, 4);           // suffix_type
+    for _ in 4 { put_u(out, 0, 4); }    // anyres: not tiled
+    put_u(out, md.nx, 4);
+    put_u(out, md.ny, 4);
+    put_u(out, 0, 4);           // audio_n_ctx
+    out.push(0);                // tokens_audio
 }
+
+// server_tokens::serialize: toks, whose images are those of ml of owner o.
+fn tokens_serialize(toks: const i32[:], ml: const Media[:], o: i64, out: u8[>..]&) {
+    let from = out.len;
+    put_u(out, vocab::TOKEN_NULL, 4);
+    put_u(out, 1, 4);
+    put_u(out, toks.len, 4);
+    for t in toks { put_u(out, t, 4); }
+    var keys: i64[>..] = [];
+    var i = 0;
+    while i < toks.len {
+        let j = if toks[i] == vocab::TOKEN_NULL { media_at(ml, o, i) } else { -1 };
+        if j < 0 {
+            i++;
+            continue;
+        }
+        keys.push(j);
+        i += ml[j].n;
+    }
+    put_u(out, keys.len, 4);
+    for j in keys { put_u(out, ml[j].at, 4); }
+    for j in keys {
+        var cb: u8[>..] = [];
+        media_chunk_save(ml[j], cb);
+        put_u(out, cb.len, 4);
+        out.append(cb);
+    }
+    while (out.len - from) % 4 != 0 { out.push(0); }
+}
+
+// The same as tokens.
+fn tokens_packed(toks: const i32[:], ml: const Media[:], o: i64, out: i32[>..]&) {
+    var b: u8[>..] = [];
+    tokens_serialize(toks, ml, o, b);
+    for i in b.len / 4 { out.push(get_u(b, 4 * i, 4) as! i32); }
+}
+
+// A reader of a buffer, ok until a read goes past its end.
+struct Rd { at: i64, ok: bool }
+fn rd(b: const u8[:], r: Rd&, n: i64) -> i64 {
+    guard r.ok && n <= b.len - r.at else {
+        r.ok = false;
+        return 0;
+    }
+    let v = get_u(b, r.at, n);
+    r.at += n;
+    return v;
+}
+
+// mtmd_input_chunk_load of an image (MTMD_POS_TYPE_CANVAS, audio and text
+// chunks are of models not ported): its tokens, positions, size and id
+// into md, or false.
+fn media_chunk_load(b: const u8[:], md: Media&) -> bool {
+    var r = Rd { at: 0, ok: true };
+    let ver = rd(b, r, 8);
+    guard r.ok && ver >= MTMD_SERIALIZATION_VERSION_MIN && ver <= MTMD_SERIALIZATION_VERSION else { return false; }
+    guard rd(b, r, 4) == 1 && rd(b, r, 8) == 0 && rd(b, r, 1) != 0 else { return false; }
+    let nx = rd(b, r, 4);
+    let ny = rd(b, r, 4);
+    let pos = rd(b, r, 4);
+    let image_idx = rd(b, r, 4);
+    let n_temporal_merge = rd(b, r, 4);
+    let id_len = rd(b, r, 8);
+    guard r.ok && pos <= POS_HUNYUANVL && id_len <= 64 && id_len <= b.len - r.at else { return false; }
+    md.id.clear();
+    md.id.append(b[r.at..r.at + id_len]);
+    r.at += id_len;
+    guard rd(b, r, 1) == 0 else { return false; }        // an image's batch, not audio
+    let n_entries = rd(b, r, 8);
+    guard r.ok && n_entries >= 1 && n_entries <= (b.len - r.at) / 10 else { return false; }
+    for e in n_entries {
+        rd(b, r, 1 + 1 + 4);    // add_viewsep, add_newline, lead_pad
+        if ver >= 3 { rd(b, r, 4 * 5); }        // suffix_type, anyres
+        let enx = rd(b, r, 4);
+        let eny = rd(b, r, 4);
+        if ver >= 5 { rd(b, r, 4); }            // audio_n_ctx
+        if e == 0 {
+            md.nx = enx;
+            md.ny = eny;
+        }
+    }
+    guard rd(b, r, 1) == 0 && r.ok else { return false; }
+    // mtmd_image_tokens::n_tokens, mtmd_image_tokens_get_n_pos
+    var nz = n_entries;
+    if n_temporal_merge > 1 { nz = (nz + n_temporal_merge - 1) / n_temporal_merge; }
+    md.n = if pos == POS_HUNYUANVL { (nx + 1) * ny + 2 } else { nx * ny * nz };
+    md.n_pos = if pos == POS_MROPE { max(nx, ny) } else { md.n };
+    md.image = image_idx;
+    return true;
+}
+
+// server_tokens::deserialize: packed's tokens into out and its images into
+// ml (of owner o), or why not.
+fn tokens_deserialize(packed: const i32[:], out: i32[>..]&, ml: Media[>..]&, o: i64) -> const u8[:] {
+    if packed.len == 0 || packed[0] != vocab::TOKEN_NULL {
+        out.append(packed);
+        return "";
+    }
+    var b: u8[>..] = [];
+    for t in packed { put_u(b, t, 4); }
+    let end = "Unexpected end of server tokens state";
+    var r = Rd { at: 4, ok: true };
+    let ver = rd(b, r, 4);
+    guard r.ok else { return end; }
+    if ver != 1 { return "Unsupported server tokens state version"; }
+    let n = rd(b, r, 4);
+    guard r.ok && n <= (b.len - r.at) / 4 else { return end; }
+    for _ in n { out.push(rd(b, r, 4) as! i32); }
+    let n_keys = rd(b, r, 4);
+    guard r.ok && n_keys <= (b.len - r.at) / 4 else { return end; }
+    if n_keys > 0 && !mm { return "Cannot restore media tokens without an mmproj"; }
+    var keys: i64[>..] = [];
+    for _ in n_keys { keys.push(rd(b, r, 4)); }
+    var got: Media[>..] = [];
+    for key in keys {
+        let len = rd(b, r, 4);
+        guard r.ok && len <= b.len - r.at else { return end; }
+        var md = Media { slot: o, at: key, n: 0, id: "", chunk: -1, embd_at: 0, embd_len: 0, n_pos: 0, nx: 0, ny: 0 };
+        if len == 0 || !media_chunk_load(b[r.at..r.at + len], md) { return "Cannot load media chunk from server tokens state"; }
+        r.at += len;
+        // a map by start: the last one of a start kept
+        let j = media_at(got, o, key);
+        if j >= 0 { got[j] = md; } else { got.push(md); }
+    }
+    if b.len - r.at >= 4 { return "Trailing data in server tokens state"; }
+    ml.append(got);
+    return "";
+}
+
+// server_tokens::validate: each image where its tokens are, all of them
+// TOKEN_NULL, the text ones in the vocabulary, and no other image.
+fn tokens_valid(toks: const i32[:], ml: const Media[:], o: i64) -> bool {
+    var n_media = 0;
+    var i = 0;
+    while i < toks.len {
+        if toks[i] == vocab::TOKEN_NULL {
+            let j = media_at(ml, o, i);
+            guard j >= 0 && ml[j].n > 0 && ml[j].n_pos > 0 && ml[j].n <= toks.len - i else { return false; }
+            for t in toks[i..i + ml[j].n] { if t != vocab::TOKEN_NULL { return false; } }
+            n_media++;
+            i += ml[j].n;
+            continue;
+        }
+        if toks[i] < 0 || toks[i] >= vocab::n_tokens() { return false; }
+        i++;
+    }
+    var n_of = 0;
+    for md in ml { if md.slot == o { n_of++; } }
+    return n_media == n_of;
+}
+
+fn slot_tokens_packed(s: i64, out: i32[>..]&) { tokens_packed(slot_cached(s), medias, s, out); }
 
 fn put_u(out: u8[>..]&, v: i64, n: i64) {
     for i in n { out.push(((v >> (8 * i)) & 0xff) as u8); }
@@ -5282,9 +5484,6 @@ fn put_u(out: u8[>..]&, v: i64, n: i64) {
 
 fn slot_save(s: i64, id: i64, filename: const u8[:]) {
     let t0 = clock();
-    for t in slot_tokens[s * c.n_ctx_seq..s * c.n_ctx_seq + slots[s].n_kv] {
-        if t == vocab::TOKEN_NULL { fail(ErrorKind.NotSupported, "saving a slot that holds images is not supported yet"); }
-    }
     var packed: i32[>..] = [];
     slot_tokens_packed(s, packed);
     var out: u8[>..] = [];
@@ -5354,20 +5553,14 @@ fn slot_restore(s: i64, id: i64, filename: const u8[:]) {
     if nread == 0 { give_up("No available space in KV cache or invalid slot save file"); }
     // server_tokens::deserialize: a list of tokens, or a marked one with its version and media
     var tokens: i32[>..] = [];
-    if packed.len > 0 && packed[0] == vocab::TOKEN_NULL {
-        if packed.len < 2 || packed[1] != 1 { give_up("Unsupported server tokens state version"); }
-        if packed.len < 3 || packed[2] < 0 || 3 + packed[2] + 1 > packed.len { give_up("Server tokens state is truncated"); }
-        let n = packed[2] as i64;
-        tokens.append(packed[3..3 + n]);
-        if packed[3 + n] != 0 { give_up("Cannot restore media tokens without an mmproj"); }
-        if 3 + n + 1 < packed.len { give_up("Trailing data in server tokens state"); }
-    } else {
-        tokens.append(packed);
-    }
+    var got: Media[>..] = [];
+    let why = tokens_deserialize(packed, tokens, got, s);
+    if why.len > 0 { give_up(why); }
     if tokens.len > n_ctx_slot() { give_up("Restored prompt does not fit in the slot context"); }
-    for t in tokens { if t < 0 || t >= vocab::n_tokens() { give_up("Invalid tokens in slot save file"); } }
+    if !tokens_valid(tokens, got, s) { give_up("Invalid tokens in slot save file"); }
     drop_checkpoints(s);
     drop_media(s, 0);
+    medias.append(got);
     for t, i in tokens { slot_tokens[s * c.n_ctx_seq + i] = t; }
     slots[s].n = tokens.len;
     slots[s].n_kv = tokens.len;
@@ -5750,7 +5943,8 @@ fn cache_idle_slots(keep: i64) {
 
 // tok_len 0: a file of another compat id, or one that cannot be read; it
 // still counts towards the size limit
-struct DiskEntry { name: u8[..64], size: i64, t_used: i64, tok_at: i64, tok_len: i64 }
+// mid: the owner of its images in disk_media
+struct DiskEntry { name: u8[..64], size: i64, t_used: i64, tok_at: i64, tok_len: i64, mid: i64 = -1 }
 var disk_on = false;
 var disk_dir: u8[>..] = [];
 var disk_compat: u8[>..] = [];        // 16 hex digits, other when the states saved can no longer be used
@@ -5758,6 +5952,8 @@ var disk_limit = 0;                   // in bytes, 0 no limit
 var disk_min_tokens = 0;              // shorter prompts are not saved, nor a file read to gain fewer
 var disk_entries: DiskEntry[>..] = [];    // the files at the last operation, oldest first
 var disk_tokens = slice_pool<i32> {};
+var disk_media: Media[>..] = [];
+var disk_next_mid = 0;
 let FILE_TIME_MIN: i64 = -9223372036854775807 - 1;   // file_time_type::min()
 var disk_dir_mtime = FILE_TIME_MIN;
 
@@ -5768,6 +5964,35 @@ let DISK_CKPT_HEADER_SIZE = 40;
 
 fn disk_path(name: const u8[:]) -> u8[>..] { str(disk_dir, "/", name) }
 fn disk_toks(e: DiskEntry) -> const i32[:] { disk_tokens.items[e.tok_at..e.tok_at + e.tok_len] }
+
+// An entry's tokens kept, its images (those of ml of owner o) with them.
+fn disk_keep_tokens(e: DiskEntry&, toks: const i32[:], ml: const Media[:], o: i64) {
+    let tr = disk_tokens.alloc_copy(toks);
+    e.tok_at = disk_tokens.items.range_index(tr);
+    e.tok_len = toks.len;
+    e.mid = disk_next_mid;
+    disk_next_mid++;
+    for md in ml {
+        guard md.slot == o else { continue; }
+        var x = md;
+        x.slot = e.mid;
+        disk_media.push(x);
+    }
+}
+
+// And forgotten.
+fn disk_free_tokens(e: DiskEntry) {
+    guard e.tok_len > 0 else { return; }
+    disk_tokens.free_slice(disk_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
+    var j = 0;
+    for i in disk_media.len {
+        let md = disk_media[i];
+        guard md.slot != e.mid else { continue; }
+        disk_media[j] = md;
+        j++;
+    }
+    while disk_media.len > j { disk_media.pop(); }
+}
 fn disk_size() -> i64 {
     var n = 0;
     for e in disk_entries { n += e.size; }
@@ -5787,11 +6012,25 @@ fn is_disk_name(n: const u8[:]) -> bool {
     return true;
 }
 
-// server_tokens::get_hash, of text: the SHA-256 of the count, then the tokens
-fn disk_name_of(toks: const i32[:]) -> u8[>..] {
+// server_tokens::get_hash: the SHA-256 of the count, the tokens, then each
+// image's start, tokens and id (those of ml of owner o)
+fn disk_name_of(toks: const i32[:], ml: const Media[:], o: i64) -> u8[>..] {
     var b: u8[>..] = [];
     put_u(b, toks.len, 8);
     for t in toks { put_u(b, t, 4); }
+    var i = 0;
+    while i < toks.len {
+        let j = if toks[i] == vocab::TOKEN_NULL { media_at(ml, o, i) } else { -1 };
+        if j < 0 {
+            i++;
+            continue;
+        }
+        put_u(b, i, 8);
+        put_u(b, ml[j].n, 8);
+        put_u(b, ml[j].id.len, 8);
+        b.append(ml[j].id);
+        i += ml[j].n;
+    }
     var h: u8[..32] = [];
     h.resize(32, 0);
     mtmd::c_sha256(b, h);
@@ -5808,44 +6047,11 @@ fn disk_name_of(toks: const i32[:]) -> u8[>..] {
     return o;
 }
 
-// server_tokens::serialize, of text
-fn disk_tokens_data(toks: const i32[:], out: u8[>..]&) {
-    put_u(out, vocab::TOKEN_NULL, 4);
-    put_u(out, 1, 4);
-    put_u(out, toks.len, 4);
-    for t in toks { put_u(out, t, 4); }
-    put_u(out, 0, 4);
-}
 
 fn get_u(data: const u8[:], at: i64, n: i64) -> i64 {
     var x: i64 = 0;
     for i in n { x |= (data[at + i] as i64) << (8 * i); }
     return x;
-}
-
-// server_tokens::deserialize, of text: the tokens of packed into out, and
-// why not ("" when they are), or "media" for a prompt with images, which
-// the RAM cache does not hold either
-fn disk_unpack(packed: const i32[:], out: i32[>..]&) -> const u8[:] {
-    if packed.len == 0 || packed[0] != vocab::TOKEN_NULL {
-        out.append(packed);
-        return "";
-    }
-    let end = "Unexpected end of server tokens state";
-    guard packed.len >= 2 else { return end; }
-    if packed[1] != 1 { return "Unsupported server tokens state version"; }
-    guard packed.len >= 3 else { return end; }
-    let n = (packed[2] as i64) & 0xffffffff;
-    guard n <= packed.len - 3 else { return end; }
-    out.append(packed[3..3 + n]);
-    guard packed.len >= 3 + n + 1 else { return end; }
-    let n_media = (packed[3 + n] as i64) & 0xffffffff;
-    if n_media > 0 {
-        if !mm { return "Cannot restore media tokens without an mmproj"; }
-        return "media";
-    }
-    if packed.len > 3 + n + 1 { return "Trailing data in server tokens state"; }
-    return "";
 }
 
 struct DiskHeader { n_tokens: i64, n_checkpoints: i64, size_tokens: i64, size_main: i64, size_drft: i64, size_checkpoints: i64 }
@@ -5856,12 +6062,12 @@ fn consume(rem: i64&, n: i64) -> bool {
     return true;
 }
 
-// read_header: the header and the tokens of file f, which is size bytes
-// and named name, into h and toks: 0 if read, 1 if it cannot be read
-// (kept), 2 if it is not a cache file (removed), 3 if it holds images; the
-// reason in disk_why
+// read_header: the header, the tokens and their images (of owner -1) of
+// file f, which is size bytes and named name, into h, toks and dm: 0 if
+// read, 1 if it cannot be read (kept), 2 if it is not a cache file
+// (removed); the reason in disk_why
 var disk_why: u8[>..] = [];
-fn disk_read_header(f: u64, size: i64, name: const u8[:], h: DiskHeader&, toks: i32[>..]&) -> i64 {
+fn disk_read_header(f: u64, size: i64, name: const u8[:], h: DiskHeader&, toks: i32[>..]&, dm: Media[>..]&) -> i64 {
     disk_why.clear();
     fn bad(why: const u8[:]) -> i64 {
         disk_why.append(why);
@@ -5888,10 +6094,9 @@ fn disk_read_header(f: u64, size: i64, name: const u8[:], h: DiskHeader&, toks: 
     guard platform::file_read(f, DISK_HEADER_SIZE, tb) else { return bad("unexpected end of file"); }
     var packed: i32[>..] = [];
     for i in h.size_tokens / 4 { packed.push(get_u(tb, 4 * i, 4) as! i32); }
-    let why = disk_unpack(packed, toks);
-    if why == "media" { return 3; }
+    let why = tokens_deserialize(packed, toks, dm, -1);
     if why.len > 0 { return bad(why); }
-    if toks.len != h.n_tokens || disk_name_of(toks) != name { return bad("the tokens do not match the file name"); }
+    if toks.len != h.n_tokens || disk_name_of(toks, dm, -1) != name { return bad("the tokens do not match the file name"); }
     return 0;
 }
 
@@ -5924,12 +6129,14 @@ fn disk_refresh() {
             if j < known.len && known[j].tok_len > 0 {
                 e.tok_at = known[j].tok_at;
                 e.tok_len = known[j].tok_len;
+                e.mid = known[j].mid;
                 known[j].tok_len = 0;
             } else {
                 let f = platform::file_open(path, "rb");
                 var h = DiskHeader { .. };
                 var toks: i32[>..] = [];
-                let r = disk_read_header(f, size, name, h, toks);
+                var dm: Media[>..] = [];
+                let r = disk_read_header(f, size, name, h, toks, dm);
                 if f != 0 { platform::file_close(f); }
                 if r == 1 {
                     log(str("srv       refresh: skipping '", name, "': ", disk_why));
@@ -5938,15 +6145,13 @@ fn disk_refresh() {
                     delete_file(path);
                     continue;
                 } else if r == 0 {
-                    let tr = disk_tokens.alloc_copy(toks);
-                    e.tok_at = disk_tokens.items.range_index(tr);
-                    e.tok_len = toks.len;
+                    disk_keep_tokens(e, toks, dm, -1);
                 }
             }
         }
         disk_entries.push(e);
     }
-    for e in known { if e.tok_len > 0 { disk_tokens.free_slice(disk_tokens.items[e.tok_at..e.tok_at + e.tok_len]); } }
+    for e in known { disk_free_tokens(e); }
     // oldest first, a stable sort
     for i in 1..disk_entries.len {
         let e = disk_entries[i];
@@ -5963,7 +6168,7 @@ fn disk_refresh() {
 fn disk_remove(i: i64) {
     let e = disk_entries[i];
     delete_file(disk_path(e.name));
-    if e.tok_len > 0 { disk_tokens.free_slice(disk_tokens.items[e.tok_at..e.tok_at + e.tok_len]); }
+    disk_free_tokens(e);
     for j in i..disk_entries.len - 1 { disk_entries[j] = disk_entries[j + 1]; }
     disk_entries.pop();
 }
@@ -6026,16 +6231,14 @@ fn disk_save(i: i64) {
     let e = cache[i];
     let toks = entry_tokens(e);
     guard toks.len > 0 && e.state.len > 0 else { return; }
-    // its images would need mtmd's chunks serialized: not yet
-    for t in toks { if t == vocab::TOKEN_NULL { return; } }
     guard lora_eq(entry_lora(e), lora_disk) else { disk_stats.n_skips_lora++; return; }
     guard toks.len >= disk_min_tokens else { disk_stats.n_skips_min_tokens++; return; }
     let t0 = now_us();
     var cks: i64[>..] = [];
     disk_checkpoints(entry_owner(e), e.n_system, e.last_user, cks);
-    let name = disk_name_of(toks);
+    let name = disk_name_of(toks, medias, entry_owner(e));
     var td: u8[>..] = [];
-    disk_tokens_data(toks, td);
+    tokens_serialize(toks, medias, entry_owner(e), td);
     var size_cks = 0;
     for k in cks { size_cks += DISK_CKPT_HEADER_SIZE + ckpts[k].data.len + ckpts[k].dft.len; }
     let size_file = DISK_HEADER_SIZE + td.len + e.state.len + e.dstate.len + size_cks;
@@ -6110,13 +6313,16 @@ fn disk_save(i: i64) {
     }
     var d = DiskEntry { size: size_file, t_used: platform::file_mtime(path), .. };
     d.name.append(name);
-    let tr = disk_tokens.alloc_copy(toks);
-    d.tok_at = disk_tokens.items.range_index(tr);
-    d.tok_len = toks.len;
+    disk_keep_tokens(d, toks, medias, entry_owner(e));
     var j = 0;
     while j < disk_entries.len {
-        let n_cur = disk_entries[j].tok_len;
-        if 0 < n_cur && n_cur < toks.len && lcp(toks, disk_toks(disk_entries[j])) == n_cur { disk_remove(j); } else { j++; }
+        let dj = disk_entries[j];
+        let n_cur = dj.tok_len;
+        if 0 < n_cur && n_cur < toks.len && media_prefix(toks, medias, entry_owner(e), disk_toks(dj), disk_media, dj.mid) == n_cur {
+            disk_remove(j);
+        } else {
+            j++;
+        }
     }
     if disk_limit > 0 {
         while disk_entries.len > 0 && disk_size() > disk_limit - size_file { disk_remove(0); disk_stats.n_evictions++; }
@@ -6138,7 +6344,7 @@ fn disk_find(toks: const i32[:], n_prefix_min: i64, n_tokens_max: i64, f_keep_mi
     var n_prefix_best = n_prefix_min + disk_min_tokens;
     for e, i in disk_entries {
         guard e.tok_len > 0 && e.tok_len <= n_tokens_max else { continue; }
-        let n_prefix = lcp(toks, disk_toks(e));
+        let n_prefix = media_prefix(toks, t_media, -1, disk_toks(e), disk_media, e.mid);
         if is_better_match(n_prefix, n_prefix as f32 / e.tok_len, n_prefix_best, f_keep_min) {
             n_prefix_best = n_prefix;
             best = i;
@@ -6176,7 +6382,8 @@ fn disk_read(i: i64) -> bool {
     let f = platform::file_open(path, "rb");
     var h = DiskHeader { .. };
     var toks: i32[>..] = [];
-    var r = disk_read_header(f, d.size, name, h, toks);
+    var dm: Media[>..] = [];
+    var r = disk_read_header(f, d.size, name, h, toks, dm);
     var st: u8[>..] = [];
     var dst: u8[>..] = [];      // the draft context's state
     var cks: DiskCk[>..] = [];
@@ -6214,7 +6421,7 @@ fn disk_read(i: i64) -> bool {
         if r == 0 && rem != 0 { r = 2; disk_why.append("invalid checkpoint size"); }
     }
     if f != 0 { platform::file_close(f); }
-    if r == 1 || r == 3 {
+    if r == 1 {
         log(str("srv          read: skipping '", name, "': ", disk_why));
         return false;
     }
@@ -6235,6 +6442,11 @@ fn disk_read(i: i64) -> bool {
     for ck in cks {
         ckpts.push(Checkpoint { slot: entry_owner(e), task: -1, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
                                 data: blob_new(data[ck.at..ck.at + ck.len]), dft: blob_new(data[ck.at + ck.len..ck.at + ck.len + ck.dft_len]) });
+    }
+    for md in dm {
+        var x = md;
+        x.slot = entry_owner(e);
+        medias.push(x);
     }
     cache.push(e);
     return true;
