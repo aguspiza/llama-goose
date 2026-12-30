@@ -357,6 +357,8 @@ struct Slot {
     n_donor: i64 = 0,
     wait_at: i64 = 0,
     wait_len: i64 = 0,
+    wchunks_at: i64 = 0,            // and its images' chunks (mtmd's chunks and pixels, stashed) in wait_chunks
+    wchunks_len: i64 = 0,
     // speculative decoding: its draft is the n_draft tokens after its n in slot_tokens, whose logits
     // follow out's; replay when it is what was right of the last one, decoded again from the state
     // before it (a recurrent state cannot forget its last tokens)
@@ -2671,7 +2673,10 @@ fn release(s: i64) {
     slots[s].replay = false;
     slots[s].out = -1;
     slots[s].used_at = clock_ns();
-    if slots[s].donor >= 0 { wait_prompts.free_slice(waiting_prompt(s)); }
+    if slots[s].donor >= 0 {
+        wait_prompts.free_slice(waiting_prompt(s));
+        wait_drop_media(s, false);
+    }
     slots[s].donor = -1;
     slots[s].can_donate = false;
     n_slot_release++;
@@ -3315,11 +3320,64 @@ let N_DONOR_MIN = 256;              // the fewest tokens a donor must give past 
 var wait_prompts = slice_pool<i32> {};
 
 fn waiting_prompt(s: i64) -> i32[:] { wait_prompts.items[slots[s].wait_at..slots[s].wait_at + slots[s].wait_len] }
+// A waiting slot's images: the request's t_media, of owner s, their chunks in its stash.
+var wait_media: Media[>..] = [];
+var wait_chunks = slice_pool<u8> {};
+fn waiting_chunks(s: i64) -> u8[:] { wait_chunks.items[slots[s].wchunks_at..slots[s].wchunks_at + slots[s].wchunks_len] }
+
+// The images of the request's chunks (mtmd's), stashed or brought back.
+fn chunks_state(st: stash::Stash&) {
+    stash::keep(st, mtmd::chunks);
+    stash::keep(st, mtmd::chunk_tokens);
+    stash::keep(st, mtmd::chunk_pixels);
+}
+
+// Slot s waits for a donor: its request's images kept, with their chunks.
+fn wait_keep_media(s: i64) {
+    for md in t_media {
+        var mine = md;
+        mine.slot = s;
+        wait_media.push(mine);
+    }
+    var st = stash::Stash { .. };
+    chunks_state(st);
+    let run = wait_chunks.alloc_copy(st.bytes);
+    slots[s].wchunks_at = wait_chunks.items.range_index(run);
+    slots[s].wchunks_len = run.len;
+}
+
+// Slot s waits no more: its images forgotten, into t_media and mtmd's chunks first if take.
+fn wait_drop_media(s: i64, take: bool) {
+    if take {
+        t_media.clear();
+        for md in wait_media {
+            guard md.slot == s else { continue; }
+            var r = md;
+            r.slot = -1;
+            t_media.push(r);
+        }
+        var st = stash::Stash { loading: true, .. };
+        st.bytes.append(waiting_chunks(s));
+        chunks_state(st);
+    }
+    wait_chunks.free_slice(waiting_chunks(s));
+    slots[s].wchunks_len = 0;
+    var j = 0;
+    for i in wait_media.len {
+        let md = wait_media[i];
+        guard md.slot != s else { continue; }
+        wait_media[j] = md;
+        j++;
+    }
+    while wait_media.len > j { wait_media.pop(); }
+}
 // the prompt of slot o's request
 fn task_tokens(o: i64) -> const i32[:] {
     if slots[o].donor >= 0 { return waiting_prompt(o); }
     return slot_tokens[o * c.n_ctx_seq..o * c.n_ctx_seq + slots[o].n_task];
 }
+// The images of task_tokens(o), of owner o.
+fn task_media(o: i64) -> const Media[:] { if slots[o].donor >= 0 { wait_media } else { medias } }
 
 // find_donor: the busy slot with the longest start of prompt in common, past
 // the tokens slot s has by N_DONOR_MIN (the furthest along of two); -1 none.
@@ -3328,16 +3386,17 @@ fn task_tokens(o: i64) -> const i32[:] {
 // for: all of it when the state is there (its last token, the prompt going
 // on), else that of its newest checkpoint that ends before the split
 // (get_reuse, with no state of use).
-fn shareable_prefix(o: i64, prompt: const i32[:]) -> i64 {
-    let n = lcp(slot_cached(o), prompt);
+fn shareable_prefix(o: i64, prompt: const i32[:], lp: const Media[:], op: i64) -> i64 {
+    let n = media_prefix(slot_cached(o), medias, o, prompt, lp, op);
     let has_new = n < prompt.len;
     guard share_prompt_exact && n > 0 && !(n == slots[o].n_kv && has_new) else { return n; }
-    let thold = max(0, n - (if has_new { 0 } else { 1 }));
+    let pos_next = pos_of(o, n);
+    let thold = max(0, pos_next - (if has_new { 0 } else { 1 }));
     var i = ckpts.len - 1;
     while i >= 0 {
         let ck = ckpts[i];
-        if ck.slot == o && ck.pos_max <= n && (ck.pos_min < thold || ck.pos_min == 0) {
-            return min(min(n, max(ck.pos_min + 1, ck.pos_max)), ck.n_tokens);
+        if ck.slot == o && ck.pos_max <= pos_next && (ck.pos_min < thold || ck.pos_min == 0) {
+            return min(idx_of(o, min(pos_next, max(ck.pos_min + 1, ck.pos_max))), ck.n_tokens);
         }
         i--;
     }
@@ -3346,15 +3405,15 @@ fn shareable_prefix(o: i64, prompt: const i32[:]) -> i64 {
 
 fn find_donor(s: i64, prompt: const i32[:], lora_kept: bool) -> i64, i64 {
     guard slots[s].can_donate && !lora_all_alora(t_lora) else { return -1, 0; }
-    let n_have = if lora_kept { shareable_prefix(s, prompt) } else { 0 };
+    let n_have = if lora_kept { shareable_prefix(s, prompt, t_media, -1) } else { 0 };
     var best = -1;
     var n_best = 0;
     var n_done_best = 0;
     for o in slots.len {
         guard o != s && slots[o].busy && slots[o].can_donate && lora_eq(lora_of(o), t_lora) else { continue; }
         // what the slot has now, and what it has once its prompt is processed
-        let n_done = shareable_prefix(o, prompt);
-        var n_cur = lcp(task_tokens(o), prompt);
+        let n_done = shareable_prefix(o, prompt, t_media, -1);
+        var n_cur = media_prefix(task_tokens(o), task_media(o), o, prompt, t_media, -1);
         if share_prompt_exact {
             // the request needs a token of its own to evaluate, not in an image
             if n_cur > 0 && n_cur == prompt.len {
@@ -3386,7 +3445,7 @@ fn start_waiting_slots() {
         var prompt: i32[>..] = [];
         prompt.append(waiting_prompt(s));
         let same_task = slots[d].busy && slots[d].task == slots[s].donor_task;
-        let n_donor = if same_task && lora_eq(lora_of(d), lora_of(s)) { shareable_prefix(d, prompt) } else { 0 };
+        let n_donor = if same_task && lora_eq(lora_of(d), lora_of(s)) { shareable_prefix(d, prompt, wait_media, s) } else { 0 };
         // the donor processing its prompt past the tokens waited for: nothing more to wait for
         let past_split = slots[d].donor < 0 && !slots[d].generating && slots[d].n_kv > slots[s].n_donor;
         if same_task && !slots[d].generating && n_donor < slots[s].n_donor && !past_split {
@@ -3394,7 +3453,7 @@ fn start_waiting_slots() {
             if share_prompt_exact && (slots[d].n_split == -1 || slots[d].n_split > slots[s].n_donor) { slots[d].n_split = slots[s].n_donor; }
             continue;
         }
-        let n_have = shareable_prefix(s, prompt);
+        let n_have = shareable_prefix(s, prompt, wait_media, s);
         if n_donor > n_have {
             log(str("slot start_waitin: id  ", s, " | task ", slots[s].task, " | copying the first ", n_donor, " tokens of the prompt from slot ",
                     d, " (n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
@@ -3404,6 +3463,14 @@ fn start_waiting_slots() {
             let n_all = slots[d].n_kv;
             let n_copy = if share_prompt_exact { n_all } else { n_donor };
             for k in n_copy { slot_tokens[s * c.n_ctx_seq + k] = slot_tokens[d * c.n_ctx_seq + k]; }
+            // its images, decoded all of them
+            let n_md = medias.len;
+            for k in n_md {
+                var md = medias[k];
+                guard md.slot == d && md.at < n_copy else { continue; }
+                md.slot = s;
+                medias.push(md);
+            }
             if share_prompt_exact || n_donor == n_all { seq_cp(d, s, -1, -1); } else { seq_cp(d, s, 0, n_donor); }
             slots[s].shares_cells = true;
             slots[d].shares_cells = true;
@@ -3424,9 +3491,10 @@ fn start_waiting_slots() {
                     ", n_have = ", n_have, ", n_wait = ", slots[s].n_donor, ")"));
         }
         wait_prompts.free_slice(waiting_prompt(s));
+        wait_drop_media(s, true);
         slots[s].donor = -1;
         load(s);
-        begin_prompt(s, prompt, false);
+        begin_prompt(s, prompt, true);
     }
 }
 
@@ -3659,9 +3727,7 @@ fn start(prompt: const i32[:]) {
         fail(ErrorKind.ExceedContext, str("request (", prompt.len, " tokens) exceeds the available context size (", n_ctx_slot(), " tokens), try increasing it"));
     }
     slots[s].n_task = prompt.len;
-    var has_media = false;
-    for t in prompt { if t == vocab::TOKEN_NULL { has_media = true; } }
-    slots[s].can_donate = can_share_prompt && t_cache_prompt && !has_media && !stateless;
+    slots[s].can_donate = can_share_prompt && t_cache_prompt && !stateless;
     // only completions give or take the start of a prompt (can_share_task)
     var donor = -1;
     var n_donor = 0;
@@ -3674,6 +3740,7 @@ fn start(prompt: const i32[:]) {
         let run = wait_prompts.alloc_copy(prompt);
         slots[s].wait_at = wait_prompts.items.range_index(run);
         slots[s].wait_len = run.len;
+        wait_keep_media(s);
         slots[s].donor = donor;
         slots[s].donor_task = slots[donor].task;
         slots[s].n_donor = n_donor;

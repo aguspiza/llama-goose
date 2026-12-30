@@ -508,7 +508,14 @@ the task numbers, which the port counts differently. So are the replies and
 their cached and evaluated tokens, and the line of each disabled case:
 `-np 2` without `-kvu`, gemma-2 (a sliding window), `--context-shift`.
 
-Not shared: prompts with images.
+A prompt with images is shared too: an image is the same when its id and
+its number of tokens are, the copy takes the donor's images, and a waiting
+request keeps its own (their chunks) until it starts, to encode those it
+does not copy. Long prompts with the jpeg of llama.cpp's tests at their
+start or in their middle, and requests waiting with the same image or
+another one after the shared text, give llama-server's replies, cached
+tokens and log lines with SmolVLM 256M (one and three waiting), Qwen2-VL
+2B (M-RoPE) and LFM2-VL 450M (copied exactly, a hybrid's checkpoints).
 
 ### The prompt cache on disk (--cache-disk)
 
