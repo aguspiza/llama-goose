@@ -463,6 +463,18 @@ the port, and the two of them together outgrew the runner's 16 GB.
 At llama.cpp 8f3abefc7 (`-t 4 -c 4096 -np 1 --cache-ram 2048`, all 68 on
 GitHub) the requests and chats are the same again on 67; PLM is the other.
 
+A prompt with images is kept too, with its images (their ids, sizes and
+positions; their embeddings are in the state): an entry is compared with a
+new prompt as a slot is (`get_common_prefix`, an image the same when its id
+and its number of tokens are), and the slot that takes it back takes its
+images. Two chats with different images, alternated on one slot (three
+turns each, then a text prompt and the first chat's first prompt again,
+each turn taking the other chat's prompt back from the cache), give
+llama-server's replies and cached tokens with SmolVLM 256M, Qwen2-VL 2B
+(M-RoPE), HunyuanOCR (XD-RoPE, the image's index) and gemma-3 4B (a
+sliding window); MiniCPM-V 2.6 gives the same `compare-server.py` and
+`compare-reuse.py` with the cache as without it ([below](#toolsmtmd_cli)).
+
 ### Prompt sharing between slots
 
 With prompt sharing (llama.cpp 7de71dc21), a request whose prompt starts
@@ -544,8 +556,8 @@ The same runs found the RAM cache's warning about a state over its limit
 printing bytes; it now prints MiB as llama-server's does.
 
 Not ported: `/metrics` and its disk cache counters, a draft model's
-state, and prompts with images. As in the RAM cache, a prompt with images
-is not kept. A file of llama-server's with images is skipped and still
+state, and prompts with images. A prompt with images is not kept (the
+RAM cache keeps it): its file would hold mtmd's chunks serialized. A file of llama-server's with images is skipped and still
 counts towards the size limit.
 
 `tool_choice` takes, as llama.cpp at 8f3abefc7 does, a function by name
@@ -2479,12 +2491,13 @@ llama.cpp's tests (2x1 slices of 364x560) at `-t 4` and `-t 8`, `-fa off`
 and `--jinja`, on a 128x128 png (the overview stretched to a tile), a
 550x368 jpg and a 2875x1500 png. In the server, the chat, its follow-up from
 the cache and `multimodal_data` give llama-server's bytes, and
-`scripts/compare-server.py` with `--cache-ram 0` 40 of 42 the same (the
-two `/models`), `scripts/compare-reuse.py` all. With the RAM prompt cache
-two more differ: llama-server takes a prompt with an image back from it
-(221 of 222 tokens cached, the last one decoded alone) where the port's,
-which keeps no prompt with images, decodes 208, and the last bits of the
-logits change, which a Q2_K model turns into another word.
+`scripts/compare-server.py` 40 of 42 the same (the two `/models`),
+`scripts/compare-reuse.py` all, with the RAM prompt cache and without it
+(`--cache-ram 0`). Before the RAM cache kept prompts with images, two more
+differed: llama-server took a prompt with an image back from it (221 of
+222 tokens cached, the last one decoded alone) where the port decoded 208,
+and the last bits of the logits changed, which a Q2_K model turned into
+another word.
 
 ## tools/tts
 

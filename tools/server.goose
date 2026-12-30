@@ -228,24 +228,27 @@ fn drop_media(s: i64, n: i64) {
     while medias.len > j { medias.pop(); }
 }
 
-// get_common_prefix: how many of the prompt's first tokens slot s has; an
-// image is the same when its id and its number of tokens are.
-fn common_prefix(s: i64, prompt: const i32[:]) -> i64 {
-    let have = tokens_of(s);
+// get_common_prefix: how many first tokens a (its images those of la's
+// owner oa) and b (lb's, ob) share; an image is the same when its id and
+// its number of tokens are.
+fn media_prefix(a: const i32[:], la: const Media[:], oa: i64, b: const i32[:], lb: const Media[:], ob: i64) -> i64 {
     var i = 0;
-    while i < have.len && i < prompt.len {
-        if have[i] == vocab::TOKEN_NULL && prompt[i] == vocab::TOKEN_NULL {
-            let a = media_at(medias, s, i);
-            let b = media_at(t_media, -1, i);
-            guard a >= 0 && b >= 0 && medias[a].n == t_media[b].n && medias[a].id == t_media[b].id else { return i; }
-            i += medias[a].n;
+    while i < a.len && i < b.len {
+        if a[i] == vocab::TOKEN_NULL && b[i] == vocab::TOKEN_NULL {
+            let ja = media_at(la, oa, i);
+            let jb = media_at(lb, ob, i);
+            guard ja >= 0 && jb >= 0 && la[ja].n == lb[jb].n && la[ja].id == lb[jb].id else { return i; }
+            i += la[ja].n;
             continue;
         }
-        guard have[i] == prompt[i] else { return i; }
+        guard a[i] == b[i] else { return i; }
         i++;
     }
     return i;
 }
+
+// How many of the prompt's first tokens slot s has.
+fn common_prefix(s: i64, prompt: const i32[:]) -> i64 { media_prefix(tokens_of(s), medias, s, prompt, t_media, -1) }
 
 // fs_validate_filename, allow_subdirs: a relative path that does not climb out.
 fn media_file_ok(p: const u8[:]) -> bool {
@@ -5478,6 +5481,12 @@ fn lcp(a: const i32[:], b: const i32[:]) -> i64 {
     return i;
 }
 
+// The tokens entry e shares with toks, whose images are lt's of owner ot.
+// Its images are kept with its owner, as its checkpoints are.
+fn entry_prefix(e: CacheEntry, toks: const i32[:], lt: const Media[:], ot: i64) -> i64 {
+    return media_prefix(entry_tokens(e), medias, entry_owner(e), toks, lt, ot);
+}
+
 fn drop_entry(i: i64) {
     let e = cache[i];
     cache_tokens.free_slice(cache_tokens.items[e.tok_at..e.tok_at + e.tok_len]);
@@ -5485,6 +5494,7 @@ fn drop_entry(i: i64) {
     blob_free(e.state);
     blob_free(e.dstate);
     drop_checkpoints(entry_owner(e));
+    drop_media(entry_owner(e), 0);
     for j in i..cache.len - 1 { cache[j] = cache[j + 1]; }
     cache.pop();
 }
@@ -5496,12 +5506,11 @@ fn drop_entry(i: i64) {
 fn prompt_save(s: i64) -> bool {
     let toks = slot_cached(s);
     guard toks.len > 0 else { return false; }
-    for t in toks { if t == vocab::TOKEN_NULL { return false; } }
     var st: u8[>..] = [];
     context::state_seq_get_data(c, m, s, st);
     var dst: u8[>..] = [];
     draft_state_get(s, dst);
-    for e in cache { if lcp(entry_tokens(e), toks) == toks.len && lora_eq(entry_lora(e), prompt_lora_of(s)) { return false; } }
+    for e in cache { if entry_prefix(e, toks, medias, s) == toks.len && lora_eq(entry_lora(e), prompt_lora_of(s)) { return false; } }
     let size_new = st.len + dst.len + ckpts_size(s);
     if cache_limit_size > 0 && size_new > cache_limit_size {
         log(str("srv         alloc:  - prompt state size ", mib(size_new), " MiB exceeds cache size limit ", mib(cache_limit_size), " MiB, skipping"));
@@ -5509,7 +5518,7 @@ fn prompt_save(s: i64) -> bool {
     }
     var i = 0;
     while i < cache.len {
-        if lcp(entry_tokens(cache[i]), toks) == cache[i].tok_len && lora_eq(entry_lora(cache[i]), prompt_lora_of(s)) { drop_entry(i); } else { i++; }
+        if entry_prefix(cache[i], toks, medias, s) == cache[i].tok_len && lora_eq(entry_lora(cache[i]), prompt_lora_of(s)) { drop_entry(i); } else { i++; }
     }
     if cache_limit_size > 0 {
         while cache.len > 0 && cache_size() + size_new > cache_limit_size { pop_oldest(); }
@@ -5526,6 +5535,14 @@ fn prompt_save(s: i64) -> bool {
         guard ck.slot == s else { continue; }
         ckpts.push(Checkpoint { slot: entry_owner(e), task: ck.task, n_tokens: ck.n_tokens, pos_min: ck.pos_min, pos_max: ck.pos_max,
                                 data: blob_copy(ck.data), dft: blob_copy(ck.dft) });
+    }
+    // its images, decoded all of them
+    let n_md = medias.len;
+    for k in n_md {
+        var md = medias[k];
+        guard md.slot == s && md.at < toks.len else { continue; }
+        md.slot = entry_owner(e);
+        medias.push(md);
     }
     cache.push(e);
     return true;
@@ -5549,12 +5566,12 @@ fn is_better_match(n: i64, f_keep: f32, n_best: i64, f_keep_best: f32) -> bool {
 fn find_better(s: i64, toks_new: const i32[:], lcp_best: i64&, f_keep_best: f32&) -> i64 {
     let have = slot_cached(s);
     let empty = have.len == 0 || lora_should_clear(prompt_lora_of(s), t_lora);
-    lcp_best = if empty { 0 } else { lcp(have, toks_new) };
+    lcp_best = if empty { 0 } else { media_prefix(have, medias, s, toks_new, t_media, -1) };
     f_keep_best = if empty { -1.0 } else { lcp_best as f32 / have.len };
     var best = -1;
     for e, i in cache {
         guard !lora_should_clear(entry_lora(e), t_lora) else { continue; }
-        let l_cur = lcp(entry_tokens(e), toks_new);
+        let l_cur = entry_prefix(e, toks_new, t_media, -1);
         let f_keep_cur: f32 = l_cur as f32 / e.tok_len;
         if is_better_match(l_cur, f_keep_cur, lcp_best, f_keep_best) {
             f_keep_best = f_keep_cur;
@@ -5611,6 +5628,7 @@ fn prompt_load(s: i64, toks_new: const i32[:]) -> bool {
     slots[s].n_kv = e.tok_len;
     for v, k in entry_lora(e) { slot_prompt_lora[s * n_lora() + k] = v; }
     for k in ckpts.len { if ckpts[k].slot == entry_owner(e) { ckpts[k].slot = s; } }
+    for k in medias.len { if medias[k].slot == entry_owner(e) { medias[k].slot = s; } }
     drop_entry(i);
     return true;
 }
@@ -5941,6 +5959,8 @@ fn disk_save(i: i64) {
     let e = cache[i];
     let toks = entry_tokens(e);
     guard toks.len > 0 && e.state.len > 0 else { return; }
+    // its images would need mtmd's chunks serialized: not yet
+    for t in toks { if t == vocab::TOKEN_NULL { return; } }
     guard lora_eq(entry_lora(e), lora_disk) else { disk_stats.n_skips_lora++; return; }
     guard toks.len >= disk_min_tokens else { disk_stats.n_skips_min_tokens++; return; }
     let t0 = now_us();
