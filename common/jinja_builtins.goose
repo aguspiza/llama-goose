@@ -9,6 +9,7 @@ import .jinja_lexer;
 import .jinja_parser;
 import .jinja_runtime;
 import .utf8;
+import .jinja_tts_norm;
 
 namespace jinja;
 
@@ -121,6 +122,11 @@ let B_OBJ_STRING = 114;
 let B_OBJ_LENGTH = 115;
 let B_OBJ_DICTSORT = 116;
 let B_OBJ_JOIN = 117;
+// the task templates' (jinja_tts_norm)
+let B_TTS_NORM_SCAN = 120;
+let B_TTS_NORM_SUB = 121;
+let B_TTS_DICT = 122;
+let B_TTS_G2P = 123;
 
 struct Builtin { name: const u8[:], id: i64 }
 
@@ -380,6 +386,7 @@ recursive fn call_builtin(id: i64, a: Args) -> i64 {
     if id == B_ARR_UNIQUE || id == B_ARR_MIN || id == B_ARR_MAX { return array_pick(id, a); }
     if id == B_OBJ_DICTSORT { return object_dictsort(a); }
     if id >= B_STR_UPPER && id <= B_STR_JOIN { return call_string(id, a); }
+    if id >= B_TTS_NORM_SCAN && id <= B_TTS_G2P { return call_tts(id, a); }
     return call_other(id, a);
 }
 

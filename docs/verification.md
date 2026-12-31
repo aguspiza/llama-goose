@@ -36,7 +36,7 @@ checked against its own reference. None yet.
 | JSON schema to grammar | ported | `tests/json_schema`: the 87 cases of `test-json-schema-to-grammar.cpp`, the same grammar text; `tools/completion -j`/`-jf` |
 | lazy grammars (word, token and regex triggers) | ported | through the tool call grammars below; the regex triggers by `tests/trigger_regex` and `scripts/compare-triggers.py` |
 | built-in chat templates (`llama_chat_apply_template`, 54 of them, and their detection from a Jinja source) | ported | `tests/chat_template`, `tools/simple_chat` |
-| Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marks as a bitmask, caps) | ported | `tests/jinja`: all 469 cases of `test-jinja.cpp`, and its caps, stats, string-parts, custom-mark and `value_mark_input` checks |
+| Jinja engine (`common/jinja`: lexer, parser, runtime, builtins, input marks as a bitmask, caps) | ported | `tests/jinja`: all 539 cases of `test-jinja.cpp` (the TTS normalization's with its test dictionaries), and its caps, stats, string-parts, custom-mark, `value_mark_input` and dictionary-search checks |
 | Jinja chat templates (`common_chat_templates_init`/`apply`, the prompt) | ported | `tests/chat_template`, `tools/completion --jinja` |
 | PEG parsers (`common/peg-parser`) | ported | `tests/peg`: test-gbnf-generation's cases and parse cases of test-basic |
 | tool call and reasoning parsers: the differential autoparser, the 24 dedicated handlers of `common/parsers`, their grammars and triggers, and the output parsed back into a message | ported | `tests/autoparser`: llama.cpp's analysis of all 87 templates of `models/templates`; `tests/chat_peg`: all 648 cases of test-chat.cpp's `test_template_output_peg_parsers` (prompt and the mark of each of its parts, grammar, triggers, and the messages of whole and cut outputs), and its `test_inkling2_media_blocks` and `test_media_marker_marks` |
@@ -3814,7 +3814,23 @@ llama.cpp's messages.
 `tests/jinja` renders every template case of llama.cpp's `test-jinja.cpp`
 and compares with what llama.cpp's engine makes of it (output, error, or
 not implemented); `scripts/gen-jinja-cases.sh` regenerates
-`tests/data/jinja_cases.txt`. Numbers and dates go through libc
+`tests/data/jinja_cases.txt`. A task template (`tts`) also has the text
+normalization of `common/chat-tts-norm.cpp` (`common/jinja_tts_norm`):
+`tts_norm_scan` and `tts_norm_sub` over llama.cpp's own pattern language
+(its parser's errors, a PEG matcher with no backtracking, the classes by
+their codepoint ranges), `tts_dict` over the model's dictionaries
+(`tokenizer.tts_dicts`, read by `tools/tts`; std::lower_bound's search,
+which keys in any order do not break; nlohmann's message for a value that
+is not JSON) and `tts_g2p`, none (only tiny-voca, not ported, has a
+letter-to-sound model). The 69 cases of `test-jinja.cpp` that use them
+(the patterns, the dictionaries, 28 sentences of ZONOS3's `tts` template
+in eight languages and two of MiniMax Music 3's) are in the cases file,
+with the test dictionaries; the C++ checks of the dictionary search (a
+large dictionary, random keys in any order) are in `tests/jinja` (a key
+without a value cannot be stored here). With LFM3-Omni's tiny test model
+given dictionaries and a `tts` template that calls the four functions
+(gguf-py), `tools/tts` writes llama-tts's WAV, and the same error for a
+dictionary whose values do not match its keys. Numbers and dates go through libc
 (`common/shim.c`: `snprintf`, `strtod`, `strftime`), as in llama.cpp.
 `tools/simple_chat` is examples/simple-chat with a `-s` seed: with the seed
 fixed in llama.cpp's too, three-turn chats in English and Spanish give the

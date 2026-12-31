@@ -1,6 +1,7 @@
 // llama.cpp's test-jinja: renders its template cases (tests/data/jinja_cases.txt,
 // made by scripts/extract_jinja_cases.cpp) and compares with what llama.cpp's
-// engine made of each; then its caps and string-parts checks.
+// engine made of each, the TTS normalization ones with the dictionaries the
+// file gives; then its caps and string-parts checks.
 //   jinja [tests/data/jinja_cases.txt] [-v]
 import std;
 import os;
@@ -11,6 +12,8 @@ import common.jinja_lexer;
 import common.jinja_parser;
 import common.jinja_runtime;
 import common.jinja_caps;
+import common.jinja_tts_norm;
+import common.jdoc;
 
 var data: u8[>..] = [];
 var at = 0;
@@ -36,7 +39,7 @@ fn set_json(c: jinja::Ctx, json: const u8[:], mark: u32) {
 
 // Renders tmpl with the variables in the JSON object vars (none if empty):
 // true and the output, or false and the error.
-fn render(tmpl: const u8[:], vars: const u8[:]) -> bool, bool {
+fn render(tmpl: const u8[:], vars: const u8[:], tts: bool) -> bool, bool {
     var ok = false;
     var skipped = false;
     out.clear();
@@ -45,6 +48,7 @@ fn render(tmpl: const u8[:], vars: const u8[:]) -> bool, bool {
         let src, len = jinja::tokenize(tmpl);
         let p = jinja::parse(src, len);
         let c = jinja::new_ctx();
+        if tts { jinja::add_tts_builtins(c); }
         if vars.len > 0 { set_json(c, vars, jinja::MARK_INPUT); }
         let r = jinja::render(p, c);
         out.append(jinja::sbytes(r));
@@ -71,15 +75,26 @@ fn main() {
     var checked = 0;
     var failed = 0;
     var skipped = 0;
+    jinja::tts_dicts_clear();
     while at < data.len {
-        let what = field();
+        let kind = field();
         let name = field();
         let tmpl = field();
         let vars = field();
         let expected = field();
         let status = field();
         let result = field();
-        let ok, skip = render(tmpl, vars);
+        if kind == "D" {
+            // a test dictionary: its keys and values, JSON arrays of strings
+            jinja::tts_dict_begin(name);
+            let keys = jdoc::parse(tmpl);
+            let values = jdoc::parse(vars);
+            for k in jdoc::len(keys) { jinja::tts_dict_add(jdoc::str_of(jdoc::at(keys, k)), jdoc::str_of(jdoc::at(values, k))); }
+            continue;
+        }
+        let tts = kind.len == 2 && kind[1] == 'N';
+        let what = kind[..1];
+        let ok, skip = render(tmpl, vars, tts);
         checked++;
         var good = true;
         if status == "skip" {
@@ -104,7 +119,7 @@ fn main() {
             }
         }
     }
-    let more = test_caps() + test_stats() + test_string_parts() + test_custom_marks() + test_value_mark_input();
+    let more = test_caps() + test_stats() + test_string_parts() + test_custom_marks() + test_value_mark_input() + test_tts_dict_find();
     print(checked, " checked, ", failed + more, " failed, ", skipped, " not implemented in llama.cpp either");
     if failed + more > 0 { exit(1); }
 }
@@ -200,6 +215,60 @@ fn test_string_parts() -> i64 {
 }
 
 // test-jinja's "custom mark bitfield": marks are kept, merged and combined.
+// test-jinja's checks of common_tts_dict_find (its key without a value
+// cannot be stored here: an entry holds both).
+fn test_tts_dict_find() -> i64 {
+    checks_failed = 0;
+    jinja::tts_dicts_clear();
+    jinja::tts_dict_begin("big");
+    for i in 1000 {
+        var key: u8[>..] = [];
+        key.append("k");
+        if i < 1000 { key.push('0'); }
+        if i < 100 { key.push('0'); }
+        if i < 10 { key.push('0'); }
+        format(key, i);
+        jinja::tts_dict_add(key, str(i));
+    }
+    let d = jinja::tts_dicts[0];
+    var ok = true;
+    for i in 1000 {
+        let e = jinja::tts_entries[d.first + i];
+        let found, at = jinja::tts_dict_find(d, jinja::tts_span(e.key));
+        ok = ok && found && jinja::tts_span(jinja::tts_entries[at].value) == str(i);
+    }
+    for k in ["k", "k10000", "a"] {
+        let found, at = jinja::tts_dict_find(d, k);
+        ok = ok && !found;
+    }
+    check("every key of a large dictionary is found, none extra", ok);
+
+    // the GGUF is not trusted: with keys in any order, a hit must be an entry of the dictionary
+    let alphabet = "ab\t\n\xff\"{";
+    var rng: u64 = 42;
+    fn next() -> i64 {
+        rng = rng * 6364136223846793005 + 1442695040888963407;
+        return (rng >> 33) as! i64;
+    }
+    fn random_str(max_len: i64) -> u8[>..] {
+        var r: u8[>..] = [];
+        for _ in next() % (max_len + 1) { r.push(alphabet[next() % alphabet.len]); }
+        return r;
+    }
+    ok = true;
+    for _ in 20000 {
+        jinja::tts_dicts_clear();
+        jinja::tts_dict_begin("d");
+        for j in next() % 8 { jinja::tts_dict_add(random_str(2), str(j)); }
+        let key = random_str(2);
+        let found, at = jinja::tts_dict_find(jinja::tts_dicts[0], key);
+        if found { ok = ok && jinja::tts_span(jinja::tts_entries[at].key) == key; }
+    }
+    check("random keys in any order: every hit is an entry of the dictionary", ok);
+    jinja::tts_dicts_clear();
+    return checks_failed;
+}
+
 fn test_custom_marks() -> i64 {
     checks_failed = 0;
     let MARK_A: u32 = 2;
