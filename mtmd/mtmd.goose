@@ -132,7 +132,7 @@ fn add_token(t: i32) { add_tokens([t]); }
 // spectrogram (Qwen3-ASR's, each 8 s), its end marker (add_media's audio;
 // Qwen2.5-Omni's <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and
 // <audio|>, Qwen3-ASR's <|audio_start|> and <|audio_end|>, Voxtral's
-// [BEGIN_AUDIO] alone, none for Ultravox, LFM2-Audio and
+// [BEGIN_AUDIO] alone, none for Ultravox, GLM-ASR, LFM2-Audio and
 // LFM3-Audio, LFM3-Omni's the image's); false if it cannot be preprocessed.
 fn add_audio(samples: const f32[:]) -> bool {
     var mels: f32[>..] = [];
@@ -149,9 +149,9 @@ fn add_audio(samples: const f32[:]) -> bool {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Lfm2a, CohereAsrV2 => "",
+    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Glma, Lfm2a, CohereAsrV2 => "",
                                  Lfm3a => if audio_in_image_span { "<|vision_start|>" } else { "" }, _ => "<|audio_bos|>" };
-    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Lfm2a, CohereAsrV2 => "",
+    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Glma, Lfm2a, CohereAsrV2 => "",
                                  Lfm3a => if audio_in_image_span { "<|vision_end|>" } else { "" }, _ => "<|audio_eos|>" };
     if beg.len > 0 { add_text(beg, true); }
     var at = 0;

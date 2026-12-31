@@ -2627,6 +2627,19 @@ llama.cpp as a test (reverted after), the text was the same for the mp3
 (default threads and `-t 4`), the 8 s cut and the 45 s WAV. The check of
 the tokens out of the graph (the subcontext's) is kept.
 
+GLM-ASR's projector (`glma`), after whisper's encoder: a LayerNorm with
+its bias, the frames stacked 4 a row (`build_stack`; whisper's 1500
+positions divide by 4, so llama.cpp's `GGML_PAD` does not round here), two
+products with biases and GELU (erf) between them, the audio's begin and end
+embeddings (`v.boi`, `v.eoi`) around it; no marker in the text. Its tokens
+are the frames halved, divided by 4 and two more. With GLM-ASR-Nano-2512
+(Q4_K, its mmproj Q8_0) the same text as `llama-mtmd-cli` for 17 inputs:
+speech of 35 s, 70 s, 16 s and 30 s, `-fa off`, `-t 4`, `--jinja`, two
+audios in one prompt, the WAVs of 1, 100, 399, 400, 401, 1599 and 128000
+samples, the 5 ms and 30 s WAVs and the 4 min one; in the server, the
+transcriptions 43 of 43 (`basic`, `language`, `prompt`, streamed,
+`max_tokens`, the multipart and error cases).
+
 LFM2-Audio's encoder (`lfm2a`, NeMo's FastConformer): the audio cut into
 even chunks of at most 30 s (`mtmd_audio_even_chunk_len`), each with half
 a frame of zeros at each end, preemphasis (0.97), a 25 ms symmetric Hann
