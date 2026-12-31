@@ -4122,7 +4122,7 @@ fn step() {
                     finish(s);
                     break;
                 }
-                var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
+                var media_logits: f32[>..] = [];   // none: a media chunk asks for no logits
                 t_decode_start = now_us();
                 if model::has_encoder(m) {
                     // encoder-decoder (mtmd_helper_decode_image_chunk): the embeddings go to the cross
@@ -4134,7 +4134,7 @@ fn step() {
                         break;
                     }
                 } else {
-                    context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, md.audio || !mtmd::use_non_causal(clip), planes);
+                    context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, md.audio || !mtmd::use_non_causal(clip), planes, false);
                     draft_decode_media(s, embd_of(md), mpos);
                 }
                 media_embd.free_slice(embd_of(md));
@@ -4227,7 +4227,7 @@ fn step() {
             for j in n { outs.push(j as! i32); }
         }
         t_decode_start = now_us();
-        context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs);
+        context::decode_seqs(c, m, tokens[i..i + n], pos[i..i + n], seqs[i..i + n], logits, outs, 512, false);
         var n_prompt_view = 0;
         for j in i..i + n {
             for s2 in slots.len {

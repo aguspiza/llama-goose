@@ -12205,8 +12205,11 @@ fn decode(c: Context&, m: model::Model&, tokens: const i32[:], logits: f32[>..]&
 // seqs[i] holds, in ubatches of at most n_ubatch tokens. Writes the logits
 // of the tokens `outputs` names (indices into tokens, in order), one row of
 // n_vocab after another; with no outputs, those of the last token.
+// With no outputs asked for, the batch's last token's (llama_batch_allocr's
+// without logits); none when last_output is false (a batch whose logits are
+// all unset, as mtmd's helper and llama-server leave the ones they do not read).
 fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-               logits: f32[>..]&, outputs: const i32[:] = [], n_ubatch: i64 = 512) {
+               logits: f32[>..]&, outputs: const i32[:] = [], n_ubatch: i64 = 512, last_output: bool = true) {
     guard tokens.len > 0 else { abort("decode: no tokens"); }
     embd_seq_has = 0;
     decode_failed = model::no_memory(m) && !encoder_fits(c, tokens.len);
@@ -12215,7 +12218,7 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
         for s in seqs { guard s == 1 else { abort("decode: this model's cache holds one sequence"); } }
     }
     if n_stream > 1 {
-        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, true);
+        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, true, last_output);
         return;
     }
     if c.embeddings {
@@ -12225,7 +12228,7 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
     // the recurrent memory's ubatches (init_batch): split_equal, sequential but
     // for a hybrid's unified cache
     if rec_on {
-        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, !(has_attn_cache(c, m) && c.unified));
+        decode_split_equal(c, m, tokens, pos, seqs, logits, outputs, n_ubatch, !(has_attn_cache(c, m) && c.unified), last_output);
         return;
     }
     logits.clear();
@@ -12239,7 +12242,7 @@ fn decode_seqs(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i
         while k0 < outputs.len && outputs[k0] < end { outs.push(outputs[k0] - start as i32); k0++; }
         // with none asked for, the batch's last token's (llama_batch_allocr); a
         // ubatch with no output computes none, as llama_decode's
-        if outputs.len == 0 && end == tokens.len { outs.push((end - start - 1) as i32); }
+        if outputs.len == 0 && end == tokens.len && last_output { outs.push((end - start - 1) as i32); }
         let wanted = outs.len > 0;
         decode_ubatch(c, m, tokens[start..end], pos[start..end], seqs[start..end], outs, row);
         if wanted { logits.append(row); }
@@ -12314,7 +12317,7 @@ fn split_seq_end(seqs: const u64[:], start: i64, end: i64) -> i64 {
 // do not overlap (sequential: one sequence each, with consecutive ids), the
 // tokens of each in the batch's order, one set's after another's.
 fn decode_split_equal(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                      logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64, sequential: bool) {
+                      logits: f32[>..]&, outputs: const i32[:], n_ubatch: i64, sequential: bool, last_output: bool = true) {
     let n = tokens.len;
     if sequential {
         for bits in seqs {
@@ -12327,8 +12330,8 @@ fn decode_split_equal(c: Context&, m: model::Model&, tokens: const i32[:], pos: 
     var out_of: i64[>..] = [];
     out_of.resize(n, -1);
     for o, k in outputs { out_of[o] = k; }
-    if outputs.len == 0 { out_of[n - 1] = 0; }
-    let n_out = max(outputs.len, 1);
+    if outputs.len == 0 && last_output { out_of[n - 1] = 0; }
+    let n_out = if outputs.len == 0 && last_output { 1 } else { outputs.len };
     var rows: f32[>..] = [];
     var ubs: i64[>..] = [];
     var ub_len: i64[>..] = [];
@@ -12418,8 +12421,10 @@ fn split_equal_plan(seqs: const u64[:], n_ubatch: i64, sequential: bool, ubs: i6
 // they see each other, all of them (mtmd_decode_use_non_causal), and must fit
 // in one ubatch. Writes the last one's logits to logits. planes: an
 // image's M-RoPE positions (decode_ubatch's), 4 * pos.len of them.
+// With c.embeddings every row is output; else the last token's, or none when
+// last_output is false (mtmd's helper sets no logits for a media chunk).
 fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64[:], s: i64, logits: f32[>..]&,
-               n_ubatch: i64 = 512, causal: bool = true, planes: const i64[:] = []) {
+               n_ubatch: i64 = 512, causal: bool = true, planes: const i64[:] = [], last_output: bool = true) {
     let n = pos.len;
     let n_embd = model::n_embd_inp(m.hp);
     guard n > 0 && embd.len == n * n_embd else { abort("decode: embeddings and positions do not match"); }
@@ -12436,14 +12441,14 @@ fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64
     while start < n {
         let end = min(start + n_ubatch, n);
         outs.clear();
-        if c.embeddings { for j in end - start { outs.push(j as i32); } } else { outs.push((end - start - 1) as i32); }
+        if c.embeddings { for j in end - start { outs.push(j as i32); } } else if last_output && end == n { outs.push((end - start - 1) as i32); }
         var ub_planes: i64[>..] = [];
         if planes.len > 0 {
             for j in 4 { ub_planes.append(planes[j * n + start..j * n + end]); }
         }
         decode_ubatch(c, m, [], pos[start..end], seqs[start..end], outs, row,
                       embd[start * n_embd..end * n_embd], causal, ub_planes);
-        if end == n {
+        if end == n && outs.len > 0 {
             let n_vocab = row.len / outs.len;
             logits.clear();
             logits.append(row[(outs.len - 1) * n_vocab..]);

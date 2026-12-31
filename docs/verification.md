@@ -2656,6 +2656,17 @@ M-RoPE, an image's tokens share their first plane and the port printed
 the warning for every image; checked with MiniCPM-V 4.6, whose `qwen35`
 is hybrid.
 
+A batch whose logits nobody reads computes none, as llama.cpp's: a media
+chunk (mtmd's helper sets no logits for it), `mtmd_cli`'s text chunks
+before the last (`logits_last`), and the server's batches where no slot
+asks for an output. Before, the port computed the last token's row
+(`result_output` of the whole vocabulary) in each of them. Checked by the
+nodes of MiniCPM-V 4.6's prompt (0, 0, 1 and 1 rows of logits on both
+sides, the text the same) and, in the server, `scripts/compare-server.py`
+40 of 42 with LFM2-VL (the two `/models`) and 31 of 31 with Qwen3 0.6B at
+`-np 2`, with and without `-kvu`, the image chat and `multimodal_data`, and
+the 43 transcriptions with Higgs-Audio.
+
 Audio input (llama.cpp's whisper encoder with Qwen2-Audio's projector,
 `qwen2a`, Qwen2.5-Omni's audio side): a WAV, MP3 or FLAC file decoded by
 miniaudio (llama.cpp's `vendor/miniaudio`, unchanged, configured as

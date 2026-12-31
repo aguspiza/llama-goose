@@ -227,7 +227,8 @@ fn main() {
                     var pos: i64[>..] = [];
                     var seqs: u64[>..] = [];
                     for j in e - s { pos.push(n_past + j); seqs.push(1); }
-                    context::decode_seqs(c, m, toks[s..e], pos, seqs, logits, [], c.n_ubatch);
+                    // the logits of the prompt's last token alone (logits_last)
+                    context::decode_seqs(c, m, toks[s..e], pos, seqs, logits, [], c.n_ubatch, last && e == toks.len);
                     n_past += e - s;
                     s = e;
                 }
@@ -250,7 +251,7 @@ fn main() {
                 var planes: i64[>..] = [];
                 mtmd::chunk_positions(clip, k, n_past, pos, planes);
                 let causal = k.kind == mtmd::ChunkKind.Audio || !mtmd::use_non_causal(clip);
-                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, causal, planes);
+                context::decode_embd(c, m, embd, pos, 0, logits, c.n_ubatch, causal, planes, false);
                 n_past += mtmd::chunk_n_pos(clip, k);
                 guard !last else { fail("the prompt must end with text"); }
             }
