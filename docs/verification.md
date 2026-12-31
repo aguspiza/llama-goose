@@ -3822,7 +3822,14 @@ their codepoint ranges), `tts_dict` over the model's dictionaries
 (`tokenizer.tts_dicts`, read by `tools/tts`; std::lower_bound's search,
 which keys in any order do not break; nlohmann's message for a value that
 is not JSON) and `tts_g2p`, none (only tiny-voca, not ported, has a
-letter-to-sound model). The 69 cases of `test-jinja.cpp` that use them
+letter-to-sound model). `sort` and `dictsort` order as libstdc++'s
+`std::sort` does (introsort, a heap sort past its depth, the final
+insertion sort), which llama.cpp's engine calls: equal keys keep its
+order. The port had the insertion sort alone, the same up to 16 items;
+Kokoro's `tts` template, which sorts its beam search's candidates by their
+score, found it. `tests/data/jinja_sort.txt` holds four templates over 40,
+50, 300 and 1000 items with equal keys and what llama.cpp's engine renders
+of them (three of them differed before). The 69 cases of `test-jinja.cpp` that use them
 (the patterns, the dictionaries, 28 sentences of ZONOS3's `tts` template
 in eight languages and two of MiniMax Music 3's) are in the cases file,
 with the test dictionaries; the C++ checks of the dictionary search (a

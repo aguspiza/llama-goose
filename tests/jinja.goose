@@ -119,7 +119,7 @@ fn main() {
             }
         }
     }
-    let more = test_caps() + test_stats() + test_string_parts() + test_custom_marks() + test_value_mark_input() + test_tts_dict_find();
+    let more = test_caps() + test_stats() + test_string_parts() + test_custom_marks() + test_value_mark_input() + test_tts_dict_find() + test_std_sort();
     print(checked, " checked, ", failed + more, " failed, ", skipped, " not implemented in llama.cpp either");
     if failed + more > 0 { exit(1); }
 }
@@ -215,6 +215,27 @@ fn test_string_parts() -> i64 {
 }
 
 // test-jinja's "custom mark bitfield": marks are kept, merged and combined.
+// sort and dictsort over more than 16 items with equal keys: the order
+// libstdc++'s std::sort leaves them in, as llama.cpp's engine rendered each
+// template of tests/data/jinja_sort.txt (a template, then its output).
+fn test_std_sort() -> i64 {
+    checks_failed = 0;
+    var d: u8[>..] = [];
+    if !read_file("tests/data/jinja_sort.txt", d) { check("tests/data/jinja_sort.txt", false); return checks_failed; }
+    var lines: i64[>..] = [];
+    lines.push(0);
+    for c, i in d { if c == '\n' { lines.push(i + 1); } }
+    var k = 0;
+    while k + 2 < lines.len {
+        let tmpl = d[lines[k]..lines[k + 1] - 1];
+        let expected = d[lines[k + 1]..lines[k + 2] - 1];
+        let ok, skip = render(tmpl, "", false);
+        check(str("std::sort order: ", tmpl[..min(tmpl.len, 60)]), ok && out == expected);
+        k += 2;
+    }
+    return checks_failed;
+}
+
 // test-jinja's checks of common_tts_dict_find (its key without a value
 // cannot be stored here: an entry holds both).
 fn test_tts_dict_find() -> i64 {

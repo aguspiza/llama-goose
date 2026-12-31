@@ -931,8 +931,7 @@ recursive fn array_map(a: Args) -> i64 {
     return out;
 }
 
-// sort(reverse=false, case_sensitive=false, attribute=none), as libstdc++'s
-// std::sort does it for up to 16 items: an insertion sort.
+// sort(reverse=false, case_sensitive=false, attribute=none), by std_sort.
 recursive fn array_sort(a: Args) -> i64 {
     ensure_count(a, 1, 4);
     let v = get_pos(a, 0);
@@ -944,29 +943,159 @@ recursive fn array_sort(a: Args) -> i64 {
     let out = new_val(Val { kind: kind(v), .. });
     for i in arr_len(v) { arr_push(out, arr_at(v, i)); }
     let undef = mk_undef();
-    let base = vals[out].a;
-    let n = vals[out].n;
-    for i in 1..n {
-        let x = items[base + i];
-        let kx = if kind(attribute) == ValKind.Undef { x } else { get_attribute(x, attribute, undef) };
-        let k0 = if kind(attribute) == ValKind.Undef { items[base] } else { get_attribute(items[base], attribute, undef) };
-        if compare(kx, k0, op) {
+    let by_attribute = kind(attribute) != ValKind.Undef;
+    std_sort(vals[out].a, vals[out].a + vals[out].n) { x, y =>
+        let kx = if by_attribute { get_attribute(x, attribute, undef) } else { x };
+        let ky = if by_attribute { get_attribute(y, attribute, undef) } else { y };
+        compare(kx, ky, op)
+    };
+    return out;
+}
+
+//
+// std::sort as libstdc++ does it, over items[first..last] with less(x, y) on
+// their values: an introsort (the median of three as the pivot, a heap sort
+// once 2 log2(n) levels are used up) left in runs of at most 16, then an
+// insertion sort. The order it leaves equal elements in is llama.cpp's.
+//
+
+fn floor_log2(n: i64) -> i64 {
+    var k = 0;
+    var x = n;
+    while x > 1 { x >>= 1; k++; }
+    return k;
+}
+
+fn std_swap(i: i64, j: i64) {
+    let t = items[i];
+    items[i] = items[j];
+    items[j] = t;
+}
+
+recursive fn std_sort<F>(first: i64, last: i64) {
+    guard last - first > 1 else { return; }
+    std_introsort_loop(first, last, 2 * floor_log2(last - first), F);
+    // __final_insertion_sort
+    if last - first > 16 {
+        std_insertion_sort(first, first + 16, F);
+        for i in first + 16..last { std_linear_insert(i, F); }
+    } else {
+        std_insertion_sort(first, last, F);
+    }
+}
+
+recursive fn std_introsort_loop<F>(first: i64, last0: i64, depth0: i64) {
+    var last = last0;
+    var depth = depth0;
+    while last - first > 16 {
+        if depth == 0 {
+            std_heap_sort(first, last, F);
+            return;
+        }
+        depth--;
+        // __unguarded_partition_pivot
+        let mid = first + (last - first) / 2;
+        std_median_to_first(first, first + 1, mid, last - 1, F);
+        let cut = std_unguarded_partition(first + 1, last, first, F);
+        std_introsort_loop(cut, last, depth, F);
+        last = cut;
+    }
+}
+
+recursive fn std_median_to_first<F>(result: i64, a: i64, b: i64, c: i64) {
+    if F(items[a], items[b]) {
+        if F(items[b], items[c]) { std_swap(result, b); }
+        else if F(items[a], items[c]) { std_swap(result, c); }
+        else { std_swap(result, a); }
+    } else if F(items[a], items[c]) { std_swap(result, a); }
+    else if F(items[b], items[c]) { std_swap(result, c); }
+    else { std_swap(result, b); }
+}
+
+recursive fn std_unguarded_partition<F>(first0: i64, last0: i64, pivot: i64) -> i64 {
+    var first = first0;
+    var last = last0;
+    loop {
+        while F(items[first], items[pivot]) { first++; }
+        last--;
+        while F(items[pivot], items[last]) { last--; }
+        if !(first < last) { return first; }
+        std_swap(first, last);
+        first++;
+    }
+}
+
+recursive fn std_insertion_sort<F>(first: i64, last: i64) {
+    guard first != last else { return; }
+    for i in first + 1..last {
+        if F(items[i], items[first]) {
+            let v = items[i];
             var j = i;
-            while j > 0 { items[base + j] = items[base + j - 1]; j--; }
-            items[base] = x;
+            while j > first { items[j] = items[j - 1]; j--; }
+            items[first] = v;
         } else {
-            var j = i;
-            while j > 0 {
-                let p = items[base + j - 1];
-                let kp = if kind(attribute) == ValKind.Undef { p } else { get_attribute(p, attribute, undef) };
-                if !compare(kx, kp, op) { break; }
-                items[base + j] = p;
-                j--;
-            }
-            items[base + j] = x;
+            std_linear_insert(i, F);
         }
     }
-    return out;
+}
+
+// __unguarded_linear_insert
+recursive fn std_linear_insert<F>(at: i64) {
+    let v = items[at];
+    var last = at;
+    var next = at - 1;
+    while F(v, items[next]) {
+        items[last] = items[next];
+        last = next;
+        next--;
+    }
+    items[last] = v;
+}
+
+// __partial_sort(first, last, last): make_heap, then sort_heap
+recursive fn std_heap_sort<F>(first: i64, last: i64) {
+    let len = last - first;
+    if len >= 2 {
+        var parent = (len - 2) / 2;
+        loop {
+            let v = items[first + parent];
+            std_adjust_heap(first, parent, len, v, F);
+            if parent == 0 { break; }
+            parent--;
+        }
+    }
+    var end = last;
+    while end - first > 1 {
+        end--;
+        let v = items[end];
+        items[end] = items[first];
+        std_adjust_heap(first, 0, end - first, v, F);
+    }
+}
+
+recursive fn std_adjust_heap<F>(first: i64, hole0: i64, len: i64, v: i64) {
+    let top = hole0;
+    var hole = hole0;
+    var child = hole0;
+    while child < (len - 1) / 2 {
+        child = 2 * (child + 1);
+        if F(items[first + child], items[first + child - 1]) { child--; }
+        items[first + hole] = items[first + child];
+        hole = child;
+    }
+    if len & 1 == 0 && child == (len - 2) / 2 {
+        child = 2 * (child + 1);
+        items[first + hole] = items[first + child - 1];
+        hole = child - 1;
+    }
+    // __push_heap
+    var parent = (hole - 1) / 2;
+    while hole > top && F(items[first + parent], v) {
+        items[first + hole] = items[first + parent];
+        hole = parent;
+        parent = (hole - 1) / 2;
+    }
+    items[first + hole] = v;
 }
 
 // unique, min and max.
@@ -1014,34 +1143,9 @@ recursive fn object_dictsort(a: Args) -> i64 {
         for k in obj_len(input) { obj_append(out, obj_key(input, k), obj_value(input, k)); }
     }
     let op = if reverse { Cmp.Gt } else { Cmp.Lt };
-    let base = vals[out].a;
     let n = vals[out].n;
     let w = if by_value { 1 } else { 0 };
-    for i in 1..n {
-        let xk = items[base + 2 * i];
-        let xv = items[base + 2 * i + 1];
-        let kx = items[base + 2 * i + w];
-        if compare(kx, items[base + w], op) {
-            var j = i;
-            while j > 0 {
-                items[base + 2 * j] = items[base + 2 * j - 2];
-                items[base + 2 * j + 1] = items[base + 2 * j - 1];
-                j--;
-            }
-            items[base] = xk;
-            items[base + 1] = xv;
-        } else {
-            var j = i;
-            while j > 0 && compare(kx, items[base + 2 * (j - 1) + w], op) {
-                items[base + 2 * j] = items[base + 2 * j - 2];
-                items[base + 2 * j + 1] = items[base + 2 * j - 1];
-                j--;
-            }
-            items[base + 2 * j] = xk;
-            items[base + 2 * j + 1] = xv;
-        }
-    }
-    // a list of (key, value) tuples
+    // a list of (key, value) tuples, sorted by the key or the value
     let res = mk_array();
     for k in n {
         let t = mk_tuple();
@@ -1049,6 +1153,7 @@ recursive fn object_dictsort(a: Args) -> i64 {
         arr_push(t, items[vals[out].a + 2 * k + 1]);
         arr_push(res, t);
     }
+    std_sort(vals[res].a, vals[res].a + vals[res].n) { x, y => compare(arr_at(x, w), arr_at(y, w), op) };
     return res;
 }
 
