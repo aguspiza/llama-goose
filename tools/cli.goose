@@ -3,12 +3,12 @@
 // port of 127.0.0.1, with the arguments it does not take itself, and talks
 // to it over HTTP, as llama-cli does with its llama-server; with
 // --server-base it talks to a server already running instead.
-//   cli -m model.gguf [-sys prompt] [-p prompt] [--image file ...] [-st] [-mli] [-co on|off|auto]
+//   cli -m model.gguf [-sys prompt] [-p prompt] [--image file ...] [--audio file ...] [-st] [-mli] [-co on|off|auto]
 //       [--show-timings | --no-show-timings] [-o file] [the server's arguments, such as --mmproj]
 //   cli --server-base http://host:port [...]
 // The arguments are llama-cli's (common/arg; -h lists them).
-// Commands: /exit, /regen, /clear, /read <file>, /glob <pattern>, and /image <file>
-// when the server reads images.
+// Commands: /exit, /regen, /clear, /read <file>, /glob <pattern>, and /image <file>,
+// /audio <file> and /video <file> when the server reads them.
 // port-of: tools/cli/cli.cpp tools/cli/cli-context.cpp tools/cli/cli-ui.h tools/cli/cli-client.cpp tools/cli/cli-server.h
 // port-of: tools/cli/main.cpp
 import std;
@@ -124,9 +124,13 @@ fn fetch_server_props() {
     build_info.append(jdoc::get_str(props, "build_info", ""));
     let modalities = jdoc::get(props, "modalities");
     has_vision = jdoc::is_obj(modalities) && jdoc::get_bool(modalities, "vision", false);
+    has_audio = jdoc::is_obj(modalities) && jdoc::get_bool(modalities, "audio", false);
+    has_video = jdoc::is_obj(modalities) && jdoc::get_bool(modalities, "video", false);
 }
 
 var has_vision = false;
+var has_audio = false;
+var has_video = false;
 
 // list_and_ask_models: the model of a server that has several, asked.
 fn list_and_ask_models() -> bool {
@@ -542,10 +546,12 @@ fn main() {
         host.append(h);
         port = p;
         prefix.append(pre);
-        say(str("Connecting to server at ", server_base, " "));
+        var base = str(server_base);
+        while base.len > 0 && base[base.len - 1] == '/' { base.pop(); }
+        say(str("Connecting to server at ", base, " "));
     } else {
         if !has_model {
-            show_error("no model specified", "use -m <file.gguf> to run a local model,\nor --server-base <url> to connect to a running llama-server");
+            show_error("no model specified", "use -m <file.gguf> or -hf <user/repo> to run a local model,\nor --server-base <url> to connect to a running llama-server");
             exit(1);
         }
         // the server beside this program, on a free port
@@ -574,9 +580,10 @@ fn main() {
         if server != 0 { proc::kill(server); }
         exit(1);
     }
-    say("\n");
-    if server_base.len > 0 && !list_and_ask_models() {
-        exit(1);
+    if server_base.len > 0 {
+        if !list_and_ask_models() { exit(1); }
+        // the spinner again, for the next step
+        say("Waiting for server... ");
     }
     fetch_server_props();
     let code = run(prompt, media, single_turn, multiline, show_timings);
@@ -594,7 +601,8 @@ fn run(prompt0: const u8[:], media: const u8[:], single_turn: bool, multiline: b
     format(banner, "build      : ", build_info, "\n");
     format(banner, "model      : ", model_name, "\n");
     if model_ftype.len > 0 { format(banner, "ftype      : ", model_ftype, "\n"); }
-    format(banner, "modalities : text", if has_vision { ", vision" } else { "" }, "\n");
+    format(banner, "modalities : text", if has_vision { ", vision" } else { "" }, if has_audio { ", audio" } else { "" },
+           if has_video { ", video" } else { "" }, "\n");
     if system_prompt.len > 0 { banner.append("using custom system prompt\n"); }
     banner.append("\n");
     banner.append("available commands:\n");
@@ -604,6 +612,8 @@ fn run(prompt0: const u8[:], media: const u8[:], single_turn: bool, multiline: b
     banner.append("  /read <file>        add a text file\n");
     banner.append("  /glob <pattern>     add text files using globbing pattern\n");
     if has_vision { banner.append("  /image <file>       add an image file\n"); }
+    if has_audio { banner.append("  /audio <file>       add an audio file\n"); }
+    if has_video { banner.append("  /video <file>       add a video file\n"); }
     banner.append("\n");
     show_message(banner);
 
@@ -674,9 +684,11 @@ fn run(prompt0: const u8[:], media: const u8[:], single_turn: bool, multiline: b
             pending_media.clear();
             show_message("Chat history cleared.");
             continue;
-        } else if starts_with(buffer, "/image ") && has_vision {
+        } else if (starts_with(buffer, "/image ") && has_vision) || (starts_with(buffer, "/audio ") && has_audio)
+                  || (starts_with(buffer, "/video ") && has_video) {
+            // just in case (bad copy-paste for example), we strip all trailing/leading spaces
             let fname = trim(buffer[7..]);
-            if !stage_media_file(fname, "image") {
+            if !stage_media_file(fname, buffer[1..6]) {
                 show_error(str("file does not exist or cannot be opened: '", fname, "'"));
                 continue;
             }
