@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
-// port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
+// port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 // port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
@@ -27,7 +27,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -246,6 +246,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "adapter" { return Projector.GlmEdge; }
     if name == "janus_pro" { return Projector.JanusPro; }
     if name == "resampler" { return Projector.Minicpmv; }
+    if name == "minicpmv4_6" { return Projector.Minicpmv46; }
     if name == "idefics3" { return Projector.Idefics3; }
     if name == "internvl" { return Projector.Internvl; }
     if name == "lfm2" { return Projector.Lfm2; }
@@ -386,6 +387,21 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         },
         Lfm2 => load_hparams_lfm2(c, merge),
         Lfm3vl => load_hparams_lfm3vl(c),
+        Minicpmv46 => {
+            // MiniCPM-V 4.6's merger: the ViT merger's 2x2 and the final 2x2 (4), or
+            // the final alone (2); llava-uhd's slicing without padding; the ViT
+            // merger after the layer of wa_layer_indexes' first
+            c.n_merge = if gguf::find_key(c.meta, "clip.vision.projector.scale_factor") >= 0 { merge } else { 4 };
+            guard c.n_merge == 2 || c.n_merge == 4 else { abort("minicpmv4_6: the merge must be 2 or 4"); }
+            c.resize_algo = Resize.Bicubic;
+            var wa: i64[>..] = [];
+            key_arr_int(c, "clip.vision.wa_layer_indexes", wa);
+            mcv46_insert = 0;
+            if wa.len > 0 {
+                guard wa[0] >= 0 && wa[0] < c.n_layer else { abort(str("load_hparams: layer index ", wa[0], " is out of range (n_layer: ", c.n_layer, ")")); }
+                mcv46_insert = wa[0];
+            }
+        },
         Minicpmv => {
             // llava-uhd's own slicing (no pinpoints): the overview resized bicubic, the
             // refined image padded on black; the queries by version unless the file says
@@ -516,7 +532,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
         if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
         // old conversions named up and down the other way round (is_ffn_swapped's projectors)
-        let legacy = match c.proj { Mlp, Ldp, Ldpv2, GlmEdge, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
+        let legacy = match c.proj { Mlp, Ldp, Ldpv2, GlmEdge, Minicpmv46, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
         if legacy && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
             let t = ly.ff_up_w;
             ly.ff_up_w = ly.ff_down_w;
@@ -557,6 +573,34 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_0_b = get_tensor(c, "mm.0.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        Minicpmv46 => {
+            let merger = c.n_merge == 4;
+            fn t(name: const u8[:], required: bool = true) -> ggml::Tensor { get_tensor(c, str("v.vit_merger.", name), merger && required) }
+            mcv46_attn = ClipLayer { .. };
+            mcv46_attn.ln_1_w = t("ln1.weight");
+            mcv46_attn.ln_1_b = t("ln1.bias");
+            mcv46_attn.q_w = t("attn_q.weight");
+            mcv46_attn.q_b = t("attn_q.bias", false);
+            mcv46_attn.k_w = t("attn_k.weight");
+            mcv46_attn.k_b = t("attn_k.bias", false);
+            mcv46_attn.v_w = t("attn_v.weight");
+            mcv46_attn.v_b = t("attn_v.bias", false);
+            mcv46_attn.o_w = t("attn_out.weight");
+            mcv46_attn.o_b = t("attn_out.bias", false);
+            mcv46_ds = ClipLayer { .. };
+            mcv46_ds.ln_1_w = t("ds_ln.weight");
+            mcv46_ds.ln_1_b = t("ds_ln.bias");
+            mcv46_ds.ff_up_w = t("ds_ffn_up.weight");
+            mcv46_ds.ff_up_b = t("ds_ffn_up.bias", false);
+            mcv46_ds.ff_down_w = t("ds_ffn_down.weight");
+            mcv46_ds.ff_down_b = t("ds_ffn_down.bias", false);
+            c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
+            c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias");
+            c.mm_1_w = get_tensor(c, "mm.up.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.up.bias");
+            c.mm_2_w = get_tensor(c, "mm.down.weight", true);
+            c.mm_2_b = get_tensor(c, "mm.down.bias");
         },
         JanusPro => {
             c.mm_0_w = get_tensor(c, "mm.0.weight", true);
@@ -1193,6 +1237,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Ldpv2 => ggml::ne(c.mm_peg_b, 0),
         GlmEdge => ggml::ne(c.mm_3_w, 1),
         JanusPro => ggml::ne(c.mm_1_b, 0),
+        Minicpmv46 => ggml::ne(c.mm_2_w, 1),
         Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
@@ -1897,6 +1942,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_llava(g, c);
     } else if c.proj == Projector.Minicpmv {
         q = build_minicpmv(g, c);
+    } else if c.proj == Projector.Minicpmv46 {
+        q = build_minicpmv46(g, c);
     } else if c.proj == Projector.Lfm3vl {
         q = build_lfm3vl(g, c);
     } else {
@@ -1959,6 +2006,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         // set with the patches above
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
+    } else if q.positions.p != 0 && c.proj == Projector.Minicpmv46 {
+        minicpmv46_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
     } else if q.positions.p != 0 && (c.proj == Projector.DotsOcr || c.proj == Projector.Lfm3vl) {
         // [row, column, row, column], the patches in raster order
         let pw = img.nx / c.patch_size;
@@ -3180,7 +3229,7 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         preprocess_llava_uhd(c, img, out);
         return;
     }
-    if c.proj == Projector.Minicpmv {
+    if c.proj == Projector.Minicpmv || c.proj == Projector.Minicpmv46 {
         preprocess_uhd_dynamic(c, img, out);
         return;
     }
@@ -3874,6 +3923,202 @@ fn preprocess_llava_uhd(c: Clip&, img: ImageU8&, out: Preproc&) {
 // learned positions by bucket, then the resampler: its queries attend over
 // the ViT's output projected and normed, the keys with 2D sincos positions
 // (pos_h, pos_w, omega: inputs), a norm and the projection.
+// MiniCPM-V 4.6: the ViT merger after the layer mcv46_insert (its window
+// attention, and its 2x2 downsample's norm and MLP), and the graph's inputs
+// past GraphInputs' (the windows' order, their mask, the 2x2 gathers)
+var mcv46_insert = 0;
+var mcv46_attn = ClipLayer { .. };
+var mcv46_ds = ClipLayer { .. };
+struct Mcv46Inputs { window_idx: ggml::Tensor, inv_window_idx: ggml::Tensor, mask: ggml::Tensor,
+                     vds: ggml::Tensor[..4], mds: ggml::Tensor[..4] }
+var mcv46_in = Mcv46Inputs { .. };
+
+fn i32_input(ctx: ggml::Ctx, name: const u8[:], n: i64) -> ggml::Tensor {
+    let t = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n);
+    ggml::set_name(t, name);
+    ggml::set_input(t);
+    return t;
+}
+
+// The ViT's layers il0 to il1 over n_pos tokens (build_vit_layers).
+fn minicpmv46_layers(g: G&, c: Clip&, x: ggml::Tensor, il0: i64, il1: i64, n_pos: i64) -> ggml::Tensor {
+    let ctx = g.ctx;
+    let d_head = c.n_embd / c.n_head;
+    let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
+    var input = x;
+    for il in il0..il1 {
+        let ly = c.layers[il];
+        var cur = build_norm(g, c, input, ly.ln_1_w, ly.ln_1_b, false);
+        var q = mm(c, ctx, ly.q_w, cur);
+        if ly.q_b.p != 0 { q = ggml::add(ctx, q, ly.q_b); }
+        var k = mm(c, ctx, ly.k_w, cur);
+        if ly.k_b.p != 0 { k = ggml::add(ctx, k, ly.k_b); }
+        var v = mm(c, ctx, ly.v_w, cur);
+        if ly.v_b.p != 0 { v = ggml::add(ctx, v, ly.v_b); }
+        q = ggml::reshape_3d(ctx, q, d_head, c.n_head, n_pos);
+        k = ggml::reshape_3d(ctx, k, d_head, c.n_head, n_pos);
+        v = ggml::reshape_3d(ctx, v, d_head, c.n_head, n_pos);
+        cur = build_attn(g, c, ly, q, k, v, kq_scale);
+        if ly.ls_1_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_1_w); }
+        cur = ggml::add(ctx, cur, input);
+        input = cur;
+        cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, false);
+        cur = build_ffn(g, c, cur, ly);
+        if ly.ls_2_w.p != 0 { cur = ggml::mul(ctx, cur, ly.ls_2_w); }
+        input = ggml::add(ctx, input, cur);
+    }
+    return input;
+}
+
+// The four rows of each 2x2 block side by side.
+fn concat_2x2(ctx: ggml::Ctx, p: const ggml::Tensor[:]) -> ggml::Tensor {
+    var cat = p[0];
+    for i in 1..4 { cat = ggml::concat(ctx, cat, p[i], 0); }
+    return cat;
+}
+
+// The graph of MiniCPM-V 4.6's encoder (mtmd_graph_minicpmv4_6::build): the
+// ViT with its learned positions by bucket; with a merge of 4, after the
+// layer mcv46_insert the ViT merger (an attention within each 2x2 window,
+// the windows' tokens next to each other, then each 2x2 block's four rows
+// normed through a GELU MLP plus their mean), the rest of the layers over
+// a quarter of the tokens; the post-norm; the final merger (each 2x2
+// block's rows normed through a GELU (erf) MLP).
+fn build_minicpmv46(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    let merger = c.n_merge == 4;
+    let pw = g.nx / c.patch_size;
+    let ph = g.ny / c.patch_size;
+    let n_pos = pw * ph;
+    let n_ds = (ph / 2) * (pw / 2);
+    let n_out = if merger { (ph / 4) * (pw / 4) } else { n_ds };
+    let positions = i32_input(ctx, "positions", n_pos);
+    let learned = ggml::get_rows(ctx, c.pos_embd, positions);
+    mcv46_in = Mcv46Inputs { .. };
+    if merger {
+        mcv46_in.window_idx = i32_input(ctx, "vit_merger_window_idx", n_pos);
+        mcv46_in.inv_window_idx = i32_input(ctx, "vit_merger_inv_window_idx", n_pos);
+        mcv46_in.mask = ggml::new_tensor_2d(ctx, if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, n_pos, n_pos);
+        ggml::set_name(mcv46_in.mask, "inp_attn_mask");
+        ggml::set_input(mcv46_in.mask);
+        for i in 4 { mcv46_in.vds.push(i32_input(ctx, str("vit_merger_ds_idx_", i), n_ds)); }
+    }
+    for i in 4 { mcv46_in.mds.push(i32_input(ctx, str("merger_ds_idx_", i), n_out)); }
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, c.patch_size as i32, c.patch_size as i32, 0, 0, 1, 1);
+    inp = ggml::reshape_3d(ctx, inp, n_pos, c.n_embd, 1);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    inp = ggml::add(ctx, inp, learned);
+    var inpL = inp;
+    if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, false); }
+    if merger {
+        inpL = minicpmv46_layers(g, c, inpL, 0, mcv46_insert + 1, n_pos);
+        // the ViT merger's window attention, in window order
+        let residual = inpL;
+        var cur = build_norm(g, c, inpL, mcv46_attn.ln_1_w, mcv46_attn.ln_1_b, false);
+        cur = ggml::get_rows(ctx, cur, mcv46_in.window_idx);
+        let d_head = c.n_embd / c.n_head;
+        var q = mm(c, ctx, mcv46_attn.q_w, cur);
+        if mcv46_attn.q_b.p != 0 { q = ggml::add(ctx, q, mcv46_attn.q_b); }
+        var k = mm(c, ctx, mcv46_attn.k_w, cur);
+        if mcv46_attn.k_b.p != 0 { k = ggml::add(ctx, k, mcv46_attn.k_b); }
+        var v = mm(c, ctx, mcv46_attn.v_w, cur);
+        if mcv46_attn.v_b.p != 0 { v = ggml::add(ctx, v, mcv46_attn.v_b); }
+        q = ggml::reshape_3d(ctx, q, d_head, c.n_head, n_pos);
+        k = ggml::reshape_3d(ctx, k, d_head, c.n_head, n_pos);
+        v = ggml::reshape_3d(ctx, v, d_head, c.n_head, n_pos);
+        cur = build_attn(g, c, mcv46_attn, q, k, v, 1.0 / sqrt(d_head as f32), mcv46_in.mask);
+        cur = ggml::get_rows(ctx, cur, mcv46_in.inv_window_idx);
+        inpL = ggml::add(ctx, cur, residual);
+        // its 2x2 downsample: the mean of each block plus the MLP (GELU, tanh) of its rows side by side
+        var p: ggml::Tensor[..4] = [];
+        for i in 4 { p.push(ggml::get_rows(ctx, inpL, mcv46_in.vds[i])); }
+        var mean = ggml::add(ctx, p[0], p[1]);
+        mean = ggml::add(ctx, mean, p[2]);
+        mean = ggml::add(ctx, mean, p[3]);
+        mean = ggml::scale(ctx, mean, 0.25);
+        cur = build_norm(g, c, concat_2x2(ctx, p[..]), mcv46_ds.ln_1_w, mcv46_ds.ln_1_b, false);
+        cur = build_mlp(g, cur, mcv46_ds.ff_up_w, mcv46_ds.ff_up_b, mcv46_ds.ff_down_w, mcv46_ds.ff_down_b);
+        inpL = ggml::add(ctx, cur, mean);
+        inpL = minicpmv46_layers(g, c, inpL, mcv46_insert + 1, c.n_layer, n_ds);
+    } else {
+        inpL = minicpmv46_layers(g, c, inpL, 0, c.n_layer, n_pos);
+    }
+    if c.post_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.post_ln_w, c.post_ln_b, false); }
+    // the final merger (MiniCPMV4_6DownsampleMLP): each block's rows normed, the MLP (GELU, erf)
+    var pm: ggml::Tensor[..4] = [];
+    for i in 4 { pm.push(ggml::get_rows(ctx, inpL, mcv46_in.mds[i])); }
+    var emb = build_norm(g, c, concat_2x2(ctx, pm[..]), c.mm_input_norm_w, c.mm_input_norm_b, false);
+    emb = build_mlp(g, emb, c.mm_1_w, c.mm_1_b, c.mm_2_w, c.mm_2_b, true);
+    ggml::build_forward_expand(g.gf, emb);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
+// minicpmv4_6's inputs: the learned positions by bucket (70 a side), the
+// windows' order and its inverse, the block-diagonal mask (each window of
+// 4 attends to itself), the 2x2 gathers of the ViT merger and of the final one.
+fn minicpmv46_inputs(c: Clip&, pw: i64, ph: i64, q: GraphInputs&) {
+    var positions: i32[>..] = [];
+    for i in ph {
+        for j in pw {
+            let bh = floor(70.0 * i as f64 / ph as f64) as i64;
+            let bw = floor(70.0 * j as f64 / pw as f64) as i64;
+            positions.push((bh * 70 + bw) as i32);
+        }
+    }
+    ggml::backend_set_i32(q.positions, positions);
+    let half_h = ph / 2;
+    let half_w = pw / 2;
+    fn ds_idx(off_r: i64, off_c: i64, ds_h: i64, ds_w: i64, stride_w: i64, t: ggml::Tensor) {
+        var idx: i32[>..] = [];
+        for i in ds_h {
+            for j in ds_w { idx.push(((2 * i + off_r) * stride_w + 2 * j + off_c) as i32); }
+        }
+        ggml::backend_set_i32(t, idx);
+    }
+    let merger = c.n_merge == 4;
+    let n_pos = pw * ph;
+    if merger {
+        var win: i32[>..] = [];
+        for wi in half_h {
+            for wj in half_w {
+                win.push(((2 * wi) * pw + 2 * wj) as i32);
+                win.push(((2 * wi) * pw + 2 * wj + 1) as i32);
+                win.push(((2 * wi + 1) * pw + 2 * wj) as i32);
+                win.push(((2 * wi + 1) * pw + 2 * wj + 1) as i32);
+            }
+        }
+        var inv: i32[>..] = [];
+        inv.resize(n_pos, 0);
+        for w, i in win { inv[w] = i as i32; }
+        ggml::backend_set_i32(mcv46_in.window_idx, win);
+        ggml::backend_set_i32(mcv46_in.inv_window_idx, inv);
+        // std::numeric_limits<float>::lowest() off the 4x4 blocks of the diagonal
+        var mask: f32[>..] = [];
+        mask.resize(n_pos * n_pos, -3.4028234663852886e38);
+        for wi in n_pos / 4 {
+            for i in 4 {
+                for j in 4 { mask[(wi * 4 + i) * n_pos + wi * 4 + j] = 0.0; }
+            }
+        }
+        if c.flash_attn { ggml::backend_set_f16(mcv46_in.mask, mask); } else { ggml::backend_set_f32(mcv46_in.mask, mask); }
+        ds_idx(0, 0, half_h, half_w, pw, mcv46_in.vds[0]);
+        ds_idx(0, 1, half_h, half_w, pw, mcv46_in.vds[1]);
+        ds_idx(1, 0, half_h, half_w, pw, mcv46_in.vds[2]);
+        ds_idx(1, 1, half_h, half_w, pw, mcv46_in.vds[3]);
+    }
+    let mh = if merger { half_h } else { ph };
+    let mw = if merger { half_w } else { pw };
+    ds_idx(0, 0, mh / 2, mw / 2, mw, mcv46_in.mds[0]);
+    ds_idx(0, 1, mh / 2, mw / 2, mw, mcv46_in.mds[1]);
+    ds_idx(1, 0, mh / 2, mw / 2, mw, mcv46_in.mds[2]);
+    ds_idx(1, 1, mh / 2, mw / 2, mw, mcv46_in.mds[3]);
+}
+
 fn build_minicpmv(g: G&, c: Clip&) -> GraphInputs {
     let ctx = g.ctx;
     let n_pos = (g.nx / c.patch_size) * (g.ny / c.patch_size);
@@ -3954,13 +4199,24 @@ fn minicpmv_inputs(c: Clip&, pw: i64, ph: i64, q: GraphInputs&) {
     ggml::backend_set_f32(q.omega, omega);
 }
 
-// llava-uhd's ensure_divide: length rounded (std::round) to a multiple of patch, at least one.
-fn ensure_divide(length: i64, patch: i64) -> i64 { max((round(length as f64 / patch as f64) as i64) * patch, patch) }
+// llava-uhd's ensure_divide: length rounded (std::round, or half to even:
+// MiniCPM-V 4.6's align_round, Python's round) to a multiple of patch, at least one.
+fn ensure_divide(length: i64, patch: i64, half_even: bool = false) -> i64 {
+    let v = length as f64 / patch as f64;
+    var r = round(v) as i64;
+    if half_even {
+        let fl = floor(v);
+        let diff = v - fl;
+        let lo = fl as i64;
+        r = if diff > 0.5 { lo + 1 } else if diff < 0.5 { lo } else if lo % 2 == 0 { lo } else { lo + 1 };
+    }
+    return max(r * patch, patch);
+}
 
 // get_best_resize: the image scaled to about scale_resolution squared (when
 // larger, or always with allow_upscale), each edge to a multiple of patch,
 // the long edge cut to llava-uhd's bound of the pixels.
-fn get_best_resize(w_in: i64, h_in: i64, scale_resolution: i64, patch: i64, allow_upscale: bool) -> i64, i64 {
+fn get_best_resize(w_in: i64, h_in: i64, scale_resolution: i64, patch: i64, allow_upscale: bool, half_even: bool = false) -> i64, i64 {
     var w = w_in;
     var h = h_in;
     if w * h > scale_resolution * scale_resolution || allow_upscale {
@@ -3969,7 +4225,7 @@ fn get_best_resize(w_in: i64, h_in: i64, scale_resolution: i64, patch: i64, allo
         w = (h as f32 * r) as i64;
     }
     let max_pixels = scale_resolution * scale_resolution / 3 * 4 + patch * patch;
-    return limit_long_edge(ensure_divide(w, patch), ensure_divide(h, patch), patch, max_pixels);
+    return limit_long_edge(ensure_divide(w, patch, half_even), ensure_divide(h, patch, half_even), patch, max_pixels);
 }
 
 // get_best_grid: of the grids of multiple - 1 to multiple + 1 slices (but
@@ -3999,15 +4255,25 @@ fn get_best_grid(max_slice_nums: i64, multiple: i64, log_ratio: f32) -> i64, i64
 // cut into its slices, row after row.
 fn preprocess_uhd_dynamic(c: Clip&, img: ImageU8&, out: Preproc&) {
     let sz = c.image_size;
-    let patch = c.patch_size;
+    // MiniCPM-V 4.6 (mtmd_image_preprocessor_minicpmv): aligned to 4 patches
+    // (the ViT merger's slot), half to even, no padding, and an image of at
+    // most a tile's area only its overview
+    let v46 = c.proj == Projector.Minicpmv46;
+    let patch = if v46 { c.patch_size * 4 } else { c.patch_size };
     var overview = ImageU8 { nx: 0, ny: 0, buf: [] };
     out.has_overview = true;
+    if v46 && (img.nx * img.ny) as f32 / (sz * sz) as f32 <= 1.0 {
+        let ow, oh = get_best_resize(img.nx, img.ny, sz, patch, true, true);
+        resize_image(img, ow, oh, c.resize_algo, overview);
+        to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
+        return;
+    }
     guard img.nx > sz || img.ny > sz else {
         resize_image(img, sz, sz, c.resize_algo, overview);
         to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
         return;
     }
-    let ow, oh = get_best_resize(img.nx, img.ny, sz, patch, false);
+    let ow, oh = get_best_resize(img.nx, img.ny, sz, patch, false, v46);
     resize_image(img, ow, oh, c.resize_algo, overview);
     to_f32(overview, true, c.image_mean[..], c.image_std[..], out.overview);
     let max_slices = if c.max_slice_nums > 0 { c.max_slice_nums } else { 9 };
@@ -4016,11 +4282,11 @@ fn preprocess_uhd_dynamic(c: Clip&, img: ImageU8&, out: Preproc&) {
     let multiple = min(ceil(ratio) as i64, max_slices);
     let gw, gh = get_best_grid(max_slices, multiple, log_ratio);
     // get_refine_size: each slice to get_best_resize's size, upscaled if need be
-    let sw, sh = get_best_resize(ensure_divide(img.nx, gw) / gw, ensure_divide(img.ny, gh) / gh, sz, patch, true);
+    let sw, sh = get_best_resize(ensure_divide(img.nx, gw, v46) / gw, ensure_divide(img.ny, gh, v46) / gh, sz, patch, true, v46);
     let rw = sw * gw;
     let rh = sh * gh;
     var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
-    resize_image_padded(img, rw, rh, c.resize_algo, refined);
+    if v46 { resize_image(img, rw, rh, c.resize_algo, refined); } else { resize_image_padded(img, rw, rh, c.resize_algo, refined); }
     let cell_w = rw / gw;
     let cell_h = rh / gh;
     var y = 0;

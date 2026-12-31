@@ -174,6 +174,9 @@ fn add_image(c: Clip&, img: ImageF32&) {
     chunk_pixels.append(img.buf);
 }
 
+// The images added so far in this tokenize (mtmd_tokenizer's n_images_added).
+var n_images_added = 0;
+
 // An image's chunks, and the tokens around them (add_media).
 fn add_media(c: Clip&, img: ImageU8&) {
     var pp = Preproc { .. };
@@ -241,14 +244,16 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text("<|image_end|>", true);
         return;
     }
-    if c.proj == Projector.Minicpmv {
+    if c.proj == Projector.Minicpmv || c.proj == Projector.Minicpmv46 {
         // <image> the overview </image>; then 2.6's <slice> each slice </slice>, or
-        // 2.5's <slice> <image> each slice </image> ... </slice>; "\n" between rows
+        // 2.5's <slice> <image> each slice </image> ... </slice>; "\n" between rows;
+        // 4.6's <image_id>N</image_id> first (has_prompt_img_id), N the image's index
+        if c.proj == Projector.Minicpmv46 { add_text(str("<image_id>", n_images_added, "</image_id>"), true); }
         add_token(lookup_token("<image>"));
         add_image(c, pp.overview);
         add_token(lookup_token("</image>"));
         guard pp.n_slices > 0 else { return; }
-        let v25 = c.minicpmv_version == 2;
+        let v25 = c.proj == Projector.Minicpmv && c.minicpmv_version == 2;
         if v25 { add_token(lookup_token("<slice>")); }
         for y in pp.grid_y {
             for x in pp.grid_x {
@@ -325,6 +330,7 @@ fn set_encoder_decoder(start: i32) {
 // add_special: the vocabulary's BOS first (and its EOS last). false when the
 // markers are not as many as the images.
 fn tokenize(c: Clip&, text: const u8[:], add_special: bool, marker: const u8[:] = MARKER) -> bool {
+    n_images_added = 0;
     chunks.clear();
     chunk_tokens.clear();
     chunk_pixels.clear();
@@ -345,6 +351,7 @@ fn tokenize(c: Clip&, text: const u8[:], add_special: bool, marker: const u8[:] 
                 var img = ImageU8 { nx: bm.nx, ny: bm.ny, buf: [] };
                 img.buf.append(bitmap_pixels[bm.at..bm.at + bm.nx * bm.ny * 3]);
                 add_media(c, img);
+                n_images_added++;
             }
             i_img++;
             i += marker.len;
@@ -397,10 +404,15 @@ fn markers_mismatch(text: const u8[:], marker: const u8[:]) -> bool {
 // Whether a model's image tokens see each other (mtmd_decode_use_non_causal).
 fn use_non_causal(c: Clip&) -> bool { c.proj == Projector.Gemma3 }
 
+// Whether an image's chunks keep the normal positions under M-RoPE: MiniCPM-V's
+// overview and slices (split_batch_to_chunk makes them with nx the tokens, ny
+// 1 and MTMD_POS_TYPE_NORMAL).
+fn normal_image_pos(c: Clip&) -> bool { c.proj == Projector.Minicpmv || c.proj == Projector.Minicpmv46 }
+
 // The positions an image chunk takes in the text model (mtmd_input_chunk_get_n_pos):
-// under M-RoPE, as many as its longer side's tokens; HunyuanVL's, one a token.
+// under M-RoPE, as many as its longer side's tokens; HunyuanVL's and MiniCPM-V's, one a token.
 fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
-    guard k.kind == ChunkKind.Image && use_mrope() && c.proj != Projector.HunyuanVl else { return k.n; }
+    guard k.kind == ChunkKind.Image && use_mrope() && c.proj != Projector.HunyuanVl && !normal_image_pos(c) else { return k.n; }
     return max(n_output_tokens_x(c, k.nx), n_output_tokens_y(c, k.ny));
 }
 
@@ -415,8 +427,8 @@ fn chunk_positions(c: Clip&, k: Chunk, pos_0: i64, pos: i64[>..]&, planes: i64[>
         for j in k.n { pos.push(pos_0 + j); }
         return;
     }
-    if k.kind == ChunkKind.Audio {
-        // set_position_mrope_1d: the same position in every plane
+    if k.kind == ChunkKind.Audio || normal_image_pos(c) {
+        // set_position_mrope_1d, and MTMD_POS_TYPE_NORMAL's: the same position in every plane
         for j in k.n { pos.push(pos_0 + j); }
         for _ in 4 { planes.append(pos); }
         return;

@@ -12973,7 +12973,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             i = e;
         }
         n_seqs = set_bits.len;
-        if !rec::find_slot(set_bits, set_first, last_pos, n_tokens / n_seqs) { abort("decode: failed to find a memory slot"); }
+        if !rec::find_slot(set_bits, set_first, last_pos, n_tokens / n_seqs, n_pos_per_embd(m)) { abort("decode: failed to find a memory slot"); }
         rs_z = rec::rs_z;
         rs_n = rec::n;
         rs_head = rec::head;
@@ -13786,7 +13786,7 @@ fn rs_state_read(c: Context&, m: model::Model&, s: i64, data: const u8[:], at: i
                 }
                 last = p;
             }
-            guard rec::find_slot([(1 as u64) << s], [s], [last], n_cells) else {
+            guard rec::find_slot([(1 as u64) << s], [s], [last], n_cells, n_pos_per_embd(m)) else {
                 write_stderr("state_read_meta: failed to find available cells in kv cache\n");
                 return false;
             }

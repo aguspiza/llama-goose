@@ -153,7 +153,8 @@ fn pos_max(s: i64) -> i64 {
 // each: the bits of each set (its first token's), its first sequence
 // (seq_id[i][0]) and its last position. False when a sequence is past the
 // cells, with llama.cpp's error.
-fn find_slot(set_bits: const u64[:], set_first: const i64[:], last_pos: const i64[:], n_seq_tokens: i64) -> bool {
+// n_pos: the ubatch's positions per token (the model's n_pos_per_embd, 4 under M-RoPE)
+fn find_slot(set_bits: const u64[:], set_first: const i64[:], last_pos: const i64[:], n_seq_tokens: i64, n_pos: i64 = 1) -> bool {
     let n_seqs = set_bits.len;
     if head > used + 2 * n_seqs { head = 0; }
     var lo = size - 1;
@@ -249,7 +250,7 @@ fn find_slot(set_bits: const u64[:], set_first: const i64[:], last_pos: const i6
     for sset in n_seqs {
         let id = sset + lo;
         let lp = last_pos[sset];
-        if cells[id].pos >= 0 && lp != cells[id].pos + n_seq_tokens {
+        if n_pos == 1 && cells[id].pos >= 0 && lp != cells[id].pos + n_seq_tokens {
             write_stderr(str("find_slot: non-consecutive token position ", lp, " after ", cells[id].pos, " for sequence ",
                              set_first[sset], " with ", n_seq_tokens, " new tokens\n"));
         }

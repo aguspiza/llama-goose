@@ -2624,6 +2624,38 @@ differed: llama-server took a prompt with an image back from it (221 of
 and the last bits of the logits changed, which a Q2_K model turned into
 another word.
 
+MiniCPM-V 4.6's merger (`minicpmv4_6`): the SigLIP ViT with its learned
+positions by bucket; with a merge of 4, after the layer of the file's
+`wa_layer_indexes` the ViT merger (an attention within each 2x2 window,
+the windows' tokens next to each other and the block-diagonal mask, then
+each 2x2 block's four rows normed through a GELU (tanh) MLP plus their
+mean) and the rest of the layers over a quarter of the tokens; the
+post-norm and the final merger (each 2x2 block's rows normed through a
+GELU (erf) MLP); a merge of 2 has the final merger alone. The slicing is
+2.6's llava-uhd aligned to 4 patches (56), rounding half to even (Python's
+`round`), with no padding, and an image of at most a tile's area gets
+only its overview; `<image_id>N</image_id>` before each image's `<image>`.
+Its text model is `qwen35`, with M-RoPE: the overview's and the slices'
+chunks keep the normal positions, one a token in every plane, as
+llama.cpp's `split_batch_to_chunk` makes them (with the grid's positions
+the text differed with the embeddings byte-equal, found by the nodes of
+the text model on both sides, a CPU scheduler for the port's trace and
+the debug callback in `llama-mtmd-cli`, as a test, reverted after). With
+MiniCPM-V-4.6 (Q4_K_M, its mmproj Q8_0) the same text as `llama-mtmd-cli`
+for 12 inputs: the jpeg of llama.cpp's tests (3 chunks; `-fa off`, `-t 4`,
+`--jinja`, 400 tokens), exa.png, matmul.png, 517x389, 40x30 (the overview
+alone, its embeddings byte for byte), 300x1200 and 3000x200 pngs, two
+images. In the server, a chat with one image, two, a broken one, text
+alone and a system message, the follow-up from the cache and
+`multimodal_data` with its probabilities give llama-server's bytes;
+`scripts/compare-server.py` 40 of 42 the same (the two `/models`).
+
+The recurrent memory warns of a non-consecutive position only when the
+ubatch has one position a token (llama.cpp's `ubatch.n_pos == 1`): under
+M-RoPE, an image's tokens share their first plane and the port printed
+the warning for every image; checked with MiniCPM-V 4.6, whose `qwen35`
+is hybrid.
+
 Audio input (llama.cpp's whisper encoder with Qwen2-Audio's projector,
 `qwen2a`, Qwen2.5-Omni's audio side): a WAV, MP3 or FLAC file decoded by
 miniaudio (llama.cpp's `vendor/miniaudio`, unchanged, configured as
