@@ -79,6 +79,8 @@ var err: u8[>..] = [];
 // whether the failure is one llama.cpp throws as a std::runtime_error, a
 // server error to llama-server (the others are invalid arguments)
 var err_server = false;
+// the failure was a JSON type error (common_json_error): the server's 400, not a 500
+var err_json = false;
 
 fn make(src: const u8[:], bos: const u8[:], eos: const u8[:]) -> chat_render::Template {
     var t = chat_render::make_template(src, bos, eos);
@@ -293,6 +295,7 @@ fn system_not_supported(arr: i64) {
         let a = jinja::obj_get_name(first, "content");
         let b = jinja::obj_get_name(second, "content");
         if jinja::kind(a) != jinja::ValKind.String || jinja::kind(b) != jinja::ValKind.String {
+            err_json = true;
             jinja::fail_plain("[json.exception.type_error.302] type must be string, but is array");
         }
         var joined: u8[>..] = [];
@@ -430,13 +433,17 @@ fn apply_current() -> bool {
     let t = if tools_text.len > 0 && cur_ts.has_tool_use { cur_ts.tool_use } else { cur_ts.main };
     var ok = false;
     err_server = true;
+    err_json = false;
     fn fix() {
         messages_text.clear();
         fixed_messages(t, raw_messages, messages_text);
         ok = true;
     }
     exception::try<jinja::Fail>(fix) { f => err.clear(); err.append(jinja::err); };
-    if !ok { return false; }
+    if !ok {
+        err_server = !err_json;
+        return false;
+    }
     if tools_text.len > 0 && cur_tool_choice != chat_render::ToolChoice.None && grammar_text.len > 0 {
         err.clear();
         err.append("Cannot specify grammar with tools");

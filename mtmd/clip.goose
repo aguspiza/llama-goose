@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
-// port-of: tools/mtmd/models/llava.cpp (the MLP and LDPv2 projectors) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
+// port-of: tools/mtmd/models/llava.cpp (the MLP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 // port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
@@ -27,7 +27,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldpv2, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldpv2, GlmEdge, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -189,6 +189,8 @@ struct Clip {
     mm_input_norm_w: ggml::Tensor, mm_input_norm_b: ggml::Tensor,   // lfm2's projector: norm, mm_1, GELU, mm_2 (glma's too)
     mm_2_w: ggml::Tensor, mm_2_b: ggml::Tensor,
     mm_peg_w: ggml::Tensor, mm_peg_b: ggml::Tensor,   // ldpv2: its positional depthwise convolution
+    mm_adapter_conv_w: ggml::Tensor, mm_adapter_conv_b: ggml::Tensor,   // glm-edge: its 2x2 convolution, then
+                                            // mm_0, mm_input_norm, GELU, mm_2 (gate) and mm_1, mm_3
     mm_patch_merger_w: ggml::Tensor,        // lightonocr: the merger after the norm mm_input_norm_w
     mm_model_proj: ggml::Tensor, mm_model_proj_b: ggml::Tensor,   // hunyuanvl's perceiver: its norms,
     mm_pre_norm_w: ggml::Tensor, mm_post_norm_w: ggml::Tensor,    // the image's begin, end and row ends
@@ -240,6 +242,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "gemma4v" { return Projector.Gemma4v; }
     if name == "mlp" { return Projector.Mlp; }
     if name == "ldpv2" { return Projector.Ldpv2; }
+    if name == "adapter" { return Projector.GlmEdge; }
     if name == "resampler" { return Projector.Minicpmv; }
     if name == "idefics3" { return Projector.Idefics3; }
     if name == "internvl" { return Projector.Internvl; }
@@ -405,6 +408,11 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.n_merge = 1;
             c.resize_algo = Resize.Bicubic;
         },
+        GlmEdge => {
+            // glm-edge-v: the image resized bicubic and padded on black
+            c.n_merge = 1;
+            c.resize_algo = Resize.Bicubic;
+        },
         Gemma4v => {
             // resized bicubic, not padded, to smart_resize's size (std::round), 70 to
             // 1120 tokens, at most 280 (the HF processor's max_soft_tokens)
@@ -501,7 +509,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
         if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
         // old conversions named up and down the other way round (is_ffn_swapped's projectors)
-        let legacy = match c.proj { Mlp, Ldpv2, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
+        let legacy = match c.proj { Mlp, Ldpv2, GlmEdge, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
         if legacy && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
             let t = ly.ff_up_w;
             ly.ff_up_w = ly.ff_down_w;
@@ -542,6 +550,18 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_0_b = get_tensor(c, "mm.0.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        GlmEdge => {
+            c.mm_adapter_conv_w = get_tensor(c, "adapter.conv.weight", true);
+            c.mm_adapter_conv_b = get_tensor(c, "adapter.conv.bias", true);
+            c.mm_0_w = get_tensor(c, "adapter.linear.linear.weight", true);
+            c.mm_input_norm_w = get_tensor(c, "adapter.linear.norm1.weight", true);
+            c.mm_input_norm_b = get_tensor(c, "adapter.linear.norm1.bias", true);
+            c.mm_1_w = get_tensor(c, "adapter.linear.dense_h_to_4h.weight", true);
+            c.mm_2_w = get_tensor(c, "adapter.linear.gate.weight", true);
+            c.mm_3_w = get_tensor(c, "adapter.linear.dense_4h_to_h.weight", true);
+            c.mm_img_begin = get_tensor(c, "adapter.boi", true);
+            c.mm_img_end = get_tensor(c, "adapter.eoi", true);
         },
         Ldpv2 => {
             c.mm_0_w = get_tensor(c, "mm.model.mlp.0.weight", true);
@@ -1144,6 +1164,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Ldpv2 => ggml::ne(c.mm_peg_b, 0),
+        GlmEdge => ggml::ne(c.mm_3_w, 1),
         Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
@@ -1165,6 +1186,8 @@ fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
     let n = (nx / c.patch_size) * (ny / c.patch_size);
     // ldpv2: the 2x2 average pool
     if c.proj == Projector.Ldpv2 { return n / 4; }
+    // glm-edge: the stride-2 convolution, its begin and end
+    if c.proj == Projector.GlmEdge { return n / 4 + 2; }
     return n / (c.n_merge * c.n_merge);
 }
 
@@ -1831,7 +1854,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
         q = build_gemma4v(g, c);
-    } else if c.proj == Projector.Mlp || c.proj == Projector.Ldpv2 {
+    } else if c.proj == Projector.Mlp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge {
         q = build_llava(g, c);
     } else if c.proj == Projector.Minicpmv {
         q = build_minicpmv(g, c);
@@ -1858,6 +1881,12 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         planes[2 * n + i] = img.buf[3 * i + 2];
     }
     ggml::backend_set_f32(inp_raw, planes);
+    if c.proj == Projector.GlmEdge {
+        // the positions 0.. (no CLS token, no patches picked)
+        var ids: i32[>..] = [];
+        for i in (img.nx / c.patch_size) * (img.ny / c.patch_size) { ids.push(i as i32); }
+        ggml::backend_set_i32(q.positions, ids);
+    }
     if q.patches.p != 0 {
         // the positions 0.., and the rows of the patches, past the CLS token if any
         let n_patches = (img.nx / c.patch_size) * (img.ny / c.patch_size);
@@ -1887,7 +1916,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         ggml::backend_set_i32(q.pos_h, ph);
         ggml::backend_set_i32(q.pos_w, pw);
     }
-    if q.positions.p != 0 && (c.proj == Projector.Mlp || c.proj == Projector.Ldpv2) {
+    if q.positions.p != 0 && (c.proj == Projector.Mlp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge) {
         // set with the patches above
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
@@ -3070,7 +3099,7 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
     out.grid_x = 0;
     out.grid_y = 0;
     let sz = c.image_size;
-    if c.proj == Projector.Gemma3 {
+    if c.proj == Projector.Gemma3 || c.proj == Projector.GlmEdge {
         // mtmd_image_preprocessor_fixed_size
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
         resize_image_padded(img, sz, sz, c.resize_algo, r);
@@ -3611,7 +3640,8 @@ fn build_llava(g: G&, c: Clip&) -> GraphInputs {
     guard n_px == n_py else { abort("llava: only square images supported"); }
     let n_patches = n_px * n_py;
     let n_pos = n_patches + (if c.class_embd.p != 0 { 1 } else { 0 });
-    var max_feature_layer = c.n_layer - 1;
+    // the second to last layer by default, glm-edge's last
+    var max_feature_layer = if c.proj == Projector.GlmEdge { c.n_layer } else { c.n_layer - 1 };
     if feature_layers.len > 0 {
         var deepest = -1;
         for f in feature_layers { deepest = max(deepest, f); }
@@ -3658,6 +3688,31 @@ fn build_llava(g: G&, c: Clip&) -> GraphInputs {
     if c.post_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.post_ln_w, c.post_ln_b, false); }
     if contains(feature_layers, max_feature_layer) { stack = if stack.p == 0 { inpL } else { ggml::concat(ctx, stack, inpL, 0) }; }
     var emb = if stack.p != 0 { stack } else { inpL };
+    if c.proj == Projector.GlmEdge {
+        // glm-edge's adapter (no llava projector): the patches as a grid through a
+        // 2x2 stride-2 convolution, then linear, LayerNorm, GELU, the gated MLP
+        // (SwiGLU), and the image's begin and end around it
+        let gridsz = sqrt(ggml::ne(emb, 1) as f64) as i64;
+        emb = ggml::permute(ctx, emb, 1, 0, 2, 3);
+        emb = ggml::cont_3d(ctx, emb, gridsz, gridsz, ggml::ne(emb, 1));
+        emb = ggml::conv_2d(ctx, c.mm_adapter_conv_w, emb, 2, 2, 0, 0, 1, 1);
+        emb = ggml::reshape_3d(ctx, emb, ggml::ne(emb, 0) * ggml::ne(emb, 1), ggml::ne(emb, 2), 1);
+        emb = ggml::cont(ctx, ggml::permute(ctx, emb, 1, 0, 2, 3));
+        emb = ggml::add(ctx, emb, c.mm_adapter_conv_b);
+        emb = mm(c, ctx, c.mm_0_w, emb);
+        emb = ggml::norm(ctx, emb, c.eps);
+        emb = ggml::add(ctx, ggml::mul(ctx, emb, c.mm_input_norm_w), c.mm_input_norm_b);
+        emb = ggml::gelu(ctx, emb);
+        let x = mm(c, ctx, c.mm_1_w, emb);
+        emb = mm(c, ctx, c.mm_2_w, emb);
+        emb = ggml::swiglu_split(ctx, emb, x);
+        emb = mm(c, ctx, c.mm_3_w, emb);
+        emb = ggml::concat(ctx, c.mm_img_begin, emb, 1);
+        emb = ggml::concat(ctx, emb, c.mm_img_end, 1);
+        ggml::build_forward_expand(g.gf, emb);
+        return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb, window_mask: ggml::NONE,
+                             inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+    }
     emb = ggml::reshape_2d(ctx, emb, ggml::ne(emb, 0), ggml::ne(emb, 1));
     let patches = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_patches);
     ggml::set_name(patches, "patches");

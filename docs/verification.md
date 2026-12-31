@@ -2552,6 +2552,28 @@ and bytes; `scripts/compare-server.py` 40 of 42 (the two `/models`), the
 image chat, its follow-up and `multimodal_data` and the 43
 transcriptions with Higgs-Audio the same as before.
 
+glm-edge-v's adapter (`adapter`, `PROJECTOR_TYPE_GLM_EDGE`): LLaVA's ViT
+(SigLIP at 672, with the patches' bias, every layer and the post-norm, no
+CLS token and no llava projector), then the patches as a 48x48 grid
+through a 2x2 convolution of stride 2, a linear product, a LayerNorm, GELU,
+the gated MLP (SwiGLU) and the image's begin and end embeddings
+(`adapter.boi`, `adapter.eoi`) around its 576 tokens; the image resized
+bicubic keeping its ratio and padded on black to 672x672; no text tokens
+around it. With glm-edge-v-2b (Q4_K_M, its mmproj F16) the same text as
+`llama-mtmd-cli` for 11 inputs: the jpeg of llama.cpp's tests (`-fa off`,
+`-t 4`, 400 tokens), exa.png, matmul.png, 517x389, 40x30, 300x1200 and
+3000x200 pngs, two images. With `--jinja` `llama-mtmd-cli` aborts before
+the prompt (`type must be string, but is array`): the template takes only
+typed content and no system role, and the example it logs
+(`common_chat_format_example`) has a system message, which
+`system_message_not_supported` joins to the next as strings while they
+are already lists of parts. The port's `mtmd_cli` does not log that example
+(the logging is not ported), so it answers: a known difference. In the
+server, a chat with one image, two, a broken one and text alone give
+llama-server's bytes; with a system message both refuse it with that
+error, a 400 as llama-server's (a JSON type error is an invalid request
+there; the port answered a 500 before).
+
 MiniCPM-V's resampler (2.6; 2.5's tokens too, unchecked): a SigLIP ViT with
 its learned positions picked by bucket (70 a side), then the resampler: the
 file's queries attend (heads of 128) over the ViT's output projected and

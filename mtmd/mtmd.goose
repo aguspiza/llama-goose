@@ -264,8 +264,8 @@ fn add_media(c: Clip&, img: ImageU8&) {
         if v25 { add_token(lookup_token("</slice>")); }
         return;
     }
-    if c.proj == Projector.Ldpv2 {
-        // MobileVLM V2: the one image, no tokens around
+    if c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge {
+        // MobileVLM V2, glm-edge-v: the one image, no tokens around (glm-edge's begin and end are embeddings)
         var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
         f.buf.append(pp.slices[..n]);
         add_image(c, f);
