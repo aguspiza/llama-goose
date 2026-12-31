@@ -37,7 +37,8 @@ let KOK_N_FRAMES_MAX = 2048;
 let KOK_PI: f32 = 3.141592653589793;
 let KOK_SAMPLE_RATE = 24000;
 
-struct Kokoro {
+// An mmproj whose tensors are looked up by their names (Kokoro's, Soprano's).
+struct NamedGen {
     meta: gguf::Ctx = gguf::Ctx { p: 0 },
     ctx_meta: ggml::Ctx = ggml::Ctx { p: 0 },
     ctx: ggml::Ctx = ggml::Ctx { p: 0 },
@@ -75,8 +76,8 @@ fn is_kokoro(path: const u8[:]) -> bool {
     return proj == "kokoro";
 }
 
-// Loads the mmproj: every tensor by its name, the voices' names.
-fn kokoro_load(k: Kokoro&, path: const u8[:], n_threads: i32, use_gpu: bool) {
+// Loads the mmproj: every tensor by its name, the voices' names (logged with voices).
+fn kokoro_load(k: NamedGen&, path: const u8[:], n_threads: i32, use_gpu: bool, voices: bool = true) {
     k.ctx_meta = ggml::Ctx { p: 0 };
     k.meta = gguf::init_with_tensors(path, true, k.ctx_meta);
     guard k.meta.p != 0 else { abort(str("failed to load the mmproj ", path)); }
@@ -127,7 +128,7 @@ fn kokoro_load(k: Kokoro&, path: const u8[:], n_threads: i32, use_gpu: bool) {
         kok_voices.append(names[so..ends[o]]);
         kok_voice_ends.push(kok_voices.len);
     }
-    write_stderr(str("load_tensors: ", kok_voice_ends.len, " predefined voices\n"));
+    if voices { write_stderr(str("load_tensors: ", kok_voice_ends.len, " predefined voices\n")); }
 
     k.backend = ggml::backend_cpu_init();
     let dev = if use_gpu { gpu_device() } else { -1 };
@@ -148,7 +149,7 @@ fn kokoro_load(k: Kokoro&, path: const u8[:], n_threads: i32, use_gpu: bool) {
 }
 
 // mtmd_gen_audio_voice_name: the default voice first, the others in their order; "" past the last.
-fn kokoro_voice_name(k: Kokoro&, idx: i64) -> const u8[:] {
+fn kokoro_voice_name(k: NamedGen&, idx: i64) -> const u8[:] {
     var def = -1;
     for i in kok_voice_ends.len { if kok_voice(i) == k.default_voice[..] { def = i; } }
     if def >= 0 && idx == 0 { return kok_voice(def); }
@@ -168,16 +169,16 @@ fn kokoro_has_voice(name: const u8[:]) -> bool {
     return false;
 }
 
-fn kt(k: Kokoro&, name: const u8[:]) -> ggml::Tensor {
+fn kt(k: NamedGen&, name: const u8[:]) -> ggml::Tensor {
     let t = ggml::get_tensor(k.ctx, name);
     if t.p == 0 { abort(str("kokoro: missing tensor ", name)); }
     return t;
 }
 
-fn kt_has(k: Kokoro&, name: const u8[:]) -> bool { ggml::get_tensor(k.ctx, name).p != 0 }
+fn kt_has(k: NamedGen&, name: const u8[:]) -> bool { ggml::get_tensor(k.ctx, name).p != 0 }
 
 // cbx_read_tensor: a tensor's values, as floats (F32 or F16), n of them, or empty.
-fn kokoro_read_any(k: Kokoro&, name: const u8[:]) -> f32[>..] {
+fn kokoro_read_any(k: NamedGen&, name: const u8[:]) -> f32[>..] {
     var out: f32[>..] = [];
     let t = ggml::get_tensor(k.ctx, name);
     guard t.p != 0 else { return out; }
@@ -198,7 +199,7 @@ fn kokoro_read_any(k: Kokoro&, name: const u8[:]) -> f32[>..] {
 }
 
 // kokoro_read: n values, or the error of an unexpected tensor.
-fn kokoro_read(k: Kokoro&, name: const u8[:], n: i64) -> f32[>..] {
+fn kokoro_read(k: NamedGen&, name: const u8[:], n: i64) -> f32[>..] {
     let v = kokoro_read_any(k, name);
     if v.len != n { abort(str("kokoro: unexpected tensor ", name)); }
     return v;
@@ -209,7 +210,7 @@ fn kokoro_read(k: Kokoro&, name: const u8[:], n: i64) -> f32[>..] {
 //
 
 // x [T, IC] -> [T_out, OC], with the bias if the module has one
-fn kconv(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, stride: i64, padding: i64, dil: i64) -> ggml::Tensor {
+fn kconv(k: NamedGen&, gg: GG&, name: const u8[:], x: ggml::Tensor, stride: i64, padding: i64, dil: i64) -> ggml::Tensor {
     var y = ggml::conv_1d(gg.ctx, kt(k, str(name, ".weight")), x, stride as! i32, padding as! i32, dil as! i32);
     let bn = str(name, ".bias");
     if kt_has(k, bn) {
@@ -220,7 +221,7 @@ fn kconv(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, stride: i64, p
 }
 
 // AdaIN1d: an instance norm over time, then the style's scale and shift
-fn kadain(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, style: ggml::Tensor) -> ggml::Tensor {
+fn kadain(k: NamedGen&, gg: GG&, name: const u8[:], x: ggml::Tensor, style: ggml::Tensor) -> ggml::Tensor {
     let ctx = gg.ctx;
     let n_ch = ggml::ne(x, 1);
     let h = ggml::add(ctx, ggml::mul_mat(ctx, kt(k, str(name, ".fc.weight")), style), kt(k, str(name, ".fc.bias")));
@@ -231,7 +232,7 @@ fn kadain(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, style: ggml::
 }
 
 // x + sin^2(alpha x) / alpha, alpha per channel
-fn ksnake(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor) -> ggml::Tensor {
+fn ksnake(k: NamedGen&, gg: GG&, name: const u8[:], x: ggml::Tensor) -> ggml::Tensor {
     let ctx = gg.ctx;
     var alpha = kt(k, name);
     alpha = ggml::reshape_2d(ctx, alpha, 1, ggml::ne(alpha, 0));
@@ -251,7 +252,7 @@ fn kinterleave(gg: GG&, a: ggml::Tensor, b: ggml::Tensor) -> ggml::Tensor {
 }
 
 // AdainResBlk1d; upsample doubles the length
-fn kadain_resblk(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, style: ggml::Tensor, upsample: bool) -> ggml::Tensor {
+fn kadain_resblk(k: NamedGen&, gg: GG&, name: const u8[:], x: ggml::Tensor, style: ggml::Tensor, upsample: bool) -> ggml::Tensor {
     let ctx = gg.ctx;
     let n_t = ggml::ne(x, 0);
     let n_ch = ggml::ne(x, 1);
@@ -281,7 +282,7 @@ fn kadain_resblk(k: Kokoro&, gg: GG&, name: const u8[:], x: ggml::Tensor, style:
 }
 
 // the generator's AdaINResBlock1: three units, dilations 1, 3 and 5 on convs1
-fn kgen_resblock(k: Kokoro&, gg: GG&, name: const u8[:], x0: ggml::Tensor, style: ggml::Tensor) -> ggml::Tensor {
+fn kgen_resblock(k: NamedGen&, gg: GG&, name: const u8[:], x0: ggml::Tensor, style: ggml::Tensor) -> ggml::Tensor {
     let dil: i64[3] = [1, 3, 5];
     var x = x0;
     for j in 3 {
@@ -310,7 +311,7 @@ fn koutput(gg: GG&, name: const u8[:], t: ggml::Tensor) {
     ggml::build_forward_expand(gg.gf, t);
 }
 
-fn kokoro_alloc(k: Kokoro&, gg: GG&) {
+fn kokoro_alloc(k: NamedGen&, gg: GG&) {
     if k.sched.p != 0 {
         ggml::sched_reset(k.sched);
         guard ggml::sched_alloc_graph(k.sched, gg.gf) else { abort("mtmd: failed to allocate compute graph"); }
@@ -319,7 +320,7 @@ fn kokoro_alloc(k: Kokoro&, gg: GG&) {
     }
 }
 
-fn kokoro_compute(k: Kokoro&, gg: GG&) {
+fn kokoro_compute(k: NamedGen&, gg: GG&) {
     ggml::backend_cpu_set_n_threads(k.backend, k.n_threads);
     let status = if k.sched.p != 0 { ggml::sched_graph_compute(k.sched, gg.gf) } else { ggml::backend_graph_compute(k.backend, gg.gf) };
     guard status == 0 else { abort("mtmd: ggml_backend_sched_graph_compute failed"); }
@@ -332,7 +333,7 @@ fn kokoro_get(t: ggml::Tensor, out: f32[>..]&) {
 }
 
 // tokens -> the text encoder's CNN output [C, n_tok]
-fn kokoro_text(k: Kokoro&, tokens: const i32[:], out: f32[>..]&) {
+fn kokoro_text(k: NamedGen&, tokens: const i32[:], out: f32[>..]&) {
     var gg = gen_graph_new();
     let ctx = gg.ctx;
     let p = "a.gen.text.";
@@ -360,7 +361,7 @@ fn kokoro_text(k: Kokoro&, tokens: const i32[:], out: f32[>..]&) {
 }
 
 // the shared LSTM's output [C, n_frames] -> the F0 and energy curves, 2 steps per frame
-fn kokoro_f0n(k: Kokoro&, shared: const f32[:], n_frames: i64, style_v: const f32[:], f0: f32[>..]&, en: f32[>..]&) {
+fn kokoro_f0n(k: NamedGen&, shared: const f32[:], n_frames: i64, style_v: const f32[:], f0: f32[>..]&, en: f32[>..]&) {
     var gg = gen_graph_new();
     let ctx = gg.ctx;
     let p = "a.gen.pred.";
@@ -389,7 +390,7 @@ fn kokoro_f0n(k: Kokoro&, shared: const f32[:], n_frames: i64, style_v: const f3
 }
 
 // the aligned text features, F0, energy and the source's STFT -> conv_post's output [n_fft + 2, n_har]
-fn kokoro_dec(k: Kokoro&, asr_v: const f32[:], n_frames: i64, f0_v: const f32[:], en_v: const f32[:], har_v: const f32[:],
+fn kokoro_dec(k: NamedGen&, asr_v: const f32[:], n_frames: i64, f0_v: const f32[:], en_v: const f32[:], har_v: const f32[:],
               n_har: i64, style_v: const f32[:], spec: f32[>..]&) {
     var gg = gen_graph_new();
     let ctx = gg.ctx;
@@ -489,7 +490,7 @@ fn kmatvec(w: const f32[:], x: const f32[:], n_out: i64, n_in: i64, y: f32[:]) {
 }
 
 // a bidirectional LSTM of one layer (torch's layout, the gates i f g o): x [n_t, n_in] -> y [n_t, 2 * n_h]
-fn klstm(k: Kokoro&, name: const u8[:], x: const f32[:], n_t: i64, n_in: i64, y: f32[>..]&) {
+fn klstm(k: NamedGen&, name: const u8[:], x: const f32[:], n_t: i64, n_in: i64, y: f32[>..]&) {
     let n_h = KOK_N_HIDDEN / 2;
     y.clear();
     y.resize(n_t * 2 * n_h, 0.0);
@@ -546,7 +547,7 @@ fn kround_even(x: f32) -> f32 {
 
 // The prosody: the durations, the shared LSTM's output and the aligned text
 // features ([n_frames, 512] each, into shared and asr); the number of frames.
-fn kokoro_prosody(k: Kokoro&, bert: const f32[:], n_embd: i64, text_cnn: const f32[:], n_tok: i64, style: const f32[:],
+fn kokoro_prosody(k: NamedGen&, bert: const f32[:], n_embd: i64, text_cnn: const f32[:], n_tok: i64, style: const f32[:],
                   speed: f32, shared: f32[>..]&, asr: f32[>..]&) -> i64 {
     let n_h = KOK_N_HIDDEN;
     let n_cat = n_h + KOK_N_STYLE;
@@ -659,7 +660,7 @@ fn kokoro_n_har_of(n_frames: i64) -> i64 { 2 * n_frames * KOK_UPS / KOK_HOP + 1 
 
 // hn-nsf's source: f0 [2 * n_frames] -> the harmonic source, then its STFT as [n_har, 22]
 // rows of magnitudes and phases; the number of rows.
-fn kokoro_har_source(k: Kokoro&, f0: const f32[:], rng: sampler::Mt19937&, har: f32[>..]&) -> i64 {
+fn kokoro_har_source(k: NamedGen&, f0: const f32[:], rng: sampler::Mt19937&, har: f32[>..]&) -> i64 {
     let n_f0 = f0.len;
     let n_wav = n_f0 * KOK_UPS;
     let lin_w = kokoro_read(k, "a.gen.dec.generator.m_source.l_linear.weight", KOK_N_HARM);
@@ -802,7 +803,7 @@ fn kokoro_istft(spec: const f32[:], audio: f32[>..]&) {
 
 // encode_kokoro: an utterance's phoneme tokens and their features (the voice row, then the
 // backbone's state of each token) into its audio, appended to audio; false (logged) on bad input.
-fn kokoro_encode(k: Kokoro&, tokens: const i32[:], feats: const f32[:], speed: f32, rng: sampler::Mt19937&, audio: f32[>..]&) -> bool {
+fn kokoro_encode(k: NamedGen&, tokens: const i32[:], feats: const f32[:], speed: f32, rng: sampler::Mt19937&, audio: f32[>..]&) -> bool {
     let n_embd = k.n_embd;
     let n_tok = tokens.len;
     if n_tok < 2 || feats.len != 2 * KOK_N_STYLE + n_tok * n_embd {
@@ -875,7 +876,7 @@ fn kok_split_len(ph: const i32[:], pos: i64, n_max: i64) -> i64 {
 // The speech of a prompt of phonemes in voice, into audio (24 kHz): its segments (each a
 // whole one for the backbone and the generator, a pad at each end), the voice's row for
 // each, the backbone's states, then the generator's audio of each; false (logged) on failure.
-fn kokoro_speak(k: Kokoro&, c: context::Context&, m: model::Model&, prompt: const u8[:], voice: const u8[:], seed: u32,
+fn kokoro_speak(k: NamedGen&, c: context::Context&, m: model::Model&, prompt: const u8[:], voice: const u8[:], seed: u32,
                 speed: f32, audio: f32[>..]&) -> bool {
     // one token per phoneme character, unknown characters dropped as the reference does
     // (an unordered_map: of tokens with the same text, the last)

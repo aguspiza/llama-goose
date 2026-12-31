@@ -115,7 +115,6 @@ tools/mtmd/models/qwen3tts-gen.cpp   not ported yet
 tools/mtmd/models/qwen3tts-spkenc.cpp not ported yet
 tools/mtmd/models/sensenova-u1.cpp   not ported yet
 tools/mtmd/models/snake-vae.cpp      not ported yet
-tools/mtmd/models/soprano.cpp        not ported yet
 tools/mtmd/models/step3vl.cpp        not ported yet
 tools/mtmd/models/tiny-voca.cpp      not ported yet
 tools/mtmd/models/vibevoice-asr.cpp  not ported yet

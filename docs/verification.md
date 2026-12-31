@@ -48,7 +48,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio and Kokoro; not a speaker file, the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro and Soprano; not a speaker file, the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -2967,6 +2967,17 @@ why they had llama.cpp's splits already: on Vulkan, `tools/mtmd_cli`
 against the workflow's `llama-mtmd-cli` with SmolVLM 256M, LFM2-VL 450M,
 InternVL3 1B, Qwen3-ASR 0.6B and gemma-4 E2B's audio, and LFM3's speech
 against its llama-tts, the same text and bytes before and after.
+
+Soprano 1.1 80M (`mtmd/soprano.goose`; its text model a Qwen3): `[STOP]
+[TEXT]` the text `[START]` through the backbone, then a token sampled at
+each step and fed back, the hidden state before it a frame, until an end
+of generation or `-n`; the frames through Vocos (upsampled by 4,
+bilinear with the corners aligned; ConvNeXt blocks) in pieces of at most
+128 frames that overlap by the convolutions' reach, and the streaming
+ISTFT. With `cmptts.sh` on the CPU (Q8_0): "Hello world" with `-s 42`, a
+text of four sentences (308 frames, three pieces), `--temp 0`, `-t 4`,
+`-n 10` and `-n 1` (the error of fewer than two frames): the same bytes,
+stdout and stderr; on Vulkan "Hello world" and the long text: the same.
 
 ## tools/diffusion_cli
 

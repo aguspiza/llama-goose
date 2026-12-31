@@ -108,11 +108,126 @@ fn tts_prompt_of(m: model::Model&, voice: const u8[:]) -> u8[>..] {
     return prompt;
 }
 
+// Soprano (soprano_gen_audio_pipeline): "[STOP] [TEXT]" the text "[START]"
+// through the backbone, then a token sampled at each step and fed back, the
+// hidden state before it a frame of features, until an end of generation;
+// the frames through the mmproj's Vocos into the WAV file.
+fn speak_soprano(c: context::Context&, m: model::Model&, n_threads: i32, n_batch: i64, ch: sampler::Chain&) {
+    let p = arg::params;
+    var k = mtmd::NamedGen { .. };
+    mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu, false);
+    let prompt = tts_prompt_of(m, p.tts_voice);
+    let text = mtmd::find_special_token("[TEXT]");
+    let start = mtmd::find_special_token("[START]");
+    let stop = mtmd::find_special_token("[STOP]");
+    if text == vocab::TOKEN_NULL || start == vocab::TOKEN_NULL || stop == vocab::TOKEN_NULL {
+        write_stderr("mtmd_helper_gen_audio: incompatible soprano vocabulary\n");
+        fail("set_input failed");
+    }
+    var toks: i32[>..] = [];
+    vocab::tokenize(prompt, false, false, toks);
+    if toks.len == 0 || toks.len + 3 >= c.n_ctx_seq {
+        write_stderr("mtmd_helper_gen_audio: soprano prompt does not fit in the context\n");
+        fail("set_input failed");
+    }
+    var seq: i32[>..] = [];
+    seq.push(stop);
+    seq.push(text);
+    seq.append(toks);
+    seq.push(start);
+    let n_embd = m.hp.n_embd as i64;
+    var pos = 0;
+    var logits: f32[>..] = [];
+    // a batch, its last token output (the context outputs every hidden state)
+    fn decode(tk: const i32[:]) {
+        var ps: i64[>..] = [];
+        var seqs: u64[>..] = [];
+        for t in tk.len {
+            ps.push(pos + t);
+            seqs.push(1);
+        }
+        let outs: i32[1] = [(tk.len - 1) as! i32];
+        context::decode_all_outputs(c, m, tk, ps, seqs, logits, outs, c.n_ubatch);
+        pos += tk.len;
+    }
+
+    // stage 1: the prompt through the backbone
+    let t_prompt_start_us = ggml::time_us();
+    var at = 0;
+    while at < seq.len {
+        let n = min(n_batch, seq.len - at);
+        decode(seq[at..at + n]);
+        at += n;
+    }
+    var cands: sampler::Cand[>..] = [];
+    var sampled: i32 = 0;
+    fn sample_semantic_code() {
+        sampled = sampler::sample(ch, cands, logits);
+        sampler::accept(ch, sampled);
+    }
+    let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
+    var n_frames = 0;
+    sample_semantic_code();
+    var h_state: f32[>..] = [];
+    h_state.append(context::embd_out[context::embd_out.len - n_embd..]);
+    var features: f32[>..] = [];
+
+    let t_start_us = ggml::time_us();
+    var t_last_us = t_start_us;
+    let t_gen_start_us = ggml::time_us();
+    while n_frames < max_new {
+        if sampled < 0 || sampled >= vocab::n_tokens() { fail(str("step_gen failed at frame ", n_frames)); }
+        if vocab::is_eog(sampled) || pos >= c.n_ctx_seq { break; }
+        features.append(h_state);
+        let one: i32[1] = [sampled];
+        decode(one);
+        h_state.clear();
+        h_state.append(context::embd_out[context::embd_out.len - n_embd..]);
+        n_frames++;
+        sample_semantic_code();
+        // tts_timings::report
+        let t_now_us = ggml::time_us();
+        if t_now_us - t_last_us >= 2000000 {
+            t_last_us = t_now_us;
+            let t_elapsed_s = (t_now_us - t_start_us) as f64 / 1e6;
+            let nf: f64 = n_frames;
+            let fps = if t_elapsed_s > 0.0 { nf / t_elapsed_s } else { 0.0 };
+            write_stderr(str("frames generated: ", n_frames, ", speed: ", f2(fps), " frames/s\n"));
+        }
+    }
+    let t_gen_s = (ggml::time_us() - t_gen_start_us) as f64 / 1e6;
+
+    let t_wav_start_us = ggml::time_us();
+    if features.len < 2 * n_embd {
+        write_stderr("mtmd_helper_gen_audio: soprano needs at least two generated frames\n");
+        fail("get_output failed");
+    }
+    var pcm: f32[>..] = [];
+    if !mtmd::soprano_gen_wav(k, features, pcm) { fail("get_output failed"); }
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, pcm, mtmd::SOP_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::SOP_SAMPLE_RATE;
+    write_stderr(str("generated ", n_frames, " frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
+    let audio_s = pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
 // Kokoro (not autoregressive): the voice, the text to speak, then its segments through
 // the backbone and the generator (kokoro_gen_audio_pipeline), into the WAV file.
 fn speak_kokoro(c: context::Context&, m: model::Model&, n_threads: i32) {
     let p = arg::params;
-    var k = mtmd::Kokoro { .. };
+    var k = mtmd::NamedGen { .. };
     mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu);
     // a model with predefined voices needs one, the first by default
     var voice: u8[>..] = [];
@@ -222,6 +337,10 @@ fn main() {
     if !mtmd::has_gen_audio(p.mmproj_path) { fail("mmproj does not support audio generation"); }
     if mtmd::is_kokoro(p.mmproj_path) {
         speak_kokoro(c, m, n_threads);
+        return;
+    }
+    if mtmd::is_soprano(p.mmproj_path) {
+        speak_soprano(c, m, n_threads, n_batch, ch);
         return;
     }
     var g = mtmd::GenAudio { .. };

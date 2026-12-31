@@ -11,6 +11,7 @@ import .audio;
 import .gen_audio;
 import .helper_gen;
 import .kokoro;
+import .soprano;
 namespace mtmd;
 
 // mtmd_default_marker
