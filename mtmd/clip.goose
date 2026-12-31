@@ -733,6 +733,8 @@ fn load_weights<Progress: fn(f32)>(c: Clip&, path: const u8[:], use_gpu: bool) {
         c.buf = ggml::backend_alloc_ctx_tensors(c.ctx, c.backend);
         c.galloc = ggml::gallocr_new(c.backend);
     }
+    // the weights' buffer, as mtmd marks it: the scheduler runs an op where its weight is
+    ggml::backend_buffer_set_usage(c.buf, 1);
     guard gguf::load_tensor_data_reporting(c.meta, c.ctx, path, Progress) else { abort(str("failed to read the tensors of ", path)); }
 }
 

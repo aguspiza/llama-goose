@@ -259,6 +259,8 @@ fn load_gen_audio(g: GenAudio&, path: const u8[:], n_threads: i32, use_gpu: bool
         g.buf = ggml::backend_alloc_ctx_tensors(g.ctx, g.backend);
         g.galloc = ggml::gallocr_new(g.backend);
     }
+    // the weights' buffer, as mtmd marks it: the scheduler runs an op where its weight is
+    ggml::backend_buffer_set_usage(g.buf, 1);
     guard gguf::load_tensor_data(g.meta, g.ctx, path) else { abort(str("failed to read the tensors of ", path)); }
     g.n_threads = n_threads;
     gen_state_init(g);

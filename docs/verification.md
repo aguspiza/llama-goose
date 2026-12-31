@@ -2960,7 +2960,13 @@ Vulkan, against the workflow's llama-tts), "Hello world", the sentence,
 `am_adam` and the long text: the same bytes. That needed the mmproj's
 buffer marked as weights, as llama.cpp's mtmd marks it, so that the
 scheduler runs the ops of a weight where the weight is: without it the
-first nodes of a graph, which read only its inputs, ran on the CPU.
+first nodes of a graph, which read only its inputs, ran on the CPU. The
+images' and audio's encoders (`mtmd/clip.goose`) and LFM3-Audio's generator
+mark theirs too now; their graphs begin with an op on a weight, which is
+why they had llama.cpp's splits already: on Vulkan, `tools/mtmd_cli`
+against the workflow's `llama-mtmd-cli` with SmolVLM 256M, LFM2-VL 450M,
+InternVL3 1B, Qwen3-ASR 0.6B and gemma-4 E2B's audio, and LFM3's speech
+against its llama-tts, the same text and bytes before and after.
 
 ## tools/diffusion_cli
 
