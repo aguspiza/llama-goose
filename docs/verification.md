@@ -12,7 +12,7 @@ Where llama.cpp is wrong, the port does it right
 
 | What | llama.cpp at `UPSTREAM` | The port | Checked |
 |---|---|---|---|
-| Ultravox's audio (`build_stack`) | `GGML_PAD` rounds the stacked frames with a bit mask, wrong for Ultravox's stride of 10240: 187 rows where the chunk counts 188, and `llama-mtmd-cli` aborts on every input (`Invalid number of output tokens`) | rounds up truly | `llama-mtmd-cli` with the same rounding as a test (reverted): the same text for the mp3 (its threads, `-t 4`), the 8 s cut and the 45 s WAV |
+| Ultravox's audio (`build_stack`) | `GGML_PAD` rounds the stacked frames with a bit mask, wrong for Ultravox's stride of 10240: 187 rows where the chunk counts 188, and `llama-mtmd-cli` aborts on every input (`Invalid number of output tokens`); reported as [ggml-org/llama.cpp#36403](https://github.com/ggml-org/llama.cpp/issues/36403) | rounds up truly | `llama-mtmd-cli` with the same rounding as a test (reverted): the same text for the mp3 (its threads, `-t 4`), the 8 s cut and the 45 s WAV |
 
 ## What the port adds
 
@@ -2673,6 +2673,42 @@ answered chunk by chunk; 100 samples and 5 ms fail alike); the server's
 transcriptions (the preset's `<|verbatim|><|xx|>`, `language`, `prompt`,
 streamed, `max_tokens`, `temperature`, errors) 12 of 12, and the 70 s
 audio's 400.
+
+LFM3-Omni's encoders. The vision's (`lfm3vl`): an image above
+`image_input_max_pixels`, if the file sets one, scaled down to it first;
+stretched to Qwen2-VL's `smart_resize` size (in double, half to even) with
+torchvision's weights; the patches through both frames' kernels, RMS-normed
+in raster order; each block a conv block (`in_proj` into three, the first
+times the third through a 3x3 depthwise convolution where the block has
+one, times the second) or an attention one (GQA, q and k normed, the 2D
+RoPE of qwen3vl's positions); the projector's LayerNorm, the 2x2 blocks
+merged and its MLP; `<|vision_start|>` and `<|vision_end|>` around it. The
+audio's (`lfm3a`): whisper's log-mel without its padding (the samples padded
+on the right to a whole hop, log10 over 1e-12, `(v + 4) / 4`), the whole
+clip one chunk, encoded in pieces of 3000 frames whose state (the next
+position, each strided convolution's left column, each short convolution's
+taps, each attention's keys and values of its 32-frame window) carries
+from one piece to the next, from zero (`encode_audio_pieces`); the
+downsampler (three stride-2 convolutions, SiLU), blocks of a short
+convolution or a windowed attention (NEOX RoPE, q and k normed) and a
+gated FFN, the final norm and the projector; inside the image's markers
+when the mmproj has a vision encoder. The loader swaps an FFN's up and
+down only for llama.cpp's legacy projectors (`is_ffn_swapped`); the port
+swapped them for all but qwen3vl, which the tiny model (FFN as wide as
+the embeddings) would have hit. With LFM3-Omni-2B (Q4_K_M, its mmproj
+Q8_0) the same text as `llama-mtmd-cli` for 24 inputs: the jpeg (`-t 4`,
+`-fa off`, `--jinja`), images of 40x30, 300x1200, 3000x200, 517x389, a
+128x128 png and the 2875x1500 one, two images, the mp3 (`-fa off`), the
+16 kHz WAV whole and cut at 100, 399, 400, 401 and 1599 samples and at 8 s,
+an 80-sample WAV, 35 s, 70 s (`-fa off`) and 248 s of audio (2, 3 and 9
+pieces), an image with an audio; one sample fails alike. The server's
+transcriptions 43 of 43, the image chats (`cmp.py`: two turns, the cache,
+`/completion` with its probabilities) the same for three images, and
+`scripts/compare-server.py` with the image 40 of 42 (the two `/models`).
+With tinyLFM3-Omni-for-testing (Q2_K, random weights, whose text is only
+newlines) the embeddings byte for byte (`MTMD_DEBUG_EMBEDDINGS`'s dump, the
+same dump in the port as a test, reverted) for two images, the mp3, 70 s
+of audio and, with `-fa off`, an image and 35 s.
 
 The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
 `multipart/form-data` body is read as cpp-httplib reads it (the boundary,

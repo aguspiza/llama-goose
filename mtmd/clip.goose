@@ -3,8 +3,9 @@
 // image into embeddings the text model reads. So far SigLIP with the
 // projectors of gemma3, idefics3 (SmolVLM) and lfm2 (LFM2-VL), InternVL's, LightOnOCR's (Pixtral's ViT),
 // dots.ocr's, HunyuanOCR's, gemma4's, LLaVA's MLP projector (granite-vision), MiniCPM-V's resampler
-// (2.5, 2.6), and Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders; an audio
-// encoder: whisper's with Qwen2-Audio's projector (Qwen2.5-Omni).
+// (2.5, 2.6), Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders and LFM3-VL's;
+// an audio encoder: whisper's with Qwen2-Audio's projector (Qwen2.5-Omni),
+// and the others below.
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
@@ -12,6 +13,7 @@
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
+// port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
 import std;
 import math;
 import ffi;
@@ -25,7 +27,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2 }
+                 Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -112,6 +114,22 @@ struct CohereLayer {
 var cohere_front = Lfm2aFront { .. };
 var cohere_layers: CohereLayer[>..] = [];
 var cohere_conv_kernel = 0;
+
+// LFM3-Omni's encoders, apart from Clip and ClipLayer: the short
+// convolutions of their conv blocks (in_proj, the depthwise kernel, out_proj;
+// the vision's kernel 2D, absent in some blocks), lfm3vl's embedding norm
+// and pixel cap, and lfm3a's downsampler (lfm2a's tensors), attention window
+// and blocks, each a conv block or an attention one.
+struct Lfm3Conv { in_proj_w: ggml::Tensor, kernel_w: ggml::Tensor, out_proj_w: ggml::Tensor }
+var lfm3vl_conv: Lfm3Conv[>..] = [];
+var lfm3vl_embd_norm_w = ggml::NONE;
+var lfm3vl_n_head_kv = 0;
+var lfm3vl_input_max_pixels = 0;
+var lfm3a_front = Lfm2aFront { .. };
+var lfm3a_window = 0;
+var lfm3a_n_head_kv = 0;
+struct Lfm3aBlock { attn: ClipLayer, conv: Lfm3Conv }
+var lfm3a_blocks: Lfm3aBlock[>..] = [];
 
 // The loaded mmproj's image_grid_pinpoints (width, height pairs: the sizes
 // llava-uhd slices an image to) and feature_layer (the layers whose outputs
@@ -235,6 +253,8 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "voxtral" { return Projector.Voxtral; }
     if name == "lfm2a" { return Projector.Lfm2a; }
     if name == "cohere_asr_v2" { return Projector.CohereAsrV2; }
+    if name == "lfm3vl" { return Projector.Lfm3vl; }
+    if name == "lfm3a" { return Projector.Lfm3a; }
     return Projector.Unknown;
 }
 
@@ -354,6 +374,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.max_tiles = max_tiles;
         },
         Lfm2 => load_hparams_lfm2(c, merge),
+        Lfm3vl => load_hparams_lfm3vl(c),
         Minicpmv => {
             // llava-uhd's own slicing (no pinpoints): the overview resized bicubic, the
             // refined image padded on black; the queries by version unless the file says
@@ -449,7 +470,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             q_w: layer_tensor(c, il, "attn_q", "weight"), q_b: layer_tensor(c, il, "attn_q", "bias"),
             k_w: layer_tensor(c, il, "attn_k", "weight"), k_b: layer_tensor(c, il, "attn_k", "bias"),
             v_w: layer_tensor(c, il, "attn_v", "weight"), v_b: layer_tensor(c, il, "attn_v", "bias"),
-            o_w: layer_tensor(c, il, "attn_out", "weight", true), o_b: layer_tensor(c, il, "attn_out", "bias"),
+            o_w: layer_tensor(c, il, "attn_out", "weight", c.proj != Projector.Lfm3vl), o_b: layer_tensor(c, il, "attn_out", "bias"),
             ln_1_w: layer_tensor(c, il, "ln1", "weight"), ln_1_b: layer_tensor(c, il, "ln1", "bias"),
             ln_2_w: layer_tensor(c, il, "ln2", "weight"), ln_2_b: layer_tensor(c, il, "ln2", "bias"),
             ff_up_w: layer_tensor(c, il, "ffn_up", "weight", true), ff_up_b: layer_tensor(c, il, "ffn_up", "bias"),
@@ -464,10 +485,13 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             attn_post_norm_w: layer_tensor(c, il, "attn_post_norm", "weight"), ff_post_norm_w: layer_tensor(c, il, "ffn_post_norm", "weight"),
         };
         let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr) && ly.qkv_w.p != 0;
-        guard fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
+        // lfm3vl's conv blocks have no attention
+        let conv = c.proj == Projector.Lfm3vl && layer_tensor(c, il, "conv2d_in_proj", "weight").p != 0;
+        guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
         if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
-        // old conversions named up and down the other way round (not qwen3vl's)
-        if c.proj != Projector.Qwen3vl && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
+        // old conversions named up and down the other way round (is_ffn_swapped's projectors)
+        let legacy = match c.proj { Mlp, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
+        if legacy && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
             let t = ly.ff_up_w;
             ly.ff_up_w = ly.ff_down_w;
             ly.ff_down_w = t;
@@ -548,6 +572,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight");
             c.mm_patch_merger_w = get_tensor(c, "mm.patch_merger.weight");
         },
+        Lfm3vl => load_tensors_lfm3vl(c),
         Lfm2 => {
             c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight");
             c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias");
@@ -620,7 +645,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2 => true, _ => false };
+    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2, Lfm3a => true, _ => false };
     guard ported else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
@@ -638,6 +663,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
         Qwen3a => load_qwen3a(a),
         Lfm2a => load_lfm2a(a),
         CohereAsrV2 => load_cohere_asr_v2(a),
+        Lfm3a => load_lfm3a(a),
         _ => load_whisper(a),
     }
     // the graphs where v's run: its GPU with the CPU, or the CPU
@@ -780,6 +806,52 @@ fn load_lfm2a(a: Clip&) {
             ff_down_1_w: l("ffn_down_1", "weight"), ff_down_1_b: l("ffn_down_1", "bias"),
             ln_2_w: l("ln2", "weight"), ln_2_b: l("ln2", "bias"),
         });
+    }
+}
+
+// LFM3-Audio's encoder: whisper's frontend (a 400 FFT, log10 over 1e-12,
+// no padding), the downsampler (lfm2a's convolutions, with SiLU), the blocks,
+// each a short convolution or an attention (GQA, q and k normed, RoPE) over a
+// sliding window, the final norm and the projector (a LayerNorm, two
+// products with GELU between them).
+fn load_lfm3a(a: Clip&) {
+    lfm3a_window = key_u32(a, "clip.audio.window_size");
+    guard lfm3a_window > 0 else { abort(str("load_hparams: invalid audio attention window ", lfm3a_window)); }
+    lfm3a_n_head_kv = a.n_head;
+    if gguf::find_key(a.meta, "clip.audio.attention.head_count_kv") >= 0 { lfm3a_n_head_kv = key_u32(a, "clip.audio.attention.head_count_kv"); }
+    a.audio_sample_rate = 16000;
+    a.audio_n_fft = 400;
+    a.audio_window_len = 400;
+    a.audio_hop_len = 160;
+    a.mel_floor = 1e-12;
+    a.ffn_op = Ffn.Silu;
+    fn t(name: const u8[:]) -> ggml::Tensor { get_tensor(a, name, true) }
+    lfm3a_front = Lfm2aFront {
+        conv0_w: t("a.conv1d.0.weight"), conv0_b: t("a.conv1d.0.bias"), conv2_w: t("a.conv1d.2.weight"), conv2_b: t("a.conv1d.2.bias"),
+        conv3_w: t("a.conv1d.3.weight"), conv3_b: t("a.conv1d.3.bias"), conv5_w: t("a.conv1d.5.weight"), conv5_b: t("a.conv1d.5.bias"),
+        conv6_w: t("a.conv1d.6.weight"), conv6_b: t("a.conv1d.6.bias"), out_w: t("a.pre_encode.out.weight"), out_b: t("a.pre_encode.out.bias"),
+    };
+    a.post_ln_w = t("a.post_ln.weight");
+    a.mm_0_w = t("mm.a.mlp.0.weight");
+    a.mm_0_b = t("mm.a.mlp.0.bias");
+    a.mm_1_w = t("mm.a.mlp.1.weight");
+    a.mm_1_b = t("mm.a.mlp.1.bias");
+    a.mm_3_w = t("mm.a.mlp.3.weight");
+    a.mm_3_b = t("mm.a.mlp.3.bias");
+    lfm3a_blocks.clear();
+    for il in a.n_layer {
+        fn l(name: const u8[:]) -> ggml::Tensor { layer_tensor(a, il, name, "weight") }
+        let b = Lfm3aBlock {
+            attn: ClipLayer { q_w: l("attn_q"), k_w: l("attn_k"), v_w: l("attn_v"), o_w: l("attn_out"), ln_1_w: l("ln1"), ln_2_w: l("ln2"),
+                              ff_up_w: l("ffn_up"), ff_gate_w: l("ffn_gate"), ff_down_w: l("ffn_down"),
+                              q_norm_w: l("attn_q_norm"), k_norm_w: l("attn_k_norm"), .. },
+            conv: Lfm3Conv { in_proj_w: l("conv_pw1"), kernel_w: l("conv_dw"), out_proj_w: l("conv_pw2") },
+        };
+        let is_conv = b.conv.in_proj_w.p != 0 && b.conv.kernel_w.p != 0 && b.conv.out_proj_w.p != 0;
+        let y = b.attn;
+        let is_attn = y.q_w.p != 0 && y.k_w.p != 0 && y.v_w.p != 0 && y.o_w.p != 0 && y.q_norm_w.p != 0 && y.k_norm_w.p != 0;
+        guard is_conv != is_attn else { abort(str("load_tensors: lfm3a layer ", il, " is neither a complete conv nor a complete attention block")); }
+        lfm3a_blocks.push(b);
     }
 }
 
@@ -942,6 +1014,55 @@ fn load_hparams_lfm2(c: Clip&, merge: i64) {
     c.image_max_pixels = 256 * area;
 }
 
+// LFM3-VL's hyperparameters: torchvision's resizing, stretched to
+// smart_resize's size (no padding), a 2x2 merge, the bounds of the pixels
+// from the file (at most 4096 tokens, set_limit_image_tokens; then the cap
+// of 46 x 46 tokens, set_default_max_tokens) and the pixel cap of an input
+// image (image_input_max_pixels), if any.
+fn load_hparams_lfm3vl(c: Clip&) {
+    var algo: u8[>..] = [];
+    let id = gguf::find_key(c.meta, "clip.vision.image_resize_algo");
+    if id >= 0 { gguf::get_val_str(c.meta, id, algo); }
+    if algo == "bilinear" { c.resize_algo = Resize.Bilinear; }
+    else if algo == "bicubic" { c.resize_algo = Resize.Bicubic; }
+    else { abort(str("load_hparams: unsupported image resize algo: ", algo)); }
+    c.resize_torch = true;
+    c.n_merge = key_u32(c, "clip.vision.spatial_merge_size");
+    guard c.n_merge == 2 else { abort(str("load_hparams: unsupported spatial_merge_size ", c.n_merge, " for lfm3vl, only 2 is supported")); }
+    lfm3vl_n_head_kv = key_u32(c, "clip.vision.attention.head_count_kv");
+    let min_pixels = key_u32(c, "clip.vision.image_min_pixels");
+    let max_pixels = key_u32(c, "clip.vision.image_max_pixels");
+    guard min_pixels > 0 && max_pixels >= min_pixels else { abort(str("load_hparams: invalid image min/max pixels ", min_pixels, "/", max_pixels)); }
+    lfm3vl_input_max_pixels = key_u32(c, "clip.vision.image_input_max_pixels", false);
+    let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+    c.image_min_pixels = min_pixels / area * area;
+    c.image_max_pixels = min(4096, max_pixels / area) * area;
+    if c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
+    c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+}
+
+// LFM3-VL's tensors beside the blocks': the patchifier's norm, each conv
+// block's convolutions, the projector (a LayerNorm, mm.0, GELU, mm.2). Each
+// block is a conv block or an attention one.
+fn load_tensors_lfm3vl(c: Clip&) {
+    lfm3vl_embd_norm_w = get_tensor(c, "v.embedding_norm.weight", true);
+    c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
+    c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias", true);
+    c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+    c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+    c.mm_1_w = get_tensor(c, "mm.2.weight", true);
+    c.mm_1_b = get_tensor(c, "mm.2.bias", true);
+    lfm3vl_conv.clear();
+    for ly, il in c.layers {
+        let cv = Lfm3Conv { in_proj_w: layer_tensor(c, il, "conv2d_in_proj", "weight"), kernel_w: layer_tensor(c, il, "conv2d_spatial", "weight"),
+                            out_proj_w: layer_tensor(c, il, "conv2d_out_proj", "weight") };
+        let is_conv = cv.in_proj_w.p != 0;
+        let is_attn = ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0 && ly.o_w.p != 0;
+        guard is_conv != is_attn else { abort(str("load_tensors: lfm3vl layer ", il, " is neither a complete conv nor a complete attention block")); }
+        lfm3vl_conv.push(cv);
+    }
+}
+
 // Qwen2.5-VL's attention windows: 112 pixels a side (attn_window_size, which
 // its mmproj does not set), in merged tokens.
 let QWEN25VL_WINDOW = 112;
@@ -989,6 +1110,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral => ggml::ne(c.mm_2_w, 1),
         Lfm2a => ggml::ne(c.pos_embd, 0),
+        Lfm3a => ggml::ne(c.mm_3_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -1357,12 +1479,13 @@ fn merge_blocks(g: G&, c: Clip&, x: ggml::Tensor, n_px: i64, n_py: i64) -> ggml:
     return ggml::cont_3d(ctx, cur, c.n_embd, n_px * n_py, 1);
 }
 
-// The projector's MLP (build_ffn without a gate): up, GELU, down.
-fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor, down_w: ggml::Tensor, down_b: ggml::Tensor) -> ggml::Tensor {
+// The projector's MLP (build_ffn without a gate): up, GELU (erf: GELU_ERF), down.
+fn build_mlp(g: G&, cur_in: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor, down_w: ggml::Tensor, down_b: ggml::Tensor,
+             erf: bool = false) -> ggml::Tensor {
     let ctx = g.ctx;
     var cur = ggml::mul_mat(ctx, up_w, cur_in);
     if up_b.p != 0 { cur = ggml::add(ctx, cur, up_b); }
-    cur = ggml::gelu(ctx, cur);
+    cur = if erf { ggml::gelu_erf(ctx, cur) } else { ggml::gelu(ctx, cur) };
     cur = ggml::mul_mat(ctx, down_w, cur);
     if down_b.p != 0 { cur = ggml::add(ctx, cur, down_b); }
     return cur;
@@ -1490,6 +1613,91 @@ fn build_qwen_vl(g: G&, c: Clip&) -> GraphInputs {
                           window_mask: window_mask, inv_window_idx: inv_window_idx, window_idx: window_idx };
 }
 
+// mtmd_graph_lfm3vl: the patches through one kernel, or both frames'
+// kernels for a still image, in raster order, RMS-normed; each block a conv
+// block (in_proj into three, the first times the third through a 3x3
+// depthwise convolution over the patches, if any, times the second,
+// out_proj) or an attention one (GQA, q and k normed, the 2D RoPE of
+// qwen3vl's positions); the projector's LayerNorm, the 2x2 blocks merged and
+// its MLP. positions: 4 per patch, [row, column, row, column].
+fn build_lfm3vl(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    let ps = c.patch_size as i32;
+    let n_px = g.nx / c.patch_size;
+    let n_py = g.ny / c.patch_size;
+    let n_pos = n_px * n_py;
+    let n_embd = c.n_embd;
+    let d_head = n_embd / c.n_head;
+    let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::NONE;
+    if c.patch_embd_1.p == 0 {
+        inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, ps, ps, 0, 0, 1, 1);
+    } else {
+        // build_inp_temporal_merge: a still image is both frames
+        guard g.nx % (c.patch_size * 2) == 0 && g.ny % (c.patch_size * 2) == 0 else { abort("lfm3vl: the image must be a multiple of two patches"); }
+        inp = ggml::add(ctx, ggml::conv_2d(ctx, c.patch_embd, inp_raw, ps, ps, 0, 0, 1, 1),
+                        ggml::conv_2d(ctx, c.patch_embd_1, inp_raw, ps, ps, 0, 0, 1, 1));
+    }
+    inp = ggml::reshape_2d(ctx, inp, n_pos, n_embd);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    inp = build_norm(g, c, inp, lfm3vl_embd_norm_w, ggml::NONE, true);
+    var inpL = inp;
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, 0, 0];
+    let n_head_kv = lfm3vl_n_head_kv;
+    for ly, il in c.layers {
+        let cv = lfm3vl_conv[il];
+        var cur = build_norm(g, c, inpL, ly.ln_1_w, ly.ln_1_b, true);
+        if cv.in_proj_w.p != 0 {
+            let proj = mm(c, ctx, cv.in_proj_w, cur);
+            let t = ggml::tensor_type(proj);
+            let first = ggml::view_2d(ctx, proj, n_embd, n_pos, ggml::nb(proj, 1), 0);
+            let middle = ggml::view_2d(ctx, proj, n_embd, n_pos, ggml::nb(proj, 1), ggml::row_size(t, n_embd));
+            let third = ggml::view_2d(ctx, proj, n_embd, n_pos, ggml::nb(proj, 1), ggml::row_size(t, 2 * n_embd));
+            let gated = ggml::mul(ctx, first, third);
+            var conv_out = gated;
+            if cv.kernel_w.p != 0 {
+                let gated_2d = ggml::cont(ctx, ggml::permute(ctx, ggml::reshape_4d(ctx, gated, n_embd, n_px, n_py, 1), 2, 0, 1, 3));
+                conv_out = ggml::conv_2d_dw_direct(ctx, cv.kernel_w, gated_2d, 1, 1, 1, 1, 1, 1);
+                conv_out = ggml::cont(ctx, ggml::permute(ctx, conv_out, 1, 2, 0, 3));
+                conv_out = ggml::reshape_2d(ctx, conv_out, n_embd, n_pos);
+            }
+            cur = ggml::mul(ctx, middle, conv_out);
+            cur = mm(c, ctx, cv.out_proj_w, cur);
+        } else {
+            var q = ggml::reshape_3d(ctx, mm(c, ctx, ly.q_w, cur), d_head, c.n_head, n_pos);
+            var k = ggml::reshape_3d(ctx, mm(c, ctx, ly.k_w, cur), d_head, n_head_kv, n_pos);
+            let v = ggml::reshape_3d(ctx, mm(c, ctx, ly.v_w, cur), d_head, n_head_kv, n_pos);
+            if ly.q_norm_w.p != 0 { q = build_norm(g, c, q, ly.q_norm_w, ggml::NONE, true); }
+            if ly.k_norm_w.p != 0 { k = build_norm(g, c, k, ly.k_norm_w, ggml::NONE, true); }
+            q = ggml::rope_multi(ctx, q, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                                 32768, 1000000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+            k = ggml::rope_multi(ctx, k, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                                 32768, 1000000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+            cur = build_attn(g, c, ly, q, k, v, kq_scale);
+        }
+        cur = ggml::add(ctx, cur, inpL);
+        inpL = cur;
+        cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, true);
+        cur = build_ffn(g, c, cur, ly);
+        cur = ggml::add(ctx, inpL, cur);
+        inpL = cur;
+    }
+    // the projector's LayerNorm, with its own eps
+    var emb = ggml::add(ctx, ggml::mul(ctx, ggml::norm(ctx, inpL, 1e-6), c.mm_input_norm_w), c.mm_input_norm_b);
+    emb = merge_blocks(g, c, emb, n_px, n_py);
+    emb = ggml::reshape_3d(ctx, emb, n_embd * 4, n_pos / 4, 1);
+    emb = build_mlp(g, emb, c.mm_0_w, c.mm_0_b, c.mm_1_w, c.mm_1_b, true);
+    ggml::build_forward_expand(g.gf, emb);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb,
+                          window_mask: ggml::NONE, inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
 // Qwen2.5-VL's windows (mtmd_subcontext's inputs): the merged tokens grouped
 // window after window, idx[token] its place and inv_idx[place] the token,
 // and the mask that keeps each patch to its window's; without windows, idx
@@ -1587,6 +1795,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_llava(g, c);
     } else if c.proj == Projector.Minicpmv {
         q = build_minicpmv(g, c);
+    } else if c.proj == Projector.Lfm3vl {
+        q = build_lfm3vl(g, c);
     } else {
         q.inp_raw, q.emb = build_siglip(g, c);
     }
@@ -1641,7 +1851,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         // set with the patches above
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
-    } else if q.positions.p != 0 && c.proj == Projector.DotsOcr {
+    } else if q.positions.p != 0 && (c.proj == Projector.DotsOcr || c.proj == Projector.Lfm3vl) {
         // [row, column, row, column], the patches in raster order
         let pw = img.nx / c.patch_size;
         let ph = img.ny / c.patch_size;
@@ -1769,7 +1979,7 @@ fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64,
 fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
     if c.proj == Projector.Qwen3a { return qwen3a_tokens_for_frames(n_frames); }
-    if c.proj == Projector.Lfm2a { return (((n_frames + 1) / 2 + 1) / 2 + 1) / 2; }
+    if c.proj == Projector.Lfm2a || c.proj == Projector.Lfm3a { return (((n_frames + 1) / 2 + 1) / 2 + 1) / 2; }
     if c.proj == Projector.CohereAsrV2 { return (n_frames + 7) / 8; }
     var n = (n_frames + 1) / 2;
     if c.proj == Projector.Ultravox || c.proj == Projector.Voxtral {
@@ -1907,8 +2117,30 @@ fn build_qwen3a(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
 }
 
 // An audio chunk's mel, n_frames by n_mel, into the embeddings the text model
-// reads (n_mmproj_embd per token).
+// reads (n_mmproj_embd per token). lfm3a's: in pieces of LFM3A_MAX_FRAMES
+// frames, its state carried from one to the next (encode_audio_pieces), from
+// a zero one, a clip from its start.
 fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
+    guard c.proj == Projector.Lfm3a else {
+        encode_audio_once(c, mel, n_frames, out);
+        return;
+    }
+    lfm3a_state.clear();
+    out.clear();
+    var piece: f32[>..] = [];
+    var embd: f32[>..] = [];
+    var off = 0;
+    while off < n_frames {
+        let n_cur = min(LFM3A_MAX_FRAMES, n_frames - off);
+        piece.clear();
+        for r in c.n_mel_bins { piece.append(mel[r * n_frames + off..r * n_frames + off + n_cur]); }
+        encode_audio_once(c, piece, n_cur, embd);
+        out.append(embd);
+        off += LFM3A_MAX_FRAMES;
+    }
+}
+
+fn encode_audio_once(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: n_frames, ny: c.n_mel_bins };
     var q = Gemma4aInputs { inp_raw: ggml::NONE, emb: ggml::NONE, kq_mask: ggml::NONE, pos_emb: ggml::NONE };
@@ -1921,6 +2153,7 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
         },
         Lfm2a => { q = build_lfm2a(g, c); },
         CohereAsrV2 => { q = build_cohere_asr_v2(g, c); },
+        Lfm3a => { q = build_lfm3a(g, c); },
         _ => {
             let inp_raw, emb = build_whisper(g, c);
             q.inp_raw = inp_raw;
@@ -1937,6 +2170,7 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     ggml::backend_set_f32(q.inp_raw, mel);
     if c.proj == Projector.Gemma4a { gemma4a_inputs(c, n_frames, q); }
     if c.proj == Projector.Lfm2a { lfm2a_inputs(n_audio_tokens(c, n_frames), q); }
+    if c.proj == Projector.Lfm3a { lfm3a_inputs(c, n_audio_tokens(c, n_frames), q); }
     if c.proj == Projector.CohereAsrV2 {
         // the positions 0.. of the rope
         var pos: i32[>..] = [];
@@ -1956,6 +2190,15 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     out.clear();
     out.resize(ggml::nelements(emb), 0.0);
     ggml::backend_get_f32(emb, out, 0);
+    if c.proj == Projector.Lfm3a {
+        // the state for the next piece, slot by slot
+        lfm3a_state.clear();
+        for t in lfm3a_state_out {
+            let at = lfm3a_state.len;
+            lfm3a_state.resize(at + ggml::nelements(t), 0.0);
+            ggml::backend_get_f32(t, lfm3a_state[at..], 0);
+        }
+    }
     ggml::free(gctx);
 }
 
@@ -2173,6 +2416,192 @@ fn lfm2a_inputs(n_out: i64, q: Gemma4aInputs) {
 
 // mtmd_graph_gemma4a's attention: blocks of 12 queries, each seeing 12
 // positions back (attention_chunk_size, attention_context_left - 1).
+// mtmd_graph_lfm3a::max_frames: the frames of one piece of a longer clip
+let LFM3A_MAX_FRAMES = 3000;
+
+// lfm3a's state (list_lfm3a_state_slots: the next position, each strided
+// convolution's left column, each short convolution's taps, each attention's
+// keys and values of the window): the graph's state_in_ and state_out_
+// tensors, slot by slot, and the values between pieces, empty for a zero
+// state.
+var lfm3a_state_in: ggml::Tensor[>..] = [];
+var lfm3a_state_out: ggml::Tensor[>..] = [];
+var lfm3a_state: f32[>..] = [];
+
+// mtmd_graph_lfm3a: the mel [n_frames, n_mel] through the downsampler (three
+// stride-2 convolutions, their left column from the state, the right edge
+// zero-padded, two of them depthwise and pointwise, with SiLU), its
+// channels and mels flattened and projected; each block a short
+// convolution (in_proj into b, c and x, b * x through the causal depthwise
+// kernel after the state's taps, times c, out_proj) or an attention over
+// the window (the state's keys and values before this piece's), then the
+// gated FFN; the final norm and the projector. The state's outputs are
+// computed too, before the embeddings, which stay the last node.
+fn build_lfm3a(g: G&, c: Clip&) -> Gemma4aInputs {
+    let ctx = g.ctx;
+    let n_mel = g.ny;
+    let n_embd = c.n_embd;
+    let n_head = c.n_head;
+    let n_head_kv = lfm3a_n_head_kv;
+    let d_head = n_embd / n_head;
+    let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
+    let prefix = lfm3a_window - 1;
+    let f = lfm3a_front;
+    let n_ch = ggml::ne(f.conv0_w, 3);
+    lfm3a_state_in.clear();
+    lfm3a_state_out.clear();
+    fn slot(name: const u8[:], ne0: i64, ne1: i64) {
+        let t = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, ne0, ne1);
+        ggml::set_name(t, str("state_in_", name));
+        ggml::set_input(t);
+        lfm3a_state_in.push(t);
+        lfm3a_state_out.push(ggml::NONE);
+    }
+    slot("pos", 1, 1);
+    slot("ds0", 1, n_mel);
+    slot("ds1", 1, (n_mel / 2) * n_ch);
+    slot("ds2", 1, (n_mel / 4) * n_ch);
+    // each block's first slot
+    var first_slot: i64[>..] = [];
+    for b, il in lfm3a_blocks {
+        first_slot.push(lfm3a_state_in.len);
+        if b.conv.kernel_w.p != 0 {
+            slot(str("conv_", il), ggml::ne(b.conv.kernel_w, 0) - 1, n_embd);
+        } else {
+            slot(str("k_", il), ggml::ne(b.attn.k_w, 1), prefix);
+            slot(str("v_", il), ggml::ne(b.attn.v_w, 1), prefix);
+        }
+    }
+    // the state's outputs in the order the graph makes them
+    var out_order: i64[>..] = [];
+    fn state_out_of(i: i64, t: ggml::Tensor) {
+        lfm3a_state_out[i] = t;
+        out_order.push(i);
+    }
+    fn conv_down(x_in: ggml::Tensor, i: i64, w: ggml::Tensor, b: ggml::Tensor, depthwise: bool) -> ggml::Tensor {
+        let left = ggml::reshape_4d(ctx, lfm3a_state_in[i], 1, ggml::ne(x_in, 1), ggml::ne(x_in, 2), 1);
+        var x = ggml::concat(ctx, left, x_in, 0);
+        let last = ggml::view_4d(ctx, x, 1, ggml::ne(x, 1), ggml::ne(x, 2), 1, ggml::nb(x, 1), ggml::nb(x, 2), ggml::nb(x, 3),
+                                 (ggml::ne(x, 0) - 1) * ggml::nb(x, 0));
+        state_out_of(i, ggml::reshape_2d(ctx, ggml::cont(ctx, last), 1, ggml::ne(x, 1) * ggml::ne(x, 2)));
+        x = ggml::pad_lr(ctx, x, 0, 1, 0, 0, 0, 0, 0, 0);
+        x = if depthwise { ggml::conv_2d_dw_direct(ctx, w, x, 2, 2, 0, 1, 1, 1) } else { ggml::conv_2d(ctx, w, x, 2, 2, 0, 1, 1, 1) };
+        return ggml::add(ctx, x, b);
+    }
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, n_mel, 1, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var cur = conv_down(inp_raw, 1, f.conv0_w, f.conv0_b, false);
+    cur = ggml::silu(ctx, cur);
+    cur = conv_down(cur, 2, f.conv2_w, f.conv2_b, true);
+    cur = ggml::add(ctx, ggml::conv_2d_direct(ctx, f.conv3_w, cur, 1, 1, 0, 0, 1, 1), f.conv3_b);
+    cur = ggml::silu(ctx, cur);
+    cur = conv_down(cur, 3, f.conv5_w, f.conv5_b, true);
+    cur = ggml::add(ctx, ggml::conv_2d_direct(ctx, f.conv6_w, cur, 1, 1, 0, 0, 1, 1), f.conv6_b);
+    cur = ggml::silu(ctx, cur);
+    // [n_pos, n_mel/8, n_ch] -> [n_ch * n_mel/8, n_pos]
+    let n_pos = ggml::ne(cur, 0);
+    cur = ggml::reshape_2d(ctx, cur, n_pos, ggml::ne(cur, 1) * ggml::ne(cur, 2));
+    cur = ggml::cont(ctx, ggml::transpose(ctx, cur));
+    cur = ggml::add(ctx, mm(c, ctx, f.out_w, cur), f.out_b);
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    state_out_of(0, ggml::scale_bias(ctx, lfm3a_state_in[0], 1.0, n_pos as f32));
+    // the causal mask with a sliding window, of all the attentions
+    let kq_mask = ggml::new_tensor_2d(ctx, if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, prefix + n_pos, n_pos);
+    ggml::set_name(kq_mask, "inp_attn_mask");
+    ggml::set_input(kq_mask);
+    var inpL = cur;
+    for b, il in lfm3a_blocks {
+        let ly = b.attn;
+        let i = first_slot[il];
+        cur = build_norm(g, c, inpL, ly.ln_1_w, ggml::NONE, true);
+        if b.conv.kernel_w.p != 0 {
+            let bcx = mm(c, ctx, b.conv.in_proj_w, cur);
+            let t = ggml::tensor_type(bcx);
+            let bb = ggml::view_2d(ctx, bcx, n_embd, n_pos, ggml::nb(bcx, 1), 0);
+            let cc = ggml::view_2d(ctx, bcx, n_embd, n_pos, ggml::nb(bcx, 1), ggml::row_size(t, n_embd));
+            let xx = ggml::view_2d(ctx, bcx, n_embd, n_pos, ggml::nb(bcx, 1), ggml::row_size(t, 2 * n_embd));
+            var bx = ggml::cont(ctx, ggml::transpose(ctx, ggml::mul(ctx, bb, xx)));
+            let d_conv = ggml::ne(b.conv.kernel_w, 0) - 1;
+            bx = ggml::concat(ctx, lfm3a_state_in[i], bx, 0);
+            state_out_of(i, ggml::cont(ctx, ggml::view_2d(ctx, bx, d_conv, n_embd, ggml::nb(bx, 1), n_pos * ggml::nb(bx, 0))));
+            bx = ggml::reshape_3d(ctx, bx, ggml::ne(bx, 0), n_embd, 1);
+            cur = ggml::ssm_conv(ctx, bx, b.conv.kernel_w);
+            cur = ggml::reshape_2d(ctx, cur, n_embd, n_pos);
+            cur = ggml::mul(ctx, cc, cur);
+            cur = mm(c, ctx, b.conv.out_proj_w, cur);
+        } else {
+            var q = ggml::reshape_3d(ctx, mm(c, ctx, ly.q_w, cur), d_head, n_head, n_pos);
+            var k = ggml::reshape_3d(ctx, mm(c, ctx, ly.k_w, cur), d_head, n_head_kv, n_pos);
+            let v = ggml::reshape_3d(ctx, mm(c, ctx, ly.v_w, cur), d_head, n_head_kv, n_pos);
+            q = build_norm(g, c, q, ly.q_norm_w, ggml::NONE, true);
+            k = build_norm(g, c, k, ly.k_norm_w, ggml::NONE, true);
+            q = ggml::rope_ext(ctx, q, positions, ggml::NONE, d_head as i32, ggml::ROPE_TYPE_NEOX, 0, 1000000.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+            k = ggml::rope_ext(ctx, k, positions, ggml::NONE, d_head as i32, ggml::ROPE_TYPE_NEOX, 0, 1000000.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+            // the cached window in front, this piece's tail kept for the next
+            let n_embd_kv = d_head * n_head_kv;
+            let kk = ggml::concat(ctx, lfm3a_state_in[i], ggml::reshape_2d(ctx, k, n_embd_kv, n_pos), 1);
+            let vv = ggml::concat(ctx, lfm3a_state_in[i + 1], ggml::reshape_2d(ctx, v, n_embd_kv, n_pos), 1);
+            state_out_of(i, ggml::cont(ctx, ggml::view_2d(ctx, kk, n_embd_kv, prefix, ggml::nb(kk, 1), n_pos * ggml::nb(kk, 1))));
+            state_out_of(i + 1, ggml::cont(ctx, ggml::view_2d(ctx, vv, n_embd_kv, prefix, ggml::nb(vv, 1), n_pos * ggml::nb(vv, 1))));
+            cur = build_attn(g, c, ly, q, ggml::reshape_3d(ctx, kk, d_head, n_head_kv, prefix + n_pos),
+                             ggml::reshape_3d(ctx, vv, d_head, n_head_kv, prefix + n_pos), kq_scale, kq_mask);
+        }
+        cur = ggml::add(ctx, cur, inpL);
+        inpL = cur;
+        cur = build_norm(g, c, cur, ly.ln_2_w, ggml::NONE, true);
+        cur = build_ffn(g, c, cur, ly);
+        cur = ggml::add(ctx, inpL, cur);
+        inpL = cur;
+    }
+    cur = build_norm(g, c, inpL, c.post_ln_w, ggml::NONE, true);
+    // the projector: LayerNorm, Linear, GELU, Linear
+    cur = ggml::add(ctx, ggml::mul(ctx, ggml::norm(ctx, cur, 1e-5), c.mm_0_w), c.mm_0_b);
+    cur = build_mlp(g, cur, c.mm_1_w, c.mm_1_b, c.mm_3_w, c.mm_3_b, true);
+    for i in out_order {
+        let t = lfm3a_state_out[i];
+        ggml::set_output(t);
+        ggml::build_forward_expand(g.gf, t);
+    }
+    ggml::build_forward_expand(g.gf, cur);
+    return Gemma4aInputs { inp_raw: inp_raw, emb: cur, kq_mask: kq_mask, pos_emb: positions };
+}
+
+// lfm3a's inputs: the state (zero, or the last piece's), the positions from
+// its base on, and the causal mask of the window over [the cached window |
+// this piece]: key j holds position base - prefix + j.
+fn lfm3a_inputs(c: Clip&, n_pos: i64, q: Gemma4aInputs) {
+    var base = 0;
+    var vals: f32[>..] = [];
+    var at = 0;
+    for t in lfm3a_state_in {
+        let n = ggml::nelements(t);
+        vals.clear();
+        if lfm3a_state.len == 0 { vals.resize(n, 0.0); } else { vals.append(lfm3a_state[at..at + n]); }
+        if at == 0 { base = vals[0] as i64; }
+        ggml::backend_set_f32(t, vals);
+        at += n;
+    }
+    var pos: i32[>..] = [];
+    for i in n_pos { pos.push((base + i) as i32); }
+    ggml::backend_set_i32(q.pos_emb, pos);
+    let window = lfm3a_window;
+    let prefix = window - 1;
+    let n_kv = prefix + n_pos;
+    var mask: f32[>..] = [];
+    mask.resize(n_kv * n_pos, NEG_INF);
+    for qi in n_pos {
+        for j in max(0, qi + prefix - window + 1)..qi + prefix + 1 {
+            if base - prefix + j >= 0 { mask[qi * n_kv + j] = 0.0; }
+        }
+    }
+    if c.flash_attn { ggml::backend_set_f16(q.kq_mask, mask); } else { ggml::backend_set_f32(q.kq_mask, mask); }
+}
+
+let NEG_INF: f32 = -1.0 / 0.0;
+
 let GEMMA4A_CHUNK = 12;
 let GEMMA4A_MAX_PAST = 12;
 
@@ -2524,6 +2953,49 @@ fn size_preserved_ratio(width: i64, height: i64, align: i64, min_pixels: i64, ma
     return w, h;
 }
 
+// mtmd_image_preprocessor_qwen3vl::smart_resize (transformers' Qwen2-VL
+// smart_resize for an image): each edge rounded to a multiple of factor,
+// half to even, then scaled into the bounds of the pixels keeping its ratio,
+// in double.
+fn qwen3vl_smart_resize(width: i64, height: i64, factor: i64, min_pixels: i64, max_pixels: i64) -> i64, i64 {
+    let h: f64 = height;
+    let w: f64 = width;
+    let ff: f64 = factor;
+    var h_bar = (nearbyint(h / ff) as i64) * factor;
+    var w_bar = (nearbyint(w / ff) as i64) * factor;
+    if h_bar * w_bar > max_pixels {
+        let beta = sqrt(h * w / max_pixels);
+        h_bar = (floor(h / beta / ff) as i64) * factor;
+        w_bar = (floor(w / beta / ff) as i64) * factor;
+    } else if h_bar * w_bar < min_pixels {
+        let beta = sqrt(min_pixels / (h * w));
+        h_bar = (ceil(h * beta / ff) as i64) * factor;
+        w_bar = (ceil(w * beta / ff) as i64) * factor;
+    }
+    return max(factor, w_bar), max(factor, h_bar);
+}
+
+// mtmd_image_preprocessor_lfm3vl: an image past image_input_max_pixels first
+// scaled down to it (bicubic, as Pillow), then stretched to
+// qwen3vl_smart_resize's size with torchvision's weights.
+fn preprocess_lfm3vl(c: Clip&, img: ImageU8&, out: Preproc&) {
+    fn fit(src: ImageU8&) {
+        let w, h = qwen3vl_smart_resize(src.nx, src.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels);
+        var r = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image(src, w, h, c.resize_algo, r, c.resize_torch);
+        add_slice(c, r, out);
+    }
+    let n_pixels = img.nx * img.ny;
+    if lfm3vl_input_max_pixels > 0 && n_pixels > lfm3vl_input_max_pixels {
+        let scale = sqrt(lfm3vl_input_max_pixels as f64 / n_pixels);
+        var capped = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image(img, max(1, (img.nx * scale) as i64), max(1, (img.ny * scale) as i64), Resize.Bicubic, capped);
+        fit(capped);
+    } else {
+        fit(img);
+    }
+}
+
 // The overview and the slices of an image (preprocess).
 fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
     out.has_overview = false;
@@ -2546,6 +3018,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
         resize_image(img, w, h, c.resize_algo, r);
         add_slice(c, r, out);
+        return;
+    }
+    if c.proj == Projector.Lfm3vl {
+        preprocess_lfm3vl(c, img, out);
         return;
     }
     if c.proj == Projector.Internvl {

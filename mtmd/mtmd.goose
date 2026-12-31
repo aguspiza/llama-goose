@@ -49,10 +49,14 @@ fn clear_bitmaps() {
 // a vision clip; none unless has_audio.
 var aclip = Clip { .. };
 var has_audio = false;
+// LFM3-Omni wraps its audio in the image's markers; LFM3-Audio, with no
+// vision encoder, puts it bare
+var audio_in_image_span = false;
 
 fn load_audio_encoder(v: Clip&) -> bool {
     if has_audio { free_clip(aclip); }
     has_audio = load_audio(aclip, v);
+    audio_in_image_span = has_audio && aclip.proj == Projector.Lfm3a && v.proj != Projector.Unknown;
     return has_audio;
 }
 
@@ -128,7 +132,8 @@ fn add_token(t: i32) { add_tokens([t]); }
 // spectrogram (Qwen3-ASR's, each 8 s), its end marker (add_media's audio;
 // Qwen2.5-Omni's <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and
 // <audio|>, Qwen3-ASR's <|audio_start|> and <|audio_end|>, Voxtral's
-// [BEGIN_AUDIO] alone, none for Ultravox and LFM2-Audio); false if it cannot be preprocessed.
+// [BEGIN_AUDIO] alone, none for Ultravox, LFM2-Audio and
+// LFM3-Audio, LFM3-Omni's the image's); false if it cannot be preprocessed.
 fn add_audio(samples: const f32[:]) -> bool {
     var mels: f32[>..] = [];
     var lens: i64[>..] = [];
@@ -136,6 +141,7 @@ fn add_audio(samples: const f32[:]) -> bool {
         Gemma4a => gemma4a_mels(aclip, samples, mels, lens),
         Qwen3a => qwen3a_mels(aclip, samples, mels, lens),
         Lfm2a => lfm2a_mels(aclip, samples, mels, lens),
+        Lfm3a => lfm3a_mels(aclip, samples, mels, lens),
         CohereAsrV2 => cohere_mels(aclip, samples, mels, lens),
         _ => whisper_mels(aclip, samples, mels, lens),
     };
@@ -143,8 +149,10 @@ fn add_audio(samples: const f32[:]) -> bool {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Lfm2a, CohereAsrV2 => "", _ => "<|audio_bos|>" };
-    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Lfm2a, CohereAsrV2 => "", _ => "<|audio_eos|>" };
+    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Lfm2a, CohereAsrV2 => "",
+                                 Lfm3a => if audio_in_image_span { "<|vision_start|>" } else { "" }, _ => "<|audio_bos|>" };
+    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Lfm2a, CohereAsrV2 => "",
+                                 Lfm3a => if audio_in_image_span { "<|vision_end|>" } else { "" }, _ => "<|audio_eos|>" };
     if beg.len > 0 { add_text(beg, true); }
     var at = 0;
     for nx in lens {
@@ -170,9 +178,9 @@ fn add_media(c: Clip&, img: ImageU8&) {
     var pp = Preproc { .. };
     preprocess(c, img, pp);
     let n = pp.slice_nx * pp.slice_ny * 3;
-    if c.proj == Projector.Gemma3 || is_qwen_vl(c) {
-        // <start_of_image> ... <end_of_image>, <|vision_start|> ... <|vision_end|>
-        let qwen = is_qwen_vl(c);
+    if c.proj == Projector.Gemma3 || is_qwen_vl(c) || c.proj == Projector.Lfm3vl {
+        // <start_of_image> ... <end_of_image>, <|vision_start|> ... <|vision_end|> (Qwen-VL, LFM3-VL)
+        let qwen = c.proj != Projector.Gemma3;
         add_text(if qwen { "<|vision_start|>" } else { "<start_of_image>" }, true);
         var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
         f.buf.append(pp.slices[..n]);

@@ -2,7 +2,7 @@
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a, conformer and cohere_asr_v2 preprocessors, parakeet's log_mel) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a, conformer, cohere_asr_v2 and lfm3a preprocessors, parakeet's log_mel) tools/mtmd/mtmd-audio.h
 // port-of: tools/mtmd/mtmd-helper.cpp (mtmd_helper_get_media_meta for audio)
 import std;
 import math;
@@ -515,6 +515,40 @@ var cohere_cos: f32[>..] = [];
 var cohere_hann: f32[>..] = [];
 
 let COHERE_CHUNK_SECONDS = 35;  // mtmd_graph_cohere_asr_v2::max_chunk_seconds
+
+var lfm3a_sin: f32[>..] = [];
+var lfm3a_cos: f32[>..] = [];
+var lfm3a_hann: f32[>..] = [];
+var lfm3a_filters: f32[>..] = [];
+
+// mtmd_audio_preprocessor_lfm3a: the samples padded on the right so that the
+// last frame drops none, whisper's log-mel spectrogram of them without its
+// padding (a periodic Hann window, the power, log10 over a floor of 1e-12),
+// each value (v + 4) / 4; the whole clip one mel, which the encoder takes
+// in pieces. false if the audio is empty.
+fn lfm3a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples.len > 0 else { return false; }
+    if lfm3a_filters.len == 0 {
+        fill_sin_cos_table(lfm3a_sin, lfm3a_cos, c.audio_n_fft);
+        fill_hann_window(lfm3a_hann, c.audio_window_len, true);
+        fill_mel_filterbank(lfm3a_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+    }
+    let win = c.audio_window_len;
+    let hop = c.audio_hop_len;
+    let n_padded = if samples.len > win { samples.len + (hop - (samples.len - win) % hop) % hop } else { win };
+    var padded: f32[>..] = [];
+    padded.append(samples);
+    padded.resize(n_padded, 0.0);
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let n_len = (n_padded - frame_size) / hop + 1;
+    out.clear();
+    lens.clear();
+    out.resize(c.n_mel_bins * n_len, 0.0);
+    log_mel(c, padded, lfm3a_hann, n_len, lfm3a_sin, lfm3a_cos, lfm3a_filters, out);
+    for i in out.len { out[i] = (out[i] + 4.0) / 4.0; }
+    lens.push(n_len);
+    return true;
+}
 
 // cohere_asr_v2_split (CohereAsrFeatureExtractor._split_audio_chunks_energy):
 // chunks of at most chunk_size samples, each cut at the quietest window of
