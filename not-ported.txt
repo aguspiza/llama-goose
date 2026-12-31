@@ -103,7 +103,6 @@ tools/mtmd/models/mimo-audio.cpp     not ported yet
 tools/mtmd/models/mimovl.cpp         not ported yet
 tools/mtmd/models/minimax-m3.cpp     not ported yet
 tools/mtmd/models/mobilenetv5.cpp    not ported yet
-tools/mtmd/models/models.h           not ported yet
 tools/mtmd/models/moshi.cpp          not ported yet
 tools/mtmd/models/muse-glimmer.cpp   not ported yet
 tools/mtmd/models/muse-spark-audio.cpp not ported yet

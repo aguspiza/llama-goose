@@ -6,14 +6,15 @@
 // (2.5, 2.6), Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders and LFM3-VL's;
 // an audio encoder: whisper's with Qwen2-Audio's projector (Qwen2.5-Omni),
 // and the others below.
-// port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp
+// port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp (gemma3, idefics3, lfm2)
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
-// port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
+// port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 // port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
+// port-of: tools/mtmd/models/models.h (the builders of the models above)
 import std;
 import math;
 import ffi;
