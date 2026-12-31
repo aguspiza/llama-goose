@@ -14,7 +14,7 @@
 // port-of: src/models/mamba.cpp src/models/mamba2.cpp src/models/mamba-base.cpp
 // port-of: src/models/falcon-h1.cpp src/models/granite-hybrid.cpp src/models/jamba.cpp src/models/plamo2.cpp
 // port-of: src/models/rwkv6.cpp src/models/rwkv6-base.cpp src/models/rwkv7.cpp src/models/rwkv7-base.cpp src/models/minicpm3.cpp
-// port-of: src/models/qwen2vl.cpp src/models/qwen3vl.cpp src/models/nemotron-h.cpp src/models/afmoe.cpp src/models/gemma3n.cpp src/models/gemma4.cpp src/models/t5.cpp src/models/minicpm.cpp src/models/plamo3.cpp src/models/cohere2.cpp src/models/pangu-embed.cpp src/models/limite.cpp src/models/hrm-text.cpp src/models/spark2-5.cpp src/models/k2-horizon.cpp src/models/glm4.cpp
+// port-of: src/models/qwen2vl.cpp src/models/qwen3vl.cpp src/models/nemotron-h.cpp src/models/afmoe.cpp src/models/gemma3n.cpp src/models/gemma4.cpp src/models/t5.cpp src/models/minicpm.cpp src/models/plamo3.cpp src/models/cohere2.cpp src/models/pangu-embed.cpp src/models/limite.cpp src/models/hrm-text.cpp src/models/spark2-5.cpp src/models/k2-horizon.cpp src/models/glm4.cpp src/models/cohere-asr-v2.cpp
 // port-of: src/models/maincoder.cpp src/models/nanbeige.cpp src/models/bitnet.cpp src/models/chatglm.cpp
 // port-of: src/models/gemma.cpp src/models/olmo.cpp src/models/qwen.cpp src/models/refact.cpp src/models/mpt.cpp src/models/jais.cpp src/models/nemotron.cpp
 // port-of: src/models/gpt2.cpp src/models/starcoder.cpp src/models/gptneox.cpp src/models/starcoder2.cpp src/models/bloom.cpp src/models/openelm.cpp
@@ -1980,6 +1980,80 @@ fn build_ffn_t5(b: Build&, up_w: ggml::Tensor, gate_w: ggml::Tensor, down_w: ggm
     return mm(b, down_w, h);
 }
 
+// The decoder's cross attention over the encoder's output (build_attn with
+// llm_graph_input_attn_cross): q from cur, k and v from cross_embd, each
+// [n_embd_head, heads, rows]; cohere_asr_v2 norms q and k per head.
+fn build_cross_attn(b: Build&, m: model::Model&, c: Context&, ly: model::Layer, il: i64, cur: ggml::Tensor, n_head_kv: i64,
+                    kq_scale: f32) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let embd_enc = b.inp.cross_embd;
+    let n_enc = ggml::ne(embd_enc, 1);
+    var q = mm(b, ly.wq_cross, cur);
+    var k = mm(b, ly.wk_cross, embd_enc);
+    var v = mm(b, ly.wv_cross, embd_enc);
+    q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], b.n_tokens);
+    k = ggml::reshape_3d(ctx, k, n_embd_head, n_head_kv, n_enc);
+    v = ggml::reshape_3d(ctx, v, n_embd_head, n_head_kv, n_enc);
+    if ly.attn_q_norm_cross.p != 0 { q = build_norm_rms(b, m, q, ly.attn_q_norm_cross, il); }
+    if ly.attn_k_norm_cross.p != 0 { k = build_norm_rms(b, m, k, ly.attn_k_norm_cross, il); }
+    ggml::build_forward_expand(b.gf, q);
+    ggml::build_forward_expand(b.gf, k);
+    ggml::build_forward_expand(b.gf, v);
+    let qp = ggml::permute(ctx, q, 0, 2, 1, 3);
+    let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
+    let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
+    var att = ggml::NONE;
+    if c.flash_attn {
+        att = ggml::flash_attn_ext(ctx, qp, ggml::cast(ctx, kp, ggml::TYPE_F16), ggml::cast(ctx, vp, ggml::TYPE_F16),
+                                   b.inp.cross_mask, kq_scale, hp.f_max_alibi_bias, 0.0);
+        ggml::prec_set_acc(att, ggml::PREC_F32);
+        att = ggml::reshape_2d(ctx, att, ggml::ne(att, 0) * ggml::ne(att, 1), ggml::ne(att, 2) * ggml::ne(att, 3));
+    } else {
+        att = build_attn_mha_no_fa(b, m, qp, kp, vp, ggml::NONE, b.inp.cross_mask, kq_scale);
+    }
+    return mm(b, ly.wo_cross, att);
+}
+
+// models/cohere-asr-v2.cpp, the decoder: self-attention with q and k normed
+// and NEOX rope, the cross attention over mtmd's embeddings, a gated FFN
+fn build_cohere_asr_v2(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k);
+    let kq_scale: f32 = 1.0 / sqrt(n_embd_head as f32);
+    let n_layer = hp.n_layer as i64;
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+        {
+            var q, k, v = build_qkv(b, m, ly, cur, il);
+            q = build_norm_rms(b, m, q, ly.attn_q_norm, il);
+            k = build_norm_rms(b, m, k, ly.attn_k_norm, il);
+            q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale);
+            k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale);
+            cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k, v, kq_scale);
+        }
+        var inpCA = ggml::add(ctx, cur, inpL);
+        // the cross attention, no rope, no GQA
+        cur = build_norm_rms(b, m, inpCA, ly.attn_norm_cross, il);
+        cur = build_cross_attn(b, m, c, ly, il, cur, hp.n_head[il], kq_scale);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpCA = ggml::get_rows(ctx, inpCA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpCA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_swiglu(b, ly, cur);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    return lm_head(b, m, cur);
+}
+
 // models/t5.cpp, the decoder
 fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let hp .= m.hp;
@@ -1987,8 +2061,6 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     let n_embd_head = hp.n_embd_head_v as i64;
     let n_tokens = b.n_tokens;
     let n_layer = hp.dec_n_layer as i64;
-    let embd_enc = b.inp.cross_embd;
-    let n_enc = ggml::ne(embd_enc, 1);
 
     var inpL = inp_embd(b, m);
     for il in n_layer {
@@ -2004,30 +2076,7 @@ fn build_t5_dec(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::add(ctx, cur, inpSA);
         var inpCA = cur;
         cur = build_norm_rms(b, m, cur, ly.attn_norm_cross, il);
-        {
-            var q = mm(b, ly.wq_cross, cur);
-            var k = mm(b, ly.wk_cross, embd_enc);
-            var v = mm(b, ly.wv_cross, embd_enc);
-            q = ggml::reshape_3d(ctx, q, n_embd_head, hp.n_head[il], n_tokens);
-            k = ggml::reshape_3d(ctx, k, n_embd_head, hp.n_head_kv[il], n_enc);
-            v = ggml::reshape_3d(ctx, v, n_embd_head, hp.n_head_kv[il], n_enc);
-            ggml::build_forward_expand(b.gf, q);
-            ggml::build_forward_expand(b.gf, k);
-            ggml::build_forward_expand(b.gf, v);
-            let qp = ggml::permute(ctx, q, 0, 2, 1, 3);
-            let kp = ggml::permute(ctx, k, 0, 2, 1, 3);
-            let vp = ggml::permute(ctx, v, 0, 2, 1, 3);
-            var att = ggml::NONE;
-            if c.flash_attn {
-                att = ggml::flash_attn_ext(ctx, qp, ggml::cast(ctx, kp, ggml::TYPE_F16), ggml::cast(ctx, vp, ggml::TYPE_F16),
-                                           b.inp.cross_mask, 1.0, hp.f_max_alibi_bias, 0.0);
-                ggml::prec_set_acc(att, ggml::PREC_F32);
-                att = ggml::reshape_2d(ctx, att, ggml::ne(att, 0) * ggml::ne(att, 1), ggml::ne(att, 2) * ggml::ne(att, 3));
-            } else {
-                att = build_attn_mha_no_fa(b, m, qp, kp, vp, ggml::NONE, b.inp.cross_mask, 1.0);
-            }
-            cur = mm(b, ly.wo_cross, att);
-        }
+        cur = build_cross_attn(b, m, c, ly, il, cur, hp.n_head_kv[il], 1.0);
         if il == n_layer - 1 {
             cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
             inpCA = ggml::get_rows(ctx, inpCA, b.inp.out_ids);
@@ -2103,6 +2152,7 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     let n_tokens = tokens.len;
     guard n_tokens > 0 else { abort("encode: no tokens"); }
     guard encoder_fits(c, n_tokens) else { return false; }
+    if m.hp.arch == model::Arch.CohereAsrV2 { return encode_rows(c, m, tokens); }
     let n_kv = pad_to(n_tokens, 256);
     drop_graph();
     let gctx = ggml::init_graph(max_nodes() * ggml::tensor_overhead() + ggml::graph_overhead_custom(max_nodes(), false));
@@ -2165,6 +2215,40 @@ fn encode(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
     c.n_enc = n_tokens;
     c.enc_seqs = 1;                 // the tokens are sequence 0's
     ggml::free(gctx);
+    return true;
+}
+
+// cohere_asr_v2's encoder (its graph<true>): the input's rows as they are,
+// the tokens' embeddings, kept for the cross attention
+fn encode_rows(c: Context&, m: model::Model&, tokens: const i32[:]) -> bool {
+    let n_tokens = tokens.len;
+    let gctx = ggml::init_graph(16 * ggml::tensor_overhead() + ggml::graph_overhead());
+    let gf = ggml::new_graph(gctx);
+    let inp = ggml::new_tensor_1d(gctx, ggml::TYPE_I32, n_tokens);
+    ggml::set_input(inp);
+    let out = ggml::cont(gctx, ggml::get_rows(gctx, m.tok_embd, inp));
+    ggml::set_output(out);
+    ggml::build_forward_expand(gf, out);
+    guard alloc_graph(c, gf) else { abort("encode: failed to allocate the graph"); }
+    ggml::backend_set_i32(inp, tokens);
+    guard compute_graph(c, m, gf, n_tokens > 1) else { abort("encode: graph compute failed"); }
+    var e: f32[>..] = [];
+    e.resize(ggml::nelements(out), 0.0);
+    ggml::backend_get_f32(out, e, 0);
+    ggml::free(gctx);
+    return encode_embd(c, m, e, n_tokens);
+}
+
+// llama_encode of embeddings (cohere_asr_v2's audio from mtmd), n_tokens rows of
+// n_embd, sequence 0's: its encoder graph copies them, so they are kept as they are
+fn encode_embd(c: Context&, m: model::Model&, embd: const f32[:], n_tokens: i64) -> bool {
+    guard n_tokens > 0 else { abort("encode: no tokens"); }
+    guard encoder_fits(c, n_tokens) else { return false; }
+    guard m.hp.arch == model::Arch.CohereAsrV2 else { abort("encode: embeddings for this model: not ported yet"); }
+    c.embd_enc.clear();
+    c.embd_enc.append(embd[..n_tokens * m.hp.n_embd as i64]);
+    c.n_enc = n_tokens;
+    c.enc_seqs = 1;
     return true;
 }
 
@@ -12549,16 +12633,18 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     b.inp.s_copy_tail = ggml::view_1d(gctx, b.inp.s_copy, b.rs_n - 1, ggml::nb(b.inp.s_copy, 0));
     // get_rs_in_place: the gather and the move have no rows when the states are in their cells
     b.inp.s_copy_rows = ggml::view_1d(gctx, b.inp.s_copy, if b.rs_in_place { 0 } else { b.rs_n }, 0);
-    if m.hp.arch == model::Arch.T5 {
+    if model::has_encoder(m) {
         // before an encode (a graph measured, reserved or probed) the
         // encoder's output as long as the training context, as llama.cpp's
         // build_inp_cross_embd takes it
         guard c.n_enc > 0 || measure || split_only || reserve else { abort("llama_encode must be called first"); }
         let n_enc = if c.n_enc > 0 { c.n_enc } else { m.hp.n_ctx_train as i64 };
-        b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, b.n_kv, n_tokens);
+        if m.hp.arch == model::Arch.T5 {
+            b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, b.n_kv, n_tokens);
+            ggml::set_input(b.inp.pos_bucket);
+        }
         b.inp.cross_embd = ggml::new_tensor_2d(gctx, ggml::TYPE_F32, m.hp.n_embd, n_enc);
         b.inp.cross_mask = ggml::new_tensor_2d(gctx, mask_type, n_enc, n_tokens);
-        ggml::set_input(b.inp.pos_bucket);
         ggml::set_input(b.inp.cross_embd);
         ggml::set_input(b.inp.cross_mask);
     }
@@ -12654,6 +12740,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Gemma3n => build_gemma3n(b, m, c),
         Gemma4 => build_gemma4(b, m, c),
         T5 => build_t5_dec(b, m, c),
+        CohereAsrV2 => build_cohere_asr_v2(b, m, c),
         Plamo3 => build_plamo3(b, m, c),
         Cohere2 => build_cohere2(b, m, c),
         Cohere2moe => build_cohere2moe(b, m, c),
@@ -13002,6 +13089,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             }
         }
         ggml::backend_set_i32(b.inp.pos_bucket, buckets);
+    }
+    if b.inp.cross_embd.p != 0 {
         ggml::backend_set_f32(b.inp.cross_embd, c.embd_enc);
         // llm_graph_input_attn_cross: a token sees the encoder's tokens of its sequences
         var cmask: f32[>..] = [];

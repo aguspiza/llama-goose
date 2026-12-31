@@ -11,7 +11,7 @@
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral)
-// port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a)
+// port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 import std;
 import math;
 import ffi;
@@ -25,7 +25,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a }
+                 Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2 }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -94,6 +94,24 @@ struct Lfm2aLayer {
 }
 var lfm2a_front = Lfm2aFront { .. };
 var lfm2a_layers: Lfm2aLayer[>..] = [];
+
+// Cohere Transcribe 2's encoder: the same subsampling's tensors as
+// LFM2-Audio's (cohere_front), and its blocks: the attention's in a
+// ClipLayer, the half-step FFNs (gated, with biases), the norms and the
+// convolution module apart
+struct CohereLayer {
+    attn: ClipLayer,
+    ff_norm_w: ggml::Tensor, ff_up_w: ggml::Tensor, ff_up_b: ggml::Tensor, ff_gate_w: ggml::Tensor, ff_gate_b: ggml::Tensor,
+    ff_down_w: ggml::Tensor, ff_down_b: ggml::Tensor,
+    norm_conv_w: ggml::Tensor,
+    conv_pw1_w: ggml::Tensor, conv_pw1_b: ggml::Tensor, conv_dw_w: ggml::Tensor, conv_dw_b: ggml::Tensor,
+    conv_norm_w: ggml::Tensor, conv_norm_b: ggml::Tensor, conv_pw2_w: ggml::Tensor, conv_pw2_b: ggml::Tensor,
+    ff_norm_1_w: ggml::Tensor, ff_up_1_w: ggml::Tensor, ff_up_1_b: ggml::Tensor, ff_gate_1_w: ggml::Tensor, ff_gate_1_b: ggml::Tensor,
+    ff_down_1_w: ggml::Tensor, ff_down_1_b: ggml::Tensor,
+}
+var cohere_front = Lfm2aFront { .. };
+var cohere_layers: CohereLayer[>..] = [];
+var cohere_conv_kernel = 0;
 
 // The loaded mmproj's image_grid_pinpoints (width, height pairs: the sizes
 // llava-uhd slices an image to) and feature_layer (the layers whose outputs
@@ -216,6 +234,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "ultravox" { return Projector.Ultravox; }
     if name == "voxtral" { return Projector.Voxtral; }
     if name == "lfm2a" { return Projector.Lfm2a; }
+    if name == "cohere_asr_v2" { return Projector.CohereAsrV2; }
     return Projector.Unknown;
 }
 
@@ -601,7 +620,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a => true, _ => false };
+    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Lfm2a, CohereAsrV2 => true, _ => false };
     guard ported else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
@@ -618,6 +637,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
         Gemma4a => load_gemma4a(a),
         Qwen3a => load_qwen3a(a),
         Lfm2a => load_lfm2a(a),
+        CohereAsrV2 => load_cohere_asr_v2(a),
         _ => load_whisper(a),
     }
     // the graphs where v's run: its GPU with the CPU, or the CPU
@@ -759,6 +779,62 @@ fn load_lfm2a(a: Clip&) {
             ff_up_1_w: l("ffn_up_1", "weight"), ff_up_1_b: l("ffn_up_1", "bias"),
             ff_down_1_w: l("ffn_down_1", "weight"), ff_down_1_b: l("ffn_down_1", "bias"),
             ln_2_w: l("ln2", "weight"), ln_2_b: l("ln2", "bias"),
+        });
+    }
+}
+
+// Cohere Transcribe 2's encoder: NeMo's frontend with the file's window and
+// mel filters (mtmd_audio_preprocessor_parakeet), the subsampling (stride 8),
+// a conformer with rope and q, k norms, the final norm and the bridge to
+// the decoder's width.
+fn load_cohere_asr_v2(a: Clip&) {
+    guard key_u32(a, "clip.audio.subsampling_factor") == 8 else { abort("mmproj: unsupported subsampling factor"); }
+    cohere_conv_kernel = key_u32(a, "clip.audio.conv_kernel_size");
+    guard cohere_conv_kernel > 0 && cohere_conv_kernel % 2 == 1 else { abort("mmproj: conv kernel size must be odd"); }
+    a.audio_sample_rate = 16000;
+    a.audio_n_fft = 512;
+    a.audio_window_len = 400;
+    a.audio_hop_len = 160;
+    a.mel_natural_log = true;
+    a.mel_floor_add = true;
+    a.mel_floor = 5.960464477539063e-08;
+    fn t(name: const u8[:]) -> ggml::Tensor { get_tensor(a, name, true) }
+    cohere_front = Lfm2aFront {
+        conv0_w: t("a.conv1d.0.weight"), conv0_b: t("a.conv1d.0.bias"), conv2_w: t("a.conv1d.2.weight"), conv2_b: t("a.conv1d.2.bias"),
+        conv3_w: t("a.conv1d.3.weight"), conv3_b: t("a.conv1d.3.bias"), conv5_w: t("a.conv1d.5.weight"), conv5_b: t("a.conv1d.5.bias"),
+        conv6_w: t("a.conv1d.6.weight"), conv6_b: t("a.conv1d.6.bias"), out_w: t("a.pre_encode.out.weight"), out_b: t("a.pre_encode.out.bias"),
+    };
+    a.post_ln_w = t("a.post_ln.weight");
+    a.mm_fc_w = t("mm.a.fc.weight");
+    // the file's mel filters [n_mel, n_fft / 2 + 1] and window
+    let f = t("a.mel_filters");
+    cohere_mel_filters.clear();
+    cohere_mel_filters.resize(ggml::nelements(f), 0.0);
+    ggml::backend_get_f32(f, cohere_mel_filters, 0);
+    guard cohere_mel_filters.len == a.n_mel_bins * (a.audio_n_fft / 2 + 1) else { abort("mmproj: the mel filters' size"); }
+    let w = t("a.window");
+    cohere_window.clear();
+    cohere_window.resize(ggml::nelements(w), 0.0);
+    ggml::backend_get_f32(w, cohere_window, 0);
+    guard cohere_window.len == a.audio_window_len else { abort("mmproj: the window's size"); }
+    cohere_layers.clear();
+    for il in a.n_layer {
+        fn l(name: const u8[:], suffix: const u8[:]) -> ggml::Tensor { layer_tensor(a, il, name, suffix, true) }
+        cohere_layers.push(CohereLayer {
+            attn: ClipLayer { q_w: l("attn_q", "weight"), k_w: l("attn_k", "weight"), v_w: l("attn_v", "weight"),
+                              o_w: l("attn_out", "weight"), o_b: l("attn_out", "bias"), ln_1_w: l("ln1", "weight"),
+                              q_norm_w: l("attn_q_norm", "weight"), k_norm_w: l("attn_k_norm", "weight"), .. },
+            ff_norm_w: l("ffn_norm", "weight"), ff_up_w: l("ffn_up", "weight"), ff_up_b: l("ffn_up", "bias"),
+            ff_gate_w: l("ffn_gate", "weight"), ff_gate_b: l("ffn_gate", "bias"),
+            ff_down_w: l("ffn_down", "weight"), ff_down_b: l("ffn_down", "bias"),
+            norm_conv_w: l("norm_conv", "weight"),
+            conv_pw1_w: l("conv_pw1", "weight"), conv_pw1_b: l("conv_pw1", "bias"),
+            conv_dw_w: l("conv_dw", "weight"), conv_dw_b: l("conv_dw", "bias"),
+            conv_norm_w: l("conv_norm", "weight"), conv_norm_b: l("conv_norm", "bias"),
+            conv_pw2_w: l("conv_pw2", "weight"), conv_pw2_b: l("conv_pw2", "bias"),
+            ff_norm_1_w: l("ffn_norm_1", "weight"), ff_up_1_w: l("ffn_up_1", "weight"), ff_up_1_b: l("ffn_up_1", "bias"),
+            ff_gate_1_w: l("ffn_gate_1", "weight"), ff_gate_1_b: l("ffn_gate_1", "bias"),
+            ff_down_1_w: l("ffn_down_1", "weight"), ff_down_1_b: l("ffn_down_1", "bias"),
         });
     }
 }
@@ -909,7 +985,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Internvl => ggml::ne(c.mm_3_w, 1),
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
-        Qwen2a => ggml::ne(c.mm_fc_w, 1),
+        Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral => ggml::ne(c.mm_2_w, 1),
         Lfm2a => ggml::ne(c.pos_embd, 0),
@@ -1694,6 +1770,7 @@ fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
     if c.proj == Projector.Qwen3a { return qwen3a_tokens_for_frames(n_frames); }
     if c.proj == Projector.Lfm2a { return (((n_frames + 1) / 2 + 1) / 2 + 1) / 2; }
+    if c.proj == Projector.CohereAsrV2 { return (n_frames + 7) / 8; }
     var n = (n_frames + 1) / 2;
     if c.proj == Projector.Ultravox || c.proj == Projector.Voxtral {
         // the frames stacked: their number rounded up to the stack's (MTMD_ALIGN)
@@ -1843,6 +1920,7 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
             q.emb = emb;
         },
         Lfm2a => { q = build_lfm2a(g, c); },
+        CohereAsrV2 => { q = build_cohere_asr_v2(g, c); },
         _ => {
             let inp_raw, emb = build_whisper(g, c);
             q.inp_raw = inp_raw;
@@ -1859,6 +1937,12 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     ggml::backend_set_f32(q.inp_raw, mel);
     if c.proj == Projector.Gemma4a { gemma4a_inputs(c, n_frames, q); }
     if c.proj == Projector.Lfm2a { lfm2a_inputs(n_audio_tokens(c, n_frames), q); }
+    if c.proj == Projector.CohereAsrV2 {
+        // the positions 0.. of the rope
+        var pos: i32[>..] = [];
+        for i in ggml::ne(q.pos_emb, 0) { pos.push(i as i32); }
+        ggml::backend_set_i32(q.pos_emb, pos);
+    }
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
     guard status == 0 else { abort("mtmd: graph compute failed"); }
@@ -1985,6 +2069,86 @@ fn build_lfm2a(g: G&, c: Clip&) -> Gemma4aInputs {
     cur = ffn(cur, c.mm_1_w, c.mm_1_b, c.mm_3_w, c.mm_3_b, true);
     ggml::build_forward_expand(g.gf, cur);
     return Gemma4aInputs { inp_raw: inp, emb: cur, kq_mask: ggml::NONE, pos_emb: pos_emb };
+}
+
+// mtmd_graph_cohere_asr_v2: the mel [n_frames, n_mel] as an image through
+// the subsampling (a convolution, then two depthwise and pointwise ones,
+// stride 2, SiLU), flattened and projected; each block a half-step gated
+// FFN, the attention (q and k normed before NEOX rope), the convolution
+// module (GLU, the depthwise convolution through ssm_conv, the folded batch
+// norm, SiLU) and another half-step FFN; the final norm and the bridge to
+// the decoder. pos_emb holds the rope's positions (I32), an input.
+fn build_cohere_asr_v2(g: G&, c: Clip&) -> Gemma4aInputs {
+    let ctx = g.ctx;
+    let eps = c.eps;
+    let n_head = c.n_head;
+    let d_head = c.n_embd / n_head;
+    let dw_pad = (cohere_conv_kernel - 1) / 2;
+    let inp = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 1, 1);
+    ggml::set_input(inp);
+    let f = cohere_front;
+    var cur = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    cur = ggml::conv_2d(ctx, f.conv0_w, cur, 2, 2, 1, 1, 1, 1);
+    cur = ggml::silu(ctx, ggml::add(ctx, cur, f.conv0_b));
+    cur = ggml::conv_2d_dw_direct(ctx, f.conv2_w, cur, 2, 2, 1, 1, 1, 1);
+    cur = ggml::add(ctx, cur, f.conv2_b);
+    cur = ggml::conv_2d(ctx, f.conv3_w, cur, 1, 1, 0, 0, 1, 1);
+    cur = ggml::silu(ctx, ggml::add(ctx, cur, f.conv3_b));
+    cur = ggml::conv_2d_dw_direct(ctx, f.conv5_w, cur, 2, 2, 1, 1, 1, 1);
+    cur = ggml::add(ctx, cur, f.conv5_b);
+    cur = ggml::conv_2d(ctx, f.conv6_w, cur, 1, 1, 0, 0, 1, 1);
+    cur = ggml::silu(ctx, ggml::add(ctx, cur, f.conv6_b));
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 0, 2, 1, 3));
+    cur = ggml::reshape_2d(ctx, cur, ggml::ne(cur, 0) * ggml::ne(cur, 1), ggml::ne(cur, 2));
+    cur = ggml::add(ctx, mm(c, ctx, f.out_w, cur), f.out_b);
+    let n_pos = ggml::ne(cur, 1);
+    let pos = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos);
+    ggml::set_name(pos, "positions");
+    ggml::set_input(pos);
+    fn rms(x: ggml::Tensor, w: ggml::Tensor) -> ggml::Tensor { ggml::mul(ctx, ggml::rms_norm(ctx, x, eps), w) }
+    fn ffn(x: ggml::Tensor, up_w: ggml::Tensor, up_b: ggml::Tensor, gate_w: ggml::Tensor, gate_b: ggml::Tensor,
+           down_w: ggml::Tensor, down_b: ggml::Tensor) -> ggml::Tensor {
+        let up = ggml::add(ctx, mm(c, ctx, up_w, x), up_b);
+        let gate = ggml::add(ctx, mm(c, ctx, gate_w, x), gate_b);
+        return ggml::add(ctx, mm(c, ctx, down_w, ggml::swiglu_split(ctx, gate, up)), down_b);
+    }
+    for ly in cohere_layers {
+        var x = rms(cur, ly.ff_norm_w);
+        x = ffn(x, ly.ff_up_w, ly.ff_up_b, ly.ff_gate_w, ly.ff_gate_b, ly.ff_down_w, ly.ff_down_b);
+        cur = ggml::add(ctx, cur, ggml::scale(ctx, x, 0.5));
+        x = rms(cur, ly.attn.ln_1_w);
+        var q = ggml::reshape_3d(ctx, mm(c, ctx, ly.attn.q_w, x), d_head, n_head, n_pos);
+        var k = ggml::reshape_3d(ctx, mm(c, ctx, ly.attn.k_w, x), d_head, n_head, n_pos);
+        let v = ggml::reshape_3d(ctx, mm(c, ctx, ly.attn.v_w, x), d_head, n_head, n_pos);
+        q = rms(q, ly.attn.q_norm_w);
+        k = rms(k, ly.attn.k_norm_w);
+        q = ggml::rope_ext(ctx, q, pos, ggml::NONE, d_head as i32, ggml::ROPE_TYPE_NEOX, 0, 10000.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+        k = ggml::rope_ext(ctx, k, pos, ggml::NONE, d_head as i32, ggml::ROPE_TYPE_NEOX, 0, 10000.0, 1.0, 0.0, 1.0, 0.0, 0.0);
+        x = build_attn(g, c, ly.attn, q, k, v, 1.0 / sqrt(d_head as f32));
+        cur = ggml::add(ctx, cur, x);
+        // the convolution module
+        x = rms(cur, ly.norm_conv_w);
+        x = ggml::add(ctx, mm(c, ctx, ly.conv_pw1_w, x), ly.conv_pw1_b);
+        let d = ggml::ne(x, 0) / 2;
+        let val = ggml::view_2d(ctx, x, d, ggml::ne(x, 1), ggml::nb(x, 1), 0);
+        let gate = ggml::view_2d(ctx, x, d, ggml::ne(x, 1), ggml::nb(x, 1), d * ggml::nb(x, 0));
+        x = ggml::mul(ctx, val, ggml::sigmoid(ctx, gate));
+        x = ggml::cont(ctx, ggml::transpose(ctx, x));
+        x = ggml::pad_lr(ctx, x, dw_pad as i32, dw_pad as i32, 0, 0, 0, 0, 0, 0);
+        x = ggml::ssm_conv(ctx, x, ly.conv_dw_w);
+        x = ggml::add(ctx, x, ly.conv_dw_b);
+        x = ggml::add(ctx, ggml::mul(ctx, x, ly.conv_norm_w), ly.conv_norm_b);
+        x = ggml::silu(ctx, x);
+        x = ggml::add(ctx, mm(c, ctx, ly.conv_pw2_w, x), ly.conv_pw2_b);
+        cur = ggml::add(ctx, cur, x);
+        x = rms(cur, ly.ff_norm_1_w);
+        x = ffn(x, ly.ff_up_1_w, ly.ff_up_1_b, ly.ff_gate_1_w, ly.ff_gate_1_b, ly.ff_down_1_w, ly.ff_down_1_b);
+        cur = ggml::add(ctx, cur, ggml::scale(ctx, x, 0.5));
+    }
+    cur = rms(cur, c.post_ln_w);
+    cur = mm(c, ctx, c.mm_fc_w, cur);
+    ggml::build_forward_expand(g.gf, cur);
+    return Gemma4aInputs { inp_raw: inp, emb: cur, kq_mask: ggml::NONE, pos_emb: pos };
 }
 
 // The relative positions' sinusoids for n_out tokens (the subcontext's

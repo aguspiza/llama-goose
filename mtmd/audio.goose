@@ -2,7 +2,7 @@
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a and conformer preprocessors) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a, conformer and cohere_asr_v2 preprocessors, parakeet's log_mel) tools/mtmd/mtmd-audio.h
 // port-of: tools/mtmd/mtmd-helper.cpp (mtmd_helper_get_media_meta for audio)
 import std;
 import math;
@@ -504,6 +504,116 @@ fn lfm2a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) 
         start += n_chunk;
     }
     return true;
+}
+
+// Cohere Transcribe 2's tables, from its file: the window (window_len) and
+// the mel filters [n_mel, n_fft / 2 + 1] (mtmd_audio_preprocessor_parakeet)
+var cohere_window: f32[>..] = [];
+var cohere_mel_filters: f32[>..] = [];
+var cohere_sin: f32[>..] = [];
+var cohere_cos: f32[>..] = [];
+var cohere_hann: f32[>..] = [];
+
+let COHERE_CHUNK_SECONDS = 35;  // mtmd_graph_cohere_asr_v2::max_chunk_seconds
+
+// cohere_asr_v2_split (CohereAsrFeatureExtractor._split_audio_chunks_energy):
+// chunks of at most chunk_size samples, each cut at the quietest window of
+// win samples in its last search_size; their ends into ends
+fn cohere_split(samples: const f32[:], chunk_size: i64, search_size: i64, win: i64, ends: i64[>..]&) {
+    let n = samples.len;
+    var idx = 0;
+    while idx < n {
+        if idx + chunk_size >= n {
+            ends.push(n);
+            break;
+        }
+        let s0 = idx + chunk_size - search_size;
+        let s1 = idx + chunk_size;
+        var split = (s0 + s1) / 2;
+        if s1 - s0 > win {
+            var min_energy: f64 = 1.0 / 0.0;
+            var i = s0;
+            while i + win < s1 {
+                var energy: f64 = 0.0;
+                for j in win { energy += samples[i + j] as f64 * samples[i + j]; }
+                if energy < min_energy {
+                    min_energy = energy;
+                    split = i;
+                }
+                i += win;
+            }
+        }
+        split = max(idx + 1, min(split, n));
+        ends.push(split);
+        idx = split;
+    }
+}
+
+// mtmd_audio_preprocessor_cohere_asr_v2::process: the audio cut at quiet
+// points into chunks of at most 35 s (none under 30 s); each chunk's
+// samples with preemphasis (0.97, from the last one back), half a frame of
+// zeros at each end, its log-mel spectrogram (the file's window and filters,
+// the floor added before the natural log), its whole frames kept and each
+// mel normalized over them; a chunk of fewer than 2 frames is skipped. Each
+// [n_mel, frames], mel after mel, into out, its frames into lens; false
+// when no chunk is left.
+fn cohere_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    if cohere_sin.len == 0 {
+        fill_sin_cos_table(cohere_sin, cohere_cos, c.audio_n_fft);
+        // log_mel_spectrogram pads a shorter window to the frame, centered
+        cohere_hann.clear();
+        cohere_hann.resize(frame_size, 0.0);
+        let at = (frame_size - cohere_window.len) / 2;
+        for i in cohere_window.len { cohere_hann[at + i] = cohere_window[i]; }
+    }
+    let sr = c.audio_sample_rate;
+    let chunk_size = COHERE_CHUNK_SECONDS * sr;
+    let search_size = 5 * sr;
+    var ends: i64[>..] = [];
+    if samples.len <= chunk_size - search_size { ends.push(samples.len); } else { cohere_split(samples, chunk_size, search_size, sr / 10, ends); }
+    let hop = c.audio_hop_len;
+    let n_mel = c.n_mel_bins;
+    out.clear();
+    lens.clear();
+    var start = 0;
+    for end in ends {
+        let n_cur = end - start;
+        let n_frames = n_cur / hop;
+        if n_frames >= 2 {
+            var pre: f32[>..] = [];
+            pre.append(samples[start..end]);
+            var i = n_cur - 1;
+            while i > 0 {
+                pre[i] = pre[i] - 0.97 * pre[i - 1];
+                i--;
+            }
+            let half = frame_size / 2;
+            var padded: f32[>..] = [];
+            padded.resize(n_cur + 2 * half, 0.0);
+            for j in n_cur { padded[half + j] = pre[j]; }
+            let n_len = (padded.len - frame_size) / hop + 1;
+            var full: f32[>..] = [];
+            full.resize(n_mel * n_len, 0.0);
+            log_mel(c, padded, cohere_hann, n_len, cohere_sin, cohere_cos, cohere_mel_filters, full);
+            for m in n_mel {
+                let row = m * n_len;
+                var sum: f64 = 0.0;
+                for t in n_frames { sum += full[row + t] as f64; }
+                let mean = sum / n_frames as f64;
+                var sq: f64 = 0.0;
+                for t in n_frames {
+                    let d = full[row + t] as f64 - mean;
+                    sq += d * d;
+                }
+                let denom = sqrt(sq / (n_frames - 1) as f64) + 1e-5;
+                for t in n_frames { out.push(((full[row + t] as f64 - mean) / denom) as f32); }
+            }
+            lens.push(n_frames);
+        }
+        start = end;
+    }
+    return lens.len > 0;
 }
 
 // Gemma 4's tables: a periodic Hann window of window_len in an FFT of n_fft,

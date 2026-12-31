@@ -136,14 +136,15 @@ fn add_audio(samples: const f32[:]) -> bool {
         Gemma4a => gemma4a_mels(aclip, samples, mels, lens),
         Qwen3a => qwen3a_mels(aclip, samples, mels, lens),
         Lfm2a => lfm2a_mels(aclip, samples, mels, lens),
+        CohereAsrV2 => cohere_mels(aclip, samples, mels, lens),
         _ => whisper_mels(aclip, samples, mels, lens),
     };
     if !ok {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Lfm2a => "", _ => "<|audio_bos|>" };
-    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Lfm2a => "", _ => "<|audio_eos|>" };
+    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Lfm2a, CohereAsrV2 => "", _ => "<|audio_bos|>" };
+    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Lfm2a, CohereAsrV2 => "", _ => "<|audio_eos|>" };
     if beg.len > 0 { add_text(beg, true); }
     var at = 0;
     for nx in lens {
@@ -295,6 +296,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
     add_token(lookup_token("<fake_token_around_image>"));
 }
 
+// The text model's decoder start token when it is an encoder-decoder one
+// (llama_model_decoder_start_token, -1 for none), set by the program.
+var enc_dec = false;
+var decoder_start: i32 = -1;
+fn set_encoder_decoder(start: i32) {
+    enc_dec = true;
+    decoder_start = start;
+}
+
 // The chunks of text, whose markers stand for images, in order (mtmd_tokenize);
 // add_special: the vocabulary's BOS first (and its EOS last). false when the
 // markers are not as many as the images.
@@ -328,22 +338,28 @@ fn tokenize(c: Clip&, text: const u8[:], add_special: bool, marker: const u8[:] 
         i++;
     }
     guard i_img == bitmaps.len else { return markers_mismatch(text, marker); }
-    if add_special && vocab::add_bos {
-        if chunks.len > 0 && chunks[0].kind == ChunkKind.Text {
+    // an encoder-decoder model starts the decoder with its decoder start
+    // token instead of BOS; its media go to the encoder, so the token goes to
+    // the first text chunk after them
+    let tok_first = if enc_dec { decoder_start } else if vocab::add_bos { vocab::special_bos_id } else { -1 };
+    if add_special && tok_first >= 0 {
+        var i_first = 0;
+        while enc_dec && i_first < chunks.len && chunks[i_first].kind != ChunkKind.Text { i_first++; }
+        if i_first < chunks.len && chunks[i_first].kind == ChunkKind.Text {
             var toks: i32[>..] = [];
-            toks.push(vocab::special_bos_id);
-            toks.append(chunk_text(chunks[0]));
-            // the first chunk's tokens rewritten with BOS first, at the end of the list
-            chunks[0].at = chunk_tokens.len;
-            chunks[0].n = toks.len;
+            toks.push(tok_first);
+            toks.append(chunk_text(chunks[i_first]));
+            // the chunk's tokens rewritten with the token first, at the end of the list
+            chunks[i_first].at = chunk_tokens.len;
+            chunks[i_first].n = toks.len;
             chunk_tokens.append(toks);
         } else {
             let at = chunk_tokens.len;
-            chunk_tokens.push(vocab::special_bos_id);
+            chunk_tokens.push(tok_first);
             chunks.push(Chunk { kind: ChunkKind.Text, at: 0, n: 0, nx: 0, ny: 0, media: -1 });
             var j = chunks.len - 1;
-            while j > 0 { chunks[j] = chunks[j - 1]; j--; }
-            chunks[0] = Chunk { kind: ChunkKind.Text, at: at, n: 1, nx: 0, ny: 0, media: -1 };
+            while j > i_first { chunks[j] = chunks[j - 1]; j--; }
+            chunks[i_first] = Chunk { kind: ChunkKind.Text, at: at, n: 1, nx: 0, ny: 0, media: -1 };
         }
     }
     if add_special && vocab::add_eos { add_token(vocab::special_eos_id); }

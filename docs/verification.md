@@ -2645,6 +2645,35 @@ sample, 16 s, 30 s and 1599 samples, and the 45 s, 30 s WAVs; 100 samples
 and 5 ms fail as in llama.cpp (`audio too short for per-feature
 normalization (n=0)`).
 
+Cohere Transcribe 2 (`cohere_asr_v2`): an encoder-decoder model. Its
+audio encoder is mtmd's: the audio cut at its quietest 100 ms in the last
+5 s of each 35 s (none under 30 s), each chunk with preemphasis (from the
+last sample back), half a frame of zeros at each end, the log-mel with the
+file's window and mel filters (the floor added before the natural log),
+its whole frames normalized per mel; the subsampling (stride 8, SiLU), a
+conformer whose attention norms q and k before NEOX rope, the convolution
+module through `ssm_conv`, the final norm and the bridge to the decoder's
+width. The decoder (`src/models/cohere-asr-v2.cpp`): self-attention with q
+and k normed and roped, a cross attention without GQA over what
+`llama_encode` kept, a gated FFN, the output tied to the embeddings. Its
+encoder graph copies its input, so `llama_encode` of embeddings keeps them
+as they are, of tokens their embedding rows. mtmd puts the decoder start
+token, not BOS, on the first text chunk after the media. `mtmd_cli`
+encodes a media chunk for the cross attention (no decoder position) and,
+with several, answers each on its own (memory and sampler reset), as
+`llama-mtmd-cli`; the server encodes it and counts its positions (as
+llama-server's `pos_next`), never reuses the prompt cache of an
+encoder-decoder model (T5's neither, as llama-server's `!is_enc_dec`), and refuses more than one media chunk (`this
+encoder-decoder model takes a single media chunk`). With
+cohere-transcribe-2.0-nano (Q8_0, its mmproj Q8_0): `llama-simple`'s three
+prompts byte for byte; `llama-mtmd-cli --jinja` the same text for 13
+inputs (the mp3, its threads, `-t 4`, `-fa off`, the 16 kHz WAVs whole and
+cut, 1599 samples, the 45 s, 30 s WAVs, 35 s and 70 s of speech, cut and
+answered chunk by chunk; 100 samples and 5 ms fail alike); the server's
+transcriptions (the preset's `<|verbatim|><|xx|>`, `language`, `prompt`,
+streamed, `max_tokens`, `temperature`, errors) 12 of 12, and the 70 s
+audio's 400.
+
 The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
 `multipart/form-data` body is read as cpp-httplib reads it (the boundary,
 the parts' headers and `Content-Disposition` parameters, `filename*`, the

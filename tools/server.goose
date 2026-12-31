@@ -332,6 +332,12 @@ fn add_file(data: const u8[:], kind: ErrorKind = ErrorKind.InvalidRequest) {
 // process_mtmd_prompt: the prompt's text, with its markers, into tokens and images.
 fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: ErrorKind = ErrorKind.InvalidRequest) {
     if !mtmd::tokenize(clip, text, true, marker) { fail(kind, "Failed to tokenize prompt"); }
+    if model::has_encoder(m) {
+        // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
+        var n_media = 0;
+        for k in mtmd::chunks { if k.kind != mtmd::ChunkKind.Text { n_media++; } }
+        if n_media > 1 { fail(ErrorKind.InvalidRequest, "this encoder-decoder model takes a single media chunk, the audio may be too long"); }
+    }
     tokens_of_chunks(out);
 }
 
@@ -3858,10 +3864,12 @@ fn reuse_chunks(s: i64, prompt: const i32[:], n_past0: i64) -> i64 {
 fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
     // the cache: the common prefix kept, at least one token to evaluate
     var n_past = 0;
-    if t_cache_prompt { n_past = common_prefix(s, prompt); }
+    // an encoder-decoder model's cache is never reused: its cross attention reads the last encode
+    let reuse = t_cache_prompt && !model::has_encoder(m);
+    if reuse { n_past = common_prefix(s, prompt); }
     // an aLoRA's: the cache kept up to the start of its invocation
-    if t_cache_prompt && slots[s].alora_start > 0 { n_past = min(n_past, slots[s].alora_start - 1); }
-    if t_cache_prompt { n_past = reuse_chunks(s, prompt, n_past); }
+    if reuse && slots[s].alora_start > 0 { n_past = min(n_past, slots[s].alora_start - 1); }
+    if reuse { n_past = reuse_chunks(s, prompt, n_past); }
     // server_prompt::get_reuse: the cache is of use when it starts before the window of the
     // first token to evaluate (a SWA model), or before that token (others); else the newest
     // checkpoint that does, from which the prompt is evaluated
@@ -4076,8 +4084,19 @@ fn step() {
                 }
                 var media_logits: f32[>..] = [];   // the chunk's last row's, which the next batch replaces
                 t_decode_start = now_us();
-                context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, md.audio || !mtmd::use_non_causal(clip), planes);
-                draft_decode_media(s, embd_of(md), mpos);
+                if model::has_encoder(m) {
+                    // encoder-decoder (mtmd_helper_decode_image_chunk): the embeddings go to the cross
+                    // attention; the slot's positions still count the chunk's, as llama-server's pos_next does
+                    if !context::encode_embd(c, m, embd_of(md), md.n) {
+                        load(s);
+                        send_error(ErrorKind.Server, "failed to process mtmd chunk");
+                        finish(s);
+                        break;
+                    }
+                } else {
+                    context::decode_embd(c, m, embd_of(md), mpos, s, media_logits, c.n_ubatch, md.audio || !mtmd::use_non_causal(clip), planes);
+                    draft_decode_media(s, embd_of(md), mpos);
+                }
                 media_embd.free_slice(embd_of(md));
                 medias[j].embd_len = 0;
                 slots[s].n_kv += md.n;
@@ -9751,6 +9770,7 @@ fn load_target(resume: bool) {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
         mtmd::set_text_rope(m.hp.rope_type);
+        if model::has_encoder(m) { mtmd::set_encoder_decoder(model::decoder_start_token(m)); }
         if mtmd::load_audio_encoder(clip) {
             write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
         }

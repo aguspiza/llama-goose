@@ -47,7 +47,6 @@ tools/tuning/main.cpp                  not needed: the Metal backend's kernel tu
 # architectures not ported yet (README.md: Architectures)
 src/models/clef-omni.cpp            not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/clef2.cpp                not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
-src/models/cohere-asr-v2.cpp        not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/nemochonk.cpp            not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
 src/models/chameleon.cpp             not ported yet
 src/models/clef.cpp                  not ported: no tiny model of test-llama-archs, and the real models are too large and slow for the machines and GitHub runners that compare
@@ -74,7 +73,6 @@ src/models/vllm-decision2.cpp        not ported yet
 src/models/wavtokenizer-dec.cpp      not ported yet
 
 # vision and audio encoders not ported yet
-tools/mtmd/models/cohere-asr-v2.cpp     not ported yet
 tools/mtmd/models/fish-rt-a.cpp         not ported yet
 tools/mtmd/models/hy-v4.cpp             not ported yet
 tools/mtmd/models/reverb.cpp            not ported yet
