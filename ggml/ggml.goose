@@ -174,6 +174,8 @@ extern fn pad_lr(ctx: Ctx, a: Tensor, lp0: i32, rp0: i32, lp1: i32, rp1: i32, lp
 extern fn interpolate(ctx: Ctx, a: Tensor, ne0: i64, ne1: i64, ne2: i64, ne3: i64, mode: u32) -> Tensor = "ggml_interpolate";
 extern fn concat(ctx: Ctx, a: Tensor, b: Tensor, dim: i32) -> Tensor = "ggml_concat";
 extern fn conv_2d_dw_direct(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32) -> Tensor = "ggml_conv_2d_dw_direct";
+extern fn conv_2d_direct(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32) -> Tensor = "ggml_conv_2d_direct";
+extern fn roll(ctx: Ctx, a: Tensor, shift0: i32, shift1: i32, shift2: i32, shift3: i32) -> Tensor = "ggml_roll";
 extern fn cpy(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_cpy";
 extern fn ssm_conv(ctx: Ctx, sx: Tensor, c: Tensor) -> Tensor = "ggml_ssm_conv";
 extern fn im2col(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32,

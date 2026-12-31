@@ -2,7 +2,7 @@
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a and qwen3a preprocessors) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a and conformer preprocessors) tools/mtmd/mtmd-audio.h
 // port-of: tools/mtmd/mtmd-helper.cpp (mtmd_helper_get_media_meta for audio)
 import std;
 import math;
@@ -413,6 +413,95 @@ fn qwen3a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&)
         for m in n_mel { out.append(full[m * n_len + off..m * n_len + off + win]); }
         lens.push(win);
         off += QWEN3A_WINDOW;
+    }
+    return true;
+}
+
+// LFM2-Audio's tables (mtmd_audio_preprocessor_conformer::initialize):
+// NeMo's symmetric Hann window, centered in the FFT's frame with zeros
+// around it (log_mel_spectrogram pads it); Slaney's mel filters
+var lfm2a_sin: f32[>..] = [];
+var lfm2a_cos: f32[>..] = [];
+var lfm2a_hann: f32[>..] = [];
+var lfm2a_filters: f32[>..] = [];
+
+let LFM2A_CHUNK_SECONDS = 30;   // mtmd_graph_conformer::max_chunk_seconds
+
+// mtmd_audio_even_chunk_len: the length of n_samples cut into equal chunks
+// of at most max_samples, so that no chunk is a short tail
+fn even_chunk_len(n_samples: i64, max_samples: i64) -> i64 {
+    guard max_samples > 0 && n_samples > max_samples else { return n_samples; }
+    let n_chunks = (n_samples + max_samples - 1) / max_samples;
+    return (n_samples + n_chunks - 1) / n_chunks;
+}
+
+// mtmd_audio_preprocessor_conformer::process: the audio cut into even
+// chunks of at most 30 s, each on its own: half a frame of zeros at each
+// end, preemphasis (0.97), its log-mel spectrogram (the floor added before
+// the natural log), each mel normalized over the chunk's whole frames
+// (mean, unbiased deviation plus 1e-5), the frames after them zero; each
+// [n_mel, frames], mel after mel, into out, its frames into lens. false if
+// the audio is empty or a chunk too short to normalize.
+fn lfm2a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples.len > 0 else { return false; }
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    if lfm2a_filters.len == 0 {
+        fill_sin_cos_table(lfm2a_sin, lfm2a_cos, c.audio_n_fft);
+        var w: f32[>..] = [];
+        fill_hann_window(w, c.audio_window_len, false);
+        lfm2a_hann.clear();
+        lfm2a_hann.resize(frame_size, 0.0);
+        let at = (frame_size - c.audio_window_len) / 2;
+        for i in w.len { lfm2a_hann[at + i] = w[i]; }
+        fill_mel_filterbank(lfm2a_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+    }
+    let hop = c.audio_hop_len;
+    let n_mel = c.n_mel_bins;
+    let n_chunk = even_chunk_len(samples.len, LFM2A_CHUNK_SECONDS * c.audio_sample_rate);
+    out.clear();
+    lens.clear();
+    var start = 0;
+    while start < samples.len {
+        let len = min(n_chunk, samples.len - start);
+        let half = frame_size / 2;
+        var padded: f32[>..] = [];
+        padded.resize(len + 2 * half, 0.0);
+        for i in len { padded[half + i] = samples[start + i]; }
+        var prev = padded[half];
+        var i = half + 1;
+        while i + half < padded.len {
+            let cur = padded[i];
+            padded[i] = cur - 0.97 * prev;
+            prev = cur;
+            i++;
+        }
+        let n_len = (padded.len - frame_size) / hop + 1;
+        var full: f32[>..] = [];
+        full.resize(n_mel * n_len, 0.0);
+        log_mel(c, padded, lfm2a_hann, n_len, lfm2a_sin, lfm2a_cos, lfm2a_filters, full);
+        let n_eff = len / hop;
+        if n_eff <= 1 {
+            write_stderr(str("log_mel_spectrogram: audio too short for per-feature normalization (n=", n_eff, ")\n"));
+            return false;
+        }
+        for m in n_mel {
+            let row = m * n_len;
+            var mean: f64 = 0.0;
+            for j in n_eff { mean += full[row + j] as f64; }
+            mean /= n_eff as f64;
+            var v: f64 = 0.0;
+            for j in n_eff {
+                let d = full[row + j] as f64 - mean;
+                v += d * d;
+            }
+            v /= (n_eff - 1) as f64;
+            let mstd = sqrt(v) + 1e-5;
+            for j in n_eff { full[row + j] = ((full[row + j] as f64 - mean) / mstd) as f32; }
+            for j in n_eff..n_len { full[row + j] = 0.0; }
+        }
+        out.append(full);
+        lens.push(n_len);
+        start += n_chunk;
     }
     return true;
 }

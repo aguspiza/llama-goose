@@ -81,7 +81,6 @@ tools/mtmd/models/reverb.cpp            not ported yet
 tools/mtmd/models/chatterbox-gen.cpp not ported yet
 tools/mtmd/models/chatterbox-spkenc.cpp not ported yet
 tools/mtmd/models/cogvlm.cpp         not ported yet
-tools/mtmd/models/conformer.cpp      not ported yet
 tools/mtmd/models/deepseek4v.cpp     not ported yet
 tools/mtmd/models/deepseekocr.cpp    not ported yet
 tools/mtmd/models/deepseekocr2.cpp   not ported yet

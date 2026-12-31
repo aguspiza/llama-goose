@@ -2627,6 +2627,24 @@ llama.cpp as a test (reverted after), the text was the same for the mp3
 (default threads and `-t 4`), the 8 s cut and the 45 s WAV. The check of
 the tokens out of the graph (the subcontext's) is kept.
 
+LFM2-Audio's encoder (`lfm2a`, NeMo's FastConformer): the audio cut into
+even chunks of at most 30 s (`mtmd_audio_even_chunk_len`), each with half
+a frame of zeros at each end, preemphasis (0.97), a 25 ms symmetric Hann
+window centered in a 512 FFT, the natural log of the mel power plus its
+floor (`scale_bias`, not a clamp), each mel normalized over the chunk's
+whole frames; no marker around the audio. The graph: the mel as an image
+through a convolution and two depthwise and pointwise ones (stride 2 each,
+ReLU), flattened and projected; 17 blocks of a half-step FFN, the
+attention with Transformer-XL's relative positions (the sinusoids an
+input, `pos_bias_u`/`pos_bias_v`, the shifted scores), the convolution
+module (GLU, the depthwise convolution through `ssm_conv`, SiLU), a
+half-step FFN and a norm; the adapter. With LFM2-Audio 1.5B (Q8_0, its
+mmproj Q8_0) the same text as `llama-mtmd-cli` for 13 inputs: the mp3 (its
+threads, `-t 4`, `-fa off`), the 16 kHz WAVs whole, cut at 8 s, 8 s and one
+sample, 16 s, 30 s and 1599 samples, and the 45 s, 30 s WAVs; 100 samples
+and 5 ms fail as in llama.cpp (`audio too short for per-feature
+normalization (n=0)`).
+
 The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
 `multipart/form-data` body is read as cpp-httplib reads it (the boundary,
 the parts' headers and `Content-Disposition` parameters, `filename*`, the
