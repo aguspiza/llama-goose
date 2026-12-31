@@ -385,3 +385,266 @@ fn next_event(payload: u8[>..]&, timeout_ms: i64) -> i64 {
         if cbody.len == before { return 0; }
     }
 }
+
+//
+// multipart/form-data, as cpp-httplib's FormDataParser reads it (its
+// is_multipart_form_data, parse_multipart_boundary, the parser's states and
+// the Content-Disposition parameters): each part's name and filename in
+// form_text, its content in form_body (the body as it came)
+//
+
+var form_body: u8[>..] = [];
+var form_text: u8[>..] = [];
+// for each part: where its name and filename are in form_text, and its
+// content in form_body, each as start and length
+var form_spans: i64[>..] = [];
+let FORM_STRIDE = 6;
+let FORM_HEADER_MAX_LENGTH = 8192;     // CPPHTTPLIB_HEADER_MAX_LENGTH
+let FORM_HEADER_MAX_COUNT = 100;       // CPPHTTPLIB_HEADER_MAX_COUNT
+let FORM_MAX_PARTS = 1024;             // CPPHTTPLIB_MULTIPART_FORM_DATA_FILE_MAX_COUNT
+
+fn form_n() -> i64 { form_spans.len / FORM_STRIDE }
+fn form_str(i: i64, k: i64) -> const u8[:] {
+    let at = form_spans[FORM_STRIDE * i + 2 * k];
+    return form_text[at..at + form_spans[FORM_STRIDE * i + 2 * k + 1]];
+}
+fn form_name(i: i64) -> const u8[:] { form_str(i, 0) }
+fn form_filename(i: i64) -> const u8[:] { form_str(i, 1) }
+fn form_content(i: i64) -> const u8[:] {
+    let at = form_spans[FORM_STRIDE * i + 4];
+    return form_body[at..at + form_spans[FORM_STRIDE * i + 5]];
+}
+
+fn is_space_or_tab(c: u8) -> bool { c == ' ' || c == '\t' }
+
+fn trim_st(s: const u8[:]) -> const u8[:] {
+    var b = 0;
+    var e = s.len;
+    while b < e && is_space_or_tab(s[b]) { b++; }
+    while e > b && is_space_or_tab(s[e - 1]) { e--; }
+    return s[b..e];
+}
+
+fn starts_with_ci(s: const u8[:], at: i64, prefix: const u8[:]) -> bool {
+    guard s.len >= at + prefix.len else { return false; }
+    return same_name(s[at..at + prefix.len], prefix);
+}
+
+// unquote_param: the quotes taken off, \" and \\ unescaped
+fn unquote_param(s: const u8[:], out: u8[>..]&) {
+    guard s.len >= 2 && s[0] == '"' && s[s.len - 1] == '"' else { out.append(s); return; }
+    var i = 1;
+    while i + 1 < s.len {
+        if s[i] == '\\' && i + 2 < s.len && (s[i + 1] == '"' || s[i + 1] == '\\') { i++; }
+        out.push(s[i]);
+        i++;
+    }
+}
+
+// split_unquoted on ';': each piece trimmed, the empty ones left out, a ';'
+// inside quotes no delimiter; as start and length pairs into out
+fn split_params(s: const u8[:], out: i64[>..]&) {
+    var beg = 0;
+    var in_quotes = false;
+    fn piece(e: i64) {
+        var b = beg;
+        var x = e;
+        while b < x && is_space_or_tab(s[b]) { b++; }
+        while x > b && is_space_or_tab(s[x - 1]) { x--; }
+        if b < x { out.push(b); out.push(x - b); }
+    }
+    var i = 0;
+    while i < s.len {
+        if in_quotes && s[i] == '\\' && i + 1 < s.len { i++; }
+        else if s[i] == '"' { in_quotes = !in_quotes; }
+        else if s[i] == ';' && !in_quotes { piece(i); beg = i + 1; }
+        i++;
+    }
+    if i > 0 { piece(i); }
+}
+
+// The value of the parameter key (lower case) of a header's parameters, the
+// first one given: false if there is none. disposition: as
+// parse_disposition_params (a repeated piece skipped, the key's quotes taken
+// off), else as extract_media_type.
+fn param_of(params: const u8[:], key: const u8[:], disposition: bool, out: u8[>..]&) -> bool {
+    var pieces: i64[>..] = [];
+    split_params(params, pieces);
+    var seen: u8[>..] = [];             // the pieces seen, each ended by a NUL (a repeated one is skipped)
+    var k = 0;
+    while k < pieces.len {
+        let p = params[pieces[k]..pieces[k] + pieces[k + 1]];
+        k += 2;
+        if disposition {
+            var dup = false;
+            var at = 0;
+            while at < seen.len {
+                var e = at;
+                while seen[e] != 0 { e++; }
+                if seen[at..e] == p { dup = true; }
+                at = e + 1;
+            }
+            if dup { continue; }
+            seen.append(p);
+            seen.push(0);
+        }
+        let eq = find(p, "=");
+        var name = trim_st(if eq >= 0 { p[..eq] } else { p });
+        let val = trim_st(if eq >= 0 { p[eq + 1..] } else { "" });
+        if disposition && name.len >= 2 && name[0] == '"' && name[name.len - 1] == '"' { name = name[1..name.len - 1]; }
+        guard name.len > 0 && same_name(name, key) else { continue; }
+        unquote_param(val, out);
+        return true;
+    }
+    return false;
+}
+
+// extract_media_type: the type before the parameters, trimmed
+fn media_type(content_type: const u8[:]) -> const u8[:] {
+    let semi = find(content_type, ";");
+    return trim_st(if semi >= 0 { content_type[..semi] } else { content_type });
+}
+
+fn is_multipart_form_data() -> bool { same_name(media_type(header("Content-Type")), "multipart/form-data") }
+
+fn is_token_char(c: u8) -> bool {
+    if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return true; }
+    for x in "!#$%&'*+-.^_`|~" { if x == c { return true; } }
+    return false;
+}
+
+fn is_field_vchar(c: u8) -> bool { (c >= 33 && c <= 126) || c >= 128 }
+
+// parse_header's checks: a token, ':', a value of visible characters, spaces and tabs inside
+fn header_ok(line: const u8[:]) -> bool {
+    var end = line.len;
+    while end > 0 && is_space_or_tab(line[end - 1]) { end--; }
+    let colon = find(line[..end], ":");
+    guard colon > 0 else { return false; }
+    for c in line[..colon] { guard is_token_char(c) else { return false; } }
+    var p = colon + 1;
+    while p < end && is_space_or_tab(line[p]) { p++; }
+    let v = line[p..end];
+    guard v.len > 0 else { return true; }
+    guard is_field_vchar(v[0]) && is_field_vchar(v[v.len - 1]) else { return false; }
+    for c in v { guard c == ' ' || c == '\t' || is_field_vchar(c) else { return false; } }
+    return true;
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0'; }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10; }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10; }
+    return -1;
+}
+
+// from_hex_to_i: cnt hex digits at s[i], -1 if they are not
+fn hex_at(s: const u8[:], i: i64, cnt: i64) -> i64 {
+    guard i < s.len else { return -1; }
+    var v = 0;
+    for k in cnt {
+        guard i + k < s.len else { return -1; }
+        let d = hex_val(s[i + k]);
+        guard d >= 0 else { return -1; }
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+// decode_path_component: %XX and %uXXXX undone
+fn decode_path_component(s: const u8[:], out: u8[>..]&) {
+    var i = 0;
+    while i < s.len {
+        if s[i] == '%' && i + 1 < s.len {
+            if s[i + 1] == 'u' {
+                let v = hex_at(s, i + 2, 4);
+                if v >= 0 && (v < 0xD800 || v >= 0xE000) {
+                    if v < 0x80 { out.push(v as u8); }
+                    else if v < 0x800 { out.push((0xC0 | (v >> 6)) as u8); out.push((0x80 | (v & 0x3F)) as u8); }
+                    else { out.push((0xE0 | (v >> 12)) as u8); out.push((0x80 | ((v >> 6) & 0x3F)) as u8); out.push((0x80 | (v & 0x3F)) as u8); }
+                    i += 6;
+                    continue;
+                }
+            } else {
+                let v = hex_at(s, i + 1, 2);
+                if v >= 0 { out.push(v as u8); i += 3; continue; }
+            }
+        }
+        out.push(s[i]);
+        i++;
+    }
+}
+
+// The body's parts into form_body, form_text and form_spans: false when
+// it is no valid multipart/form-data (a 400).
+fn parse_form() -> bool {
+    form_body.clear();
+    form_body.append(body);
+    form_text.clear();
+    form_spans.clear();
+    let ct = header("Content-Type");
+    let semi = find(ct, ";");
+    var boundary: u8[>..] = [];
+    guard semi >= 0 && param_of(ct[semi + 1..], "boundary", false, boundary) else { return false; }
+    guard boundary.len > 0 && boundary.len <= 70 else { return false; }
+    let b = form_body[..];
+    let first = find(b, str("--", boundary, "\r\n"));
+    guard first >= 0 else { return false; }
+    let delim = str("\r\n--", boundary);
+    var pos = first + boundary.len + 4;
+    loop {
+        // the part's headers
+        var name: u8[>..] = [];
+        var filename: u8[>..] = [];
+        var count = 0;
+        loop {
+            let nl = find(b[pos..], "\r\n");
+            guard nl >= 0 && nl <= FORM_HEADER_MAX_LENGTH else { return false; }
+            if nl == 0 { pos += 2; break; }
+            guard count < FORM_HEADER_MAX_COUNT else { return false; }
+            count++;
+            let line = b[pos..pos + nl];
+            guard header_ok(line) else { return false; }
+            if starts_with_ci(line, 0, "Content-Disposition:") {
+                var p = 20;
+                while p < line.len && is_space_or_tab(line[p]) { p++; }
+                if starts_with_ci(line, p, "form-data;") {
+                    p += 10;
+                    while p < line.len && is_space_or_tab(line[p]) { p++; }
+                    let params = line[p..];
+                    name.clear();
+                    guard param_of(params, "name", true, name) else { return false; }
+                    var f: u8[>..] = [];
+                    if param_of(params, "filename", true, f) { filename.clear(); filename.append(f); }
+                    var fs: u8[>..] = [];
+                    if param_of(params, "filename*", true, fs) {
+                        // RFC 8187: UTF-8'[language]'value-chars
+                        let q = if starts_with_ci(fs, 0, "UTF-8'") { find(fs[6..], "'") } else { -1 };
+                        guard q >= 0 && 6 + q + 1 < fs.len else { return false; }
+                        filename.clear();
+                        decode_path_component(fs[6 + q + 1..], filename);
+                    }
+                }
+            }
+            pos += nl + 2;
+        }
+        guard form_n() < FORM_MAX_PARTS else { return false; }
+        // its content, up to the next delimiter
+        let end = find(b[pos..], delim);
+        guard end >= 0 else { return false; }
+        fn add(s: const u8[:]) {
+            form_spans.push(form_text.len);
+            form_spans.push(s.len);
+            form_text.append(s);
+        }
+        add(name);
+        add(filename);
+        form_spans.push(pos);
+        form_spans.push(end);
+        pos += end + delim.len;
+        guard pos + 2 <= b.len else { return false; }
+        if b[pos..pos + 2] == "--" { return true; }
+        guard b[pos..pos + 2] == "\r\n" else { return false; }
+        pos += 2;
+    }
+}

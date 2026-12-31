@@ -217,6 +217,22 @@ fn utf8_len(s: const u8[:], i: i64) -> i64 {
     return n;
 }
 
+// The message nlohmann's strict dump throws for s (type_error 316), or ""
+// when s is valid UTF-8.
+fn utf8_error(s: const u8[:]) -> u8[>..] {
+    fn hex(b: u8) -> u8[>..] { str("0x", "0123456789ABCDEF"[b >> 4 .. (b >> 4) + 1], "0123456789ABCDEF"[b & 15 .. (b & 15) + 1]) }
+    var i = 0;
+    while i < s.len {
+        guard s[i] >= 0x80 else { i++; continue; }
+        let n = utf8_len(s, i);
+        if n > 0 { i += n; continue; }
+        let bad = i + max(0, -n);
+        if bad >= s.len { return str("[json.exception.type_error.316] incomplete UTF-8 string; last byte: ", hex(s[s.len - 1])); }
+        return str("[json.exception.type_error.316] invalid UTF-8 byte at index ", bad, ": ", hex(s[bad]));
+    }
+    return str("");
+}
+
 fn put_int(out: u8[>..]&, v: i64) { format(out, v); }
 fn put_bool(out: u8[>..]&, b: bool) { out.append(if b { "true" } else { "false" }); }
 

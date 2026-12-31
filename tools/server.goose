@@ -74,7 +74,7 @@ import proc from "./proc";
 let BUILD_INFO = "b0-goose";
 
 // task_response_type
-enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp, OaiEmbd }
+enum ResponseKind { None, OaiCmpl, OaiChat, Anthropic, OaiResp, OaiEmbd, OaiAsr }
 
 // server_task_type, of the tasks the port serves: only slots of one kind share a batch (can_batch_with)
 enum TaskKind { Completion, Infill, Embedding, Rerank }
@@ -138,6 +138,9 @@ fn mm_vision() -> bool { mm && clip.proj != mtmd::Projector.Unknown }
 var clip = mtmd::Clip { .. };
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
 var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
+// a transcription's (allow_media_marker_parts): a media_marker part stands for its form's file, the part form_file_at
+var marker_parts = false;
+var form_file_at = -1;
 var slot_save_path: u8[>..] = [];       // --slot-save-path, ending with a separator: where slots are saved
 var media_path: u8[>..] = [];           // --media-path, ending with a separator: where file:// URLs are
 
@@ -1510,8 +1513,12 @@ fn chat_prompt(body: i64, prompt: u8[>..]&) {
                     let part = jdoc::at(content, p);
                     let ty = jdoc::get_str(part, "type", "");
                     guard jdoc::contains(part, "type") else { fail(ErrorKind.InvalidRequest, "Missing content part type"); }
-                    if ty == "text" || ty == "media_marker" {
+                    if ty == "text" {
                         parts.push(PartRaw { kind: keep(ty), text: keep(jdoc::get_str(part, "text", "")), name: Span { at: 0, len: 0 } });
+                    } else if ty == "media_marker" && marker_parts {
+                        // the caller's file, loaded here, the request's marker in its place
+                        add_file(net::form_content(form_file_at));
+                        parts.push(PartRaw { kind: keep("media_marker"), text: keep(chat_marker), name: Span { at: 0, len: 0 } });
                     } else if ty == "tool_reference" {
                         parts.push(PartRaw { kind: keep(ty), text: Span { at: 0, len: 0 }, name: keep(jdoc::get_str(part, "name", "")) });
                     } else if load_media_part(part, ty, ErrorKind.InvalidRequest) {
@@ -2001,6 +2008,7 @@ var n_prev_calls = 0;
 fn reset_chat_state() {
     anth_thinking_started = false;
     anth_text_started = false;
+    asr_started = false;
     resp_created = false;
     resp_fc_id.clear();
     prev_content.clear();
@@ -2388,6 +2396,27 @@ fn send_partial(tok: i32, text: const u8[:]) {
             }
             if ev.len > 0 { send_raw(ev); }
         },
+        OaiAsr => {
+            // only the parsed content is the transcript (Qwen3-ASR's "language XXX" prefix is reasoning),
+            // with no leading space
+            fed.append(text);
+            var deltas: u8[>..] = [];
+            if parse_chat(fed, true) { chat_diffs(deltas); } else { diffs.clear(); }
+            var ev: u8[>..] = [];
+            for d in diffs {
+                guard d.kind == DiffKind.Content else { continue; }
+                let delta = if asr_started { dt(d.text) } else { lstrip_space(dt(d.text)) };
+                guard delta.len > 0 else { continue; }
+                var o: u8[>..] = [];
+                o.push('{');
+                ks(o, "type", "transcript.text.delta");
+                ks(o, "delta", delta);
+                o.push('}');
+                format(ev, "data: ", o, "\n\n");
+                asr_started = true;
+            }
+            if ev.len > 0 { send_raw(ev); }
+        },
         OaiResp => {
             fed.append(text);
             var deltas: u8[>..] = [];
@@ -2615,6 +2644,7 @@ fn slot_state(st: stash::Stash&) {
     stash::keep(st, prev_calls);
     stash::keep_value(st, anth_thinking_started);
     stash::keep_value(st, anth_text_started);
+    stash::keep_value(st, asr_started);
     stash::keep_value(st, resp_created);
     stash::keep(st, resp_fc_id);
     stash::keep(st, call_ids);
@@ -4961,6 +4991,10 @@ fn send_final() {
     }
     if t_res_type == ResponseKind.OaiResp {
         resp_final();
+        return;
+    }
+    if t_res_type == ResponseKind.OaiAsr {
+        asr_final();
         return;
     }
     let chat_finish = if stop_type == Stop.Word || stop_type == Stop.Eos { if n_prev_calls > 0 { "tool_calls" } else { "stop" } } else { "length" };
@@ -7580,6 +7614,175 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
 }
 
 //
+// the OpenAI transcriptions API (/v1/audio/transcriptions): a form's audio
+// file and fields as a chat completion's request
+// (convert_transcriptions_to_chatcmpl), the response as its events
+//
+
+var asr_started = false;            // the stream's transcript begun (task_result_state's asr_text_started)
+
+// string_lstrip_space
+fn lstrip_space(t: const u8[:]) -> const u8[:] {
+    var i = 0;
+    while i < t.len && (t[i] == ' ' || t[i] == '\t' || t[i] == '\n' || t[i] == '\r') { i++; }
+    return t[i..];
+}
+
+// server_http_context::post's callback: a multipart/form-data body (httplib's
+// reading) becomes its text fields as a JSON object, a name given more than
+// once an array of them; its files are kept for form_file. A body that is no
+// valid form is a 400 with no content, as httplib answers it. False when
+// answered.
+fn take_form() -> bool {
+    guard net::is_multipart_form_data() else { return true; }
+    guard net::parse_form() else { respond_with(400, "", ""); return false; }
+    // the fields as httplib's multimap keeps them: by name, those of a name in their order
+    var fields: i64[>..] = [];
+    for i in net::form_n() {
+        guard net::form_filename(i).len == 0 else { continue; }
+        fields.push(i);
+        var at = fields.len - 1;
+        while at > 0 && compare(net::form_name(i), net::form_name(fields[at - 1])) < 0 {
+            fields[at] = fields[at - 1];
+            at--;
+        }
+        fields[at] = i;
+    }
+    var o: u8[>..] = [];
+    o.push('{');
+    var k = 0;
+    while k < fields.len {
+        let name = net::form_name(fields[k]);
+        var e = k + 1;
+        while e < fields.len && net::form_name(fields[e]) == name { e++; }
+        // common_json's dump: bad UTF-8 throws, outside the handler: httplib's exception handler, a 500
+        var bad = jdoc::utf8_error(name);
+        for j in k..e { if bad.len == 0 { bad = jdoc::utf8_error(net::form_content(fields[j])); } }
+        if bad.len > 0 {
+            srv_log("operator()", str("got exception: ", bad));
+            respond_with(500, "text/plain", bad);
+            return false;
+        }
+        if k > 0 { o.push(','); }
+        jdoc::put_str(o, name);
+        o.push(':');
+        if e - k > 1 { o.push('['); }
+        for j in k..e {
+            if j > k { o.push(','); }
+            jdoc::put_str(o, net::form_content(fields[j]));
+        }
+        if e - k > 1 { o.push(']'); }
+        k = e;
+    }
+    o.push('}');
+    net::body.clear();
+    if net::method() == "POST" { net::body.append(o); }
+    return true;
+}
+
+// The form's file of that name (the last one given), -1 for none.
+fn form_file(name: const u8[:]) -> i64 {
+    var found = -1;
+    for i in net::form_n() {
+        if net::form_filename(i).len > 0 && net::form_name(i) == name { found = i; }
+    }
+    return found;
+}
+
+fn transcriptions_body() -> i64 {
+    guard mm && mtmd::has_audio else { fail(ErrorKind.NotSupported, "The current model does not support audio input."); return -1; }
+    let body = body_json();
+    form_file_at = if net::is_multipart_form_data() { form_file("file") } else { -1 };
+    guard form_file_at >= 0 else { fail(ErrorKind.InvalidRequest, "No input file found for transcription"); return -1; }
+    let prompt0 = jdoc::get_str(body, "prompt", "");
+    let language = jdoc::get_str(body, "language", "");
+    if jdoc::get_str(body, "response_format", "json") != "json" {
+        fail(ErrorKind.InvalidRequest, "Only 'json' response_format is supported for transcription");
+    }
+    let src = chat_render::source(ts.main);
+    var preset = chat_apply::AsrPreset {};
+    chat_apply::asr_prompt(src, language, 0.0, prompt0, preset);
+    if preset.needs_audio_length {
+        let d = mtmd::audio_duration(net::form_content(form_file_at));
+        guard d >= 0.0 else { fail(ErrorKind.InvalidRequest, "the input file is not a supported audio file"); return -1; }
+        chat_apply::asr_prompt(src, language, d, prompt0, preset);
+    }
+    var prompt = str(prompt0);
+    if prompt.len == 0 || preset.has_context { prompt.clear(); prompt.append(preset.user); }
+    if language.len > 0 && !preset.has_language { prompt.append(str(" (language: ", language, ")")); }
+    // the media marker part, accepted with marker_parts in chat_prompt
+    var content: u8[>..] = [];
+    fn add_media() {
+        if content.len > 0 { content.push(','); }
+        content.append(str("{\"type\":\"media_marker\",\"text\":", str_of_json(media_marker), "}"));
+    }
+    if preset.media_first { add_media(); }
+    if prompt.len > 0 {
+        if content.len > 0 { content.push(','); }
+        content.append(str("{\"type\":\"text\",\"text\":", str_of_json(prompt), "}"));
+    }
+    if !preset.media_first { add_media(); }
+    var msgs: u8[>..] = [];
+    msgs.push('[');
+    if preset.system.len > 0 { msgs.append(str("{\"role\":\"system\",\"content\":", str_of_json(preset.system), "},")); }
+    msgs.append(str("{\"role\":\"user\",\"content\":[", content, "]}]"));
+    var conv = Members {};
+    members_load(conv, body);
+    members_set(conv, "messages", msgs);
+    // the form's fields are all text: the types put back
+    let sv = jdoc::get(body, "stream");
+    members_set(conv, "stream", if jdoc::is_str(sv) && jdoc::str_of(sv) == "true" { "true" } else { "false" });
+    fn need_text(name: const u8[:]) -> const u8[:] {
+        let v = jdoc::get(body, name);
+        guard jdoc::is_str(v) else { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be string, but is ", kind_name(v))); return ""; }
+        return jdoc::str_of(v);
+    }
+    if jdoc::contains(body, "max_tokens") {
+        var used = 0;
+        let n = arg::c_stoul(need_text("max_tokens"), used);
+        if used == 0 { fail(ErrorKind.InvalidRequest, "stoul"); }
+        if used < 0 { fail(ErrorKind.Server, "stoul"); }
+        members_set(conv, "max_tokens", str(n));
+    }
+    if jdoc::contains(body, "temperature") {
+        var used = 0;
+        let f = arg::c_stof(need_text("temperature"), used);
+        if used == 0 { fail(ErrorKind.InvalidRequest, "stof"); }
+        if used < 0 { fail(ErrorKind.Server, "stof"); }
+        var t: u8[>..] = [];
+        jdoc::put_num(t, f as f64);
+        members_set(conv, "temperature", t);
+    }
+    marker_parts = true;
+    var out: u8[>..] = [];
+    members_dump(conv, out);
+    let v = jdoc::parse(out);
+    assert(v >= 0);
+    return v;
+}
+
+// to_json_oaicompat_asr: the transcript, done
+fn asr_final() {
+    var o: u8[>..] = [];
+    o.push('{');
+    ks(o, "type", "transcript.text.done");
+    ks(o, "text", lstrip_space(prev_content));
+    k(o, "usage");
+    o.push('{');
+    ks(o, "type", "tokens");
+    ki(o, "input_tokens", n_prompt);
+    ki(o, "output_tokens", n_gen);
+    ki(o, "total_tokens", n_gen + n_prompt);
+    k(o, "input_tokens_details");
+    o.push('{');
+    ki(o, "cached_tokens", stats.cache_n);
+    o.push('}');
+    o.push('}');
+    o.push('}');
+    if t_stream { send(o); send("[DONE]"); } else { respond_with(200, "application/json; charset=utf-8", o); }
+}
+
+//
 // the Anthropic Messages API (/v1/messages): the request converted to a chat
 // completion's (server_chat_convert_anthropic_to_oai), the response in
 // Anthropic's form, its stream as named events
@@ -8739,10 +8942,12 @@ fn authorized() -> bool {
 fn handle(raw: const u8[:]) {
     streaming = false;
     client_gone = false;
+    marker_parts = false;
     let st = net::take_request(raw);
     if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return; }
     let method = net::method();
     log(str("request: ", method, " ", net::path()));
+    guard take_form() else { return; }
     if !authorized() { respond_unauthorized(); return; }
     // --api-prefix: the routes under it, the rest not found
     let path, served = unprefixed(net::path(), arg::params.api_prefix);
@@ -8770,6 +8975,7 @@ fn handle(raw: const u8[:]) {
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
+        else if post && path == "/v1/audio/transcriptions" { route_chat_body(transcriptions_body(), ResponseKind.OaiAsr); }
         else if post && (path == "/responses" || path == "/v1/responses") { route_chat_body(responses_body(), ResponseKind.OaiResp); }
         else if post && path == "/v1/messages/count_tokens" { route_count_tokens(anthropic_body(), ResponseKind.Anthropic); }
         else if post && (path == "/responses/input_tokens" || path == "/v1/responses/input_tokens") { route_count_tokens(responses_body(), ResponseKind.OaiResp); }
@@ -11194,6 +11400,7 @@ fn router_handle(w: Waiting, raw: const u8[:]) -> bool {
     let st = net::take_request(raw);
     if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return false; }
     let method = net::method();
+    guard take_form() else { return false; }
     let path, served = unprefixed(net::path(), arg::params.api_prefix);
     if !authorized() { respond_unauthorized(); return false; }
     guard served else { respond_error(ErrorKind.NotFound, "File Not Found"); return false; }
@@ -11242,7 +11449,7 @@ fn is_proxied(method: const u8[:], path: const u8[:]) -> bool {
     return path == "/props" || path == "/completion" || path == "/completions" || path == "/v1/completions" ||
            path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/chat/completions/control" ||
            path == "/responses" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-           path == "/infill" || path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
+           path == "/v1/audio/transcriptions" || path == "/infill" || path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
            path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
            path == "/tokenize" || path == "/detokenize" || path == "/apply-template" ||
            path == "/chat/completions/input_tokens" || path == "/v1/chat/completions/input_tokens" ||

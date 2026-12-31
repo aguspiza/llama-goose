@@ -3,7 +3,7 @@
 // the template's workarounds, and the parser of the model's output (a
 // template's dedicated one, or the autoparser's) with its grammar and
 // triggers; and that output parsed back into a message.
-// port-of: common/chat.cpp (templates_init, templates_apply_jinja, format_single, to_json_oaicompat, msgs_parse_oaicompat, common_chat_peg_parse, workarounds), common/chat.h
+// port-of: common/chat.cpp (templates_init, templates_apply_jinja, format_single, to_json_oaicompat, msgs_parse_oaicompat, common_chat_peg_parse, workarounds, common_chat_get_asr_prompt), common/chat.h
 import std;
 import exception;
 import os;
@@ -625,4 +625,83 @@ fn format_single(ts: Templates, past: const Message[:], new_msg: Message, add_as
 
 fn format_name(f: chat_render::Format) -> const u8[:] {
     return match f { ContentOnly => "Content-only", PegSimple => "peg-simple", PegNative => "peg-native", PegGemma4 => "peg-gemma4", PegMinimaxM3 => "peg-minimax-m3" };
+}
+
+//
+// common_chat_get_asr_prompt: the system and user text of a transcription,
+// as the model's template wants them
+//
+
+root struct AsrPreset {
+    system: u8[>..] = [],
+    user: u8[>..] = [],
+    has_language: bool = false,         // the preset already handles the language, do not append it
+    has_context: bool = false,          // the preset already handles the context, use user
+    media_first: bool = false,          // the media goes before the user text
+    needs_audio_length: bool = false,   // the user text depends on the audio length, call again with it
+}
+
+fn ascii_lower(s: const u8[:]) -> u8[>..] {
+    var o: u8[>..] = [];
+    for c in s { o.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); }
+    return o;
+}
+
+// lfm3_language_name: a language code's name, the code itself for one not known
+fn lfm3_language_name(language: const u8[:]) -> u8[>..] {
+    let l = ascii_lower(language);
+    let codes = ["ar", "da", "de", "el", "en", "es", "fi", "fr", "he", "it", "ja", "ko", "nl", "pl", "pt", "sv", "tr", "zh"];
+    let names = ["Arabic", "Danish", "German", "Greek", "English", "Spanish", "Finnish", "French", "Hebrew", "Italian",
+                 "Japanese", "Korean", "Dutch", "Polish", "Portuguese", "Swedish", "Turkish", "Chinese"];
+    for c, i in codes { if c == l { return str(names[i]); } }
+    return str(language);
+}
+
+// src: the default template's source; audio_length in seconds, 0 if unknown;
+// context: extra info from the user (names, hotwords), for the presets that take it
+fn asr_prompt(src: const u8[:], language: const u8[:], audio_length: f64, context: const u8[:], p: AsrPreset&) {
+    p.system.clear();
+    p.user.clear();
+    p.user.append("Transcribe audio to text");
+    p.has_language = false;
+    p.has_context = false;
+    p.media_first = false;
+    p.needs_audio_length = false;
+    guard src.len > 0 else { return; }
+    if chat_parsers::is_lfm2(src) {
+        p.system.append("Perform ASR.");
+        p.user.clear();
+    } else if find(src, "<additional_tools>") >= 0 {
+        // LFM3-Audio: no language = auto detect
+        p.system.append(if language.len == 0 { str("Perform ASR.") } else { str("Perform ASR in ", lfm3_language_name(language), ".") });
+        p.user.clear();
+        p.has_language = true;
+    } else if find(src, "transcribes audio input into text output in JSON format") >= 0 {
+        // VibeVoice-ASR: without the audio length the model does not know where the audio ends and loops
+        let keys = "transcribe it with these keys: Start time, End time, Speaker ID, Content";
+        var len: u8[>..] = [];
+        number::fmt_f(len, 0, 2, audio_length);
+        p.user.clear();
+        if context.len == 0 {
+            p.user.append(str("\nThis is a ", len, " seconds audio, please ", keys));
+        } else {
+            p.user.append(str("\nThis is a ", len, " seconds audio, with extra info: ", context, "\n\nPlease ", keys));
+            p.has_context = true;
+        }
+        p.media_first = true;
+        p.needs_audio_length = true;
+    } else if find(src, "<asr_text>") >= 0 {
+        // Qwen3-ASR: the context belongs in the system turn and the user turn is audio only;
+        // the language is detected from the audio, so it is not appended to the user text
+        p.system.append(context);
+        p.user.clear();
+        p.has_context = true;
+        p.has_language = true;
+    } else if find(src, "<|startofcontext|><|startoftranscript|>") >= 0 {
+        // Cohere Transcribe 2: no language = auto detect, the model takes no context
+        p.system.append(str("<|verbatim|><|", if language.len == 0 { str("unklang") } else { ascii_lower(language) }, "|>"));
+        p.user.clear();
+        p.has_context = true;
+        p.has_language = true;
+    }
 }

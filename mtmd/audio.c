@@ -54,3 +54,18 @@ void mtmd_audio_take(lg_fbuf out) {
     decoded = NULL;
     n_decoded = 0;
 }
+
+// mtmd_helper_get_media_meta's audio length: in seconds, from the decoder at
+// the file's own rate and channels; -1 when unknown, -2 when it cannot be decoded.
+double mtmd_audio_duration(lg_text buf) {
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder dec;
+    if (ma_decoder_init_memory(buf.data, (size_t) buf.len, &cfg, &dec) != MA_SUCCESS) { return -2.0; }
+    float duration = -1.0f;
+    ma_uint64 n = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&dec, &n) == MA_SUCCESS && dec.outputSampleRate > 0) {
+        duration = (float) ((double) n / dec.outputSampleRate);
+    }
+    ma_decoder_uninit(&dec);
+    return (double) duration;
+}

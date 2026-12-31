@@ -2593,6 +2593,33 @@ same as for Qwen2.5-Omni: replies, cached tokens, probabilities and the
 slot file byte for byte (before the positions followed the text model, the
 probabilities differed in the third decimal while the text was the same).
 
+The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
+`multipart/form-data` body is read as cpp-httplib reads it (the boundary,
+the parts' headers and `Content-Disposition` parameters, `filename*`, the
+limits), its text fields become the request's JSON (by name, as httplib's
+multimap keeps them, a name given twice an array), its files are kept
+(the last of a name). The `file` and the fields become a chat
+(`convert_transcriptions_to_chatcmpl`): the model's template picks the
+system and user text (`common_chat_get_asr_prompt`: LFM2, LFM3, VibeVoice,
+Qwen3-ASR, Cohere Transcribe, else "Transcribe audio to text" and the
+language), the audio is a `media_marker` part, `stream`, `max_tokens` and
+`temperature` get their types back from the form's text (`std::stoul`,
+`std::stof`). The answer is `transcript.text.done` with the content
+parsed out of the reply, left-stripped, and its usage; streamed, the
+content's `transcript.text.delta` events, then the done event and `[DONE]`.
+A `media_marker` part in any other request is refused as in llama-server
+(`unsupported content[].type`; the port used to take it). Compared with
+llama-server, the same requests to both (`stream`, `language`, `prompt`,
+`max_tokens`, `temperature`, `response_format`, a field or a file twice, no
+file, a file that is no audio, `filename*`, upper-case headers, a quoted
+`;`, a quoted boundary, a preamble and an epilogue, bad UTF-8 in a field
+or a name (httplib's exception handler: a 500 in text), broken forms (a
+400 with no body), a JSON body, a form to `/v1/chat/completions` and
+`/completion`): status, `Content-Type` and body byte for byte, 43 of 43
+with Qwen3-ASR 0.6B, and the transcriptions with Qwen2.5-Omni 3B and
+Gemma 4 E2B (`--seed 42`), also through a router (the model in a form
+field).
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

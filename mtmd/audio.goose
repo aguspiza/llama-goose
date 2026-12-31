@@ -3,6 +3,7 @@
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
 // port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a and qwen3a preprocessors) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-helper.cpp (mtmd_helper_get_media_meta for audio)
 import std;
 import math;
 import .clip;
@@ -235,6 +236,16 @@ fn is_audio_file(b: const u8[:]) -> bool {
     let mp3 = b[..3] == "ID3" || (b[0] == 0xFF && (b[1] & 0xE0) == 0xE0);
     let flac = b[..4] == "fLaC";
     return wav || mp3 || flac;
+}
+
+extern fn c_audio_duration(buf: const u8[:]) -> f64 = "mtmd_audio_duration";
+
+// mtmd_helper_get_media_meta for an audio file: its length in seconds, or
+// -1 when b is no audio file, cannot be decoded or has no known length.
+fn audio_duration(b: const u8[:]) -> f64 {
+    guard is_audio_file(b) else { return -1.0; }
+    let d = c_audio_duration(b);
+    return if d < 0.0 { -1.0 } else { d };
 }
 
 // The file's samples, mono at sample_rate (miniaudio's resampler), into out; false if it cannot be decoded.
