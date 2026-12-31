@@ -2520,6 +2520,38 @@ from the cache and `multimodal_data` give llama-server's bytes,
 `scripts/compare-server.py` 40 of 42 the same (the two `/models`) and
 `scripts/compare-reuse.py` all.
 
+MobileVLM V2's LDPv2 projector (`ldpv2`): LLaVA's ViT (CLIP ViT-L/14 at
+336, its quick GELU), the patches' rows through the GELU MLP, then as a
+24x24 grid a 2x2 average pool and a depthwise 3x3 convolution (PEG) whose
+output, with its bias, is added to the pooled grid: 144 tokens, none
+around them. The image resized bicubic keeping its ratio to 336x336 and
+padded with llava's gray (122, 116, 104; `image_pad_color`, which the
+port's padded resize now takes, black by default). The file has no chat
+template: `mtmd_cli` now takes `--chat-template` as `llama-mtmd-cli` does
+(the model's otherwise, and its error and hints when there is neither),
+and stops at the legacy templates' text (`###` for deepseek, `ASSISTANT:`
+for vicuna, `check_antiprompt`). With MobileVLM_V2-1.7B (Q4_K, its mmproj
+F16) and `--chat-template deepseek` the same text as `llama-mtmd-cli` for
+12 inputs: the jpeg of llama.cpp's tests (`-fa off`, `-t 4`, 600 tokens),
+exa.png, matmul.png, 517x389, 40x30, 300x1200 and 3000x200 pngs, two images,
+`--chat-template vicuna` and `chatml`; without a template both stop with
+the same error. In the server, deepseek's template drops the media marker:
+the chat is refused as by llama-server (below).
+
+The server keeps a request's media files as they came and decodes them
+when its prompt is tokenized (`load_mtmd_bitmaps`); a chat counts its
+markers first (`tokenize_chat_prompt`) and, one for each file or not,
+fails with llama-server's `number of media markers in the prompt (N) does
+not match number of media files (M)`. Before, the port decoded each file
+as it read the request and answered `Failed to tokenize prompt`, or the
+broken file's `Failed to load image or audio file` where llama-server
+counts the markers first. Checked with MobileVLM (deepseek: one image, two,
+a broken one, text alone) and LFM2-VL 450M (one image, two, a broken one,
+a good and a broken one, text alone) against llama-server, the same status
+and bytes; `scripts/compare-server.py` 40 of 42 (the two `/models`), the
+image chat, its follow-up and `multimodal_data` and the 43
+transcriptions with Higgs-Audio the same as before.
+
 MiniCPM-V's resampler (2.6; 2.5's tokens too, unchecked): a SigLIP ViT with
 its learned positions picked by bucket (70 a side), then the resampler: the
 file's queries attend (heads of 128) over the ViT's output projected and

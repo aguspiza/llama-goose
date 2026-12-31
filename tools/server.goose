@@ -324,13 +324,53 @@ fn load_media(url: const u8[:], decode_kind: ErrorKind = ErrorKind.InvalidReques
     add_file(data, decode_kind);
 }
 
-// mtmd_helper_bitmap_init_from_buf: the file decoded, or the request fails.
+// The request's media files as they came, decoded only when its prompt is
+// tokenized (load_mtmd_bitmaps), after the chat's markers are counted; each
+// with the kind of error its decoding fails with.
+var media_bytes: u8[>..] = [];
+var media_ends: i64[>..] = [];
+var media_kinds: ErrorKind[>..] = [];
+
 fn add_file(data: const u8[:], kind: ErrorKind = ErrorKind.InvalidRequest) {
-    if !mtmd::add_bitmap(data) { fail(kind, "Failed to load image or audio file"); }
+    media_bytes.append(data);
+    media_ends.push(media_bytes.len);
+    media_kinds.push(kind);
 }
 
-// process_mtmd_prompt: the prompt's text, with its markers, into tokens and images.
-fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: ErrorKind = ErrorKind.InvalidRequest) {
+fn clear_media() {
+    media_bytes.clear();
+    media_ends.clear();
+    media_kinds.clear();
+    mtmd::clear_bitmaps();
+}
+
+// load_mtmd_bitmaps (mtmd_helper_bitmap_init_from_buf): the files decoded, or the request fails.
+fn load_files() {
+    for end, i in media_ends {
+        let at = if i == 0 { 0 } else { media_ends[i - 1] };
+        if !mtmd::add_bitmap(media_bytes[at..end]) { fail(media_kinds[i], "Failed to load image or audio file"); }
+    }
+    media_bytes.clear();
+    media_ends.clear();
+    media_kinds.clear();
+}
+
+// process_mtmd_prompt: the prompt's text, with its markers, into tokens and
+// images; chat (tokenize_chat_prompt): its markers counted first, one for each file.
+fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: ErrorKind = ErrorKind.InvalidRequest, chat: bool = false) {
+    if chat {
+        var n_media = 0;
+        var i = if marker.len > 0 { find(text, marker) } else { -1 };
+        while i >= 0 {
+            n_media++;
+            let j = find(text[i + marker.len..], marker);
+            i = if j < 0 { -1 } else { i + marker.len + j };
+        }
+        if n_media != media_ends.len {
+            fail(ErrorKind.InvalidRequest, str("number of media markers in the prompt (", n_media, ") does not match number of media files (", media_ends.len, ")"));
+        }
+    }
+    load_files();
     if !mtmd::tokenize(clip, text, true, marker) { fail(kind, "Failed to tokenize prompt"); }
     if model::has_encoder(m) {
         // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
@@ -784,7 +824,7 @@ fn reset_task(res_type: ResponseKind) {
     t_gen_prompt.clear();
     t_cmpl_id.clear();
     t_media.clear();
-    mtmd::clear_bitmaps();
+    clear_media();
 }
 
 // The value of the first of the names the request has (not null), or -1.
@@ -7031,7 +7071,7 @@ fn route_embeddings(oai: bool) {
             // tokenize_oai_content_array: the parts' texts, a marker for each image; a runtime_error is a 500 here
             let content = jdoc::get(e, "content");
             guard jdoc::is_arr(content) else { fail(ErrorKind.InvalidRequest, "\"content\" must be an array"); }
-            mtmd::clear_bitmaps();
+            clear_media();
             var text: u8[>..] = [];
             for k in jdoc::len(content) {
                 let part = jdoc::at(content, k);
@@ -7040,7 +7080,7 @@ fn route_embeddings(oai: bool) {
                 guard ty == "text" || ty == "tool_reference" else { fail(ErrorKind.InvalidRequest, "unsupported content[].type"); }
                 text.append(jdoc::get_str(part, "text", ""));
             }
-            if mtmd::bitmaps.len == 0 {
+            if media_ends.len == 0 {
                 vocab::tokenize(text, true, true, tokens);
             } else {
                 t_media.clear();
@@ -7625,7 +7665,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     if jdoc::contains(body, "reasoning_format") { t_reasoning_format = reasoning_format_from_name(jdoc::get_str(body, "reasoning_format", "")); }
     apply_chat_session();
     var tokens: i32[>..] = [];
-    if mm { mtmd_prompt(prompt, chat_marker, tokens); }
+    if mm { mtmd_prompt(prompt, chat_marker, tokens, ErrorKind.InvalidRequest, true); }
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     t_n_posted = 1;
@@ -8106,7 +8146,7 @@ fn route_count_tokens(body: i64, res_type: ResponseKind) {
     var prompt: u8[>..] = [];
     chat_prompt(body, prompt);
     var tokens: i32[>..] = [];
-    if mm { mtmd_prompt(prompt, chat_marker, tokens); }
+    if mm { mtmd_prompt(prompt, chat_marker, tokens, ErrorKind.InvalidRequest, true); }
     else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     var o: u8[>..] = [];

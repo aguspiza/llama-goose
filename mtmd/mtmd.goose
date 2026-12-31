@@ -264,6 +264,13 @@ fn add_media(c: Clip&, img: ImageU8&) {
         if v25 { add_token(lookup_token("</slice>")); }
         return;
     }
+    if c.proj == Projector.Ldpv2 {
+        // MobileVLM V2: the one image, no tokens around
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        return;
+    }
     if c.proj == Projector.Mlp {
         // llava-uhd: the slices, row after row, then the overview, no tokens around
         for i in pp.n_slices {

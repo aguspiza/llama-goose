@@ -181,7 +181,7 @@ fn resize_image(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, to
 
 // img resized into nx by ny keeping its aspect ratio, centered on black
 // (img_tool::resize with PAD_CEIL); the same as resize_image when it fits.
-fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&) {
+fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, pad_r: u8 = 0, pad_g: u8 = 0, pad_b: u8 = 0) {
     if img.nx == nx && img.ny == ny {
         dst.nx = nx;
         dst.ny = ny;
@@ -200,6 +200,11 @@ fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: Image
     dst.ny = ny;
     dst.buf.clear();
     dst.buf.resize(nx * ny * 3, 0);
+    for i in nx * ny {
+        dst.buf[3 * i] = pad_r;
+        dst.buf[3 * i + 1] = pad_g;
+        dst.buf[3 * i + 2] = pad_b;
+    }
     let ox = (nx - new_w) / 2;
     let oy = (ny - new_h) / 2;
     for y in new_h {

@@ -101,11 +101,23 @@ fn main() {
         fail(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", n_embd_mmproj, ")"));
     }
 
-    // the chat template (common_chat_templates_init): through Jinja with --jinja, else
-    // the built-in one it names (llama-mtmd-cli runs without --jinja by default)
+    // the chat template (common_chat_templates_init): --chat-template's, else the
+    // model's; through Jinja with --jinja, else the built-in one it names
+    // (llama-mtmd-cli runs without --jinja by default)
     var tmpl: u8[>..] = [];
     var tool_use: u8[>..] = [];
     if !sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl) { tmpl.clear(); }
+    if tmpl.len == 0 && p.chat_template.len == 0 {
+        write_stderr("Model does not have chat template.\n");
+        write_stderr("  For old llava models, you may need to use '--chat-template vicuna'\n");
+        write_stderr("  For MobileVLM models, use '--chat-template deepseek'\n");
+        write_stderr("  For Mistral Small 3.1, use '--chat-template mistral-v7'\n");
+        exit(1);
+    }
+    if p.chat_template.len > 0 {
+        tmpl.clear();
+        tmpl.append(p.chat_template);
+    }
     if !sampler::meta_str(m.meta, "tokenizer.chat_template.tool_use", tool_use) { tool_use.clear(); }
     let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id, true) } else { str("") };
     let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id, true) } else { str("") };
@@ -146,14 +158,23 @@ fn main() {
         return true;
     }
 
+    // the legacy templates' stop text (models without an end-of-turn token)
+    var antiprompt: i32[>..] = [];
+    if p.chat_template == "vicuna" { vocab::tokenize("ASSISTANT:", false, true, antiprompt); }
+    else if p.chat_template == "deepseek" { vocab::tokenize("###", false, true, antiprompt); }
+
     // generate_response: n_predict tokens at most, until an end of generation
+    // or the generated tokens end with the stop text (check_antiprompt)
     fn generate_response() {
         let n_max = if n_predict < 0 { 1 << 62 } else { n_predict };
         var cands: sampler::Cand[>..] = [];
+        var generated: i32[>..] = [];
         for _ in n_max {
             let tok = sampler::sample(ch, cands, logits);
+            generated.push(tok);
             sampler::accept(ch, tok);
-            if vocab::is_eog(tok) { write_stdout("\n"); break; }
+            let stop = antiprompt.len > 0 && generated.len >= antiprompt.len && generated[generated.len - antiprompt.len..] == antiprompt[..];
+            if vocab::is_eog(tok) || stop { write_stdout("\n"); break; }
             write_stdout(piece(tok, true));    // common_token_to_piece: special tokens written
             flush_stdout();
             let pos: i64[..1] = [n_past];
