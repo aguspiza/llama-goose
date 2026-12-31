@@ -10,6 +10,7 @@ import .clip;
 import .audio;
 import .gen_audio;
 import .helper_gen;
+import .kokoro;
 namespace mtmd;
 
 // mtmd_default_marker

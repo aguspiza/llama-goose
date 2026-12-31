@@ -48,7 +48,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio; not a speaker file, the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio and Kokoro; not a speaker file, the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -2936,6 +2936,31 @@ too, with llama.cpp's flash attention turned off ([below](#flash-attention)),
 and the same two warnings that pinned memory could not be allocated: both
 reserve the worst-case compute buffer when they make the context (8 GiB of
 host memory without flash attention at the trained context; below).
+
+Kokoro-82M (`mtmd/kokoro.goose`): its `tts` template turns English into
+phonemes (above, in the Jinja section), one token for each; a long text is
+cut into segments of at most `n_ubatch - 2` phonemes at the last sentence
+end, else a weaker break, each padded at both ends and given the row of the
+voice's table its length picks. The backbone (PL-BERT) gives each token's
+hidden state; then three graphs and the host's work between them, as
+`mtmd-subcontext.cpp`'s `encode_kokoro`: the text encoder's CNN; the
+prosody on the host (the LSTMs in llama.cpp's order of operations, its
+matrix-vector product with eight partial sums, the durations rounded to
+even); the F0 and energy curves; the harmonic source (the phase summed per
+F0 step, `std::normal_distribution<float>` as libstdc++ draws it from the
+generation's `std::mt19937`: Marsaglia's polar method over
+`generate_canonical`) and its STFT; the decoder (AdaIN residual blocks,
+snakes, transposed convolutions) into STFT frames, and the inverse STFT.
+With `cmptts.sh`, on the CPU: "Hello world" with `-s 42`, a sentence of
+money, a time and a date (`-s 7`), British English with `bf_emma`, a long
+word with `am_adam -t 4`, a single letter, an unknown voice (the error and
+the list), and a text of 2500 bytes in several segments (10.5 MB of WAV):
+the same bytes, and the same stdout and stderr. On the GPU (the mmproj on
+Vulkan, against the workflow's llama-tts), "Hello world", the sentence,
+`am_adam` and the long text: the same bytes. That needed the mmproj's
+buffer marked as weights, as llama.cpp's mtmd marks it, so that the
+scheduler runs the ops of a weight where the weight is: without it the
+first nodes of a graph, which read only its inputs, ran on the CPU.
 
 ## tools/diffusion_cli
 

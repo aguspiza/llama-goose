@@ -84,6 +84,10 @@ extern fn sgn(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sgn";
 extern fn log(ctx: Ctx, a: Tensor) -> Tensor = "ggml_log";
 extern fn ceil(ctx: Ctx, a: Tensor) -> Tensor = "ggml_ceil";
 extern fn pool_1d(ctx: Ctx, a: Tensor, op: i32, k0: i32, s0: i32, p0: i32) -> Tensor = "ggml_pool_1d";
+extern fn conv_1d(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, p0: i32, d0: i32) -> Tensor = "ggml_conv_1d";
+extern fn conv_transpose_1d(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, p0: i32, d0: i32) -> Tensor = "ggml_conv_transpose_1d";
+extern fn pad_reflect_1d(ctx: Ctx, a: Tensor, p0: i32, p1: i32) -> Tensor = "ggml_pad_reflect_1d";
+extern fn leaky_relu(ctx: Ctx, a: Tensor, negative_slope: f32, inplace: bool) -> Tensor = "ggml_leaky_relu";
 // conv_1d with a padding of half the kernel
 extern fn conv_1d_ph(ctx: Ctx, a: Tensor, b: Tensor, s: i32, d: i32) -> Tensor = "ggml_conv_1d_ph";
 extern fn conv_1d_dw(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, p0: i32, d0: i32) -> Tensor = "ggml_conv_1d_dw";

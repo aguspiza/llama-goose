@@ -92,7 +92,6 @@ tools/mtmd/models/granite4-vision.cpp not ported yet
 tools/mtmd/models/inkling2v.cpp      not ported yet
 tools/mtmd/models/kimik25.cpp        not ported yet
 tools/mtmd/models/kimivl.cpp         not ported yet
-tools/mtmd/models/kokoro.cpp         not ported yet
 tools/mtmd/models/ling3vl.cpp        not ported yet
 tools/mtmd/models/llama4.cpp         not ported yet
 tools/mtmd/models/magevl.cpp         not ported yet

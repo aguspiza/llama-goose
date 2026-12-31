@@ -80,6 +80,85 @@ fn load_tts_dicts(meta: gguf::Ctx) {
     }
 }
 
+// The text to speak: the prompt through the model's "tts" chat template, if it has one
+// (with the voice and the language), else the prompt as it is.
+fn tts_prompt_of(m: model::Model&, voice: const u8[:]) -> u8[>..] {
+    // a model with a "tts" chat template speaks the prompt rendered from it
+    var tmpl_src: u8[>..] = [];
+    var prompt: u8[>..] = [];
+    let p = arg::params;
+    if sampler::meta_str(m.meta, "tokenizer.chat_template.tts", tmpl_src) {
+        load_tts_dicts(m.meta);
+        let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id) } else { str("") };
+        let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id) } else { str("") };
+        var t = chat_render::Template { .. };
+        var parsed = false;
+        fn make_tmpl() {
+            t = chat_render::make_template(tmpl_src, bos, eos);
+            parsed = true;
+        }
+        exception::try<jinja::Fail>(make_tmpl) { f =>
+            write_stderr(str("common_chat_templates_init: failed to parse the tts chat template (ignoring it): ", jinja::err, "\n"));
+        };
+        if parsed && !chat_render::tts_prompt(t, p.prompt, p.tts_lang, voice, prompt) {
+            fail(str("failed to prepare the text to speak: ", jinja::err));
+        }
+    }
+    if prompt.len == 0 { prompt.append(p.prompt); }
+    return prompt;
+}
+
+// Kokoro (not autoregressive): the voice, the text to speak, then its segments through
+// the backbone and the generator (kokoro_gen_audio_pipeline), into the WAV file.
+fn speak_kokoro(c: context::Context&, m: model::Model&, n_threads: i32) {
+    let p = arg::params;
+    var k = mtmd::Kokoro { .. };
+    mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu);
+    // a model with predefined voices needs one, the first by default
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    if mtmd::kokoro_n_voices() > 0 {
+        if voice.len == 0 {
+            voice.append(mtmd::kokoro_voice_name(k, 0));
+            write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+        }
+        if !mtmd::kokoro_has_voice(voice) {
+            // LOG_ERR, then the names with LOG (stdout)
+            write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+            var i = 0;
+            while mtmd::kokoro_voice_name(k, i).len > 0 {
+                write_stdout(str(" ", mtmd::kokoro_voice_name(k, i)));
+                i++;
+            }
+            write_stdout("\n");
+            exit(1);
+        }
+    }
+    let prompt = tts_prompt_of(m, voice);
+    let t_prompt_start_us = ggml::time_us();
+    let t_gen_start_us = ggml::time_us();
+    let t_wav_start_us = ggml::time_us();
+    var pcm: f32[>..] = [];
+    if !mtmd::kokoro_speak(k, c, m, prompt, voice, p.sampling.seed, 1.0, pcm) { fail("get_output failed"); }
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, pcm, mtmd::KOK_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::KOK_SAMPLE_RATE;
+    write_stderr(str("generated 0 frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_wav_s;
+    let audio_s = pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(0.0), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
 // %.2f
 fn f2(x: f64) -> u8[>..] {
     var out: u8[>..] = [];
@@ -141,6 +220,10 @@ fn main() {
         write_stderr("    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
     }
     if !mtmd::has_gen_audio(p.mmproj_path) { fail("mmproj does not support audio generation"); }
+    if mtmd::is_kokoro(p.mmproj_path) {
+        speak_kokoro(c, m, n_threads);
+        return;
+    }
     var g = mtmd::GenAudio { .. };
     mtmd::load_gen_audio(g, p.mmproj_path, n_threads, p.mmproj_use_gpu);
 
@@ -159,27 +242,7 @@ fn main() {
         exit(1);
     }
 
-    // a model with a "tts" chat template speaks the prompt rendered from it
-    var tmpl_src: u8[>..] = [];
-    var prompt: u8[>..] = [];
-    if sampler::meta_str(m.meta, "tokenizer.chat_template.tts", tmpl_src) {
-        load_tts_dicts(m.meta);
-        let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id) } else { str("") };
-        let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id) } else { str("") };
-        var t = chat_render::Template { .. };
-        var parsed = false;
-        fn make_tmpl() {
-            t = chat_render::make_template(tmpl_src, bos, eos);
-            parsed = true;
-        }
-        exception::try<jinja::Fail>(make_tmpl) { f =>
-            write_stderr(str("common_chat_templates_init: failed to parse the tts chat template (ignoring it): ", jinja::err, "\n"));
-        };
-        if parsed && !chat_render::tts_prompt(t, p.prompt, p.tts_lang, voice, prompt) {
-            fail(str("failed to prepare the text to speak: ", jinja::err));
-        }
-    }
-    if prompt.len == 0 { prompt.append(p.prompt); }
+    let prompt = tts_prompt_of(m, voice);
 
     // without --temp the audio frames keep the model default
     let temp: f32 = if sp.user_set & sampler::USER_TEMP != 0 { sp.temp } else { -1.0 };
