@@ -2573,6 +2573,26 @@ jpeg; 30 s and one sample fails as there (`invalid mel dimensions`). In the
 server, the same as above: replies, cached tokens, probabilities and the
 slot file; `/props` and `/models` apart from `video`.
 
+Qwen3-ASR's audio encoder (`qwen3a`): the samples reflected by half a
+window at each end into whisper's log-mel spectrogram, its last frame
+dropped, scaled over the frames kept, cut into windows of 800 frames, each
+an audio chunk between `<|audio_start|>` and `<|audio_end|>`; each 100
+frames through three stride-2 2D convolutions into 13 tokens with the
+first 13 learned positions, the padding's tokens dropped, whisper's
+transformer and a two-layer MLP. Its text model is `qwen3vl`, with the
+interleaved M-RoPE: as in llama.cpp, the media's positions are M-RoPE's
+when the text model's RoPE is (`mtmd_context`'s `pos_type`), not when the
+projector is Qwen-VL's, so the audio's tokens take their position in all
+four planes; the fourth reaches two of each head's frequencies. With
+Qwen3-ASR 0.6B (Q8_0, its mmproj Q8_0) the encoder's nodes have the same
+sums as `llama-mtmd-cli`'s (as for gemma4a), and the same text: the mp3
+(its threads, `-t 4`, `-fa off`), the mp3 at 16 kHz whole and cut at 8 s,
+8 s and one sample, 8 s less one, 8 s and a hop, 16 s, 30 s and 80 samples,
+100 and 1599 samples, and the 45 s, 30 s and 5 ms WAVs. In the server, the
+same as for Qwen2.5-Omni: replies, cached tokens, probabilities and the
+slot file byte for byte (before the positions followed the text model, the
+probabilities differed in the third decimal while the text was the same).
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

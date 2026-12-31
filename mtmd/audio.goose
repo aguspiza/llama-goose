@@ -2,7 +2,7 @@
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper and gemma4a preprocessors) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a and qwen3a preprocessors) tools/mtmd/mtmd-audio.h
 import std;
 import math;
 import .clip;
@@ -308,11 +308,7 @@ let WHISPER_FRAMES_PER_CHUNK = 3000;
 // out, its frames into lens. false if the audio is empty.
 fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
     guard samples_in.len > 0 else { return false; }
-    if whisper_filters.len == 0 {
-        fill_sin_cos_table(whisper_sin, whisper_cos, c.audio_n_fft);
-        fill_hann_window(whisper_hann, c.audio_window_len, true);
-        fill_mel_filterbank(whisper_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
-    }
+    whisper_tables(c);
     // reflection padding needs one sample plus half an FFT window
     var smpl: f32[>..] = [];
     smpl.append(samples_in);
@@ -352,6 +348,62 @@ fn whisper_mels(c: Clip&, samples_in: const f32[:], out: f32[>..]&, lens: i64[>.
         off += WHISPER_FRAMES_PER_CHUNK;
     }
     return lens.len > 0;
+}
+
+// whisper's tables (mtmd_audio_preprocessor_whisper::initialize), Qwen3-ASR's too
+fn whisper_tables(c: Clip&) {
+    guard whisper_filters.len == 0 else { return; }
+    fill_sin_cos_table(whisper_sin, whisper_cos, c.audio_n_fft);
+    fill_hann_window(whisper_hann, c.audio_window_len, true);
+    fill_mel_filterbank(whisper_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+}
+
+// Qwen3-ASR's mel frames per forward pass (n_window_infer)
+let QWEN3A_WINDOW = 800;
+
+// mtmd_audio_preprocessor_qwen3a::process (WhisperFeatureExtractor without
+// truncation): the samples reflected by half a window at each end into
+// whisper's log-mel spectrogram, its last frame dropped (at least one kept),
+// clamped to 8 below the kept frames' peak and scaled, cut into windows of
+// 800 frames; each window [n_mel, frames], mel after mel, into out, its
+// frames into lens. false if the audio is empty.
+fn qwen3a_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    let n = samples.len;
+    guard n > 0 else { return false; }
+    whisper_tables(c);
+    let half = c.audio_n_fft / 2;
+    var padded: f32[>..] = [];
+    padded.resize(n + 2 * half, 0.0);
+    for i in half {
+        let src = half - i;
+        if src < n { padded[i] = samples[src]; }
+        let src_end = n - 2 - i;
+        if src_end >= 0 { padded[n + half + i] = samples[src_end]; }
+    }
+    for i in n { padded[half + i] = samples[i]; }
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let n_len = (padded.len - frame_size) / c.audio_hop_len + 1;
+    let n_mel = c.n_mel_bins;
+    var full: f32[>..] = [];
+    full.resize(n_mel * n_len, 0.0);
+    log_mel(c, padded, whisper_hann, n_len, whisper_sin, whisper_cos, whisper_filters, full);
+    let n_eff = max(1, min(n_len - 1, n / c.audio_hop_len));
+    var mmax: f64 = -1e20;
+    for m in n_mel {
+        for t in n_eff { mmax = max(mmax, full[m * n_len + t] as f64); }
+    }
+    mmax -= 8.0;
+    for i in full.len { full[i] = ((max(full[i] as f64, mmax) + 4.0) / 4.0) as f32; }
+    out.clear();
+    lens.clear();
+    var off = 0;
+    while off < n_eff {
+        let win = min(QWEN3A_WINDOW, n_eff - off);
+        for m in n_mel { out.append(full[m * n_len + off..m * n_len + off + win]); }
+        lens.push(win);
+        off += QWEN3A_WINDOW;
+    }
+    return true;
 }
 
 // Gemma 4's tables: a periodic Hann window of window_len in an FFT of n_fft,

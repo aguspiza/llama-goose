@@ -11,6 +11,7 @@
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a)
+// port-of: tools/mtmd/models/qwen3a.cpp (without a stream)
 import std;
 import math;
 import ffi;
@@ -24,7 +25,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Qwen2a, Gemma4a }
+                 Qwen2a, Gemma4a, Qwen3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -159,6 +160,10 @@ struct Clip {
     sscp_conv_1_w: ggml::Tensor, sscp_conv_1_b: ggml::Tensor, sscp_norm_1_w: ggml::Tensor,   // subsampling,
     sscp_inp_proj_w: ggml::Tensor, sscp_inp_proj_b: ggml::Tensor,   // its projection and the encoder's
     audio_out_proj_w: ggml::Tensor, audio_out_proj_b: ggml::Tensor,
+    conv2d_1_w: ggml::Tensor, conv2d_1_b: ggml::Tensor,   // qwen3a's three convolutions and the
+    conv2d_2_w: ggml::Tensor, conv2d_2_b: ggml::Tensor,   // projection of their features
+    conv2d_3_w: ggml::Tensor, conv2d_3_b: ggml::Tensor,
+    conv_out_w: ggml::Tensor,
     layers: ClipLayer[>..],
 }
 
@@ -179,6 +184,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "qwen3vl_merger" { return Projector.Qwen3vl; }
     if name == "qwen2a" { return Projector.Qwen2a; }
     if name == "gemma4a" { return Projector.Gemma4a; }
+    if name == "qwen3a" { return Projector.Qwen3a; }
     return Projector.Unknown;
 }
 
@@ -564,7 +570,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    guard a.proj == Projector.Qwen2a || a.proj == Projector.Gemma4a else {
+    guard a.proj == Projector.Qwen2a || a.proj == Projector.Gemma4a || a.proj == Projector.Qwen3a else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
     a.n_embd = key_u32(a, "clip.audio.embedding_length");
@@ -576,7 +582,11 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     a.n_mel_bins = key_u32(a, "clip.audio.num_mel_bins");
     a.image_size = 0;
     a.patch_size = 1;
-    if a.proj == Projector.Gemma4a { load_gemma4a(a); } else { load_whisper(a); }
+    match a.proj {
+        Gemma4a => load_gemma4a(a),
+        Qwen3a => load_qwen3a(a),
+        _ => load_whisper(a),
+    }
     // the graphs where v's run: its GPU with the CPU, or the CPU
     a.backend = ggml::backend_cpu_init();
     if v.sched.p != 0 {
@@ -593,9 +603,38 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
 // Whisper's encoder (Qwen2.5-Omni's audio side): its frontend, its
 // convolutions and transformer.
 fn load_whisper(a: Clip&) {
+    load_whisper_like(a);
+    a.conv1d_1_w = get_tensor(a, "a.conv1d.1.weight", true);
+    a.conv1d_1_b = get_tensor(a, "a.conv1d.1.bias", true);
+    a.conv1d_2_w = get_tensor(a, "a.conv1d.2.weight", true);
+    a.conv1d_2_b = get_tensor(a, "a.conv1d.2.bias", true);
+    a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
+    a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
+    for ly in a.layers { guard ly.k_b.p == 0 else { abort("mmproj: whisper's attention has no K bias"); } }
+}
+
+// Qwen3-ASR's encoder: whisper's frontend and transformer after three
+// strided 2D convolutions; a two-layer MLP for its projector.
+fn load_qwen3a(a: Clip&) {
+    load_whisper_like(a);
+    a.conv2d_1_w = get_tensor(a, "a.conv2d.1.weight", true);
+    a.conv2d_1_b = get_tensor(a, "a.conv2d.1.bias", true);
+    a.conv2d_2_w = get_tensor(a, "a.conv2d.2.weight", true);
+    a.conv2d_2_b = get_tensor(a, "a.conv2d.2.bias", true);
+    a.conv2d_3_w = get_tensor(a, "a.conv2d.3.weight", true);
+    a.conv2d_3_b = get_tensor(a, "a.conv2d.3.bias", true);
+    a.conv_out_w = get_tensor(a, "a.conv_out.weight", true);
+    a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
+    a.mm_1_b = get_tensor(a, "mm.a.mlp.1.bias", true);
+    a.mm_2_w = get_tensor(a, "mm.a.mlp.2.weight", true);
+    a.mm_2_b = get_tensor(a, "mm.a.mlp.2.bias", true);
+}
+
+// What whisper's and Qwen3-ASR's encoders share: whisper's frontend, GELU
+// (erf), the learned positions, the transformer's layers and final norm.
+fn load_whisper_like(a: Clip&) {
     a.ffn_op = Ffn.GeluErf;
     a.mel_floor = 5.960464477539063e-08;
-    // whisper's frontend
     a.audio_sample_rate = 16000;
     a.audio_n_fft = 400;
     a.audio_window_len = 400;
@@ -603,12 +642,6 @@ fn load_whisper(a: Clip&) {
     a.post_ln_w = get_tensor(a, "a.post_ln.weight");
     a.post_ln_b = get_tensor(a, "a.post_ln.bias");
     a.pos_embd = get_tensor(a, "a.position_embd.weight", true);
-    a.conv1d_1_w = get_tensor(a, "a.conv1d.1.weight", true);
-    a.conv1d_1_b = get_tensor(a, "a.conv1d.1.bias", true);
-    a.conv1d_2_w = get_tensor(a, "a.conv1d.2.weight", true);
-    a.conv1d_2_b = get_tensor(a, "a.conv1d.2.bias", true);
-    a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
-    a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
     a.layers.clear();
     for il in a.n_layer {
         let ly = ClipLayer {
@@ -626,7 +659,6 @@ fn load_whisper(a: Clip&) {
             ds_fc2_w: ggml::NONE, ds_fc2_b: ggml::NONE, ls_1_w: ggml::NONE, ls_2_w: ggml::NONE,
             q_norm_w: ggml::NONE, k_norm_w: ggml::NONE, attn_post_norm_w: ggml::NONE, ff_post_norm_w: ggml::NONE,
         };
-        guard ly.k_b.p == 0 else { abort("mmproj: whisper's attention has no K bias"); }
         a.layers.push(ly);
     }
 }
@@ -779,6 +811,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Qwen2a => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
+        Qwen3a => ggml::ne(c.mm_2_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -804,8 +837,14 @@ fn is_qwen_vl(c: Clip&) -> bool {
     return match c.proj { Qwen2vl, Qwen25vl, Qwen3vl => true, _ => false };
 }
 
-// Whether the text model reads an image's tokens at 2D positions (mtmd_decode_use_mrope).
-fn use_mrope(c: Clip&) -> bool { is_qwen_vl(c) || c.proj == Projector.HunyuanVl }
+// Whether the text model reads the media's tokens at M-RoPE's positions
+// (mtmd_decode_use_mrope): its RoPE is M-RoPE's or the interleaved one
+// (mtmd_context's pos_type), set by set_text_rope.
+var text_mrope = false;
+
+fn set_text_rope(rope_type: i32) { text_mrope = rope_type == ggml::ROPE_TYPE_MROPE || rope_type == ggml::ROPE_TYPE_IMROPE; }
+
+fn use_mrope() -> bool { text_mrope }
 
 //
 // the graph (mtmd_graph)
@@ -1552,6 +1591,7 @@ fn log_mel(c: Clip&, samples: const f32[:], window: const f32[:], n_frames: i64,
 // convolutions (n_output_tokens).
 fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
+    if c.proj == Projector.Qwen3a { return qwen3a_tokens_for_frames(n_frames); }
     var n = (n_frames + 1) / 2;
     if c.proj == Projector.Qwen2a { n /= 2; }
     return n;
@@ -1582,18 +1622,84 @@ fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
     return inp_raw, cur;
 }
 
+// Qwen3-ASR's mel is cut into chunks of 100 frames, each 13 tokens after
+// the three stride-2 convolutions.
+let QWEN3A_CHUNK = 100;
+let QWEN3A_TOKENS_PER_CHUNK = 13;
+
+// The tokens n_frames frames encode into (qwen3a_tokens_for_frames): 13 per
+// whole chunk, the tail halved three times, rounded up.
+fn qwen3a_tokens_for_frames(n_frames: i64) -> i64 {
+    let n_tail = n_frames % QWEN3A_CHUNK;
+    let n_tail_tokens = if n_tail == 0 { 0 } else { (((n_tail + 1) / 2 + 1) / 2 + 1) / 2 };
+    return n_frames / QWEN3A_CHUNK * QWEN3A_TOKENS_PER_CHUNK + n_tail_tokens;
+}
+
+// mtmd_graph_qwen3a: the mel [n_frames, n_mel] zero-padded to whole chunks
+// of 100 frames, each chunk through three stride-2 convolutions with GELU
+// (erf), their features projected; the first 13 learned positions added to
+// each chunk's tokens; the padding's tokens dropped; the transformer and
+// the MLP projector.
+fn build_qwen3a(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
+    let ctx = g.ctx;
+    let n_pre_pad = g.nx;
+    let n_mel = g.ny;
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, n_pre_pad, n_mel, 1, 1);
+    ggml::set_input(inp_raw);
+    // the conv stem (build_conv_stem)
+    let n_chunks = (n_pre_pad + QWEN3A_CHUNK - 1) / QWEN3A_CHUNK;
+    var inp = inp_raw;
+    if n_pre_pad % QWEN3A_CHUNK > 0 { inp = ggml::zero_pad(ctx, inp, (n_chunks * QWEN3A_CHUNK - n_pre_pad) as i32, 0, 0, 0); }
+    let n_frames = ggml::ne(inp, 0);
+    let f = 4;   // sizeof(float)
+    inp = ggml::view_4d(ctx, inp, QWEN3A_CHUNK, n_mel, 1, n_chunks, n_frames * f, QWEN3A_CHUNK * f, QWEN3A_CHUNK * f, 0);
+    inp = ggml::cont(ctx, inp);
+    fn conv_block(ctx: ggml::Ctx, x: ggml::Tensor, w: ggml::Tensor, b: ggml::Tensor) -> ggml::Tensor {
+        let y = ggml::conv_2d(ctx, w, x, 2, 2, 1, 1, 1, 1);
+        return ggml::gelu_erf(ctx, ggml::add(ctx, y, ggml::reshape_4d(ctx, b, 1, 1, ggml::ne(y, 2), 1)));
+    }
+    inp = conv_block(ctx, inp, c.conv2d_1_w, c.conv2d_1_b);
+    inp = conv_block(ctx, inp, c.conv2d_2_w, c.conv2d_2_b);
+    inp = conv_block(ctx, inp, c.conv2d_3_w, c.conv2d_3_b);
+    // [OW, OH, OC, n_chunks] -> [OH, OC, OW, n_chunks] -> [OH*OC, OW*n_chunks]
+    inp = ggml::cont(ctx, ggml::permute(ctx, inp, 2, 0, 1, 3));
+    inp = ggml::reshape_2d(ctx, inp, ggml::ne(inp, 0) * ggml::ne(inp, 1), ggml::ne(inp, 2) * ggml::ne(inp, 3));
+    inp = mm(c, ctx, c.conv_out_w, inp);
+    // each chunk's positions start again at 0
+    let n_pos = ggml::ne(inp, 1);
+    let pe = c.pos_embd;
+    let pos_tmp = ggml::view_2d(ctx, pe, ggml::ne(pe, 0), QWEN3A_TOKENS_PER_CHUNK, ggml::nb(pe, 1), 0);
+    let tgt = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, ggml::ne(pe, 0), n_pos);
+    inp = ggml::add(ctx, inp, ggml::repeat(ctx, pos_tmp, tgt));
+    let n_out = qwen3a_tokens_for_frames(n_pre_pad);
+    inp = ggml::view_2d(ctx, inp, ggml::ne(inp, 0), n_out, ggml::nb(inp, 1), 0);
+    var cur = build_vit(g, c, inp, n_out, ggml::NONE);
+    // the projector (build_ffn, GELU with erf)
+    cur = ggml::add(ctx, mm(c, ctx, c.mm_1_w, cur), c.mm_1_b);
+    cur = ggml::gelu_erf(ctx, cur);
+    cur = ggml::add(ctx, mm(c, ctx, c.mm_2_w, cur), c.mm_2_b);
+    ggml::build_forward_expand(g.gf, cur);
+    return inp_raw, cur;
+}
+
 // An audio chunk's mel, n_frames by n_mel, into the embeddings the text model
 // reads (n_mmproj_embd per token).
 fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: n_frames, ny: c.n_mel_bins };
     var q = Gemma4aInputs { inp_raw: ggml::NONE, emb: ggml::NONE, kq_mask: ggml::NONE, pos_emb: ggml::NONE };
-    if c.proj == Projector.Gemma4a {
-        q = build_gemma4a(g, c);
-    } else {
-        let inp_raw, emb = build_whisper(g, c);
-        q.inp_raw = inp_raw;
-        q.emb = emb;
+    match c.proj {
+        Gemma4a => { q = build_gemma4a(g, c); },
+        Qwen3a => {
+            let inp_raw, emb = build_qwen3a(g, c);
+            q.inp_raw = inp_raw;
+            q.emb = emb;
+        },
+        _ => {
+            let inp_raw, emb = build_whisper(g, c);
+            q.inp_raw = inp_raw;
+            q.emb = emb;
+        },
     }
     let emb = q.emb;
     if c.sched.p != 0 {

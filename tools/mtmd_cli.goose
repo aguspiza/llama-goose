@@ -91,6 +91,7 @@ fn main() {
     var clip = mtmd::Clip { .. };
     clip.flash_attn = p.flash_attn != arg::FaType.Disabled;
     mtmd::load_clip(clip, mmproj_path, n_threads, p.mmproj_use_gpu);
+    mtmd::set_text_rope(m.hp.rope_type);
     if mtmd::load_audio_encoder(clip) {
         write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
     }

@@ -125,19 +125,23 @@ fn add_text(text: const u8[:], parse_special: bool) {
 fn add_token(t: i32) { add_tokens([t]); }
 
 // An audio's chunks: its begin marker, a chunk for each 30 s of its log-mel
-// spectrogram, its end marker (add_media's audio; Qwen2.5-Omni's
-// <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and <audio|>); false if
-// it cannot be preprocessed.
+// spectrogram (Qwen3-ASR's, each 8 s), its end marker (add_media's audio;
+// Qwen2.5-Omni's <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and
+// <audio|>, Qwen3-ASR's <|audio_start|> and <|audio_end|>); false if it cannot
+// be preprocessed.
 fn add_audio(samples: const f32[:]) -> bool {
     var mels: f32[>..] = [];
     var lens: i64[>..] = [];
-    let g4 = aclip.proj == Projector.Gemma4a;
-    let ok = if g4 { gemma4a_mels(aclip, samples, mels, lens) } else { whisper_mels(aclip, samples, mels, lens) };
+    let ok = match aclip.proj {
+        Gemma4a => gemma4a_mels(aclip, samples, mels, lens),
+        Qwen3a => qwen3a_mels(aclip, samples, mels, lens),
+        _ => whisper_mels(aclip, samples, mels, lens),
+    };
     if !ok {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    add_text(if g4 { "<|audio>" } else { "<|audio_bos|>" }, true);
+    add_text(match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", _ => "<|audio_bos|>" }, true);
     var at = 0;
     for nx in lens {
         let n = aclip.n_mel_bins * nx;
@@ -146,7 +150,7 @@ fn add_audio(samples: const f32[:]) -> bool {
         chunk_pixels.append(mels[at..at + n]);
         at += n;
     }
-    add_text(if g4 { "<audio|>" } else { "<|audio_eos|>" }, true);
+    add_text(match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", _ => "<|audio_eos|>" }, true);
     return true;
 }
 
@@ -361,7 +365,7 @@ fn use_non_causal(c: Clip&) -> bool { c.proj == Projector.Gemma3 }
 // The positions an image chunk takes in the text model (mtmd_input_chunk_get_n_pos):
 // under M-RoPE, as many as its longer side's tokens; HunyuanVL's, one a token.
 fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
-    guard k.kind == ChunkKind.Image && use_mrope(c) && c.proj != Projector.HunyuanVl else { return k.n; }
+    guard k.kind == ChunkKind.Image && use_mrope() && c.proj != Projector.HunyuanVl else { return k.n; }
     return max(n_output_tokens_x(c, k.nx), n_output_tokens_y(c, k.ny));
 }
 
@@ -372,7 +376,7 @@ fn chunk_n_pos(c: Clip&, k: Chunk) -> i64 {
 fn chunk_positions(c: Clip&, k: Chunk, pos_0: i64, pos: i64[>..]&, planes: i64[>..]&) {
     pos.clear();
     planes.clear();
-    guard use_mrope(c) else {
+    guard use_mrope() else {
         for j in k.n { pos.push(pos_0 + j); }
         return;
     }
