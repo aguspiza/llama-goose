@@ -10,14 +10,17 @@
 // Not ported: the cache's lock files (two programs downloading the same
 // file at once), downloads from a plain URL (-mu), Docker registries, the
 // repository's preset.ini and the speculative-decoding sidecars.
-// port-of: common/download.cpp (common_download_get_hf_plan, find_best_model, find_best_sibling, get_gguf_split_info, common_download_file_single_online, common_list_cached_models, common_download_resolve_path), common/hf-cache.cpp, common/arg.cpp (common_models_handler_apply), common/common.cpp (common_get_model_endpoint)
+// port-of: common/download.cpp (common_download_get_hf_plan, find_best_model, find_best_sibling, get_gguf_split_info, common_download_file_single_online, common_list_cached_models, common_download_resolve_path, common_remote_get_content), common/hf-cache.cpp, common/arg.cpp (common_models_handler_apply), common/common.cpp (common_get_model_endpoint)
+// port-of: common/http.h (common_http_format_host, common_http_parse_url, common_http_resolve_location)
 import std;
 import os;
+import base64;
 import .jdoc;
 
 namespace download;
 
 extern fn c_request(url: const u8[:], header_lines: const u8[:], head: i64, path: const u8[:], resume_from: i64, bar: i64) -> i64 = "common_http_request";
+extern fn c_get_pinned(url: const u8[:], header_lines: const u8[:], resolve: const u8[:], max_size: i64, timeout: i64) -> i64 = "common_http_get_pinned";
 extern fn c_body(out: u8[:]) -> i64 = "common_http_body";
 extern fn c_headers(out: u8[:]) -> i64 = "common_http_headers";
 extern fn c_error(out: u8[:]) -> i64 = "common_http_error";
@@ -161,6 +164,154 @@ fn last_header(name: const u8[:]) -> u8[>..], bool {
 }
 
 fn ascii_lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c - 'A' + 'a' } else { c } }
+
+// common_http_format_host: an IPv6 literal host in brackets, for a URL.
+fn format_host(host: const u8[:]) -> u8[>..] {
+    return if find(host, ":") >= 0 { str("[", host, "]") } else { str(host) };
+}
+
+// What is wrong with a URL, or with a request: none, a runtime_error (a
+// server's 500) or an invalid_argument (its 400).
+enum UrlError { None, Runtime, InvalidArgument }
+
+// std::stoi as common_http_parse_url uses it: the leading blanks, a sign
+// and the digits; no digits are an invalid_argument, a number out of an
+// int's range an out_of_range (a logic_error: a runtime 500 for the server).
+fn stoi(s: const u8[:]) -> i64, UrlError {
+    var i = 0;
+    while i < s.len && (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) { i++; }
+    var neg = false;
+    if i < s.len && (s[i] == '+' || s[i] == '-') { neg = s[i] == '-'; i++; }
+    var v = 0;
+    var digits = 0;
+    while i < s.len && s[i] >= '0' && s[i] <= '9' {
+        if v < 1 << 40 { v = v * 10 + (s[i] - '0'); }
+        i++;
+        digits++;
+    }
+    guard digits > 0 else { return 0, UrlError.InvalidArgument; }
+    let n = if neg { -v } else { v };
+    guard n >= -2147483648 && n <= 2147483647 else { return 0, UrlError.Runtime; }
+    return n, UrlError.None;
+}
+
+// common_http_parse_url: a URL's scheme, user info ("user:password", empty
+// when it has none), host (an IPv6 literal without its brackets), port
+// and path; what is wrong with it in err, with its kind.
+fn parse_url(url: const u8[:], err: u8[>..]&) -> u8[>..], u8[>..], u8[>..], i64, u8[>..], UrlError {
+    var scheme: u8[>..] = [];
+    var auth: u8[>..] = [];
+    var host: u8[>..] = [];
+    var path: u8[>..] = [];
+    let se = find(url, "://");
+    guard se >= 0 else {
+        err.append("invalid URL: no scheme");
+        return scheme, auth, host, 0, path, UrlError.Runtime;
+    }
+    scheme.append(url[..se]);
+    guard scheme == "http" || scheme == "https" else {
+        err.append(str("unsupported URL scheme: ", scheme));
+        return scheme, auth, host, 0, path, UrlError.Runtime;
+    }
+    var r0 = se + 3;
+    let at = find(url[r0..], "@");
+    if at >= 0 {
+        auth.append(url[r0..r0 + at]);
+        if find(auth, ":") < 0 { auth.push(':'); }
+        r0 += at + 1;
+    }
+    let slash = find(url[r0..], "/");
+    let hp = if slash >= 0 { url[r0..r0 + slash] } else { url[r0..] };
+    path.append(if slash >= 0 { url[r0 + slash..] } else { "/" });
+    var ps = hp.len;                    // where the port starts in hp: none
+    if hp.len > 0 && hp[0] == '[' {
+        let close = find(hp, "]");
+        guard close >= 0 else {
+            err.append(str("invalid IPv6 URL authority: ", hp));
+            return scheme, auth, host, 0, path, UrlError.Runtime;
+        }
+        if close + 1 < hp.len && hp[close + 1] == ':' { ps = close + 2; }
+        host.append(hp[1..close]);
+    } else {
+        let colon = find(hp, ":");
+        if colon >= 0 { ps = colon + 1; }
+        host.append(if colon >= 0 { hp[..colon] } else { hp });
+    }
+    var port = if scheme == "http" { 80 } else { 443 };
+    if ps < hp.len {
+        let n, e = stoi(hp[ps..]);
+        guard e == UrlError.None else {
+            err.append("stoi");
+            return scheme, auth, host, 0, path, e;
+        }
+        port = n;
+    }
+    return scheme, auth, host, port, path, UrlError.None;
+}
+
+// common_http_resolve_location: a redirect's Location against the URL it
+// came from (a URL parsed already).
+fn resolve_location(base_url: const u8[:], location: const u8[:]) -> u8[>..] {
+    guard find(location, "://") < 0 else { return str(location); }
+    var err: u8[>..] = [];
+    let scheme, auth, host, port, bpath, e = parse_url(base_url, err);
+    if starts_with(location, "//") { return str(scheme, ":", location); }
+    let origin = str(scheme, "://", format_host(host), ":", port);
+    let q = find(bpath, "?");
+    let path = if q >= 0 { bpath[..q] } else { bpath[..] };
+    if location.len > 0 && location[0] == '/' { return str(origin, location); }
+    if location.len > 0 && location[0] == '?' { return str(origin, path, location); }
+    return str(origin, path[..rfind(path, "/") + 1], location);
+}
+
+// common_remote_get_content with a resolve_host: a GET of url, its body
+// into out, each hop's host given to R, which gives the address to
+// connect to (or fails), and so the redirects followed here, 5 at most.
+// The body is kept to max_size bytes (more fails the request), and
+// timeout seconds without data fail it. The status; what went wrong in
+// err (the status then -1), with its kind. The requests send no token.
+fn remote_get_content<R>(url: const u8[:], max_size: i64, timeout: i64, out: u8[>..]&, err: u8[>..]&) -> i64, UrlError {
+    var cur: u8[>..] = [];
+    cur.append(url);
+    for n_redirects in 1 << 30 {
+        let scheme, auth, host, port, path, e = parse_url(cur, err);
+        guard e == UrlError.None else { return -1, e; }
+        guard host.len > 0 else {
+            err.append("error: invalid URL format");
+            return -1, UrlError.Runtime;
+        }
+        let addr = R(host);
+        var h: u8[>..] = [];
+        h.append("User-Agent: llama-goose\n");
+        if auth.len > 0 {
+            var b: u8[>..] = [];
+            base64::encode(b, auth);
+            h.append(str("Authorization: Basic ", b, "\n"));
+        }
+        // the URL as httplib sends it: the host and port, then the path
+        let status = c_get_pinned(str(scheme, "://", format_host(host), ":", port, path), h,
+                                  str(host, ":", port, ":", format_host(addr)), max_size, timeout);
+        guard status >= 0 else {
+            err.append("error: cannot make GET request");
+            return -1, UrlError.Runtime;
+        }
+        if status >= 300 && status < 400 {
+            let loc, has = last_header("Location");
+            if has {
+                guard n_redirects < 5 else {
+                    err.append("error: too many redirects");
+                    return -1, UrlError.Runtime;
+                }
+                let next = resolve_location(cur, loc);
+                cur = copy(next);
+                continue;
+            }
+        }
+        out.append(last_body());
+        return status, UrlError.None;
+    }
+    return -1, UrlError.Runtime;
+}
 
 // GET url's JSON into jdoc: the root value, or -1 (the error is logged).
 fn api_get(url: const u8[:]) -> i64 {

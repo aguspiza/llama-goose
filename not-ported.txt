@@ -15,7 +15,6 @@ src/llama-moe-cache.cpp    the experts' cache: not ported yet
 common/base64.hpp          replaced by Goose's standard library (base64)
 common/build-info.h        replaced: the programs name their build themselves
 common/json.cpp            replaced by common/jdoc
-common/http.h              replaced: common/download goes through libcurl
 common/log.cpp             replaced: the programs write their log lines themselves
 common/debug.cpp           tensor dumps for debugging: replaced by LLAMA_GOOSE_TRACE
 common/chat-tts-norm.cpp   text normalization for TTS: not ported yet

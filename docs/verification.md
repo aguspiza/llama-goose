@@ -44,7 +44,7 @@ checked against its own reference. None yet.
 | a context's state (`llama_state_*`: all of it or a sequence's, in memory or in a file; the KV, sliding-window, recurrent and hybrid memories) | ported; not the indexer, compressed and sparse caches (DSA, DeepSeek 4, MiniMax-M3, GLM-5-Next, Qwen4-exp) | the same bytes on 135 tiny models of `test-llama-archs` ([below](#architectures-by-test-llama-archs-tiny-models)), through `--prompt-cache` and through the server's slot files ([below](#slot-files---slot-save-path)) |
 | `llama-server`: `/completion`, `/v1/completions`, `/v1/chat/completions` (tools, reasoning, `response_format`, streaming), `/apply-template`, `/tokenize`, `/detokenize`, `/props`, `/models`, `/health`; the prompt cache | ported, with llama-server's 4 slots in one KV cache (`-np` for another number): the requests of the slots at work are decoded together, a batch at a time, a client that leaves stops its generation, and `/health` and CORS preflights are answered meanwhile; except a cache split per slot, embeddings, rerank, infill, token probabilities, multimodal, the web UI and the other APIs (Anthropic, Responses) | `scripts/compare-server.sh`: 31 requests and ten chats through the prompt cache, the same responses, slots included, on 67 of the 68 models of the regression list (PLM is the other) |
 | `llama-cli`: the chat over a server it starts (or `--server-base`), with reasoning shown apart, `/regen`, `/clear`, `/read`, `/glob`, Ctrl+C to stop a reply | ported, except images and audio; the server runs as a child process, not a thread (Goose threads cannot hold the vocab's and Jinja's slices) | `tools/cli`, by hand with LFM2.5 and LFM3 |
-| images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors; not http URLs, audio, video | [below](#images---mmproj) |
+| images in `llama-server` (`--mmproj`: `image_url`, `multimodal_data`, `--media-path`) and in `llama-cli` (`--image`, `/image`) | ported for SigLIP with the gemma3 and idefics3 projectors, http(s) URLs too; not audio, video | [below](#images---mmproj) |
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
@@ -4269,7 +4269,7 @@ router passes it on in its own `status_change`, as llama-server's does.
 
 With an mmproj the server reads images as llama-server does: a chat
 message's `image_url` parts (a `data:` URL or bare base64; `file://` under
-`--media-path`; not http URLs yet) and `/completion`'s `multimodal_data`
+`--media-path`; an http(s) URL, see below) and `/completion`'s `multimodal_data`
 become markers in the prompt (a chat's a new one for each request, as
 `oaicompat_chat_params_parse` makes it so that the text cannot hold one,
 `LLAMA_MEDIA_MARKER` or not), and `mtmd` turns them into the image's
@@ -4286,6 +4286,29 @@ with one image, the same image again from the cache, streamed, two images
 in one message, text after them, `multimodal_data`, `/apply-template`, and
 the errors of a bad image, a `file://` URL without `--media-path` and more
 markers than images. With SmolVLM 256M and gemma-3 4B, on the jpeg of llama.cpp's tests: 40 of the 42 requests the same; the other two are `/models`, where llama-server, built with a video decoder, lists `video` among the input modalities, and this port reads no video.
+
+An http(s) URL is downloaded as `handle_media` does it, through
+`common_remote_get_content` with a `resolve_host`: each hop's host
+resolved (getaddrinfo, as httplib's `hosted_at`) and refused when one of
+its addresses is not public (`server_addr_is_public`) unless
+`--media-allow-private-urls`, the connection pinned to the first address
+(libcurl's `CURLOPT_RESOLVE`, for httplib's
+`set_direct_hostname_addr_map`), the redirects followed by hand, 5 at
+most, each against the URL it came from (`common_http_resolve_location`),
+10 MB at most and 10 s without data; the URL's user and password go as
+basic authentication, as httplib's `set_basic_auth`. A local Python server
+(an image, a 404, a 302 with and without a `Location`, absolute, relative,
+`//` and chained redirects, 5 and 6 of them, a loop, an 11 MB file,
+basic authentication with and without the user, a refused port) and the
+URLs that fail before a request (no scheme, another scheme, a port that
+is no number or too large, an unclosed IPv6 literal, a host that does
+not resolve, `127.0.0.1`, `localhost` and `[::1]` without the flag), to
+both servers with SmolVLM 256M: the same 22 responses, statuses and
+errors, and the same `handle_media` log lines. An https URL is
+downloaded too; the reference built here has no TLS (llama-server then
+answers that HTTPS is not supported), and the port's answer from the
+https URL is the one both give from the same image over http.
+`tests/net.goose` checks the public and private ranges.
 
 The chat's media errors have llama-server's status too, which follows the
 exception's type: bare base64 that decodes to nothing, an image without

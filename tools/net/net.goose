@@ -16,6 +16,21 @@ extern fn readable(fd: i64) -> i64 = "lg_net_readable";
 // The index of the first of fds that is readable within timeout_ms, or -1.
 extern fn wait(fds: const i64[:], timeout_ms: i64) -> i64 = "lg_net_wait";
 extern fn close(fd: i64) = "lg_net_close";
+extern fn c_resolve(host: const u8[:], out: u8[:]) -> i64 = "lg_net_resolve";
+extern fn c_addr_is_public(addr: const u8[:]) -> i64 = "lg_net_addr_is_public";
+
+// The numeric addresses host resolves to, one a line (httplib's hosted_at);
+// empty when it resolves to none.
+fn resolve(host: const u8[:]) -> u8[>..] {
+    var t: u8[>..] = [];
+    t.resize(4096, 0);
+    let n = c_resolve(host, t);
+    t.resize(if n <= 4096 { n } else { 0 }, 0);
+    return t;
+}
+
+// server_addr_is_public: whether addr (numeric) is a public address.
+fn addr_is_public(addr: const u8[:]) -> bool { c_addr_is_public(addr) != 0 }
 // Whether the server is ready, for every thread: set once its model is loaded.
 extern fn set_ready() = "lg_net_set_ready";
 extern fn ready() -> i64 = "lg_net_ready";

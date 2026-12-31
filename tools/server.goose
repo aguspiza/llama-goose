@@ -143,6 +143,7 @@ var marker_parts = false;
 var form_file_at = -1;
 var slot_save_path: u8[>..] = [];       // --slot-save-path, ending with a separator: where slots are saved
 var media_path: u8[>..] = [];           // --media-path, ending with a separator: where file:// URLs are
+var media_allow_private_urls = false;   // --media-allow-private-urls: http(s) URLs of local or private addresses too
 
 // An image in a prompt (server_tokens' media chunk): n tokens from position
 // at, TOKEN_NULL in the prompt's tokens; id, the SHA-256 of its file. Those
@@ -295,14 +296,36 @@ fn media_file_ok(p: const u8[:]) -> bool {
     return true;
 }
 
-// handle_media: an image's file, from a URL of data: (base64), file:// (under
-// --media-path) or bare base64, decoded into mtmd's next bitmap. A file that
-// is no image fails with decode_kind: the chat's tokenizing catches it (a
-// 400), the embeddings' does not (a 500).
+// server_resolve_public_addr: the first address host resolves to, every
+// one of them public unless --media-allow-private-urls.
+fn resolve_public_addr(host: const u8[:]) -> u8[>..] {
+    let addrs = net::resolve(host);
+    if addrs.len == 0 { fail(ErrorKind.InvalidRequest, str("cannot resolve host: ", host)); }
+    var first: u8[>..] = [];
+    each_split(addrs, '\n') { a =>
+        if a.len > 0 {
+            if !media_allow_private_urls && !net::addr_is_public(a) { fail(ErrorKind.InvalidRequest, str("host is not a public address: ", host)); }
+            if first.len == 0 { first.append(a); }
+        }
+    };
+    return first;
+}
+
+// handle_media: an image's file, from a URL of http(s) (downloaded, 10 MB at
+// most), data: (base64), file:// (under --media-path) or bare base64, decoded
+// into mtmd's next bitmap. A file that is no image fails with decode_kind:
+// the chat's tokenizing catches it (a 400), the embeddings' does not (a 500).
 fn load_media(url: const u8[:], decode_kind: ErrorKind = ErrorKind.InvalidRequest) {
     var data: u8[>..] = [];
     if starts_with(url, "http") {
-        fail(ErrorKind.InvalidRequest, "downloading media from a URL is not supported yet");
+        srv_log("handle_media", str("downloading image from '", url, "'"));
+        var err: u8[>..] = [];
+        let status, e = download::remote_get_content(url, 1024 * 1024 * 10, 10, data, err) { host => resolve_public_addr(host) };
+        if e != download::UrlError.None {
+            fail(if e == download::UrlError.InvalidArgument { ErrorKind.InvalidRequest } else { ErrorKind.Server }, err);
+        }
+        if status < 200 || status >= 300 { fail(ErrorKind.Server, "Failed to download image"); }
+        srv_log("handle_media", str("downloaded ", data.len, " bytes"));
     } else if starts_with(url, "file://") {
         if media_path.len == 0 { fail(ErrorKind.InvalidRequest, "file:// URLs are not allowed unless --media-path is specified"); }
         let file = url[7..];
@@ -9604,6 +9627,7 @@ fn setup() {
     model_path.append(p.model_path);
     mmproj_path.append(p.mmproj_path);
     media_path.append(p.media_path);
+    media_allow_private_urls = p.media_allow_private_urls;
     slot_save_path.append(p.slot_save_path);
     n_batch = p.n_batch;
     base_n_predict = p.n_predict;

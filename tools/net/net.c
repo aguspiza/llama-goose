@@ -196,3 +196,65 @@ static volatile int64_t lg_ready = 0;
 void lg_net_set_ready(void) { __atomic_store_n(&lg_ready, 1, __ATOMIC_RELEASE); }
 
 int64_t lg_net_ready(void) { return __atomic_load_n(&lg_ready, __ATOMIC_ACQUIRE); }
+
+// The addresses host resolves to, as httplib's hosted_at gives them
+// (numeric, one a line), into out: their length, 0 when it resolves to
+// none (nothing is written when out is too small).
+int64_t lg_net_resolve(lg_text host, lg_buf out) {
+    lg_start();
+    char h[256];
+    lg_cstr(host, h, sizeof h);
+    struct addrinfo hints, * res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(h, NULL, &hints, &res) != 0) return 0;
+    char text[4096];
+    size_t n = 0;
+    for (struct addrinfo * a = res; a; a = a->ai_next) {
+        char ip[NI_MAXHOST];
+        if (getnameinfo(a->ai_addr, (socklen_t) a->ai_addrlen, ip, sizeof ip, NULL, 0, NI_NUMERICHOST) != 0) continue;
+        size_t len = strlen(ip);
+        if (n + len + 1 > sizeof text) break;
+        memcpy(text + n, ip, len);
+        text[n + len] = '\n';
+        n += len + 1;
+    }
+    freeaddrinfo(res);
+    if ((int64_t) n <= out.len) memcpy(out.data, text, n);
+    return (int64_t) n;
+}
+
+// server-common.cpp's ipv4_is_public
+static int lg_ipv4_is_public(const unsigned char * b) {
+    return !(b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 // this network, private, loopback, multicast, reserved
+        || (b[0] == 100 && (b[1] & 0xc0) == 64)                    // 100.64.0.0/10 CGNAT
+        || (b[0] == 169 && b[1] == 254)                            // link-local, cloud metadata
+        || (b[0] == 172 && (b[1] & 0xf0) == 16)                    // 172.16.0.0/12
+        || (b[0] == 192 && b[1] == 168)                            // 192.168.0.0/16
+        || (b[0] == 192 && b[1] == 0 && b[2] == 0)                 // 192.0.0.0/24
+        || (b[0] == 198 && (b[1] & 0xfe) == 18));                  // 198.18.0.0/15
+}
+
+// Whether addr (numeric) is a public address: server_addr_is_public.
+int64_t lg_net_addr_is_public(lg_text addr) {
+    char a[NI_MAXHOST];
+    lg_cstr(addr, a, sizeof a);
+    unsigned char b[16];
+    if (inet_pton(AF_INET, a, b) == 1) {
+        return lg_ipv4_is_public(b);
+    }
+    if (inet_pton(AF_INET6, a, b) != 1) {
+        return 0; // e.g. scoped address "fe80::1%eth0"
+    }
+    static const unsigned char v4_mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    static const unsigned char nat64[12]     = {0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const unsigned char zero[12]      = {0};
+    if (memcmp(b, v4_mapped, 12) == 0 || memcmp(b, nat64, 12) == 0) {
+        return lg_ipv4_is_public(b + 12);
+    }
+    return memcmp(b, zero, 12) != 0                 // ::/96: unspecified, loopback, IPv4-compatible
+        && (b[0] & 0xfe) != 0xfc                    // fc00::/7 unique local
+        && !(b[0] == 0xfe && (b[1] & 0x80) == 0x80) // fe80::/10 link-local, fec0::/10 site-local
+        && b[0] != 0xff;                            // multicast
+}

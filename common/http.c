@@ -44,6 +44,9 @@ enum {
     CURLOPT_NOPROGRESS        = 43,
     CURLOPT_NOBODY            = 44,
     CURLOPT_FOLLOWLOCATION    = 52,
+    CURLOPT_LOW_SPEED_LIMIT   = 19,
+    CURLOPT_LOW_SPEED_TIME    = 20,
+    CURLOPT_RESOLVE           = 10203,
     CURLOPT_XFERINFODATA      = 10057,
     CURLOPT_HEADERFUNCTION    = 20079,
     CURLOPT_RESUME_FROM_LARGE = 30116,
@@ -220,6 +223,7 @@ typedef struct {
     int64_t rstep;      // the bytes when it was last told of them
     char name[256];     // the file's name, cut at 39 characters
     size_t name_len;    // its length in characters
+    int64_t max_size;   // the most bytes of a body kept in memory, 0 for no limit
 } transfer;
 
 static void bar_name(transfer * t, const char * url) {
@@ -287,6 +291,8 @@ static size_t on_body(char * p, size_t size, size_t n, void * user) {
         // an error page is not part of the file
         return t->status == 200 || t->status == 206 ? fwrite(p, 1, len, t->file) : len;
     }
+    // a body over max_size stops the transfer, as httplib's content receiver returning false
+    if (t->max_size > 0 && (int64_t) (body.len + len) > t->max_size) return 0;
     return grow_append(&body.data, &body.len, &body.cap, p, len) ? len : 0;
 }
 
@@ -307,8 +313,29 @@ static size_t on_header(char * p, size_t size, size_t n, void * user) {
 // when that is above 0), or to memory when path is empty; a progress bar
 // is drawn on a terminal when bar is 1. Gives the HTTP status, -1 when no
 // response came (see common_http_error), or -2 when libcurl is missing.
+static int64_t request(http_text url, http_text header_lines, int64_t head, http_text path,
+                       int64_t resume_from, int64_t bar, http_text resolve, int64_t max_size, int64_t timeout);
+
 int64_t common_http_request(http_text url, http_text header_lines, int64_t head, http_text path,
                             int64_t resume_from, int64_t bar) {
+    http_text none = { "", 0 };
+    return request(url, header_lines, head, path, resume_from, bar, none, 0, 0);
+}
+
+// common_remote_get_content's one hop: a GET of url into memory that
+// connects to the address resolve gives ("host:port:address", the
+// address checked before) and follows no redirect, the body kept to
+// max_size bytes (more fails the request), and no data for timeout
+// seconds failing it, as httplib's read timeout. The status, as
+// common_http_request's.
+int64_t common_http_get_pinned(http_text url, http_text header_lines, http_text resolve, int64_t max_size,
+                               int64_t timeout) {
+    http_text none = { "", 0 };
+    return request(url, header_lines, 0, none, 0, 0, resolve, max_size, timeout);
+}
+
+static int64_t request(http_text url, http_text header_lines, int64_t head, http_text path,
+                       int64_t resume_from, int64_t bar, http_text resolve, int64_t max_size, int64_t timeout) {
     error_text[0] = 0;
     body.len = 0;
     headers.len = 0;
@@ -332,6 +359,7 @@ int64_t common_http_request(http_text url, http_text header_lines, int64_t head,
     t.offset = resume_from > 0 ? resume_from : 0;
     t.rstep = t.offset;
     t.url = u;
+    t.max_size = max_size;
     t.bar = bar && http_isatty(1);
     bar_name(&t, u);
 
@@ -347,7 +375,19 @@ int64_t common_http_request(http_text url, http_text header_lines, int64_t head,
     void * h = curl.easy_init();
     char errbuf[CURL_ERROR_SIZE] = "";
     curl.easy_setopt(h, CURLOPT_URL, u);
-    curl.easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    struct curl_slist * pin = NULL;
+    char * r = NULL;
+    if (resolve.len > 0) {
+        r = cstr(resolve);
+        pin = curl.slist_append(NULL, r);
+        curl.easy_setopt(h, CURLOPT_RESOLVE, pin);
+    } else {
+        curl.easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    }
+    if (timeout > 0) {
+        curl.easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl.easy_setopt(h, CURLOPT_LOW_SPEED_TIME, (long) timeout);
+    }
     curl.easy_setopt(h, CURLOPT_HTTPHEADER, list);
     curl.easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
     curl.easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header);
@@ -374,6 +414,8 @@ int64_t common_http_request(http_text url, http_text header_lines, int64_t head,
     }
     curl.easy_cleanup(h);
     curl.slist_free_all(list);
+    if (pin) curl.slist_free_all(pin);
+    free(r);
     if (t.file && fclose(t.file) != 0 && rc == 0) {
         snprintf(error_text, sizeof error_text, "error writing to %s", fpath);
         status = -1;

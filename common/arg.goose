@@ -261,6 +261,7 @@ root struct Params {
     endpoint_metrics: bool = false,
     endpoint_props: bool = false,       // only POST /props, not GET
     media_path: u8[>..] = [],
+    media_allow_private_urls: bool = false,
     slot_save_path: u8[>..] = [],       // --slot-save-path, ending with a separator
     kv_unified_per_slot: i64 = 0,       // max context per parallel slot; 0 = unset
     models_dir: u8[>..] = [],           // the router's: a directory of models,
@@ -1298,6 +1299,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
             if !is_dir(params.media_path) { invalid(str("not a directory: ", v)); }
             if params.media_path.len > 0 && params.media_path[params.media_path.len - 1] != DIR_SEP { params.media_path.push(DIR_SEP); }
         },
+        MediaAllowPrivateUrls => { params.media_allow_private_urls = true; },
         SlotSavePath => {
             params.slot_save_path.clear();
             params.slot_save_path.append(v);
