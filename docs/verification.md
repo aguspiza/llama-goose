@@ -2574,6 +2574,19 @@ llama-server's bytes; with a system message both refuse it with that
 error, a 400 as llama-server's (a JSON type error is an invalid request
 there; the port answered a 500 before).
 
+Janus-Pro's aligner (`janus_pro`): SigLIP's ViT (384, patches of 16) and
+a two-layer FFN with the file's activation (GELU), 576 tokens, none
+around them; the image resized bicubic keeping its ratio and padded with
+gray (127, 127, 127) to 384x384. Its template is not one of the built-in
+ones: without `--jinja` both stop with `this custom template is not
+supported, try using --jinja`. With Janus-Pro-1B (Q4_K_M, its mmproj Q8_0)
+and `--jinja` the same text as `llama-mtmd-cli` for 11 inputs: the jpeg of
+llama.cpp's tests (`-fa off`, `-t 4`, 400 tokens), exa.png, matmul.png,
+517x389, 40x30, 300x1200 and 3000x200 pngs, two images. In the server, a
+chat with one image, two, a broken one, text alone and a system message,
+the follow-up from the cache and `multimodal_data` give llama-server's
+bytes.
+
 MiniCPM-V's resampler (2.6; 2.5's tokens too, unchecked): a SigLIP ViT with
 its learned positions picked by bucket (70 a side), then the resampler: the
 file's queries attend (heads of 128) over the ViT's output projected and

@@ -6,7 +6,7 @@
 // (2.5, 2.6), Qwen2-VL's, Qwen2.5-VL's and Qwen3-VL's encoders and LFM3-VL's;
 // an audio encoder: whisper's with Qwen2-Audio's projector (Qwen2.5-Omni),
 // and the others below.
-// port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp (gemma3, idefics3, lfm2)
+// port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp (gemma3, idefics3, lfm2, janus_pro)
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
@@ -27,7 +27,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldpv2, GlmEdge, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -243,6 +243,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "mlp" { return Projector.Mlp; }
     if name == "ldpv2" { return Projector.Ldpv2; }
     if name == "adapter" { return Projector.GlmEdge; }
+    if name == "janus_pro" { return Projector.JanusPro; }
     if name == "resampler" { return Projector.Minicpmv; }
     if name == "idefics3" { return Projector.Idefics3; }
     if name == "internvl" { return Projector.Internvl; }
@@ -413,6 +414,11 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.n_merge = 1;
             c.resize_algo = Resize.Bicubic;
         },
+        JanusPro => {
+            // Janus-Pro: the image resized bicubic and padded with gray (127)
+            c.n_merge = 1;
+            c.resize_algo = Resize.Bicubic;
+        },
         Gemma4v => {
             // resized bicubic, not padded, to smart_resize's size (std::round), 70 to
             // 1120 tokens, at most 280 (the HF processor's max_soft_tokens)
@@ -550,6 +556,12 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_0_b = get_tensor(c, "mm.0.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        JanusPro => {
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.1.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.1.bias", true);
         },
         GlmEdge => {
             c.mm_adapter_conv_w = get_tensor(c, "adapter.conv.weight", true);
@@ -1165,6 +1177,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Ldpv2 => ggml::ne(c.mm_peg_b, 0),
         GlmEdge => ggml::ne(c.mm_3_w, 1),
+        JanusPro => ggml::ne(c.mm_1_b, 0),
         Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
@@ -1509,6 +1522,17 @@ fn build_siglip(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
         if c.mm_input_norm_w.p != 0 { cur = ggml::mul(ctx, ggml::norm(ctx, cur, 1e-5), c.mm_input_norm_w); }
         if c.mm_input_norm_b.p != 0 { cur = ggml::add(ctx, cur, c.mm_input_norm_b); }
         cur = build_mlp(g, cur, c.mm_1_w, c.mm_1_b, c.mm_2_w, c.mm_2_b);
+        ggml::build_forward_expand(g.gf, cur);
+        return inp_raw, cur;
+    }
+    if c.proj == Projector.JanusPro {
+        // Janus-Pro's aligner: up, the file's activation, down (build_ffn without a gate)
+        var ly = ClipLayer { .. };
+        ly.ff_up_w = c.mm_0_w;
+        ly.ff_up_b = c.mm_0_b;
+        ly.ff_down_w = c.mm_1_w;
+        ly.ff_down_b = c.mm_1_b;
+        cur = build_ffn(g, c, cur, ly);
         ggml::build_forward_expand(g.gf, cur);
         return inp_raw, cur;
     }
@@ -3106,11 +3130,13 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
-    if c.proj == Projector.Ldpv2 {
-        // mtmd_image_preprocessor_fixed_size, padded with llava's image_pad_color
-        guard pinpoints.len == 0 else { abort("ldpv2: the pinpoints' slicing is not ported"); }
+    if c.proj == Projector.Ldpv2 || c.proj == Projector.JanusPro {
+        // mtmd_image_preprocessor_fixed_size, padded with the image_pad_color: llava's, Janus-Pro's gray
+        guard pinpoints.len == 0 else { abort("the pinpoints' slicing is ported for the MLP projector only"); }
+        let janus = c.proj == Projector.JanusPro;
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
-        resize_image_padded(img, sz, sz, c.resize_algo, r, 122, 116, 104);
+        resize_image_padded(img, sz, sz, c.resize_algo, r, if janus { 127 } else { 122 }, if janus { 127 } else { 116 },
+                            if janus { 127 } else { 104 });
         add_slice(c, r, out);
         return;
     }
