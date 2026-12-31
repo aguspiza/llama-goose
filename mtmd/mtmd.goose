@@ -127,8 +127,8 @@ fn add_token(t: i32) { add_tokens([t]); }
 // An audio's chunks: its begin marker, a chunk for each 30 s of its log-mel
 // spectrogram (Qwen3-ASR's, each 8 s), its end marker (add_media's audio;
 // Qwen2.5-Omni's <|audio_bos|> and <|audio_eos|>, Gemma 4's <|audio> and
-// <audio|>, Qwen3-ASR's <|audio_start|> and <|audio_end|>); false if it cannot
-// be preprocessed.
+// <audio|>, Qwen3-ASR's <|audio_start|> and <|audio_end|>, Voxtral's
+// [BEGIN_AUDIO] alone, none for Ultravox); false if it cannot be preprocessed.
 fn add_audio(samples: const f32[:]) -> bool {
     var mels: f32[>..] = [];
     var lens: i64[>..] = [];
@@ -141,7 +141,9 @@ fn add_audio(samples: const f32[:]) -> bool {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    add_text(match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", _ => "<|audio_bos|>" }, true);
+    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox => "", _ => "<|audio_bos|>" };
+    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox => "", _ => "<|audio_eos|>" };
+    if beg.len > 0 { add_text(beg, true); }
     var at = 0;
     for nx in lens {
         let n = aclip.n_mel_bins * nx;
@@ -150,7 +152,7 @@ fn add_audio(samples: const f32[:]) -> bool {
         chunk_pixels.append(mels[at..at + n]);
         at += n;
     }
-    add_text(match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", _ => "<|audio_eos|>" }, true);
+    if end.len > 0 { add_text(end, true); }
     return true;
 }
 

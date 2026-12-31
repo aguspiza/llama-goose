@@ -2593,6 +2593,24 @@ same as for Qwen2.5-Omni: replies, cached tokens, probabilities and the
 slot file byte for byte (before the positions followed the text model, the
 probabilities differed in the third decimal while the text was the same).
 
+Voxtral's and Ultravox's projectors, after whisper's encoder: its frames
+stacked (`build_stack`, 4 a row for Voxtral, 8 for Ultravox), then
+Voxtral's two products with GELU (erf) between them, or Ultravox's RMS
+norm, product, swapped SwiGLU, RMS norm and product; Voxtral's audio after
+`[BEGIN_AUDIO]`, Ultravox's with no marker. With Voxtral Mini 3B (Q4_K_M,
+its mmproj Q8_0) the same text as `llama-mtmd-cli` for 12 inputs: the mp3
+(its threads, `-t 4`, `-fa off`), the 16 kHz WAVs whole, cut at 8 s, 8 s
+and one sample, 16 s, 30 s, 100 and 1599 samples, and the 45 s, 30 s and
+5 ms WAVs; in the server, the transcriptions (`basic`, `language`,
+`prompt`, streamed, `max_tokens`) the same. With Ultravox v0.5 (Llama 3.2
+1B Q4_K_M, its mmproj F16) `llama-mtmd-cli` aborts on every input
+(`expected output 188 tokens, got 187`): `build_stack` pads with
+`GGML_PAD`, a bit mask that is wrong for Ultravox's stride of 10240. The
+port keeps the mask and the check, and aborts the same way ([ADR
+0034](../decisions/0034-ultravox-keeps-llama-cpps-stack-padding.md)). As a
+test, with a true ceiling on both sides (reverted after), the text was the
+same for the mp3 (default threads and `-t 4`), the 8 s cut and the 45 s WAV.
+
 The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
 `multipart/form-data` body is read as cpp-httplib reads it (the boundary,
 the parts' headers and `Content-Disposition` parameters, `filename*`, the

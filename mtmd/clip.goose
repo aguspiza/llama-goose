@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
-// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a)
+// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream)
 import std;
 import math;
@@ -25,7 +25,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Qwen2a, Gemma4a, Qwen3a }
+                 Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -148,6 +148,8 @@ struct Clip {
     shared: bool = false,                   // file and GPU backend are its vision clip's
     conv1d_1_w: ggml::Tensor, conv1d_1_b: ggml::Tensor,   // whisper's two convolutions
     conv1d_2_w: ggml::Tensor, conv1d_2_b: ggml::Tensor,
+    proj_stack_factor: i64 = 0,             // ultravox, voxtral: the encoder's frames stacked by that many
+    mm_norm_pre_w: ggml::Tensor, mm_norm_mid_w: ggml::Tensor,   // ultravox's projector: its two RMS norms
     n_mel_bins: i64 = 0,                    // its log-mel spectrogram: the mel bins, the samples' rate,
     audio_sample_rate: i64 = 0,             // the FFT's size, the window and the hop between frames
     audio_n_fft: i64 = 0,
@@ -185,6 +187,8 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "qwen2a" { return Projector.Qwen2a; }
     if name == "gemma4a" { return Projector.Gemma4a; }
     if name == "qwen3a" { return Projector.Qwen3a; }
+    if name == "ultravox" { return Projector.Ultravox; }
+    if name == "voxtral" { return Projector.Voxtral; }
     return Projector.Unknown;
 }
 
@@ -570,7 +574,8 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    guard a.proj == Projector.Qwen2a || a.proj == Projector.Gemma4a || a.proj == Projector.Qwen3a else {
+    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral => true, _ => false };
+    guard ported else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
     a.n_embd = key_u32(a, "clip.audio.embedding_length");
@@ -608,8 +613,25 @@ fn load_whisper(a: Clip&) {
     a.conv1d_1_b = get_tensor(a, "a.conv1d.1.bias", true);
     a.conv1d_2_w = get_tensor(a, "a.conv1d.2.weight", true);
     a.conv1d_2_b = get_tensor(a, "a.conv1d.2.bias", true);
-    a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
-    a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
+    match a.proj {
+        Ultravox => {
+            a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
+            a.mm_2_w = get_tensor(a, "mm.a.mlp.2.weight", true);
+            a.mm_norm_pre_w = get_tensor(a, "mm.a.norm_pre.weight", true);
+            a.mm_norm_mid_w = get_tensor(a, "mm.a.norm_mid.weight", true);
+        },
+        Voxtral => {
+            a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
+            a.mm_2_w = get_tensor(a, "mm.a.mlp.2.weight", true);
+        },
+        _ => {
+            a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
+            a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
+        },
+    }
+    if a.proj == Projector.Ultravox || a.proj == Projector.Voxtral {
+        a.proj_stack_factor = key_u32(a, "clip.audio.projector.stack_factor");
+    }
     for ly in a.layers { guard ly.k_b.p == 0 else { abort("mmproj: whisper's attention has no K bias"); } }
 }
 
@@ -811,7 +833,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Qwen2a => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
-        Qwen3a => ggml::ne(c.mm_2_w, 1),
+        Qwen3a, Ultravox, Voxtral => ggml::ne(c.mm_2_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -1593,6 +1615,11 @@ fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
     if c.proj == Projector.Qwen3a { return qwen3a_tokens_for_frames(n_frames); }
     var n = (n_frames + 1) / 2;
+    if c.proj == Projector.Ultravox || c.proj == Projector.Voxtral {
+        // the frames stacked: their number rounded up to the stack's (MTMD_ALIGN)
+        let k = c.proj_stack_factor;
+        n = (n + k - 1) / k * k / k;
+    }
     if c.proj == Projector.Qwen2a { n /= 2; }
     return n;
 }
@@ -1616,10 +1643,50 @@ fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
     let inp = ggml::cont(ctx, ggml::transpose(ctx, cur));
     let pos = ggml::view_2d(ctx, c.pos_embd, ggml::ne(c.pos_embd, 0), n_pos, ggml::nb(c.pos_embd, 1), 0);
     cur = build_vit(g, c, inp, n_pos, pos);
-    cur = mm(c, ctx, c.mm_fc_w, cur);
-    cur = ggml::add(ctx, cur, c.mm_fc_b);
+    if c.proj == Projector.Ultravox || c.proj == Projector.Voxtral { cur = build_stack(ctx, cur, c.proj_stack_factor, c.n_embd); }
+    match c.proj {
+        Ultravox => {
+            // UltravoxProjector: an RMS norm, the up product, SwiGLU (the second half through SiLU), an RMS norm, the down product
+            cur = ggml::rms_norm(ctx, cur, 1e-6);
+            cur = ggml::mul(ctx, cur, c.mm_norm_pre_w);
+            cur = mm(c, ctx, c.mm_1_w, cur);
+            cur = ggml::swiglu_swapped(ctx, cur);
+            cur = ggml::rms_norm(ctx, cur, 1e-6);
+            cur = ggml::mul(ctx, cur, c.mm_norm_mid_w);
+            cur = mm(c, ctx, c.mm_2_w, cur);
+        },
+        Voxtral => {
+            cur = mm(c, ctx, c.mm_1_w, cur);
+            cur = ggml::gelu_erf(ctx, cur);
+            cur = mm(c, ctx, c.mm_2_w, cur);
+        },
+        _ => {
+            cur = mm(c, ctx, c.mm_fc_w, cur);
+            cur = ggml::add(ctx, cur, c.mm_fc_b);
+        },
+    }
     ggml::build_forward_expand(g.gf, cur);
     return inp_raw, cur;
+}
+
+// build_stack (StackAudioFrames): the frames' features padded with zeros to
+// whole groups of stack_factor frames, each group one row. The padded length
+// is GGML_PAD's, a bit mask that rounds up only for a power of two: as in
+// llama.cpp, other strides (Ultravox's 1280 * 8) round to a wrong length.
+// (ADR 0034)
+fn build_stack(ctx: ggml::Ctx, cur_in: ggml::Tensor, stack_factor: i64, n_embd: i64) -> ggml::Tensor {
+    guard stack_factor > 1 else { return cur_in; }
+    var cur = cur_in;
+    let total = ggml::nelements(cur);
+    let stride = n_embd * stack_factor;
+    let padded = (total + stride - 1) & ~(stride - 1);
+    let n_pad = padded - total;
+    if n_pad > 0 {
+        cur = ggml::view_1d(ctx, cur, total, 0);
+        cur = ggml::zero_pad(ctx, cur, n_pad as i32, 0, 0, 0);
+    }
+    // its input is the encoder's F32 output
+    return ggml::view_2d(ctx, cur, stride, padded / stride, ggml::row_size(ggml::TYPE_F32, stride), 0);
 }
 
 // Qwen3-ASR's mel is cut into chunks of 100 frames, each 13 tokens after
@@ -1713,6 +1780,13 @@ fn encode_audio(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&) {
     ggml::backend_cpu_set_n_threads(c.backend, c.n_threads);
     let status = if c.sched.p != 0 { ggml::sched_graph_compute(c.sched, g.gf) } else { ggml::backend_graph_compute(c.backend, g.gf) };
     guard status == 0 else { abort("mtmd: graph compute failed"); }
+    // the subcontext's sanity check: the graph gave as many tokens as the chunk counts
+    let n_out = ggml::ne(emb, 1);
+    let expected = n_audio_tokens(c, n_frames);
+    if n_out != expected {
+        write_stderr(str("encode: expected output ", expected, " tokens, got ", n_out, "\n"));
+        abort("Invalid number of output tokens");
+    }
     out.clear();
     out.resize(ggml::nelements(emb), 0.0);
     ggml::backend_get_f32(emb, out, 0);

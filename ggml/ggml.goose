@@ -124,6 +124,7 @@ extern fn geglu_erf_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_gegl
 extern fn diag(ctx: Ctx, a: Tensor) -> Tensor = "ggml_diag";
 extern fn xielu(ctx: Ctx, a: Tensor, alpha_n: f32, alpha_p: f32, beta: f32, eps: f32) -> Tensor = "ggml_xielu";
 extern fn swiglu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_swiglu";
+extern fn swiglu_swapped(ctx: Ctx, a: Tensor) -> Tensor = "ggml_swiglu_swapped";
 extern fn swiglu_split(ctx: Ctx, a: Tensor, b: Tensor) -> Tensor = "ggml_swiglu_split";
 extern fn swiglu_clamp(ctx: Ctx, a: Tensor, b: Tensor, limit: f32) -> Tensor = "ggml_swiglu_clamp";
 extern fn swiglu_oai(ctx: Ctx, a: Tensor, b: Tensor, alpha: f32, limit: f32) -> Tensor = "ggml_swiglu_oai";
