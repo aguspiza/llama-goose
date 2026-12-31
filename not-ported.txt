@@ -58,7 +58,6 @@ src/models/eurobert.cpp              not ported yet
 src/models/gemma4-assistant.cpp      not ported yet
 src/models/granite-switch.cpp        not ported yet
 src/models/inkling2-loop.cpp         not ported yet
-src/models/kokoro.cpp                not ported yet
 src/models/lilicorr.cpp              not ported yet
 src/models/llama-embed.cpp           not ported yet
 src/models/plm.cpp                   not ported yet

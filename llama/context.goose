@@ -3437,6 +3437,42 @@ fn build_bert(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     return inpL;
 }
 
+// models/kokoro.cpp: the positions' rows first (ggml_build_forward_order), the token
+// embeddings cut to their width plus the positions, normed and projected to n_embd; then
+// bert's layers (no rope, GELU), the one layer each time
+fn build_kokoro(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    let n_layer = hp.n_layer as i64;
+    let n_embd_tok = ggml::ne(m.pos_embd, 0);
+    let embd_pos = ggml::get_rows(ctx, m.pos_embd, b.inp.pos);
+    ggml::build_forward_order(b.gf, embd_pos);
+    var inpL = inp_embd(b, m);
+    inpL = ggml::cont(ctx, ggml::view_2d(ctx, inpL, n_embd_tok, b.n_tokens, ggml::nb(inpL, 1), 0));
+    inpL = ggml::add(ctx, inpL, embd_pos);
+    inpL = build_norm_ln(b, m, inpL, m.tok_norm, m.tok_norm_b, 0);
+    inpL = ggml::add(ctx, mm(b, m.tok_embd_proj, inpL), m.tok_embd_proj_b);
+    let head: f32 = n_embd_head;
+    for il in n_layer {
+        let ly = m.layers[il];
+        let q, k, v = build_qkv(b, m, ly, inpL, il);
+        var cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(head));
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpL = ggml::get_rows(ctx, inpL, b.inp.out_ids);
+        }
+        cur = ggml::add(ctx, cur, inpL);
+        cur = build_norm_ln(b, m, cur, ly.attn_norm, ly.attn_norm_b, il);
+        let ffn_inp = cur;
+        cur = build_ffn_gelu(b, ly, cur);
+        cur = ggml::add(ctx, cur, ffn_inp);
+        inpL = build_norm_ln(b, m, cur, ly.ffn_norm, ly.ffn_norm_b, il);
+    }
+    b.t_embd = inpL;
+    return inpL;
+}
+
 // models/modern-bert.cpp: pre-norm layers (LayerNorms without bias, the first layer's
 // attention unnormed), the rope of each layer's kind, GEGLU (erf) feed-forwards; the hidden
 // states normed are the output
@@ -12746,6 +12782,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Gemma4 => build_gemma4(b, m, c),
         T5 => build_t5_dec(b, m, c),
         CohereAsrV2 => build_cohere_asr_v2(b, m, c),
+        Kokoro => build_kokoro(b, m, c),
         Plamo3 => build_plamo3(b, m, c),
         Cohere2 => build_cohere2(b, m, c),
         Cohere2moe => build_cohere2moe(b, m, c),

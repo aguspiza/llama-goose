@@ -2798,6 +2798,15 @@ sample, 16 s, 30 s and 1599 samples, and the 45 s, 30 s WAVs; 100 samples
 and 5 ms fail as in llama.cpp (`audio too short for per-feature
 normalization (n=0)`).
 
+Kokoro's backbone (`kokoro`, Kokoro-82M F32): PL-BERT, an ALBERT whose one
+layer runs 12 times, with token and position embeddings of width 128
+projected to 768. The phonemes of a sentence (one token per character, the
+pad at both ends, as Kokoro's pipeline in `mtmd-helper-gen.cpp` makes them)
+through a context that outputs every token's hidden state: the 34 rows the
+same as llama.cpp's (their sums and first values, to six decimals; a C++
+program over libllama, since `llama-embedding` stops on Kokoro's vocabulary
+with an `unordered_map::at`). The generator in the mmproj is not ported yet.
+
 Cohere Transcribe 2 (`cohere_asr_v2`): an encoder-decoder model. Its
 audio encoder is mtmd's: the audio cut at its quietest 100 ms in the last
 5 s of each 35 s (none under 30 s), each chunk with preemphasis (from the
