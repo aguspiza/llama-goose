@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
-// port-of: tools/mtmd/models/llava.cpp (the MLP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
+// port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 // port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
@@ -27,7 +27,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -241,6 +241,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "gemma3" { return Projector.Gemma3; }
     if name == "gemma4v" { return Projector.Gemma4v; }
     if name == "mlp" { return Projector.Mlp; }
+    if name == "ldp" { return Projector.Ldp; }
     if name == "ldpv2" { return Projector.Ldpv2; }
     if name == "adapter" { return Projector.GlmEdge; }
     if name == "janus_pro" { return Projector.JanusPro; }
@@ -404,8 +405,8 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.n_merge = 1;
             c.resize_algo = Resize.Bicubic;
         },
-        Ldpv2 => {
-            // MobileVLM V2: no pinpoints, the image resized bicubic and padded with llava's gray
+        Ldp, Ldpv2 => {
+            // MobileVLM, V2: no pinpoints, the image resized bicubic and padded with llava's gray
             c.n_merge = 1;
             c.resize_algo = Resize.Bicubic;
         },
@@ -515,7 +516,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
         guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
         if ly.ds_fc1_w.p != 0 { c.n_deepstack++; }
         // old conversions named up and down the other way round (is_ffn_swapped's projectors)
-        let legacy = match c.proj { Mlp, Ldpv2, GlmEdge, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
+        let legacy = match c.proj { Mlp, Ldp, Ldpv2, GlmEdge, Qwen2vl, Qwen25vl, Gemma3, Idefics3, Minicpmv => true, _ => false };
         if legacy && ggml::ne(ly.ff_down_w, 0) == c.n_embd {
             let t = ly.ff_up_w;
             ly.ff_up_w = ly.ff_down_w;
@@ -574,6 +575,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_3_w = get_tensor(c, "adapter.linear.dense_4h_to_h.weight", true);
             c.mm_img_begin = get_tensor(c, "adapter.boi", true);
             c.mm_img_end = get_tensor(c, "adapter.eoi", true);
+        },
+        Ldp => {
+            c.mm_1_w = get_tensor(c, "mm.model.mlp.1.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.model.mlp.1.bias", true);
+            c.mm_3_w = get_tensor(c, "mm.model.mlp.3.weight", true);
+            c.mm_3_b = get_tensor(c, "mm.model.mlp.3.bias", true);
+            ldp_blocks.clear();
+            for k in 2 {
+                fn t(name: const u8[:]) -> ggml::Tensor { get_tensor(c, str("mm.model.mb_block.", k + 1, ".block.", name), true) }
+                ldp_blocks.push(LdpBlock { dw_w: t("0.0.weight"), ln0_w: t("0.1.weight"), ln0_b: t("0.1.bias"),
+                                           fc1_w: t("1.fc1.weight"), fc1_b: t("1.fc1.bias"), fc2_w: t("1.fc2.weight"),
+                                           fc2_b: t("1.fc2.bias"), pw_w: t("2.0.weight"), ln2_w: t("2.1.weight"), ln2_b: t("2.1.bias") });
+            }
         },
         Ldpv2 => {
             c.mm_0_w = get_tensor(c, "mm.model.mlp.0.weight", true);
@@ -1175,6 +1189,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Internvl => ggml::ne(c.mm_3_w, 1),
         Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
+        Ldp => ggml::ne(ldp_blocks[1].ln2_b, 0),
         Ldpv2 => ggml::ne(c.mm_peg_b, 0),
         GlmEdge => ggml::ne(c.mm_3_w, 1),
         JanusPro => ggml::ne(c.mm_1_b, 0),
@@ -1197,8 +1212,8 @@ fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
         return (ow + 1) * oh + 2;
     }
     let n = (nx / c.patch_size) * (ny / c.patch_size);
-    // ldpv2: the 2x2 average pool
-    if c.proj == Projector.Ldpv2 { return n / 4; }
+    // ldpv2: the 2x2 average pool; ldp: its second block's stride 2
+    if c.proj == Projector.Ldp || c.proj == Projector.Ldpv2 { return n / 4; }
     // glm-edge: the stride-2 convolution, its begin and end
     if c.proj == Projector.GlmEdge { return n / 4 + 2; }
     return n / (c.n_merge * c.n_merge);
@@ -1878,7 +1893,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
         q = build_gemma4v(g, c);
-    } else if c.proj == Projector.Mlp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge {
+    } else if c.proj == Projector.Mlp || c.proj == Projector.Ldp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge {
         q = build_llava(g, c);
     } else if c.proj == Projector.Minicpmv {
         q = build_minicpmv(g, c);
@@ -1940,7 +1955,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         ggml::backend_set_i32(q.pos_h, ph);
         ggml::backend_set_i32(q.pos_w, pw);
     }
-    if q.positions.p != 0 && (c.proj == Projector.Mlp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge) {
+    if q.positions.p != 0 && (c.proj == Projector.Mlp || c.proj == Projector.Ldp || c.proj == Projector.Ldpv2 || c.proj == Projector.GlmEdge) {
         // set with the patches above
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
@@ -3130,7 +3145,7 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
-    if c.proj == Projector.Ldpv2 || c.proj == Projector.JanusPro {
+    if c.proj == Projector.Ldp || c.proj == Projector.Ldpv2 || c.proj == Projector.JanusPro {
         // mtmd_image_preprocessor_fixed_size, padded with the image_pad_color: llava's, Janus-Pro's gray
         guard pinpoints.len == 0 else { abort("the pinpoints' slicing is ported for the MLP projector only"); }
         let janus = c.proj == Projector.JanusPro;
@@ -3744,6 +3759,23 @@ fn build_llava(g: G&, c: Clip&) -> GraphInputs {
     ggml::set_name(patches, "patches");
     ggml::set_input(patches);
     emb = ggml::get_rows(ctx, emb, patches);
+    if c.proj == Projector.Ldp {
+        // MobileVLM's LDP: the GELU MLP, then as a grid two MobileNetV3 blocks
+        // (the first with a residual, the second of stride 2)
+        emb = ggml::add(ctx, mm(c, ctx, c.mm_1_w, emb), c.mm_1_b);
+        emb = ggml::gelu(ctx, emb);
+        emb = ggml::add(ctx, mm(c, ctx, c.mm_3_w, emb), c.mm_3_b);
+        var grid = ggml::permute(ctx, emb, 1, 0, 2, 3);
+        grid = ggml::cont_4d(ctx, grid, n_px, n_py, ggml::ne(grid, 1), ggml::ne(grid, 2));
+        var cur = ldp_block(g, c, ldp_blocks[0], grid, 1);
+        cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+        cur = ggml::add(ctx, grid, cur);
+        cur = ldp_block(g, c, ldp_blocks[1], cur, 2);
+        emb = ggml::reshape_3d(ctx, cur, ggml::ne(cur, 0), ggml::ne(cur, 1) * ggml::ne(cur, 2), ggml::ne(cur, 3));
+        ggml::build_forward_expand(g.gf, emb);
+        return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb, window_mask: ggml::NONE,
+                             inv_window_idx: ggml::NONE, window_idx: ggml::NONE, patches: patches };
+    }
     emb = ggml::add(ctx, mm(c, ctx, c.mm_0_w, emb), c.mm_0_b);
     emb = ggml::gelu(ctx, emb);
     emb = ggml::add(ctx, mm(c, ctx, c.mm_2_w, emb), c.mm_2_b);
@@ -3763,6 +3795,45 @@ fn build_llava(g: G&, c: Clip&) -> GraphInputs {
     ggml::build_forward_expand(g.gf, emb);
     return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb, window_mask: ggml::NONE,
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE, patches: patches };
+}
+
+// MobileVLM's LDP: a block's weights (mm.model.mb_block.N.block.*)
+struct LdpBlock {
+    dw_w: ggml::Tensor, ln0_w: ggml::Tensor, ln0_b: ggml::Tensor,   // the depthwise 3x3 convolution and its norm
+    fc1_w: ggml::Tensor, fc1_b: ggml::Tensor, fc2_w: ggml::Tensor, fc2_b: ggml::Tensor,   // squeeze and excite
+    pw_w: ggml::Tensor, ln2_w: ggml::Tensor, ln2_b: ggml::Tensor,   // the pointwise convolution and its norm
+}
+var ldp_blocks: LdpBlock[>..] = [];
+
+// An LDP block over the grid x [w, h, n_embd]: the depthwise convolution of
+// the stride, LayerNorm, hardswish, squeeze and excite (the global average,
+// fc1, ReLU, fc2, hardsigmoid, times the hardswish), the pointwise
+// convolution and LayerNorm; [n_embd, w', h'] out.
+fn ldp_block(g: G&, c: Clip&, b: LdpBlock, x: ggml::Tensor, stride: i32) -> ggml::Tensor {
+    let ctx = g.ctx;
+    var cur = ggml::conv_2d_dw(ctx, b.dw_w, x, stride, stride, 1, 1, 1, 1);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 2, 0, 3));
+    cur = ggml::norm(ctx, cur, c.eps);
+    cur = ggml::add(ctx, ggml::mul(ctx, cur, b.ln0_w), b.ln0_b);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+    let hw = ggml::hardswish(ctx, cur);
+    var se = ggml::pool_2d(ctx, hw, ggml::OP_POOL_AVG, ggml::ne(hw, 0) as i32, ggml::ne(hw, 1) as i32,
+                           ggml::ne(hw, 0) as i32, ggml::ne(hw, 1) as i32, 0.0, 0.0);
+    se = ggml::reshape_2d(ctx, se, ggml::ne(se, 0) * ggml::ne(se, 1) * ggml::ne(se, 2), ggml::ne(se, 3));
+    se = ggml::add(ctx, mm(c, ctx, b.fc1_w, se), b.fc1_b);
+    se = ggml::relu(ctx, se);
+    se = ggml::add(ctx, mm(c, ctx, b.fc2_w, se), b.fc2_b);
+    se = ggml::hardsigmoid(ctx, se);
+    se = ggml::reshape_4d(ctx, se, 1, 1, ggml::ne(se, 0), ggml::ne(se, 1));
+    cur = ggml::mul(ctx, hw, se);
+    let w = ggml::ne(cur, 0);
+    let h = ggml::ne(cur, 1);
+    cur = ggml::reshape_3d(ctx, cur, w * h, ggml::ne(cur, 2), ggml::ne(cur, 3));
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 0, 2, 3));
+    cur = mm(c, ctx, b.pw_w, cur);
+    cur = ggml::reshape_4d(ctx, cur, ggml::ne(cur, 0), w, h, ggml::ne(cur, 3));
+    cur = ggml::norm(ctx, cur, c.eps);
+    return ggml::add(ctx, ggml::mul(ctx, cur, b.ln2_w), b.ln2_b);
 }
 
 fn contains(xs: const i64[:], x: i64) -> bool {

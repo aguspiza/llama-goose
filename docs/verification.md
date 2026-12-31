@@ -2538,6 +2538,20 @@ exa.png, matmul.png, 517x389, 40x30, 300x1200 and 3000x200 pngs, two images,
 the same error. In the server, deepseek's template drops the media marker:
 the chat is refused as by llama-server (below).
 
+MobileVLM's LDP projector (`ldp`): the same ViT, preprocessing and
+templates as LDPv2's, the GELU MLP (`mm.model.mlp.1`, `.3`), then as a
+24x24 grid two MobileNetV3 blocks (`mm.model.mb_block.1`, `.2`): a
+depthwise 3x3 convolution, LayerNorm, hardswish, squeeze and excite (the
+global average, fc1, ReLU, fc2, hardsigmoid, times the hardswish), the
+pointwise convolution and LayerNorm; the first with stride 1 and the grid
+added after it, the second with stride 2: 144 tokens. With MobileVLM-1.7B
+(Q4_K, its mmproj F16) and `--chat-template deepseek` the same text as
+`llama-mtmd-cli` for 12 inputs: the jpeg of llama.cpp's tests (`-fa off`,
+`-t 4`, 400 tokens), exa.png, matmul.png, 517x389, 40x30, 300x1200 and
+3000x200 pngs, two images and `--chat-template vicuna`; in the server,
+`multimodal_data` with its probabilities, the refused chats and text alone
+as llama-server's.
+
 The server keeps a request's media files as they came and decodes them
 when its prompt is tokenized (`load_mtmd_bitmaps`); a chat counts its
 markers first (`tokenize_chat_prompt`) and, one for each file or not,
