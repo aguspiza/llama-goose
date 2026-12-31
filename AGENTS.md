@@ -36,6 +36,18 @@ done is in [README.md](README.md); how each part is checked, in
   and log lines, from the same arguments. A difference is a bug here until
   shown otherwise; the few known ones are written down in
   docs/verification.md with their reason.
+- Where llama.cpp is wrong (a bug its own code shows, a crash, a result no
+  input can make right), the port does it right, on purpose and written
+  down: a comment where it differs, an entry in docs/verification.md's
+  "Where the port differs on purpose" with how it was checked (llama.cpp
+  with the same fix as a test, or the model's reference implementation),
+  and an ADR when the choice is not obvious
+  ([ADR 0035](decisions/0035-the-port-fixes-what-llama-cpp-gets-wrong.md)).
+- What llama.cpp does not have, the port may add, written down the same
+  way: in README.md as the port's own, in docs/verification.md's "What the
+  port adds" with how it was checked (the model's or the API's reference),
+  an ADR for the design. It leaves every output llama.cpp does give as it
+  is: an addition is off, or unreachable, where llama.cpp has an answer.
 - Regressions over many models go in stages: one model, then 10, then the
   rest, each run in its own temporary directory.
 - Fix the root cause. A workaround is only a test to learn something: say so,

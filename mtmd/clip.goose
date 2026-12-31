@@ -1670,16 +1670,16 @@ fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
 }
 
 // build_stack (StackAudioFrames): the frames' features padded with zeros to
-// whole groups of stack_factor frames, each group one row. The padded length
-// is GGML_PAD's, a bit mask that rounds up only for a power of two: as in
-// llama.cpp, other strides (Ultravox's 1280 * 8) round to a wrong length.
-// (ADR 0034)
+// whole groups of stack_factor frames, each group one row. A difference on
+// purpose (ADR 0035): llama.cpp rounds with GGML_PAD, a bit mask right only
+// for a power of two, so Ultravox's stride (1280 * 8) loses frames and
+// llama.cpp aborts on every input; here the length rounds up truly.
 fn build_stack(ctx: ggml::Ctx, cur_in: ggml::Tensor, stack_factor: i64, n_embd: i64) -> ggml::Tensor {
     guard stack_factor > 1 else { return cur_in; }
     var cur = cur_in;
     let total = ggml::nelements(cur);
     let stride = n_embd * stack_factor;
-    let padded = (total + stride - 1) & ~(stride - 1);
+    let padded = (total + stride - 1) / stride * stride;
     let n_pad = padded - total;
     if n_pad > 0 {
         cur = ggml::view_1d(ctx, cur, total, 0);

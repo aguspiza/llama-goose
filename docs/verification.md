@@ -5,6 +5,21 @@ input: the same tokens, the same grammar text, the same bytes of generated
 text. This page keeps the notes on each part; the [README](../README.md)
 has the summary.
 
+## Where the port differs on purpose
+
+Where llama.cpp is wrong, the port does it right
+([ADR 0035](../decisions/0035-the-port-fixes-what-llama-cpp-gets-wrong.md)):
+
+| What | llama.cpp at `UPSTREAM` | The port | Checked |
+|---|---|---|---|
+| Ultravox's audio (`build_stack`) | `GGML_PAD` rounds the stacked frames with a bit mask, wrong for Ultravox's stride of 10240: 187 rows where the chunk counts 188, and `llama-mtmd-cli` aborts on every input (`Invalid number of output tokens`) | rounds up truly | `llama-mtmd-cli` with the same rounding as a test (reverted): the same text for the mp3 (its threads, `-t 4`), the 8 s cut and the 45 s WAV |
+
+## What the port adds
+
+What llama.cpp does not have, the port may add ([ADR
+0035](../decisions/0035-the-port-fixes-what-llama-cpp-gets-wrong.md)), each
+checked against its own reference. None yet.
+
 ## Status in detail
 
 | Part | State | Checked against llama.cpp |
@@ -2606,10 +2621,11 @@ and one sample, 16 s, 30 s, 100 and 1599 samples, and the 45 s, 30 s and
 1B Q4_K_M, its mmproj F16) `llama-mtmd-cli` aborts on every input
 (`expected output 188 tokens, got 187`): `build_stack` pads with
 `GGML_PAD`, a bit mask that is wrong for Ultravox's stride of 10240. The
-port keeps the mask and the check, and aborts the same way ([ADR
-0034](../decisions/0034-ultravox-keeps-llama-cpps-stack-padding.md)). As a
-test, with a true ceiling on both sides (reverted after), the text was the
-same for the mp3 (default threads and `-t 4`), the 8 s cut and the 45 s WAV.
+port rounds up truly, a difference on purpose (see [Where the port differs
+on purpose](#where-the-port-differs-on-purpose)); with the same rounding in
+llama.cpp as a test (reverted after), the text was the same for the mp3
+(default threads and `-t 4`), the 8 s cut and the 45 s WAV. The check of
+the tokens out of the graph (the subcontext's) is kept.
 
 The server's `/v1/audio/transcriptions` (OpenAI's transcriptions API): a
 `multipart/form-data` body is read as cpp-httplib reads it (the boundary,

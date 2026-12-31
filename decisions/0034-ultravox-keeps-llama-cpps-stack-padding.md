@@ -1,7 +1,7 @@
 # ADR 0034 — Ultravox keeps llama.cpp's stack padding, and fails as it does
 
 - **Date:** 2026-12-31
-- **Status:** accepted
+- **Status:** superseded by [ADR 0035](0035-the-port-fixes-what-llama-cpp-gets-wrong.md)
 
 ## Context
 
