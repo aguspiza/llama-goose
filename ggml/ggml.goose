@@ -86,6 +86,7 @@ extern fn ceil(ctx: Ctx, a: Tensor) -> Tensor = "ggml_ceil";
 extern fn pool_1d(ctx: Ctx, a: Tensor, op: i32, k0: i32, s0: i32, p0: i32) -> Tensor = "ggml_pool_1d";
 // conv_1d with a padding of half the kernel
 extern fn conv_1d_ph(ctx: Ctx, a: Tensor, b: Tensor, s: i32, d: i32) -> Tensor = "ggml_conv_1d_ph";
+extern fn conv_1d_dw(ctx: Ctx, a: Tensor, b: Tensor, s0: i32, p0: i32, d0: i32) -> Tensor = "ggml_conv_1d_dw";
 extern fn sqrt(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sqrt";
 extern fn mean(ctx: Ctx, a: Tensor) -> Tensor = "ggml_mean";
 extern fn argmax(ctx: Ctx, a: Tensor) -> Tensor = "ggml_argmax";

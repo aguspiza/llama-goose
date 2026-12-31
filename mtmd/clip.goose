@@ -11,7 +11,7 @@
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP projector) tools/mtmd/models/minicpmv.cpp (the resampler, not 4.6)
-// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma)
+// port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
 // port-of: tools/mtmd/models/qwen3a.cpp (without a stream) tools/mtmd/models/conformer.cpp (lfm2a) tools/mtmd/models/cohere-asr-v2.cpp
 // port-of: tools/mtmd/models/lfm3vl.cpp (still images) tools/mtmd/models/lfm3a.cpp (without a stream)
 // port-of: tools/mtmd/models/models.h (the builders of the models above)
@@ -28,7 +28,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Minicpmv, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, Lfm2a, CohereAsrV2, Lfm3a }
+                 Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -210,6 +210,7 @@ struct Clip {
     shared: bool = false,                   // file and GPU backend are its vision clip's
     conv1d_1_w: ggml::Tensor, conv1d_1_b: ggml::Tensor,   // whisper's two convolutions
     conv1d_2_w: ggml::Tensor, conv1d_2_b: ggml::Tensor,
+    downsample_conv_w: ggml::Tensor, downsample_conv_b: ggml::Tensor,   // higgs_audio's depthwise convolution
     proj_stack_factor: i64 = 0,             // ultravox, voxtral: the encoder's frames stacked by that many
     mm_norm_pre_w: ggml::Tensor, mm_norm_mid_w: ggml::Tensor,   // ultravox's projector: its two RMS norms
     n_mel_bins: i64 = 0,                    // its log-mel spectrogram: the mel bins, the samples' rate,
@@ -253,6 +254,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "ultravox" { return Projector.Ultravox; }
     if name == "voxtral" { return Projector.Voxtral; }
     if name == "glma" { return Projector.Glma; }
+    if name == "higgs_audio" { return Projector.HiggsAudio; }
     if name == "lfm2a" { return Projector.Lfm2a; }
     if name == "cohere_asr_v2" { return Projector.CohereAsrV2; }
     if name == "lfm3vl" { return Projector.Lfm3vl; }
@@ -647,7 +649,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, Lfm2a, CohereAsrV2, Lfm3a => true, _ => false };
+    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a => true, _ => false };
     guard ported else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
@@ -699,6 +701,14 @@ fn load_whisper(a: Clip&) {
         Voxtral => {
             a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
             a.mm_2_w = get_tensor(a, "mm.a.mlp.2.weight", true);
+        },
+        HiggsAudio => {
+            a.downsample_conv_w = get_tensor(a, "a.downsample.conv.weight", true);
+            a.downsample_conv_b = get_tensor(a, "a.downsample.conv.bias", true);
+            a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
+            a.mm_1_b = get_tensor(a, "mm.a.mlp.1.bias", true);
+            a.mm_2_w = get_tensor(a, "mm.a.mlp.2.weight", true);
+            a.mm_2_b = get_tensor(a, "mm.a.mlp.2.bias", true);
         },
         Glma => {
             a.mm_1_w = get_tensor(a, "mm.a.mlp.1.weight", true);
@@ -1120,7 +1130,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
-        Qwen3a, Ultravox, Voxtral, Glma => ggml::ne(c.mm_2_w, 1),
+        Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
         Lfm2a => ggml::ne(c.pos_embd, 0),
         Lfm3a => ggml::ne(c.mm_3_w, 1),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
@@ -1347,7 +1357,7 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
         cur = ggml::add(ctx, inpL, cur);
         inpL = cur;
     }
-    if c.proj == Projector.Qwen2a {
+    if c.proj == Projector.Qwen2a || c.proj == Projector.HiggsAudio {
         // nn.AvgPool1d(2, stride=2) over the frames
         var cur = ggml::cont(ctx, ggml::transpose(ctx, inpL));
         cur = ggml::pool_1d(ctx, cur, ggml::OP_POOL_AVG, 2, 2, 0);
@@ -1995,6 +2005,8 @@ fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.CohereAsrV2 { return (n_frames + 7) / 8; }
     // glma: the frames halved, then stacked (rounded down), with its begin and end
     if c.proj == Projector.Glma { return n_frames / 2 / c.proj_stack_factor + 2; }
+    // higgs_audio: the stride-2 convolution, the average pool, the stride-2 depthwise convolution
+    if c.proj == Projector.HiggsAudio { return ((n_frames + 1) / 2 / 2 + 1) / 2; }
     var n = (n_frames + 1) / 2;
     if c.proj == Projector.Ultravox || c.proj == Projector.Voxtral {
         // the frames stacked: their number rounded up to the stack's (MTMD_ALIGN)
@@ -2040,6 +2052,16 @@ fn build_whisper(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
             cur = mm(c, ctx, c.mm_1_w, cur);
             cur = ggml::gelu_erf(ctx, cur);
             cur = mm(c, ctx, c.mm_2_w, cur);
+        },
+        HiggsAudio => {
+            // a depthwise convolution (k 3, stride 2, padding 1) over the frames, then linear, ReLU, linear
+            cur = ggml::cont(ctx, ggml::transpose(ctx, cur));
+            cur = ggml::conv_1d_dw(ctx, c.downsample_conv_w, cur, 2, 1, 1);
+            cur = ggml::cont(ctx, ggml::transpose(ctx, cur));
+            cur = ggml::add(ctx, cur, c.downsample_conv_b);
+            cur = ggml::add(ctx, mm(c, ctx, c.mm_1_w, cur), c.mm_1_b);
+            cur = ggml::relu(ctx, cur);
+            cur = ggml::add(ctx, mm(c, ctx, c.mm_2_w, cur), c.mm_2_b);
         },
         Glma => {
             // GLM-ASR: a LayerNorm, the frames stacked, an MLP (GELU, erf), the audio's begin and end around it

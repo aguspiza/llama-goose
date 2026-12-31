@@ -2,7 +2,7 @@
 // STFT that turns a codec's spectrum frames into samples (LFM3-Audio's
 // decoder ends there); for input, the file decoded and whisper's and Gemma
 // 4's log-mel spectrograms. Not the other preprocessors.
-// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a, conformer, cohere_asr_v2 and lfm3a preprocessors, parakeet's log_mel) tools/mtmd/mtmd-audio.h
+// port-of: tools/mtmd/mtmd-audio.cpp (mtmd_audio_cache's tables, fft_impl, mtmd_audio_streaming_istft, the whisper, gemma4a, qwen3a, conformer, cohere_asr_v2, lfm3a, dots3note and higgs_audio preprocessors, parakeet's log_mel) tools/mtmd/mtmd-audio.h
 // port-of: tools/mtmd/mtmd-helper.cpp (mtmd_helper_get_media_meta for audio)
 import std;
 import math;
@@ -367,6 +367,69 @@ fn whisper_tables(c: Clip&) {
     fill_sin_cos_table(whisper_sin, whisper_cos, c.audio_n_fft);
     fill_hann_window(whisper_hann, c.audio_window_len, true);
     fill_mel_filterbank(whisper_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+}
+
+// Higgs-Audio's chunks: each 4 s on its own (its hparams.audio_chunk_len)
+let HIGGS_AUDIO_CHUNK_SECONDS = 4;
+
+// mtmd_audio_preprocessor_higgs_audio::process, dots3note's log-mel in
+// chunks of 4 s: each chunk reflected by half an FFT at its start, and at
+// its end only if it is whole (the reference zero-pads a partial chunk to
+// the chunk's length), through whisper's log-mel; its whole hops kept,
+// clamped to 8 below their peak and scaled; [n_mel, frames], mel after
+// mel, into out, its frames into lens. A tail of fewer than 3 frames gives
+// no token and is dropped; false if the audio is empty or no chunk has 3.
+fn higgs_audio_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples.len > 0 else { return false; }
+    whisper_tables(c);
+    let half = c.audio_n_fft / 2;
+    let hop = c.audio_hop_len;
+    let chunk_samples = HIGGS_AUDIO_CHUNK_SECONDS * c.audio_sample_rate;
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let n_mel = c.n_mel_bins;
+    out.clear();
+    lens.clear();
+    var start = 0;
+    while start < samples.len {
+        let n_chunk = min(chunk_samples, samples.len - start);
+        let chunk = samples[start..start + n_chunk];
+        start += chunk_samples;
+        let n_valid = n_chunk / hop;
+        if n_valid == 0 { continue; }
+        var padded: f32[>..] = [];
+        padded.resize(n_chunk + 2 * half, 0.0);
+        for i in half {
+            let src = half - i;
+            if src < n_chunk { padded[i] = chunk[src]; }
+        }
+        for i in n_chunk { padded[half + i] = chunk[i]; }
+        if n_chunk == chunk_samples {
+            for i in half {
+                let src = n_chunk - 2 - i;
+                if src >= 0 { padded[n_chunk + half + i] = chunk[src]; }
+            }
+        }
+        let n_len = (padded.len - frame_size) / hop + 1;
+        var full: f32[>..] = [];
+        full.resize(n_mel * n_len, 0.0);
+        log_mel(c, padded, whisper_hann, n_len, whisper_sin, whisper_cos, whisper_filters, full);
+        guard n_len >= n_valid else { abort("higgs_audio: fewer mel frames than hops"); }
+        var mmax: f64 = -1e20;
+        for m in n_mel {
+            for t in n_valid { mmax = max(mmax, full[m * n_len + t]); }
+        }
+        mmax -= 8.0;
+        for m in n_mel {
+            for t in n_valid { out.push(((max(full[m * n_len + t] as f64, mmax) + 4.0) / 4.0) as f32); }
+        }
+        lens.push(n_valid);
+    }
+    // a tail under 3 frames gives no token, the reference drops it too
+    if lens.len > 1 && lens[lens.len - 1] < 3 {
+        out.resize(out.len - n_mel * lens[lens.len - 1], 0.0);
+        lens.pop();
+    }
+    return lens.len > 0 && lens[lens.len - 1] >= 3;
 }
 
 // Qwen3-ASR's mel frames per forward pass (n_window_infer)

@@ -143,6 +143,7 @@ fn add_audio(samples: const f32[:]) -> bool {
         Lfm2a => lfm2a_mels(aclip, samples, mels, lens),
         Lfm3a => lfm3a_mels(aclip, samples, mels, lens),
         CohereAsrV2 => cohere_mels(aclip, samples, mels, lens),
+        HiggsAudio => higgs_audio_mels(aclip, samples, mels, lens),
         _ => whisper_mels(aclip, samples, mels, lens),
     };
     if !ok {

@@ -2640,6 +2640,22 @@ samples, the 5 ms and 30 s WAVs and the 4 min one; in the server, the
 transcriptions 43 of 43 (`basic`, `language`, `prompt`, streamed,
 `max_tokens`, the multipart and error cases).
 
+Higgs-Audio's encoder (`higgs_audio`): the audio in chunks of 4 s, each
+on its own (dots3note's log-mel: reflected by half an FFT at its start,
+at its end only when the chunk is whole, its whole hops kept, clamped to 8
+below their peak and scaled; a tail of fewer than 3 frames dropped);
+whisper's encoder with the average pool, then a depthwise convolution
+(kernel 3, stride 2), linear, ReLU and linear; all the chunks between one
+`<|audio_bos|>` and `<|audio_eos|>`. Not its stream (llama.cpp's
+`mtmd_audio_stream`). With higgs-audio-v3-stt (Q4_K_M, its mmproj Q8_0)
+the same text as `llama-mtmd-cli` for 29 inputs: speech of 35 s, 70 s,
+16 s and 30 s, `-fa off`, `-t 4`, `--jinja`, two audios in one prompt, the
+same speech cut at 159, 160, 479, 480, 64000, 64001, 64159, 64160, 64479,
+64480, 128000, 128320 and 128480 samples (around the 4 s chunks and the
+3-frame tail), the WAVs of 1, 100, 399, 400, 401 and 1599 samples, the 5 ms,
+30 s and 4 min ones; those without 3 frames fail as in llama.cpp (`Unable
+to preprocess audio`). In the server, the transcriptions 43 of 43.
+
 LFM2-Audio's encoder (`lfm2a`, NeMo's FastConformer): the audio cut into
 even chunks of at most 30 s (`mtmd_audio_even_chunk_len`), each with half
 a frame of zeros at each end, preemphasis (0.97), a 25 ms symmetric Hann
