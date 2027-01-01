@@ -5491,18 +5491,19 @@ fn media_chunk_save(md: Media, out: u8[>..]&) {
     var nx = md.n;
     var ny = 1;
     var pos = POS_NORMAL;
-    var n_temporal_merge = 1;
+    // mtmd_model::n_temporal_merge: the projectors that merge two frames
+    let n_temporal_merge = match clip.proj { Qwen2vl, Qwen25vl, Qwen3vl, Lfm3vl => 2, _ => 1 };
     var image_idx = 0;
-    if mtmd::is_qwen_vl(clip) {
-        nx = mtmd::n_output_tokens_x(clip, md.nx);
-        ny = mtmd::n_output_tokens_y(clip, md.ny);
-        pos = POS_MROPE;
-        n_temporal_merge = 2;
-    } else if clip.proj == mtmd::Projector.HunyuanVl {
+    if clip.proj == mtmd::Projector.HunyuanVl {
         nx = md.nx / clip.patch_size / clip.n_merge;
         ny = md.ny / clip.patch_size / clip.n_merge;
         pos = POS_HUNYUANVL;
         image_idx = md.image;
+    } else if mtmd::use_mrope() && !mtmd::normal_image_pos(clip) {
+        // the text model's RoPE decides (mtmd_context's pos_type): under M-RoPE the image's grid
+        nx = mtmd::n_output_tokens_x(clip, md.nx);
+        ny = mtmd::n_output_tokens_y(clip, md.ny);
+        pos = POS_MROPE;
     }
     put_u(out, MTMD_SERIALIZATION_VERSION, 8);
     put_u(out, 1, 4);           // MTMD_INPUT_CHUNK_TYPE_IMAGE
