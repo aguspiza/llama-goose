@@ -163,7 +163,7 @@ var media_allow_private_urls = false;   // --media-allow-private-urls: http(s) U
 // image: its index among its prompt's images (HunyuanVL's XD-RoPE); audio:
 // an audio chunk, nx frames of ny mels.
 struct Media { slot: i64, at: i64, n: i64, id: u8[..64], chunk: i64, embd_at: i64, embd_len: i64, n_pos: i64, nx: i64, ny: i64,
-               image: i64 = 0, audio: bool = false }
+               image: i64 = 0, audio: bool = false, viewsep: bool = false }   // viewsep: deepseekocr's overview
 var t_media: Media[>..] = [];
 var medias: Media[>..] = [];
 var media_embd = slice_pool<f32> {};
@@ -190,12 +190,12 @@ fn chunk_of(md: Media) -> mtmd::Chunk {
 
 // A chunk's pixels or mel (data, as mtmd's chunk holds them) into the embeddings
 // (mtmd_encode_chunk): through the audio encoder for an audio chunk.
-fn encode_media(audio: bool, nx: i64, ny: i64, data: const f32[:], embd: f32[>..]&) {
+fn encode_media(audio: bool, nx: i64, ny: i64, data: const f32[:], embd: f32[>..]&, viewsep: bool = false) {
     if audio {
         mtmd::encode_audio(mtmd::aclip, data, nx, embd);
         return;
     }
-    var img = mtmd::ImageF32 { nx: nx, ny: ny, buf: [] };
+    var img = mtmd::ImageF32 { nx: nx, ny: ny, buf: [], viewsep: viewsep };
     img.buf.append(data);
     mtmd::encode_image(clip, img, embd);
 }
@@ -210,7 +210,7 @@ fn tokens_of_chunks(out: i32[>..]&) {
         if k.kind == mtmd::ChunkKind.Text { out.append(mtmd::chunk_text(k)); continue; }
         var md = Media { slot: -1, at: out.len, n: k.n, id: "", chunk: ci, embd_at: 0, embd_len: 0,
                          n_pos: mtmd::chunk_n_pos(clip, k), nx: k.nx, ny: k.ny, image: k.media,
-                         audio: k.kind == mtmd::ChunkKind.Audio };
+                         audio: k.kind == mtmd::ChunkKind.Audio, viewsep: k.viewsep };
         for x in mtmd::bitmap_id(k.media) {
             md.id.push("0123456789abcdef"[x >> 4]);
             md.id.push("0123456789abcdef"[x & 15]);
@@ -4042,10 +4042,10 @@ fn begin_prompt(s: i64, prompt: const i32[:], with_media: bool) {
         }
         let k = mtmd::chunks[md.chunk];
         var embd: f32[>..] = [];
-        encode_media(md.audio, k.nx, k.ny, chunk_data(k), embd);
+        encode_media(md.audio, k.nx, k.ny, chunk_data(k), embd, k.viewsep);
         let run = media_embd.alloc_copy(embd);
         medias.push(Media { slot: s, at: md.at, n: md.n, id: md.id, chunk: -1, embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                            n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio });
+                            n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio, viewsep: md.viewsep });
     }
 }
 
@@ -5456,10 +5456,10 @@ let POS_NORMAL = 0;
 let POS_MROPE = 1;
 let POS_HUNYUANVL = 2;
 
-// An entry of a chunk's batch (mtmd_image_f32::serialize): no flags, not
-// tiled, its size nx by ny.
-fn batch_entry_save(out: u8[>..]&, nx: i64, ny: i64) {
-    out.push(0);                // add_viewsep
+// An entry of a chunk's batch (mtmd_image_f32::serialize): deepseekocr's
+// overview flag, not tiled, its size nx by ny.
+fn batch_entry_save(out: u8[>..]&, nx: i64, ny: i64, viewsep: bool = false) {
+    out.push(if viewsep { 1 } else { 0 });    // add_viewsep
     out.push(0);                // add_newline
     put_u(out, 0, 4);           // lead_pad
     put_u(out, 0, 4);           // suffix_type
@@ -5518,7 +5518,7 @@ fn media_chunk_save(md: Media, out: u8[>..]&) {
     out.append(md.id);
     out.push(0);                // batch_f32: not audio
     put_u(out, 1, 8);           // one entry
-    batch_entry_save(out, md.nx, md.ny);
+    batch_entry_save(out, md.nx, md.ny, md.viewsep);
     out.push(0);                // tokens_audio
 }
 
@@ -5576,7 +5576,8 @@ fn batch_load(b: const u8[:], r: Rd&, ver: i64, md: Media&) -> bool {
     let n_entries = rd(b, r, 8);
     guard r.ok && n_entries >= 1 && n_entries <= (b.len - r.at) / 10 else { return false; }
     for e in n_entries {
-        rd(b, r, 1 + 1 + 4);    // add_viewsep, add_newline, lead_pad
+        let viewsep = rd(b, r, 1) != 0;
+        rd(b, r, 1 + 4);        // add_newline, lead_pad
         if ver >= 3 { rd(b, r, 4 * 5); }        // suffix_type, anyres
         let enx = rd(b, r, 4);
         let eny = rd(b, r, 4);
@@ -5584,6 +5585,7 @@ fn batch_load(b: const u8[:], r: Rd&, ver: i64, md: Media&) -> bool {
         if e == 0 {
             md.nx = enx;
             md.ny = eny;
+            md.viewsep = viewsep;
         }
     }
     return r.ok;
@@ -7217,12 +7219,12 @@ fn route_embeddings(oai: bool) {
         let ny = img_sizes[2 * j + 1];
         let n_data = data_len(md.audio, nx, ny);
         var embd: f32[>..] = [];
-        encode_media(md.audio, nx, ny, img_pixels[px..px + n_data], embd);
+        encode_media(md.audio, nx, ny, img_pixels[px..px + n_data], embd, md.viewsep);
         px += n_data;
         let run = media_embd.alloc_copy(embd);
         embd_medias.push(Media { slot: -1, at: md.at, n: md.n, id: md.id, chunk: -1,
                                  embd_at: media_embd.items.range_index(run), embd_len: run.len,
-                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio });
+                                 n_pos: md.n_pos, nx: md.nx, ny: md.ny, image: md.image, audio: md.audio, viewsep: md.viewsep });
     }
     let m0 = embd_medias.len - imgs.len;
     at = 0;

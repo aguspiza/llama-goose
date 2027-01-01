@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/paddleocr.cpp tools/mtmd/models/glm4v.cpp (GLM-OCR's: no learned positions)
-// port-of: tools/mtmd/models/magevl.cpp tools/mtmd/models/youtuvl.cpp
+// port-of: tools/mtmd/models/magevl.cpp tools/mtmd/models/youtuvl.cpp tools/mtmd/models/deepseekocr.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
@@ -29,7 +29,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, Youtuvl, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, Youtuvl, DeepseekOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -200,6 +200,11 @@ struct Clip {
     mm_ffn: ClipLayer,
     norm_embd_w: ggml::Tensor, norm_embd_b: ggml::Tensor,   // glm4v: the patches' norm, if any
     rope_freqs: ggml::Tensor,               // magevl: its RoPE's frequencies, the even and the odd outputs'
+    sam_n_layer: i64, sam_n_head: i64, sam_n_embd: i64,   // deepseekocr's SAM: its size, its tensors
+    sam_pos_embd: ggml::Tensor, sam_patch_w: ggml::Tensor, sam_patch_b: ggml::Tensor,   // (sam_layers) and
+    neck_0_w: ggml::Tensor, neck_1_w: ggml::Tensor, neck_1_b: ggml::Tensor,         // the neck's
+    neck_2_w: ggml::Tensor, neck_3_w: ggml::Tensor, neck_3_b: ggml::Tensor,
+    net_2: ggml::Tensor, net_3: ggml::Tensor, view_sep: ggml::Tensor,
     attn_window: i64,                       // youtuvl: its windows' side in pixels, and whether some layers
     wa_layers: bool,                        // attend to the whole image (the others within windows)
     mm_model_proj: ggml::Tensor, mm_model_proj_b: ggml::Tensor,   // hunyuanvl's perceiver: its norms,
@@ -266,6 +271,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "glm4v" { return Projector.Glm4v; }
     if name == "magevl" { return Projector.Magevl; }
     if name == "youtuvl" { return Projector.Youtuvl; }
+    if name == "deepseekocr" { return Projector.DeepseekOcr; }
     if name == "hunyuanvl" { return Projector.HunyuanVl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
@@ -504,6 +510,28 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             if c.image_max_pixels <= 0 || c.image_max_pixels > n_max * area { c.image_max_pixels = n_max * area; }
             c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
         },
+        DeepseekOcr => {
+            // 16-pixel patches of a 1024-pixel overview padded gray (PAD_NEAREST),
+            // rows of 2 to 9 tiles of 640 unless the file says; SAM's size and
+            // windows from the file, the ViT's norms at 1e-5
+            c.patch_size = 16;
+            c.image_size = 1024;
+            c.resize_algo = Resize.Bicubic;
+            c.ffn_op = Ffn.GeluQuick;
+            c.sam_n_layer = key_u32(c, "clip.vision.sam.block_count");
+            c.sam_n_head = key_u32(c, "clip.vision.sam.head_count");
+            c.sam_n_embd = key_u32(c, "clip.vision.sam.embedding_length");
+            c.attn_window = key_u32(c, "clip.vision.window_size");
+            c.min_tiles = 2;
+            c.max_tiles = 9;
+            c.tile_size = 640;
+            c.eps = 1e-5;
+            if gguf::find_key(c.meta, "clip.vision.preproc_min_tiles") >= 0 { c.min_tiles = key_u32(c, "clip.vision.preproc_min_tiles"); }
+            if gguf::find_key(c.meta, "clip.vision.preproc_max_tiles") >= 0 { c.max_tiles = key_u32(c, "clip.vision.preproc_max_tiles"); }
+            guard c.min_tiles >= 0 && c.min_tiles <= c.max_tiles && c.max_tiles <= 256 else {
+                abort(str("load_hparams: invalid preproc tiles (min=", c.min_tiles, " max=", c.max_tiles, "), expected 0 <= min <= max <= 256"));
+            }
+        },
         Youtuvl => {
             // resized bilinear, not padded, scaled down by 0.02 until it fits
             // (aligned up), 1 to 2116 tokens (set_limit_image_tokens,
@@ -591,7 +619,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             q_norm_w: layer_tensor(c, il, "attn_q_norm", "weight"), k_norm_w: layer_tensor(c, il, "attn_k_norm", "weight"),
             attn_post_norm_w: layer_tensor(c, il, "attn_post_norm", "weight"), ff_post_norm_w: layer_tensor(c, il, "ffn_post_norm", "weight"),
         };
-        let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr || c.proj == Projector.Glm4v || c.proj == Projector.Magevl) && ly.qkv_w.p != 0;
+        let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr || c.proj == Projector.Glm4v || c.proj == Projector.Magevl || c.proj == Projector.DeepseekOcr) && ly.qkv_w.p != 0;
         // lfm3vl's conv blocks have no attention
         let conv = c.proj == Projector.Lfm3vl && layer_tensor(c, il, "conv2d_in_proj", "weight").p != 0;
         guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
@@ -745,6 +773,31 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_1_b = get_tensor(c, "mm.1.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        DeepseekOcr => {
+            c.sam_pos_embd = get_tensor(c, "v.sam.pos_embd.weight", true);
+            c.sam_patch_w = get_tensor(c, "v.sam.patch_embd.weight", true);
+            c.sam_patch_b = get_tensor(c, "v.sam.patch_embd.bias", true);
+            sam_layers.clear();
+            for il in c.sam_n_layer {
+                fn t(n: const u8[:]) -> ggml::Tensor { get_tensor(c, str("v.sam.blk.", il, ".", n), true) }
+                sam_layers.push(SamLayer { qkv_w: t("attn.qkv.weight"), qkv_b: t("attn.qkv.bias"), o_w: t("attn.out.weight"), o_b: t("attn.out.bias"),
+                                           ln_1_w: t("pre_ln.weight"), ln_1_b: t("pre_ln.bias"), ln_2_w: t("post_ln.weight"), ln_2_b: t("post_ln.bias"),
+                                           pos_h: t("attn.pos_h.weight"), pos_w: t("attn.pos_w.weight"),
+                                           up_w: t("mlp.lin1.weight"), up_b: t("mlp.lin1.bias"), down_w: t("mlp.lin2.weight"), down_b: t("mlp.lin2.bias") });
+            }
+            c.neck_0_w = get_tensor(c, "v.sam.neck.0.weight", true);
+            c.neck_1_b = get_tensor(c, "v.sam.neck.1.bias", true);
+            c.neck_1_w = get_tensor(c, "v.sam.neck.1.weight", true);
+            c.neck_2_w = get_tensor(c, "v.sam.neck.2.weight", true);
+            c.neck_3_b = get_tensor(c, "v.sam.neck.3.bias", true);
+            c.neck_3_w = get_tensor(c, "v.sam.neck.3.weight", true);
+            c.net_2 = get_tensor(c, "v.sam.net_2.weight", true);
+            c.net_3 = get_tensor(c, "v.sam.net_3.weight", true);
+            c.image_newline = get_tensor(c, "v.image_newline");
+            c.view_sep = get_tensor(c, "v.view_seperator", true);
+            c.mm_fc_w = get_tensor(c, "mm.model.fc.weight", true);
+            c.mm_fc_b = get_tensor(c, "mm.model.fc.bias", true);
         },
         Youtuvl => {
             c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
@@ -1357,6 +1410,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         JanusPro => ggml::ne(c.mm_1_b, 0),
         Minicpmv46 => ggml::ne(c.mm_2_w, 1),
         Glm4v => ggml::ne(c.mm_ffn.ff_down_w, 1),
+        DeepseekOcr => ggml::ne(c.mm_fc_w, 1),
         Qwen2a, CohereAsrV2 => ggml::ne(c.mm_fc_w, 1),
         Gemma4a => ggml::ne(c.mm_input_proj_w, 1),
         Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
@@ -1366,8 +1420,20 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
     };
 }
 
-fn n_output_tokens(c: Clip&, nx: i64, ny: i64) -> i64 {
+fn n_output_tokens(c: Clip&, nx: i64, ny: i64, viewsep: bool = false) -> i64 {
     if is_qwen_vl(c) { return n_output_tokens_x(c, nx) * n_output_tokens_y(c, ny); }
+    if c.proj == Projector.DeepseekOcr {
+        // SAM's two stride-2 convolutions: a 16th of the patches; the overview a
+        // newline a row and the view separator, a row of tiles a newline a row
+        let n = (nx / c.patch_size) * (ny / c.patch_size) / 16;
+        if viewsep {
+            let h = sqrt(n as f32) as i64;
+            return h * (h + 1) + 1;
+        }
+        guard ny >= nx && ny % nx == 0 else { return n; }
+        let tile_patches = nx / (c.patch_size * 4);
+        return (tile_patches * (ny / nx) + 1) * tile_patches;
+    }
     if c.proj == Projector.Minicpmv { return c.minicpmv_query_num; }
     if c.proj == Projector.HunyuanVl {
         // [BOI] each row's tokens and its newline [EOI]
@@ -1516,14 +1582,16 @@ fn build_attn(g: G&, c: Clip&, ly: ClipLayer, q_cur: ggml::Tensor, k_cur: ggml::
 // norms; pos_h, pos_w: pixtral's 2D RoPE of each patch's row and column.
 fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::Tensor, rms: bool = false,
              pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE,
-             mrope_positions: ggml::Tensor = ggml::NONE) -> ggml::Tensor {
+             mrope_positions: ggml::Tensor = ggml::NONE, n_batch: i64 = 1) -> ggml::Tensor {
     let ctx = g.ctx;
     let d_head = c.n_embd / c.n_head;
     let g4 = c.proj == Projector.Gemma4v;
     let kq_scale: f32 = if g4 { 1.0 } else { 1.0 / sqrt(d_head as f32) };
     var inp = inp_in;
     if pos_embd.p != 0 { inp = ggml::add(ctx, inp, pos_embd); }
-    inp = ggml::reshape_2d(ctx, inp, c.n_embd, n_pos);
+    // n_batch images of n_pos each, flattened
+    let nb = n_batch;
+    inp = ggml::reshape_2d(ctx, inp, c.n_embd, n_pos * nb);
     var inpL = inp;
     if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, rms); }
     for ly in c.layers {
@@ -1537,9 +1605,9 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
             if ly.qkv_b.p != 0 { cur = ggml::add(ctx, cur, ly.qkv_b); }
             let t = ggml::tensor_type(cur);
             let nb1 = ggml::nb(cur, 1);
-            q = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, 0);
-            k = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, c.n_head * d_head));
-            v = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, 1, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, 2 * c.n_head * d_head));
+            q = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, nb, ggml::row_size(t, d_head), nb1, nb1 * n_pos, 0);
+            k = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, nb, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, c.n_head * d_head));
+            v = ggml::view_4d(ctx, cur, d_head, c.n_head, n_pos, nb, ggml::row_size(t, d_head), nb1, nb1 * n_pos, ggml::row_size(t, 2 * c.n_head * d_head));
             if ly.q_norm_w.p != 0 { q = build_norm(g, c, q, ly.q_norm_w, ggml::NONE, rms); }
             if ly.k_norm_w.p != 0 { k = build_norm(g, c, k, ly.k_norm_w, ggml::NONE, rms); }
         } else {
@@ -1555,9 +1623,9 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
                 if ly.q_norm_w.p != 0 { q = build_norm(g, c, q, ly.q_norm_w, ggml::NONE, rms); }
                 if ly.k_norm_w.p != 0 { k = build_norm(g, c, k, ly.k_norm_w, ggml::NONE, rms); }
             }
-            q = ggml::reshape_4d(ctx, q, d_head, c.n_head, n_pos, 1);
-            k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, 1);
-            v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, 1);
+            q = ggml::reshape_4d(ctx, q, d_head, c.n_head, n_pos, nb);
+            k = ggml::reshape_4d(ctx, k, d_head, c.n_head, n_pos, nb);
+            v = ggml::reshape_4d(ctx, v, d_head, c.n_head, n_pos, nb);
             if per_head {
                 q = build_norm(g, c, q, ly.q_norm_w, ggml::NONE, rms);
                 if ly.k_norm_w.p != 0 { k = build_norm(g, c, k, ly.k_norm_w, ggml::NONE, rms); }
@@ -1602,6 +1670,8 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
         inpL = ggml::cont(ctx, ggml::transpose(ctx, cur));
     }
     if c.post_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.post_ln_w, c.post_ln_b, rms); }
+    // the batch back (a view, left out for one image as before)
+    if nb > 1 { inpL = ggml::reshape_3d(ctx, inpL, c.n_embd, ggml::ne(inpL, 1) / nb, nb); }
     return inpL;
 }
 
@@ -1776,7 +1846,8 @@ struct GraphInputs { inp_raw: ggml::Tensor, positions: ggml::Tensor, emb: ggml::
                      window_mask: ggml::Tensor, inv_window_idx: ggml::Tensor, window_idx: ggml::Tensor,
                      pos_h: ggml::Tensor = ggml::NONE, pos_w: ggml::Tensor = ggml::NONE,
                      pos_embd: ggml::Tensor = ggml::NONE, patches: ggml::Tensor = ggml::NONE,
-                     omega: ggml::Tensor = ggml::NONE }
+                     omega: ggml::Tensor = ggml::NONE,
+                     rel_local: ggml::Tensor = ggml::NONE, rel_global: ggml::Tensor = ggml::NONE }
 
 fn build_qwen_vl(g: G&, c: Clip&) -> GraphInputs {
     let ctx = g.ctx;
@@ -2066,6 +2137,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_magevl(g, c);
     } else if c.proj == Projector.Youtuvl {
         q = build_youtuvl(g, c);
+    } else if c.proj == Projector.DeepseekOcr {
+        q = build_deepseekocr(g, c, img.viewsep);
     } else if c.proj == Projector.HunyuanVl {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
@@ -2099,6 +2172,17 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         planes[2 * n + i] = img.buf[3 * i + 2];
     }
     ggml::backend_set_f32(inp_raw, planes);
+    if q.rel_local.p != 0 {
+        // SAM's relative positions: q - k + size - 1, in its windows and over a tile
+        let window = c.attn_window;
+        let pos = img.nx / c.patch_size;
+        var local: i32[>..] = [];
+        for qi in window { for ki in window { local.push((qi - ki + window - 1) as i32); } }
+        var global: i32[>..] = [];
+        for qi in pos { for ki in pos { global.push((qi - ki + pos - 1) as i32); } }
+        ggml::backend_set_i32(q.rel_local, local);
+        ggml::backend_set_i32(q.rel_global, global);
+    }
     if c.proj == Projector.GlmEdge {
         // the positions 0.. (no CLS token, no patches picked)
         var ids: i32[>..] = [];
@@ -3340,6 +3424,10 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
     out.grid_x = 0;
     out.grid_y = 0;
     let sz = c.image_size;
+    if c.proj == Projector.DeepseekOcr {
+        preprocess_deepseekocr(c, img, out);
+        return;
+    }
     if c.proj == Projector.Gemma3 || c.proj == Projector.GlmEdge {
         // mtmd_image_preprocessor_fixed_size
         var r = ImageU8 { nx: 0, ny: 0, buf: [] };
@@ -3793,10 +3881,373 @@ fn build_paddleocr(g: G&, c: Clip&) -> GraphInputs {
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
 }
 
+// mtmd_image_preprocessor_deepseekocr: the overview, fit and padded gray to
+// image_size (PAD_NEAREST); past a tile's size, the image resized to the
+// grid of tiles nearest its aspect and each row of tiles one image, the
+// tiles one under the other (fuse_row).
+fn preprocess_deepseekocr(c: Clip&, img: ImageU8&, out: Preproc&) {
+    let base = c.image_size;
+    let tile = c.tile_size;
+    var padded = ImageU8 { nx: 0, ny: 0, buf: [] };
+    resize_image_padded(img, base, base, Resize.Bicubic, padded, 127, 127, 127, true);
+    out.has_overview = true;
+    to_f32(padded, true, c.image_mean[..], c.image_std[..], out.overview);
+    out.overview.viewsep = true;
+    var grid_w = 0;
+    var grid_h = 0;
+    if img.nx > tile || img.ny > tile {
+        // get_target_ratios: each w x h within the tiles' bounds once, by w * h
+        var rw: i64[>..] = [];
+        var rh: i64[>..] = [];
+        for n in c.min_tiles..c.max_tiles + 1 {
+            for w in 1..n + 1 {
+                for h in 1..n + 1 {
+                    guard w * h >= c.min_tiles && w * h <= c.max_tiles else { continue; }
+                    var found = false;
+                    for i in rw.len { if rw[i] == w && rh[i] == h { found = true; } }
+                    if !found {
+                        rw.push(w);
+                        rh.push(h);
+                    }
+                }
+            }
+        }
+        // a stable sort by the tiles' number (std::sort's order among equals only
+        // matters for an aspect exactly between two grids)
+        var order: i64[>..] = [];
+        for i in rw.len { order.push(i); }
+        for i in 1..order.len {
+            var j = i;
+            while j > 0 && rw[order[j - 1]] * rh[order[j - 1]] > rw[order[j]] * rh[order[j]] {
+                let t = order[j - 1];
+                order[j - 1] = order[j];
+                order[j] = t;
+                j--;
+            }
+        }
+        // find_closest_aspect_ratio
+        let aspect: f32 = img.nx as f32 / img.ny;
+        let area: f32 = (img.nx * img.ny) as f32;
+        var best_diff: f32 = 3.4028234663852886e38;
+        var bw = 1;
+        var bh = 1;
+        for i in order {
+            let target: f32 = rw[i] as f32 / rh[i];
+            let diff = abs(aspect - target);
+            if diff < best_diff {
+                best_diff = diff;
+                bw = rw[i];
+                bh = rh[i];
+            } else if diff == best_diff {
+                let target_area: f32 = (tile * tile * rw[i] * rh[i]) as f32;
+                if area > 0.5 * target_area {
+                    bw = rw[i];
+                    bh = rh[i];
+                }
+            }
+        }
+        grid_w = bw;
+        grid_h = bh;
+        var refined = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image(img, tile * grid_w, tile * grid_h, Resize.Bicubic, refined);
+        for row in grid_h {
+            var row_img = ImageU8 { nx: tile, ny: tile * grid_w, buf: [] };
+            row_img.buf.resize(tile * tile * grid_w * 3, 0);
+            for col in grid_w {
+                for py in tile {
+                    for px in tile {
+                        let d = ((col * tile + py) * tile + px) * 3;
+                        let src = ((row * tile + py) * refined.nx + col * tile + px) * 3;
+                        for ch in 3 { row_img.buf[d + ch] = refined.buf[src + ch]; }
+                    }
+                }
+            }
+            add_slice(c, row_img, out);
+        }
+        grid_w = 1;     // each fused row is one image
+    }
+    out.grid_x = grid_w;
+    out.grid_y = grid_h;
+}
+
 // An edge scaled, aligned up, at least one aligned block (get_scaled_image_size).
 fn youtuvl_scaled(scale: f32, size: i64, align: i64) -> i64 {
     let scaled_size: f32 = size * scale;
     return max(align, (ceil(scaled_size / align) as i64) * align);
+}
+
+// DeepSeek-OCR's SAM blocks: attention over windows (global in some layers)
+// with relative positions, an MLP.
+struct SamLayer {
+    qkv_w: ggml::Tensor, qkv_b: ggml::Tensor, o_w: ggml::Tensor, o_b: ggml::Tensor,
+    ln_1_w: ggml::Tensor, ln_1_b: ggml::Tensor, ln_2_w: ggml::Tensor, ln_2_b: ggml::Tensor,
+    pos_h: ggml::Tensor, pos_w: ggml::Tensor,
+    up_w: ggml::Tensor, up_b: ggml::Tensor, down_w: ggml::Tensor, down_b: ggml::Tensor,
+}
+var sam_layers: SamLayer[>..] = [];
+// the relative positions' indices of a graph, shared by its SAM calls
+var sam_rel_local = ggml::NONE;
+var sam_rel_global = ggml::NONE;
+
+// SAM's layers that attend to the whole image (global_attn_indices).
+fn sam_global_attn(il: i64) -> bool { match il { 2, 5, 8, 11 => true, _ => false } }
+
+// A LayerNorm at eps, with its weight and bias.
+fn layer_norm(ctx: ggml::Ctx, x: ggml::Tensor, w: ggml::Tensor, b: ggml::Tensor, eps: f32) -> ggml::Tensor {
+    return ggml::add(ctx, ggml::mul(ctx, ggml::norm(ctx, x, eps), w), b);
+}
+
+// x [c, w, h, b] in windows of window x window, zero-padded (window_partition).
+fn sam_window_partition(ctx: ggml::Ctx, x: ggml::Tensor, window: i64) -> ggml::Tensor {
+    let c0 = ggml::ne(x, 0);
+    let w = ggml::ne(x, 1);
+    let h = ggml::ne(x, 2);
+    let b = ggml::ne(x, 3);
+    let px = (window - w % window) % window;
+    let py = (window - h % window) % window;
+    let npw = (w + px) / window;
+    let nph = (h + py) / window;
+    var cur = x;
+    if px > 0 || py > 0 { cur = ggml::zero_pad(ctx, cur, 0, px as i32, py as i32, 0); }
+    cur = ggml::reshape_4d(ctx, cur, c0 * window, npw, window, nph * b);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 0, 2, 1, 3));
+    return ggml::reshape_4d(ctx, cur, c0, window, window, npw * nph * b);
+}
+
+// The windows back into a w by h image, the padding cut (window_unpartition).
+fn sam_window_unpartition(ctx: ggml::Ctx, x: ggml::Tensor, w: i64, h: i64, window: i64) -> ggml::Tensor {
+    let c0 = ggml::ne(x, 0);
+    let px = (window - w % window) % window;
+    let py = (window - h % window) % window;
+    let npw = (w + px) / window;
+    let nph = (h + py) / window;
+    let b = ggml::ne(x, 3) / (npw * nph);
+    var cur = ggml::reshape_4d(ctx, x, c0 * window, window, npw, nph * b);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 0, 2, 1, 3));
+    cur = ggml::reshape_4d(ctx, cur, c0, w + px, h + py, b);
+    cur = ggml::view_4d(ctx, cur, ggml::ne(cur, 0), w, h, ggml::ne(cur, 3), ggml::nb(cur, 1), ggml::nb(cur, 2), ggml::nb(cur, 3), 0);
+    return ggml::cont(ctx, cur);
+}
+
+// The relative positions of q_size queries and k_size keys (get_rel_pos),
+// the table resized bilinear when its length is not 2 * max - 1: [C, k, q].
+fn sam_rel_pos(ctx: ggml::Ctx, rel_pos: ggml::Tensor, indices: ggml::Tensor, q_size: i64, k_size: i64) -> ggml::Tensor {
+    let cn = ggml::ne(rel_pos, 0);
+    let len = ggml::ne(rel_pos, 1);
+    guard ggml::ne(indices, 0) == k_size && ggml::ne(indices, 1) == q_size else { abort("sam: the indices do not match"); }
+    let max_rel_dist = 2 * max(q_size, k_size) - 1;
+    var cur = rel_pos;
+    if max_rel_dist != len {
+        let ne0 = ggml::ne(cur, 0);
+        let ne1 = ggml::ne(cur, 1);
+        let ne2 = ggml::ne(cur, 2);
+        let ne3 = ggml::ne(cur, 3);
+        cur = ggml::reshape_3d(ctx, ggml::cont(ctx, ggml::permute(ctx, cur, 1, 0, 2, 3)), ne1, 1, ne0 * ne2 * ne3);
+        cur = ggml::reshape_4d(ctx, ggml::interpolate(ctx, cur, max_rel_dist, 1, ne0 * ne2 * ne3, 1, ggml::SCALE_MODE_BILINEAR),
+                               max_rel_dist, ne0, ne2, ne3);
+        cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 0, 2, 3));
+    }
+    let qk = q_size * k_size;
+    return ggml::reshape_3d(ctx, ggml::get_rows(ctx, cur, ggml::reshape_1d(ctx, indices, qk)), cn, k_size, q_size);
+}
+
+// A convolution through im2col kept in F32 for an F32 kernel (conv_2d_f32):
+// ggml_conv_2d's F16 im2col degrades the OCR.
+fn conv_2d_f32(ctx: ggml::Ctx, a: ggml::Tensor, b: ggml::Tensor, s0: i32, s1: i32, p0: i32, p1: i32, d0: i32, d1: i32) -> ggml::Tensor {
+    let typ: i32 = if ggml::tensor_type(a) == ggml::TYPE_F16 { ggml::TYPE_F16 } else { ggml::TYPE_F32 };
+    let im2col = ggml::im2col(ctx, a, b, s0, s1, p0, p1, d0, d1, true, typ);
+    var r = ggml::mul_mat(ctx, ggml::reshape_2d(ctx, im2col, ggml::ne(im2col, 0), ggml::ne(im2col, 3) * ggml::ne(im2col, 2) * ggml::ne(im2col, 1)),
+                          ggml::reshape_2d(ctx, a, ggml::ne(a, 0) * ggml::ne(a, 1) * ggml::ne(a, 2), ggml::ne(a, 3)));
+    r = ggml::reshape_4d(ctx, r, ggml::ne(im2col, 1), ggml::ne(im2col, 2), ggml::ne(im2col, 3), ggml::ne(a, 3));
+    return ggml::cont(ctx, ggml::permute(ctx, r, 0, 1, 3, 2));
+}
+
+// SAM (mtmd_graph_deepseekocr::build_sam): the patches with their learned
+// positions (resized bicubic), the blocks, the neck and two stride-2
+// convolutions; inp_raw [w, h, 3, tiles].
+fn build_sam(g: G&, c: Clip&, inp_raw: ggml::Tensor) -> ggml::Tensor {
+    let ctx = g.ctx;
+    let n_embd = c.sam_n_embd;
+    let n_heads = c.sam_n_head;
+    let d_heads = n_embd / n_heads;
+    let window = c.attn_window;
+    let sam_eps: f32 = 1e-6;
+    let pw = c.sam_patch_w;
+    var inpL = conv_2d_f32(ctx, pw, inp_raw, ggml::ne(pw, 0) as i32, ggml::ne(pw, 1) as i32, 0, 0, 1, 1);
+    inpL = ggml::add(ctx, inpL, ggml::reshape_3d(ctx, c.sam_patch_b, 1, 1, n_embd));
+    inpL = ggml::cont(ctx, ggml::permute(ctx, inpL, 1, 2, 0, 3));
+    if sam_rel_local.p == 0 {
+        sam_rel_local = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, window, window);
+        sam_rel_global = ggml::new_tensor_2d(ctx, ggml::TYPE_I32, ggml::ne(inpL, 1), ggml::ne(inpL, 2));
+        ggml::set_name(sam_rel_local, "rel_pos_indices_local");
+        ggml::set_name(sam_rel_global, "rel_pos_indices_global");
+        ggml::set_input(sam_rel_local);
+        ggml::set_input(sam_rel_global);
+    }
+    let tgt_size = ggml::ne(inpL, 1);
+    var cur = ggml::NONE;
+    if ggml::ne(c.sam_pos_embd, 1) != tgt_size {
+        let old_pos = ggml::cont(ctx, ggml::permute(ctx, c.sam_pos_embd, 2, 0, 1, 3));
+        var new_pos = ggml::interpolate(ctx, old_pos, tgt_size, tgt_size, n_embd, 1, ggml::SCALE_MODE_BICUBIC);
+        new_pos = ggml::cont(ctx, ggml::permute(ctx, new_pos, 1, 2, 0, 3));
+        cur = ggml::add(ctx, inpL, new_pos);
+    } else {
+        cur = ggml::add(ctx, inpL, c.sam_pos_embd);
+    }
+    for ly, il in sam_layers {
+        let shortcut = cur;
+        cur = layer_norm(ctx, cur, ly.ln_1_w, ly.ln_1_b, sam_eps);
+        let w0 = ggml::ne(cur, 1);
+        let h0 = ggml::ne(cur, 2);
+        let global = sam_global_attn(il);
+        var indices = sam_rel_global;
+        if !global {
+            cur = sam_window_partition(ctx, cur, window);
+            indices = sam_rel_local;
+        }
+        let w = ggml::ne(cur, 1);
+        let h = ggml::ne(cur, 2);
+        let b = ggml::ne(cur, 3);
+        cur = ggml::add(ctx, ggml::mul_mat(ctx, ly.qkv_w, cur), ly.qkv_b);
+        cur = ggml::reshape_4d(ctx, cur, n_embd, 3, w * h, b);
+        var q = ggml::view_3d(ctx, cur, n_embd, w * h, b, ggml::nb(cur, 2), ggml::nb(cur, 3), 0);
+        q = ggml::reshape_4d(ctx, ggml::cont(ctx, q), d_heads, n_heads, w * h, b);
+        var k = ggml::view_3d(ctx, cur, n_embd, w * h, b, ggml::nb(cur, 2), ggml::nb(cur, 3), ggml::nb(cur, 1));
+        k = ggml::reshape_4d(ctx, ggml::cont(ctx, k), d_heads, n_heads, w * h, b);
+        var v = ggml::view_3d(ctx, cur, n_embd, w * h, b, ggml::nb(cur, 2), ggml::nb(cur, 3), 2 * ggml::nb(cur, 1));
+        v = ggml::reshape_4d(ctx, ggml::cont(ctx, v), d_heads, n_heads, w * h, b);
+        var rw = sam_rel_pos(ctx, ly.pos_w, indices, w, w);
+        var rh = sam_rel_pos(ctx, ly.pos_h, indices, h, h);
+        var qr = ggml::permute(ctx, q, 0, 2, 1, 3);
+        qr = ggml::reshape_4d(ctx, ggml::cont(ctx, qr), d_heads, w, h, b * n_heads);
+        rw = ggml::mul_mat(ctx, rw, ggml::cont(ctx, ggml::permute(ctx, qr, 0, 2, 1, 3)));
+        rw = ggml::cont(ctx, ggml::permute(ctx, rw, 0, 2, 1, 3));
+        rw = ggml::reshape_4d(ctx, rw, w, 1, w * h, n_heads * b);
+        rw = ggml::repeat_4d(ctx, rw, w, h, w * h, n_heads * b);
+        rh = ggml::mul_mat(ctx, rh, qr);
+        rh = ggml::reshape_4d(ctx, rh, 1, h, w * h, n_heads * b);
+        var mask = ggml::add(ctx, rw, rh);
+        mask = ggml::reshape_4d(ctx, mask, w * h, w * h, n_heads, b);
+        if c.flash_attn { mask = ggml::cast(ctx, mask, ggml::TYPE_F16); }
+        let scale: f32 = 1.0 / sqrt(d_heads as f32);
+        cur = build_attn(g, c, ClipLayer { o_w: ly.o_w, o_b: ly.o_b, .. }, q, k, v, scale, mask);
+        cur = ggml::reshape_4d(ctx, ggml::cont(ctx, cur), n_embd, w, h, b);
+        if !global { cur = sam_window_unpartition(ctx, cur, w0, h0, window); }
+        cur = ggml::add(ctx, cur, shortcut);
+        let inp_ff = cur;
+        cur = layer_norm(ctx, inp_ff, ly.ln_2_w, ly.ln_2_b, sam_eps);
+        cur = build_mlp(g, cur, ly.up_w, ly.up_b, ly.down_w, ly.down_b);
+        cur = ggml::add(ctx, cur, inp_ff);
+    }
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+    cur = conv_2d_f32(ctx, c.neck_0_w, cur, 1, 1, 0, 0, 1, 1);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 2, 0, 3));
+    cur = layer_norm(ctx, cur, c.neck_1_w, c.neck_1_b, sam_eps);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+    cur = conv_2d_f32(ctx, c.neck_2_w, cur, 1, 1, 1, 1, 1, 1);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 1, 2, 0, 3));
+    cur = layer_norm(ctx, cur, c.neck_3_w, c.neck_3_b, sam_eps);
+    cur = ggml::cont(ctx, ggml::permute(ctx, cur, 2, 0, 1, 3));
+    cur = conv_2d_f32(ctx, c.net_2, cur, 2, 2, 1, 1, 1, 1);
+    cur = conv_2d_f32(ctx, c.net_3, cur, 2, 2, 1, 1, 1, 1);
+    ggml::build_forward_expand(g.gf, cur);
+    return cur;
+}
+
+// The graph of DeepSeek-OCR's encoder (mtmd_graph_deepseekocr::build), one
+// image at a time: the overview (viewsep), or a row of square tiles side by
+// side down its height, through SAM (a few tiles at a time) and the CLIP
+// ViT over SAM's features, both side by side into the projector; the
+// overview with a newline a row and the view separator, a row of tiles
+// with the tiles' rows interleaved and a newline each.
+fn build_deepseekocr(g: G&, c: Clip&, overview: bool) -> GraphInputs {
+    let ctx = g.ctx;
+    sam_rel_local = ggml::NONE;
+    sam_rel_global = ggml::NONE;
+    let inp_raw0 = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw0, "inp_raw");
+    ggml::set_input(inp_raw0);
+    var inp_raw = inp_raw0;
+    let n_rows_batch = 1;
+    var n_tiles_per_row = 0;
+    if !overview {
+        guard g.ny >= g.nx && g.ny % g.nx == 0 else { abort("deepseekocr: a row must be square tiles one under the other"); }
+        n_tiles_per_row = g.ny / g.nx;
+        inp_raw = ggml::reshape_4d(ctx, inp_raw, g.nx * g.nx, n_tiles_per_row, 3, n_rows_batch);
+        inp_raw = ggml::cont(ctx, ggml::permute(ctx, inp_raw, 0, 2, 1, 3));
+        inp_raw = ggml::reshape_4d(ctx, inp_raw, g.nx, g.nx, 3, n_tiles_per_row * n_rows_batch);
+    }
+    var n_batch = n_rows_batch;
+    var sam_out = ggml::NONE;
+    if overview {
+        sam_out = build_sam(g, c, inp_raw);
+    } else {
+        n_batch = n_tiles_per_row * n_rows_batch;
+        // SAM's global attention mask grows as the side to the 4th: a few tiles at a time
+        let ratio: f64 = c.image_size as f64 / g.nx;
+        let n_tiles_max = max(1, pow(ratio, 4.0) as i64);
+        var i = 0;
+        while i < n_batch {
+            let tiles = ggml::view_4d(ctx, inp_raw, ggml::ne(inp_raw, 0), ggml::ne(inp_raw, 1), ggml::ne(inp_raw, 2), min(n_tiles_max, n_batch - i),
+                                      ggml::nb(inp_raw, 1), ggml::nb(inp_raw, 2), ggml::nb(inp_raw, 3), i * ggml::nb(inp_raw, 3));
+            let cur = build_sam(g, c, tiles);
+            sam_out = if sam_out.p != 0 { ggml::concat(ctx, sam_out, cur, 3) } else { cur };
+            i += n_tiles_max;
+        }
+    }
+    let clip_n_patches = ggml::ne(sam_out, 0) * ggml::ne(sam_out, 1);
+    // the CLIP ViT over SAM's output: [n_embd, clip_n_patches, n_batch]
+    var inp = ggml::reshape_3d(ctx, sam_out, clip_n_patches, ggml::ne(sam_out, 2), ggml::ne(sam_out, 3));
+    inp = ggml::cont(ctx, ggml::permute(ctx, inp, 1, 0, 2, 3));
+    var new_pos_embd = c.pos_embd;
+    var n_pos = ggml::ne(new_pos_embd, 1);      // the CLS one too
+    let tgt_size = sqrt(ggml::ne(inp, 1) as f64) as i64;
+    let src_size = sqrt((n_pos - 1) as f64) as i64;
+    if tgt_size != src_size {
+        let row = ggml::row_size(ggml::tensor_type(new_pos_embd), ggml::ne(new_pos_embd, 0));
+        let old_pos_embd = ggml::view_2d(ctx, new_pos_embd, ggml::ne(new_pos_embd, 0), src_size * src_size, row, 0);
+        // llama.cpp's offset: src_size * src_size bytes, not rows
+        let cls_tok = ggml::view_2d(ctx, new_pos_embd, ggml::ne(new_pos_embd, 0), 1, row, src_size * src_size);
+        new_pos_embd = ggml::interpolate(ctx, old_pos_embd, tgt_size, tgt_size, ggml::ne(new_pos_embd, 0), 1, ggml::SCALE_MODE_BICUBIC);
+        new_pos_embd = ggml::reshape_3d(ctx, new_pos_embd, c.n_embd, tgt_size * tgt_size, 1);
+        new_pos_embd = ggml::concat(ctx, new_pos_embd, cls_tok, 1);
+        n_pos = tgt_size * tgt_size + 1;
+    }
+    let cls_embd = ggml::repeat_4d(ctx, c.class_embd, c.n_embd, 1, n_batch, 1);
+    inp = ggml::concat(ctx, cls_embd, inp, 1);
+    let positions = ggml::cast(ctx, ggml::arange(ctx, 0.0, n_pos as f32, 1.0), ggml::TYPE_I32);
+    let learned_pos_embd = ggml::get_rows(ctx, new_pos_embd, positions);
+    var clip_out = build_vit(g, c, inp, n_pos, learned_pos_embd, false, ggml::NONE, ggml::NONE, ggml::NONE, n_batch);
+    ggml::build_forward_expand(g.gf, clip_out);
+    sam_out = ggml::cont(ctx, ggml::permute(ctx, sam_out, 1, 2, 0, 3));
+    sam_out = ggml::reshape_3d(ctx, sam_out, ggml::ne(sam_out, 0), clip_n_patches, n_batch);
+    // the patches without the CLS token
+    clip_out = ggml::view_3d(ctx, clip_out, c.n_embd, clip_n_patches, n_batch, ggml::nb(clip_out, 1), ggml::nb(clip_out, 2), ggml::nb(clip_out, 1));
+    var cur = ggml::concat(ctx, clip_out, sam_out, 0);
+    cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_fc_w, cur), c.mm_fc_b);
+    if overview {
+        let h = sqrt(ggml::ne(cur, 1) as f32) as i64;
+        let w = h;
+        let n_dim = ggml::ne(cur, 0);
+        let imgnl = ggml::repeat_4d(ctx, c.image_newline, n_dim, 1, h, n_batch);
+        cur = ggml::reshape_4d(ctx, cur, n_dim, w, h, n_batch);
+        cur = ggml::reshape_3d(ctx, ggml::concat(ctx, cur, imgnl, 1), n_dim, (w + 1) * h, n_batch);
+        let vs = ggml::repeat_4d(ctx, c.view_sep, n_dim, 1, n_batch, 1);
+        cur = ggml::concat(ctx, cur, vs, 1);
+    } else {
+        let grid_x = sqrt(clip_n_patches as f32) as i64;
+        let grid_y = grid_x;
+        let n_dim = ggml::ne(cur, 0);
+        cur = ggml::reshape_4d(ctx, cur, n_dim * grid_x, grid_y, n_tiles_per_row, n_rows_batch);
+        cur = ggml::cont(ctx, ggml::permute(ctx, cur, 0, 2, 1, 3));
+        cur = ggml::reshape_4d(ctx, cur, n_dim, grid_x * n_tiles_per_row, grid_y, n_rows_batch);
+        let imgnl = ggml::repeat_4d(ctx, c.image_newline, n_dim, 1, grid_y, n_rows_batch);
+        cur = ggml::concat(ctx, cur, imgnl, 1);
+        cur = ggml::reshape_3d(ctx, cur, n_dim, (grid_x * n_tiles_per_row + 1) * grid_y, n_rows_batch);
+    }
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw0, positions: ggml::NONE, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE, rel_local: sam_rel_local, rel_global: sam_rel_global };
 }
 
 // The graph of Youtu-VL's encoder (mtmd_graph_youtuvl::build): the patches

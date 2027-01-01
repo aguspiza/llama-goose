@@ -13,7 +13,7 @@ extern fn c_sha256(buf: const u8[:], out: u8[:]) = "mtmd_sha256";
 struct ImageU8 { nx: i64, ny: i64, buf: u8[>..] }
 
 // The same, as floats (mtmd_image_f32).
-struct ImageF32 { nx: i64, ny: i64, buf: f32[>..] }
+struct ImageF32 { nx: i64, ny: i64, viewsep: bool = false, buf: f32[>..] }   // viewsep: deepseekocr's overview (add_viewsep)
 
 // The image a file's bytes hold, RGB; false if stb cannot read it.
 fn decode_image(bytes: const u8[:], img: ImageU8&) -> bool {
@@ -180,8 +180,10 @@ fn resize_image(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, to
 }
 
 // img resized into nx by ny keeping its aspect ratio, centered on black
-// (img_tool::resize with PAD_CEIL); the same as resize_image when it fits.
-fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, pad_r: u8 = 0, pad_g: u8 = 0, pad_b: u8 = 0) {
+// (img_tool::resize with PAD_CEIL; nearest: PAD_NEAREST, the size and the
+// offset rounded); the same as resize_image when it fits.
+fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: ImageU8&, pad_r: u8 = 0, pad_g: u8 = 0, pad_b: u8 = 0,
+                       nearest: bool = false) {
     if img.nx == nx && img.ny == ny {
         dst.nx = nx;
         dst.ny = ny;
@@ -192,8 +194,8 @@ fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: Image
     let scale_w: f32 = nx as f32 / img.nx;
     let scale_h: f32 = ny as f32 / img.ny;
     let scale = min(scale_w, scale_h);
-    let new_w = min(ceil(img.nx * scale) as i64, nx);
-    let new_h = min(ceil(img.ny * scale) as i64, ny);
+    let new_w = min((if nearest { round(img.nx * scale) } else { ceil(img.nx * scale) }) as i64, nx);
+    let new_h = min((if nearest { round(img.ny * scale) } else { ceil(img.ny * scale) }) as i64, ny);
     var resized = ImageU8 { nx: 0, ny: 0, buf: [] };
     resize_image(img, new_w, new_h, algo, resized);
     dst.nx = nx;
@@ -205,8 +207,8 @@ fn resize_image_padded(img: ImageU8&, nx: i64, ny: i64, algo: Resize, dst: Image
         dst.buf[3 * i + 1] = pad_g;
         dst.buf[3 * i + 2] = pad_b;
     }
-    let ox = (nx - new_w) / 2;
-    let oy = (ny - new_h) / 2;
+    let ox = if nearest { round((nx - new_w) as f32 / 2.0) as i64 } else { (nx - new_w) / 2 };
+    let oy = if nearest { round((ny - new_h) as f32 / 2.0) as i64 } else { (ny - new_h) / 2 };
     for y in new_h {
         for x in new_w {
             let d = ((y + oy) * nx + x + ox) * 3;

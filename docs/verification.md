@@ -1019,7 +1019,7 @@ llama.cpp's tests, the slot files are llama-server's byte for byte with
 SmolVLM 256M, Qwen2-VL 2B, Qwen2.5-VL 3B, Qwen3-VL 2B, InternVL3 1B,
 LFM2-VL 450M, LightOnOCR 1B, dots.ocr, HunyuanOCR, gemma-3 4B, gemma-4 E2B,
 granite-vision 3.2 2B, MiniCPM-V 2.6 and 4.6, granite-docling 258M,
-PaddleOCR-VL 1.8, LFM3-Omni 2B, GLM-OCR, Mage-VL-Cowork 4B and Youtu-VL 4B. PaddleOCR-VL and LFM3-Omni found the
+PaddleOCR-VL 1.8, LFM3-Omni 2B, GLM-OCR, Mage-VL-Cowork 4B, Youtu-VL 4B and DeepSeek-OCR. PaddleOCR-VL and LFM3-Omni found the
 chunk's fields taken from the projector where llama.cpp takes them from
 elsewhere: the position type (M-RoPE, its grid of tokens) is the text
 model's RoPE's (`mtmd_context`'s `pos_type`), not Qwen-VL's alone, and the
@@ -2552,6 +2552,40 @@ Vulkan build, the jpeg, two of the pngs, the 2875x1500 one, `-ngl 0` and
 from the cache and `multimodal_data` give llama-server's bytes,
 `scripts/compare-server.py` 40 of 42 the same (the two `/models`: the
 port has no video input) and `scripts/compare-reuse.py` all.
+
+DeepSeek-OCR: SAM (16-pixel patches with their learned positions, blocks
+of attention within 14-patch windows but in layers 2, 5, 8 and 11, with
+relative positions added as a mask, the neck and two stride-2
+convolutions, the convolutions through im2col in F32 for an F32 kernel),
+then a CLIP ViT over SAM's features with its CLS token, both side by side
+through the projector. The overview is the image fit and padded gray into
+1024 pixels (`PAD_NEAREST`: the size and the offset rounded), its
+embeddings a newline a row and the view separator after; an image over
+640 pixels is also resized to the grid of 2 to 9 tiles nearest its aspect,
+each row of tiles one image (the tiles one under the other), its
+embeddings the tiles' rows side by side with a newline each, the rows
+first and the overview last, `\n` after. llama-mtmd-cli encodes an
+image's rows in one batch, the port one row at a time: the rows do not
+see each other, the same embeddings. Its text model is deepseek2-ocr.
+llama.cpp resizes the CLIP's learned positions for a tile (10x10 patches
+from the 16x16 table) in a way its reference does not: rows 0 to 255
+(the CLS one among them), over the table's axes as they lie, and the CLS
+one from a byte offset of 256; the port does the same for now (the same
+embeddings). With DeepSeek-OCR (Q8_0, the mmproj Q8_0), `--jinja` (without
+it both sides stop on the custom template) and the prompt `Free OCR.`, 48
+tokens greedy: the same text as llama-mtmd-cli on the jpeg of llama.cpp's
+tests (488x640, the overview alone) at `-t 4` and `-t 8`, on pngs of
+40x30 and 517x389 (the overview alone), 300x1200 (four rows of a tile)
+with `-fa off` too, 3000x200 (a row of tiles) and 2875x1500 (96 tokens),
+and with the prompt `<|grounding|>Convert the document to markdown.`; on
+the iGPU (Vulkan) against llama.cpp's Vulkan build, the jpeg, 300x1200,
+40x30, 3000x200, `-ngl 0` and `--no-mmproj-offload`, the same. In the server, the chat, its follow-up
+from the cache and `multimodal_data` give llama-server's bytes with the
+jpeg and with 300x1200 (five chunks), `scripts/compare-server.py` 40 of
+42 the same (the two `/models`: the port has no video input) and
+`scripts/compare-reuse.py` all; the slot files after a chat are
+llama-server's byte for byte with either image (the overview's
+`add_viewsep` set), and a restore of either gives the same replies.
 
 HunyuanOCR: a ViT with its learned positions resampled on the host
 (bilinear, the scale (target + 0.1) / grid), then the perceiver: an RMS

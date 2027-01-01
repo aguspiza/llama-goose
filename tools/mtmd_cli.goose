@@ -237,7 +237,7 @@ fn main() {
                 if k.kind == mtmd::ChunkKind.Audio {
                     mtmd::encode_audio(mtmd::aclip, mtmd::chunk_mel(k), k.nx, embd);
                 } else {
-                    var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [] };
+                    var img = mtmd::ImageF32 { nx: k.nx, ny: k.ny, buf: [], viewsep: k.viewsep };
                     img.buf.append(mtmd::chunk_image(k));
                     mtmd::encode_image(clip, img, embd);
                 }

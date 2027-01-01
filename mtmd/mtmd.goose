@@ -24,7 +24,7 @@ enum ChunkKind { Text, Image, Audio }
 // log-mel spectrogram there (nx frames of ny mels, chunk_mel), which encode
 // into n tokens; media: the bitmap it comes from (-1 for text), the image's
 // index among the prompt's (HunyuanVL's XD-RoPE reads it).
-struct Chunk { kind: ChunkKind, at: i64, n: i64, nx: i64, ny: i64, media: i64 }
+struct Chunk { kind: ChunkKind, at: i64, n: i64, nx: i64, ny: i64, media: i64, viewsep: bool = false }   // viewsep: deepseekocr's overview
 
 var chunks: Chunk[>..] = [];
 var chunk_tokens: i32[>..] = [];
@@ -172,7 +172,8 @@ fn add_audio(samples: const f32[:]) -> bool {
 fn chunk_mel(k: Chunk) -> const f32[:] { chunk_pixels[k.at..k.at + k.nx * k.ny] }
 
 fn add_image(c: Clip&, img: ImageF32&) {
-    chunks.push(Chunk { kind: ChunkKind.Image, at: chunk_pixels.len, n: n_output_tokens(c, img.nx, img.ny), nx: img.nx, ny: img.ny, media: cur_media });
+    chunks.push(Chunk { kind: ChunkKind.Image, at: chunk_pixels.len, n: n_output_tokens(c, img.nx, img.ny, img.viewsep), nx: img.nx, ny: img.ny,
+                        media: cur_media, viewsep: img.viewsep });
     chunk_pixels.append(img.buf);
 }
 
@@ -192,6 +193,17 @@ fn add_media(c: Clip&, img: ImageU8&) {
         f.buf.append(pp.slices[..n]);
         add_image(c, f);
         add_text(if qwen { "<|vision_end|>" } else { "<end_of_image>" }, true);
+        return;
+    }
+    if c.proj == Projector.DeepseekOcr {
+        // the rows of tiles, the overview last (ov_img_first false), "\n" after (img_end)
+        for i in pp.n_slices {
+            var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+            f.buf.append(pp.slices[i * n..(i + 1) * n]);
+            add_image(c, f);
+        }
+        add_image(c, pp.overview);
+        add_text("\n", true);
         return;
     }
     if c.proj == Projector.Gemma4v {
