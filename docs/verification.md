@@ -2899,6 +2899,18 @@ with Qwen3-ASR 0.6B, and the transcriptions with Qwen2.5-Omni 3B and
 Gemma 4 E2B (`--seed 42`), also through a router (the model in a form
 field).
 
+A transcription takes a slot like a chat: it waits for one when all are
+at work, and it wakes a sleeping server (both were missing: it was
+served at once, and crashed with no slot free; asleep, it was refused
+with "does not support audio input"). Waiting for a slot had a bug of
+its own, for every request: with no slot left at work the engine waited
+for a new job before serving the requests in line, so with `-np 1` a
+second request hung until another came. Compared with llama-server,
+Qwen3-ASR 0.6B: a transcription of `test-2.mp3` while a 200-token
+`/completion` holds the one slot, and after `--sleep-idle-seconds 2`,
+the same text, served after the completion; five `/completion`s at once
+with `-np 1` and `-np 2`, the same content, slot and token count each.
+
 ## tools/tts
 
 `tools/tts` is llama-tts with LFM3-Audio: the text through the model's

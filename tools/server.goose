@@ -9632,9 +9632,9 @@ fn engine(box: http::Box) {
     let jobs = plod::Jobs<Job> { .. };
     t_last_task = time_ms();
     while !http::mail_stopped(box) {
-        // nothing at work: a job to wait for, unless tasks wait for a slot (or a deferred one for a slot
-        // now free); or until it is time to sleep
-        if !any_busy() && embd_tasks.len == 0 && !deferred_ready() {
+        // nothing at work: a job to wait for, unless tasks or requests wait for a slot (or a deferred one
+        // for a slot now free); or until it is time to sleep
+        if !any_busy() && embd_tasks.len == 0 && waiting.len == 0 && !deferred_ready() {
             var ms: i64 = if sessions.len > 0 { max(1, sess_gc_at - unix_time()) * 1000 } else { -1 };
             if may_sleep() {
                 let left = max(0, t_last_task + arg::params.sleep_idle_seconds * 1000 - time_ms());
@@ -9700,7 +9700,8 @@ fn uses_model(method: const u8[:], path: const u8[:]) -> bool {
               "/v1/chat/completions", "/v1/chat/completions/control", "/v1/messages", "/responses", "/v1/responses",
               "/v1/messages/count_tokens", "/responses/input_tokens", "/v1/responses/input_tokens",
               "/chat/completions/input_tokens", "/v1/chat/completions/input_tokens", "/apply-template", "/tokenize",
-              "/detokenize", "/lora-adapters", "/tts", "/v1/audio/speech", "/audio/speech"] {
+              "/detokenize", "/lora-adapters", "/tts", "/v1/audio/speech", "/audio/speech", "/v1/audio/transcriptions",
+              "/audio/transcriptions"] {
         if path == r { return true; }
     }
     return false;
@@ -9956,6 +9957,7 @@ fn route(cx) {
                                     path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
                                     path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
                                     path == "/responses" || path == "/v1/responses" ||
+                                    path == "/v1/audio/transcriptions" || path == "/audio/transcriptions" ||
                                     path == "/tts" || path == "/v1/audio/speech" || path == "/audio/speech");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {
