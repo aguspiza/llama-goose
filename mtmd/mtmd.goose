@@ -184,8 +184,8 @@ fn add_media(c: Clip&, img: ImageU8&) {
     var pp = Preproc { .. };
     preprocess(c, img, pp);
     let n = pp.slice_nx * pp.slice_ny * 3;
-    if c.proj == Projector.Gemma3 || is_qwen_vl(c) || c.proj == Projector.Lfm3vl || c.proj == Projector.Magevl {
-        // <start_of_image> ... <end_of_image>, <|vision_start|> ... <|vision_end|> (Qwen-VL, LFM3-VL, Mage-VL)
+    if c.proj == Projector.Gemma3 || is_qwen_vl(c) || c.proj == Projector.Lfm3vl || c.proj == Projector.Magevl || c.proj == Projector.Youtuvl {
+        // <start_of_image> ... <end_of_image>, <|vision_start|> ... <|vision_end|> (Qwen-VL, LFM3-VL, Mage-VL, Youtu-VL)
         let qwen = c.proj != Projector.Gemma3;
         add_text(if qwen { "<|vision_start|>" } else { "<start_of_image>" }, true);
         var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };

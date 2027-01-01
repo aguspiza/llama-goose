@@ -118,7 +118,6 @@ tools/mtmd/models/voxcpm2-gen.cpp    not ported yet
 tools/mtmd/models/voxcpm2-spkenc.cpp not ported yet
 tools/mtmd/models/voxtral-rt.cpp     not ported yet
 tools/mtmd/models/yasa2.cpp          not ported yet
-tools/mtmd/models/youtuvl.cpp        not ported yet
 tools/mtmd/models/yue2-gen.cpp       not ported yet
 tools/mtmd/models/zonos3-gen.cpp     not ported yet
 tools/mtmd/models/zonos3-spkenc.cpp  not ported yet

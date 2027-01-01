@@ -10,7 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/paddleocr.cpp tools/mtmd/models/glm4v.cpp (GLM-OCR's: no learned positions)
-// port-of: tools/mtmd/models/magevl.cpp
+// port-of: tools/mtmd/models/magevl.cpp tools/mtmd/models/youtuvl.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
@@ -29,7 +29,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, Youtuvl, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -51,6 +51,7 @@ struct ClipLayer {
     ls_1_w: ggml::Tensor, ls_2_w: ggml::Tensor,         // internvl: the attention's and the FFN's output scaled
     q_norm_w: ggml::Tensor, k_norm_w: ggml::Tensor,     // gemma4v: Q and K normed (per head), and the
     attn_post_norm_w: ggml::Tensor, ff_post_norm_w: ggml::Tensor,   // attention's and FFN's outputs
+    full_attn: bool = false,                            // youtuvl: a layer of wa_layer_indexes, over the whole image
 }
 
 // Gemma4ClippableLinear: a product's input and output clamped, the bounds
@@ -199,6 +200,8 @@ struct Clip {
     mm_ffn: ClipLayer,
     norm_embd_w: ggml::Tensor, norm_embd_b: ggml::Tensor,   // glm4v: the patches' norm, if any
     rope_freqs: ggml::Tensor,               // magevl: its RoPE's frequencies, the even and the odd outputs'
+    attn_window: i64,                       // youtuvl: its windows' side in pixels, and whether some layers
+    wa_layers: bool,                        // attend to the whole image (the others within windows)
     mm_model_proj: ggml::Tensor, mm_model_proj_b: ggml::Tensor,   // hunyuanvl's perceiver: its norms,
     mm_pre_norm_w: ggml::Tensor, mm_post_norm_w: ggml::Tensor,    // the image's begin, end and row ends
     mm_img_begin: ggml::Tensor, mm_img_end: ggml::Tensor, image_newline: ggml::Tensor,   // (glma's audio begin and end)
@@ -262,6 +265,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "paddleocr" { return Projector.Paddleocr; }
     if name == "glm4v" { return Projector.Glm4v; }
     if name == "magevl" { return Projector.Magevl; }
+    if name == "youtuvl" { return Projector.Youtuvl; }
     if name == "hunyuanvl" { return Projector.HunyuanVl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
@@ -500,6 +504,18 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             if c.image_max_pixels <= 0 || c.image_max_pixels > n_max * area { c.image_max_pixels = n_max * area; }
             c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
         },
+        Youtuvl => {
+            // resized bilinear, not padded, scaled down by 0.02 until it fits
+            // (aligned up), 1 to 2116 tokens (set_limit_image_tokens,
+            // set_default_max_patches); windows of the file's size
+            c.n_merge = 2;
+            if gguf::find_key(c.meta, "clip.vision.spatial_merge_size") >= 0 { c.n_merge = key_u32(c, "clip.vision.spatial_merge_size"); }
+            c.resize_algo = Resize.Bilinear;
+            c.attn_window = key_u32(c, "clip.vision.window_size");
+            let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+            c.image_min_pixels = area;
+            c.image_max_pixels = 46 * 46 * 4 / (c.n_merge * c.n_merge) * area;
+        },
         Magevl => {
             // resized bicubic, not padded, to smart_resize's size with Python's
             // rounding, within the file's bounds and at most 46 x 46 tokens
@@ -729,6 +745,21 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_1_b = get_tensor(c, "mm.1.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        Youtuvl => {
+            c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.2.bias", true);
+            var wa: i64[>..] = [];
+            key_arr_int(c, "clip.vision.wa_layer_indexes", wa);
+            guard gguf::find_key(c.meta, "clip.vision.wa_layer_indexes") >= 0 else { abort("load_hparams: youtuvl requires clip.vision.wa_layer_indexes"); }
+            for il in wa {
+                guard il >= 0 && il < c.n_layer else { abort(str("load_hparams: layer index ", il, " is out of range (n_layer: ", c.n_layer, ")")); }
+                c.layers[il].full_attn = true;
+            }
+            c.wa_layers = wa.len > 0;
         },
         Magevl => {
             // d_head factors: the first half drives the even outputs, the second the odd ones
@@ -1275,6 +1306,11 @@ fn load_tensors_lfm3vl(c: Clip&) {
 // Qwen2.5-VL's attention windows: 112 pixels a side (attn_window_size, which
 // its mmproj does not set), in merged tokens.
 let QWEN25VL_WINDOW = 112;
+
+// Whether the ViT attends within windows (Qwen2.5-VL's n_wa_pattern,
+// Youtu-VL's wa_layer_indexes), and their side in pixels.
+fn use_windows(c: Clip&) -> bool { if c.proj == Projector.Youtuvl { c.wa_layers } else { c.n_wa_pattern > 0 } }
+fn window_px(c: Clip&) -> i64 { if c.attn_window > 0 { c.attn_window } else { QWEN25VL_WINDOW } }
 
 // mtmd_select_device: the first GPU, else the first integrated one; -1 for none.
 // mtmd_free: the weights, the graphs' allocator or scheduler, the backends
@@ -1946,11 +1982,11 @@ fn qwen25vl_windows(c: Clip&, nx: i64, ny: i64, idx: i32[>..]&, inv_idx: i32[>..
     inv_idx.clear();
     inv_idx.resize(pw * ph, 0);
     mask.clear();
-    guard c.n_wa_pattern > 0 else {
+    guard use_windows(c) else {
         for i in pw * ph { idx[i] = i as i32; }
         return;
     }
-    let grid = QWEN25VL_WINDOW / c.patch_size / 2;
+    let grid = window_px(c) / c.patch_size / 2;
     mask.resize(n_patches * n_patches, -3.4028234663852886e38);
     var dst = 0;
     var row = 0;
@@ -2028,6 +2064,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_glm4v(g, c);
     } else if c.proj == Projector.Magevl {
         q = build_magevl(g, c);
+    } else if c.proj == Projector.Youtuvl {
+        q = build_youtuvl(g, c);
     } else if c.proj == Projector.HunyuanVl {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
@@ -3340,6 +3378,25 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         preprocess_lfm3vl(c, img, out);
         return;
     }
+    if c.proj == Projector.Youtuvl {
+        // mtmd_image_preprocessor_youtuvl: scaled down by 0.02 until its patches fit, each edge aligned up
+        let ps = c.patch_size;
+        let align = ps * c.n_merge;
+        let max_patches = if c.image_max_pixels > 0 { c.image_max_pixels / (ps * ps) } else { 256 };
+        var scale: f32 = 1.0;
+        var w = img.nx;
+        var h = img.ny;
+        while scale > 0.0 {
+            h = youtuvl_scaled(scale, img.ny, align);
+            w = youtuvl_scaled(scale, img.nx, align);
+            guard (h / ps) * (w / ps) > max_patches else { break; }
+            scale -= 0.02;
+        }
+        var r = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image(img, w, h, c.resize_algo, r);
+        add_slice(c, r, out);
+        return;
+    }
     if c.proj == Projector.Internvl {
         preprocess_internvl(c, img, out);
         return;
@@ -3734,6 +3791,97 @@ fn build_paddleocr(g: G&, c: Clip&) -> GraphInputs {
     ggml::build_forward_expand(g.gf, cur);
     return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
+// An edge scaled, aligned up, at least one aligned block (get_scaled_image_size).
+fn youtuvl_scaled(scale: f32, size: i64, align: i64) -> i64 {
+    let scaled_size: f32 = size * scale;
+    return max(align, (ceil(scaled_size / align) as i64) * align);
+}
+
+// The graph of Youtu-VL's encoder (mtmd_graph_youtuvl::build): the patches
+// cut by reshapes, 2x2 blocks of them in order, through a product; the ViT
+// with M-RoPE of vision, within windows but in the layers of
+// wa_layer_indexes, the windows' order undone after; then the merger: an RMS
+// norm, each block's four patches side by side through a GELU MLP.
+fn build_youtuvl(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    guard c.class_embd.p == 0 else { abort("youtuvl: no class embedding expected"); }
+    let ps = c.patch_size;
+    let m = 2;
+    let wp = g.nx / ps;
+    let hp = g.ny / ps;
+    let wm = wp / m;
+    let hm = hp / m;
+    let n_pos = wp * hp;
+    let d_head = c.n_embd / c.n_head;
+    let kq_scale: f32 = 1.0 / sqrt(d_head as f32);
+    let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4];
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    // conv3d as a product: (patch, m, Wm, patch, m, Hm, C) to (C, patch, patch, m, m, Wm, Hm)
+    var inp = ggml::reshape_4d(ctx, inp_raw, wm * m * ps, m * ps, hm, 3);
+    inp = ggml::cont_4d(ctx, ggml::permute(ctx, inp, 1, 2, 3, 0), m * ps * 3, wm, m * ps, hm);
+    inp = ggml::cont_4d(ctx, ggml::permute(ctx, inp, 0, 2, 1, 3), m * ps * 3, ps, m, hm * wm);
+    inp = ggml::cont_4d(ctx, ggml::permute(ctx, inp, 1, 0, 2, 3), ps, 3, ps, hm * wm * m * m);
+    inp = ggml::cont_3d(ctx, ggml::permute(ctx, inp, 2, 0, 1, 3), 3 * ps * ps, hm * wm * m * m, 1);
+    inp = mm(c, ctx, c.patch_embd, inp);
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    inp = ggml::reshape_2d(ctx, inp, c.n_embd, n_pos);
+    var inpL = inp;
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    if c.pre_ln_w.p != 0 { inpL = build_norm(g, c, inpL, c.pre_ln_w, c.pre_ln_b, false); }
+    let windows = use_windows(c);
+    var window_mask = ggml::NONE;
+    var inv_window_idx = ggml::NONE;
+    if windows {
+        inv_window_idx = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos / 4);
+        ggml::set_name(inv_window_idx, "inv_window_idx");
+        ggml::set_input(inv_window_idx);
+        window_mask = ggml::new_tensor_2d(ctx, if c.flash_attn { ggml::TYPE_F16 } else { ggml::TYPE_F32 }, n_pos, n_pos);
+        ggml::set_name(window_mask, "inp_attn_mask");
+        ggml::set_input(window_mask);
+        inpL = ggml::reshape_2d(ctx, inpL, c.n_embd * 4, n_pos / 4);
+        inpL = ggml::get_rows(ctx, inpL, inv_window_idx);
+        inpL = ggml::reshape_3d(ctx, inpL, c.n_embd, n_pos, 1);
+    }
+    for ly in c.layers {
+        let full_attn = !windows || ly.full_attn;
+        var cur = build_norm(g, c, inpL, ly.ln_1_w, ly.ln_1_b, false);
+        var q = ggml::reshape_3d(ctx, ggml::add(ctx, mm(c, ctx, ly.q_w, cur), ly.q_b), d_head, c.n_head, n_pos);
+        var k = ggml::reshape_3d(ctx, ggml::add(ctx, mm(c, ctx, ly.k_w, cur), ly.k_b), d_head, c.n_head, n_pos);
+        let v = ggml::reshape_3d(ctx, ggml::add(ctx, mm(c, ctx, ly.v_w, cur), ly.v_b), d_head, c.n_head, n_pos);
+        q = ggml::rope_multi(ctx, q, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                             32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+        k = ggml::rope_multi(ctx, k, positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
+                             32768, 10000.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+        cur = build_attn(g, c, ly, q, k, v, kq_scale, if full_attn { ggml::NONE } else { window_mask });
+        cur = ggml::add(ctx, cur, inpL);
+        inpL = cur;
+        cur = build_norm(g, c, cur, ly.ln_2_w, ly.ln_2_b, false);
+        cur = build_ffn(g, c, cur, ly);
+        inpL = ggml::add(ctx, inpL, cur);
+    }
+    var emb = inpL;
+    var window_idx = ggml::NONE;
+    if windows {
+        window_idx = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos / 4);
+        ggml::set_name(window_idx, "window_idx");
+        ggml::set_input(window_idx);
+        emb = ggml::reshape_2d(ctx, emb, c.n_embd * 4, n_pos / 4);
+        emb = ggml::get_rows(ctx, emb, window_idx);
+        emb = ggml::reshape_3d(ctx, emb, c.n_embd, n_pos, 1);
+    }
+    if c.post_ln_w.p != 0 { emb = build_norm(g, c, emb, c.post_ln_w, c.post_ln_b, false); }
+    emb = ggml::mul(ctx, ggml::rms_norm(ctx, emb, 1e-6), c.mm_input_norm_w);
+    emb = ggml::reshape_3d(ctx, emb, c.n_embd * 4, n_pos / 4, 1);
+    emb = build_mlp(g, emb, c.mm_0_w, c.mm_0_b, c.mm_1_w, c.mm_1_b);
+    ggml::build_forward_expand(g.gf, emb);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: emb, window_mask: window_mask,
+                         inv_window_idx: inv_window_idx, window_idx: window_idx };
 }
 
 // Mage-VL's RoPE: each pair of a head takes two angles, M-RoPE over [t, h,
