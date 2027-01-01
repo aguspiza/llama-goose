@@ -3621,7 +3621,18 @@ attention, its cache the latent keys alone, the values a view of them
 (`build_attn_inp_k`), each head's value out of the latent after the
 attention (`v_mla`), YaRN's mscale in the scores' scale; deepseek2's own
 mscale (`TAG_DEEPSEEK2_YARN_LOG_MUL_FIX`). The models without MLA
-(`attn_kv_b`) abort as not ported: the tiny models have MLA. qwen3next:
+(`attn_kv_b`) abort as not ported: the tiny models have MLA. deepseek2 is
+checked with a real model too, Youtu-VL-4B-Instruct (Q4_K_M, dense in
+every layer): `tools/simple`'s text is `llama-simple`'s on the three
+prompts, 100 tokens each, and `tools/completion`'s llama-completion's.
+deepseek2-ocr (DeepSeek-OCR's text model): deepseek2's experts and shared
+experts after a dense layer, with plain attention (Q, K and V, no MLA) and
+NEOX's rope over the whole head without YaRN (its `get_rope_params`, a
+layer's rope type now the kind of layer's, for the K-shift too). With
+DeepSeek-OCR (Q8_0): `llama-simple`'s text on the three prompts, 100
+tokens each; llama-completion's on two prompts (64 tokens), with `-fa
+off`, on the iGPU (Vulkan) and with `-c 128 --context-shift` past the
+context (200 tokens, the K-shift). qwen3next:
 qwen35's gated delta nets with beta and alpha in one product (`ssm_ba`)
 and the key heads repeated to the value heads'; its legacy `ssm_in` (no
 `attn_qkv`) aborts as not ported. hy_v3: flint's graph without sinks or
