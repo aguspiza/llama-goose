@@ -10,6 +10,7 @@
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/paddleocr.cpp tools/mtmd/models/glm4v.cpp (GLM-OCR's: no learned positions)
+// port-of: tools/mtmd/models/magevl.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
@@ -28,7 +29,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -197,6 +198,7 @@ struct Clip {
     mm_post_norm_b: ggml::Tensor,           // GELU and the FFN mm_ffn
     mm_ffn: ClipLayer,
     norm_embd_w: ggml::Tensor, norm_embd_b: ggml::Tensor,   // glm4v: the patches' norm, if any
+    rope_freqs: ggml::Tensor,               // magevl: its RoPE's frequencies, the even and the odd outputs'
     mm_model_proj: ggml::Tensor, mm_model_proj_b: ggml::Tensor,   // hunyuanvl's perceiver: its norms,
     mm_pre_norm_w: ggml::Tensor, mm_post_norm_w: ggml::Tensor,    // the image's begin, end and row ends
     mm_img_begin: ggml::Tensor, mm_img_end: ggml::Tensor, image_newline: ggml::Tensor,   // (glma's audio begin and end)
@@ -259,6 +261,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "dots_ocr" { return Projector.DotsOcr; }
     if name == "paddleocr" { return Projector.Paddleocr; }
     if name == "glm4v" { return Projector.Glm4v; }
+    if name == "magevl" { return Projector.Magevl; }
     if name == "hunyuanvl" { return Projector.HunyuanVl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
@@ -497,6 +500,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             if c.image_max_pixels <= 0 || c.image_max_pixels > n_max * area { c.image_max_pixels = n_max * area; }
             c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
         },
+        Magevl => {
+            // resized bicubic, not padded, to smart_resize's size with Python's
+            // rounding, within the file's bounds and at most 46 x 46 tokens
+            // (set_default_max_tokens)
+            c.n_merge = key_u32(c, "clip.vision.spatial_merge_size");
+            c.resize_algo = Resize.Bicubic;
+            c.ffn_op = Ffn.GeluErf;
+            c.image_min_pixels = key_u32(c, "clip.vision.image_min_pixels");
+            c.image_max_pixels = key_u32(c, "clip.vision.image_max_pixels");
+            let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+            if c.image_max_pixels <= 0 || c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
+            c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+        },
         Glm4v => {
             // resized bicubic into smart_resize's size (std::round), padded
             // (PAD_CEIL), 8 to 4096 tokens, at most 46 x 46 (set_limit_image_tokens,
@@ -559,7 +575,7 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             q_norm_w: layer_tensor(c, il, "attn_q_norm", "weight"), k_norm_w: layer_tensor(c, il, "attn_k_norm", "weight"),
             attn_post_norm_w: layer_tensor(c, il, "attn_post_norm", "weight"), ff_post_norm_w: layer_tensor(c, il, "ffn_post_norm", "weight"),
         };
-        let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr || c.proj == Projector.Glm4v) && ly.qkv_w.p != 0;
+        let fused = (c.proj == Projector.Qwen3vl || c.proj == Projector.DotsOcr || c.proj == Projector.Glm4v || c.proj == Projector.Magevl) && ly.qkv_w.p != 0;
         // lfm3vl's conv blocks have no attention
         let conv = c.proj == Projector.Lfm3vl && layer_tensor(c, il, "conv2d_in_proj", "weight").p != 0;
         guard conv || fused || (ly.q_w.p != 0 && ly.k_w.p != 0 && ly.v_w.p != 0) else { abort("mmproj: a fused QKV is not ported yet"); }
@@ -713,6 +729,17 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_1_b = get_tensor(c, "mm.1.bias", true);
             c.mm_2_w = get_tensor(c, "mm.2.weight", true);
             c.mm_2_b = get_tensor(c, "mm.2.bias", true);
+        },
+        Magevl => {
+            // d_head factors: the first half drives the even outputs, the second the odd ones
+            c.rope_freqs = get_tensor(c, "v.rope_freqs.weight", true);
+            let d_head = if c.n_head > 0 { c.n_embd / c.n_head } else { 0 };
+            guard d_head > 0 && d_head * c.n_head == c.n_embd && d_head % 32 == 0 && ggml::tensor_type(c.rope_freqs) == ggml::TYPE_F32 &&
+                  ggml::nelements(c.rope_freqs) == d_head else { abort("load_tensors: hparams do not match the tensor shapes"); }
+            c.mm_0_w = get_tensor(c, "mm.0.weight", true);
+            c.mm_0_b = get_tensor(c, "mm.0.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.2.bias", true);
         },
         Glm4v => {
             c.mm_fc_w = get_tensor(c, "mm.model.fc.weight", true);
@@ -1509,7 +1536,10 @@ fn build_vit(g: G&, c: Clip&, inp_in: ggml::Tensor, n_pos: i64, pos_embd: ggml::
             k = build_rope_2d(ctx, k, pos_h, pos_w, 10000.0);
         }
         if g4 { v = ggml::rms_norm(ctx, v, c.eps); }
-        if mrope_positions.p != 0 {
+        if mrope_positions.p != 0 && c.proj == Projector.Magevl {
+            q = magevl_rope(ctx, c, q, mrope_positions);
+            k = magevl_rope(ctx, c, k, mrope_positions);
+        } else if mrope_positions.p != 0 {
             // dots.ocr: M-RoPE of vision over each patch's row and column
             let sections: i32[..4] = [d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4, d_head as i32 / 4];
             q = ggml::rope_multi(ctx, q, mrope_positions, ggml::NONE, d_head as i32 / 2, sections[..], ggml::ROPE_TYPE_VISION,
@@ -1996,6 +2026,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_paddleocr(g, c);
     } else if c.proj == Projector.Glm4v {
         q = build_glm4v(g, c);
+    } else if c.proj == Projector.Magevl {
+        q = build_magevl(g, c);
     } else if c.proj == Projector.HunyuanVl {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
@@ -2070,6 +2102,27 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv46 {
         minicpmv46_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
+    } else if q.positions.p != 0 && c.proj == Projector.Magevl {
+        // [0, row, column, 0], the patches in 2x2 blocks
+        let m = c.n_merge;
+        let pw = img.nx / c.patch_size / m;
+        let ph = img.ny / c.patch_size / m;
+        let n_pos = pw * ph * m * m;
+        var ids: i32[>..] = [];
+        ids.resize(4 * n_pos, 0);
+        var i = 0;
+        for ty in ph {
+            for tx in pw {
+                for dy in m {
+                    for dx in m {
+                        ids[n_pos + i] = (ty * m + dy) as i32;
+                        ids[2 * n_pos + i] = (tx * m + dx) as i32;
+                        i++;
+                    }
+                }
+            }
+        }
+        ggml::backend_set_i32(q.positions, ids);
     } else if q.positions.p != 0 && (c.proj == Projector.DotsOcr || c.proj == Projector.Paddleocr || c.proj == Projector.Lfm3vl) {
         // [row, column, row, column], the patches in raster order
         let pw = img.nx / c.patch_size;
@@ -3266,7 +3319,7 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
-    if is_qwen_vl(c) || c.proj == Projector.DotsOcr || c.proj == Projector.HunyuanVl || c.proj == Projector.Gemma4v {
+    if is_qwen_vl(c) || c.proj == Projector.DotsOcr || c.proj == Projector.Magevl || c.proj == Projector.HunyuanVl || c.proj == Projector.Gemma4v {
         // mtmd_image_preprocessor_dyn_size: resized, not padded, to the smart_resize size
         let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels,
                                         c.proj != Projector.HunyuanVl && c.proj != Projector.Gemma4v);
@@ -3678,6 +3731,57 @@ fn build_paddleocr(g: G&, c: Clip&) -> GraphInputs {
     cur = ggml::add(ctx, mm(c, ctx, c.mm_1_w, cur), c.mm_1_b);
     cur = ggml::gelu(ctx, cur);
     cur = ggml::add(ctx, mm(c, ctx, c.mm_2_w, cur), c.mm_2_b);
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
+// Mage-VL's RoPE: each pair of a head takes two angles, M-RoPE over [t, h,
+// w] with the frequencies rope_freqs' halves give; the even outputs from the
+// first, the odd from the second.
+fn magevl_rope(ctx: ggml::Ctx, c: Clip&, cur: ggml::Tensor, positions: ggml::Tensor) -> ggml::Tensor {
+    let d_head = ggml::ne(cur, 0);
+    let n_pair = d_head / 2;
+    let unit = (n_pair / 16) as i32;
+    let sections: i32[..4] = [4 * unit, 6 * unit, 6 * unit, 0];
+    let freqs_a = ggml::view_1d(ctx, c.rope_freqs, n_pair, 0);
+    let freqs_b = ggml::view_1d(ctx, c.rope_freqs, n_pair, ggml::row_size(ggml::tensor_type(c.rope_freqs), n_pair));
+    let rope_a = ggml::rope_multi(ctx, cur, positions, freqs_a, d_head as i32, sections[..], ggml::ROPE_TYPE_MROPE,
+                                  32768, 1.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+    let rope_b = ggml::rope_multi(ctx, cur, positions, freqs_b, d_head as i32, sections[..], ggml::ROPE_TYPE_MROPE,
+                                  32768, 1.0, 1.0, 0.0, 1.0, 32.0, 1.0);
+    let even = ggml::view_3d(ctx, rope_a, n_pair, ggml::ne(cur, 1), ggml::ne(cur, 2), ggml::nb(rope_a, 1), ggml::nb(rope_a, 2), 0);
+    let odd = ggml::view_3d(ctx, rope_b, n_pair, ggml::ne(cur, 1), ggml::ne(cur, 2), ggml::nb(rope_b, 1), ggml::nb(rope_b, 2),
+                            ggml::row_size(ggml::tensor_type(rope_b), n_pair));
+    return ggml::concat(ctx, even, odd, 0);
+}
+
+// The graph of Mage-VL's encoder (mtmd_graph_magevl::build): the patches
+// through im2col in F32 (conv_2d would round them to F16), in 2x2 blocks,
+// the ViT with its RoPE, then each block's four side by side through a GELU
+// MLP.
+fn build_magevl(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    guard c.n_merge == 2 else { abort("magevl: the merge must be 2"); }
+    let ps = c.patch_size as i32;
+    let n_px = g.nx / c.patch_size;
+    let n_py = g.ny / c.patch_size;
+    let n_pos = n_px * n_py;
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_pos * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    let patches = ggml::im2col(ctx, c.patch_embd, inp_raw, ps, ps, 0, 0, 1, 1, true, ggml::TYPE_F32);
+    let n_patch_dim = ggml::ne(patches, 0);
+    var inp = ggml::mul_mat(ctx, ggml::reshape_2d(ctx, c.patch_embd, n_patch_dim, c.n_embd), ggml::reshape_2d(ctx, patches, n_patch_dim, n_pos));
+    inp = ggml::reshape_4d(ctx, inp, c.n_embd * 2, n_px / 2, 2, n_py / 2);
+    inp = ggml::permute(ctx, inp, 0, 2, 1, 3);
+    inp = ggml::cont_3d(ctx, inp, c.n_embd, n_pos, 1);
+    var cur = build_vit(g, c, inp, n_pos, ggml::NONE, false, ggml::NONE, ggml::NONE, positions);
+    cur = ggml::reshape_3d(ctx, cur, c.n_embd * 4, n_pos / 4, 1);
+    cur = build_ffn(g, c, cur, ClipLayer { ff_up_w: c.mm_0_w, ff_up_b: c.mm_0_b, ff_down_w: c.mm_1_w, ff_down_b: c.mm_1_b, .. });
     ggml::build_forward_expand(g.gf, cur);
     return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE };

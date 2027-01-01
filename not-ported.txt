@@ -92,7 +92,6 @@ tools/mtmd/models/kimik25.cpp        not ported yet
 tools/mtmd/models/kimivl.cpp         not ported yet
 tools/mtmd/models/ling3vl.cpp        not ported yet
 tools/mtmd/models/llama4.cpp         not ported yet
-tools/mtmd/models/magevl.cpp         not ported yet
 tools/mtmd/models/mimo-audio.cpp     not ported yet
 tools/mtmd/models/mimovl.cpp         not ported yet
 tools/mtmd/models/minimax-m3.cpp     not ported yet
