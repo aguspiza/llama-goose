@@ -148,6 +148,21 @@ fn kokoro_load(k: NamedGen&, path: const u8[:], n_threads: i32, use_gpu: bool, v
     k.n_threads = n_threads;
 }
 
+// Frees what kokoro_load made (mtmd_free).
+fn kokoro_free(k: NamedGen&) {
+    if k.sched.p != 0 { ggml::sched_free(k.sched); }
+    if k.galloc.p != 0 { ggml::gallocr_free(k.galloc); }
+    if k.buf.p != 0 { ggml::backend_buffer_free(k.buf); }
+    if k.gpu_backend.p != 0 { ggml::backend_free(k.gpu_backend); }
+    if k.backend.p != 0 { ggml::backend_free(k.backend); }
+    if k.ctx.p != 0 { ggml::free(k.ctx); }
+    if k.ctx_meta.p != 0 { ggml::free(k.ctx_meta); }
+    if k.meta.p != 0 { gguf::free(k.meta); }
+    kok_voices.clear();
+    kok_voice_ends.clear();
+    k = NamedGen { .. };
+}
+
 // mtmd_gen_audio_voice_name: the default voice first, the others in their order; "" past the last.
 fn kokoro_voice_name(k: NamedGen&, idx: i64) -> const u8[:] {
     var def = -1;

@@ -3469,8 +3469,8 @@ fn build_kokoro(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         cur = ggml::add(ctx, cur, ffn_inp);
         inpL = build_norm_ln(b, m, cur, ly.ffn_norm, ly.ffn_norm_b, il);
     }
-    b.t_embd = inpL;
-    return inpL;
+    // no head of its own: the token table's logits, for a sampler
+    return lm_head(b, m, inpL);
 }
 
 // models/modern-bert.cpp: pre-norm layers (LayerNorms without bias, the first layer's

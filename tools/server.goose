@@ -60,6 +60,7 @@ import common.embd;
 import common.speculative;
 import common.number;
 import common.chat_render;
+import common.tts_prompt;
 import common.chat_peg;
 import common.chat_apply;
 import common.preset;
@@ -136,6 +137,13 @@ var mm = false;
 // the mmproj's vision encoder (chat_params.allow_image); its audio one is mtmd::has_audio
 fn mm_vision() -> bool { mm && clip.proj != mtmd::Projector.Unknown }
 var clip = mtmd::Clip { .. };
+// the mmproj's speech generator alone (mtmd_cap.audio_gen, without an encoder): Kokoro's or
+// Soprano's, for /tts and /v1/audio/speech; tts_chat: the model chats too (mtmd_cap.chat),
+// which a TTS model without a chat template does not
+enum TtsKind { None, Kokoro, Soprano }
+var tts_kind = TtsKind.None;
+var tts_gen = mtmd::NamedGen { .. };
+var tts_chat = true;
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
 var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
 // a transcription's (allow_media_marker_parts): a media_marker part stands for its form's file, the part form_file_at
@@ -395,6 +403,10 @@ fn mtmd_prompt(text: const u8[:], marker: const u8[:], out: i32[>..]&, kind: Err
     }
     load_files();
     if !mtmd::tokenize(clip, text, true, marker) { fail(kind, "Failed to tokenize prompt"); }
+    if vocab::byte_missed {
+        vocab::byte_missed = false;
+        fail(ErrorKind.Server, "unordered_map::at");
+    }
     if model::has_encoder(m) {
         // the cross attention reads the output of one encode, a long audio gives one media chunk per segment
         var n_media = 0;
@@ -722,11 +734,21 @@ fn utf8_complete(text: const u8[:]) -> i64 {
     return len;
 }
 
+// vocab::tokenize; a byte with no token (std::out_of_range from llama.cpp's
+// token_to_id.at) fails the request with its message, a 500
+fn tokenize(text: const u8[:], add_special: bool, parse_special: bool, out: i32[>..]&) {
+    vocab::tokenize(text, add_special, parse_special, out);
+    if vocab::byte_missed {
+        vocab::byte_missed = false;
+        fail(ErrorKind.Server, "unordered_map::at");
+    }
+}
+
 // tokenize_mixed: a string, or an array of strings and token ids; the
 // special tokens added before the first element only.
 fn tokenize_mixed(v: i64, add_special: bool, parse_special: bool, out: i32[>..]&) {
     if jdoc::is_str(v) {
-        vocab::tokenize(jdoc::str_of(v), add_special, parse_special, out);
+        tokenize(jdoc::str_of(v), add_special, parse_special, out);
         return;
     }
     guard jdoc::is_arr(v) else { fail(ErrorKind.InvalidRequest, "\"prompt\" elements must be a string, a list of tokens, a JSON object containing a prompt string, or a list of mixed strings & tokens."); }
@@ -735,7 +757,7 @@ fn tokenize_mixed(v: i64, add_special: bool, parse_special: bool, out: i32[>..]&
         let e = jdoc::at(v, i);
         if jdoc::is_str(e) {
             var part: i32[>..] = [];
-            vocab::tokenize(jdoc::str_of(e), first && add_special, parse_special, part);
+            tokenize(jdoc::str_of(e), first && add_special, parse_special, part);
             out.append(part);
         } else if jdoc::is_int(e) {
             out.push(jdoc::int_of(e) as! i32);
@@ -1076,7 +1098,7 @@ fn eval_params(data: i64, chat_rb: bool = false) {
             let v, name = field(data, "reasoning_budget_start_tag");
             if v >= 0 {
                 t_rb_start.clear();
-                vocab::tokenize(field_str(v, name), false, true, t_rb_start);
+                tokenize(field_str(v, name), false, true, t_rb_start);
             }
         }
         {
@@ -1110,7 +1132,7 @@ fn eval_params(data: i64, chat_rb: bool = false) {
             }
             fn add_text(text: const u8[:], bias: f32) {
                 var ids: i32[>..] = [];
-                vocab::tokenize(text, false, false, ids);
+                tokenize(text, false, false, ids);
                 for id in ids { t_logit_bias.push(LogitBias { token: id, bias: bias }); }
             }
             if jdoc::is_arr(v) {
@@ -1203,7 +1225,7 @@ fn json_int_ok(v: i64) -> bool { v >= 0 && (jdoc::is_num(v) || jdoc::is_bool(v))
 fn add_rb_end(tag: const u8[:]) {
     guard tag.len > 0 else { return; }
     var ids: i32[>..] = [];
-    vocab::tokenize(tag, false, true, ids);
+    tokenize(tag, false, true, ids);
     t_rb_ends.append(ids);
     t_rb_end_lens.push(ids.len);
 }
@@ -1212,7 +1234,7 @@ fn add_rb_end(tag: const u8[:]) {
 fn set_rb_forced(message: const u8[:]) {
     guard t_rb_end_lens.len > 0 else { return; }
     t_rb_forced.clear();
-    if message.len > 0 { vocab::tokenize(message, false, true, t_rb_forced); }
+    if message.len > 0 { tokenize(message, false, true, t_rb_forced); }
     t_rb_forced.append(t_rb_ends[..t_rb_end_lens[0]]);
 }
 
@@ -1246,7 +1268,7 @@ fn reasoning_format_name(f: chat_render::ReasoningFormat) -> const u8[:] {
 // common_sampling_add_preserved_tokens: the text, when it is one token.
 fn add_preserved(text: const u8[:]) {
     var ids: i32[>..] = [];
-    vocab::tokenize(text, false, true, ids);
+    tokenize(text, false, true, ids);
     guard ids.len == 1 else { return; }
     let at = lower_bound(t_preserved) { it < ids[0] };
     if at < t_preserved.len && t_preserved[at] == ids[0] { return; }
@@ -1267,7 +1289,7 @@ fn add_trigger(ty: chat_render::Trigger, value: const u8[:]) {
     var kind = ty;
     if ty == chat_render::Trigger.Word {
         var ids: i32[>..] = [];
-        vocab::tokenize(value, false, true, ids);
+        tokenize(value, false, true, ids);
         if ids.len == 1 {
             if !is_preserved(ids[0]) { field_fail("grammar_triggers", str("Grammar trigger word should be marked as preserved token: ", value)); }
             kind = chat_render::Trigger.Token;
@@ -1275,7 +1297,7 @@ fn add_trigger(ty: chat_render::Trigger, value: const u8[:]) {
         }
     } else if ty == chat_render::Trigger.Token {
         var ids: i32[>..] = [];
-        vocab::tokenize(value, false, true, ids);
+        tokenize(value, false, true, ids);
         if ids.len == 1 { tok = ids[0]; }
     }
     t_trig_types.push(kind);
@@ -3686,7 +3708,13 @@ fn pick_slot(prompt: const i32[:]) -> i64 {
 // launch_slot_with_task: the request, its prompt's tokens, takes a slot,
 // which the steps to come run: what the slot's cache lacks of the prompt,
 // then a token at a time until a stop. Its state stays in the globals.
+// handle_completions_impl's has_cap_chat: a TTS model without a chat template only speaks
+fn no_chat_check() {
+    if !tts_chat { fail(ErrorKind.NotSupported, "this server does not support chat/completions"); }
+}
+
 fn start(prompt: const i32[:]) {
+    no_chat_check();
     generated.clear();
     gen_itok.clear();
     gen_tokens.clear();
@@ -6754,6 +6782,13 @@ fn props_json(o: u8[>..]&, asleep: bool) {
     ks(o, "build_info", BUILD_INFO);
     kb(o, "is_sleeping", asleep);
     kb(o, "cors_proxy_enabled", false);
+    // the generator's predefined voices, the default first
+    if tts_kind == TtsKind.Kokoro && mtmd::kokoro_n_voices() > 0 {
+        k(o, "voices");
+        o.push('[');
+        for i in mtmd::kokoro_n_voices() { es(o, mtmd::kokoro_voice_name(tts_gen, i)); }
+        o.push(']');
+    }
     if use_jinja && tmpl_tool_src.len > 0 { ks(o, "chat_template_tool_use", tmpl_tool_src); }
     o.push('}');
 }
@@ -6833,7 +6868,8 @@ fn model_info(o: u8[>..]&) {
     o.push(']');
     ks(o, "object", "model");
     kraw(o, "architecture", str("{\"input_modalities\":[\"text\"", if mm_vision() { ",\"image\"" } else { "" },
-                                if mtmd::has_audio { ",\"audio\"" } else { "" }, "],\"output_modalities\":[\"text\"]}"));
+                                if mtmd::has_audio { ",\"audio\"" } else { "" }, "],\"output_modalities\":",
+                                output_modalities("none", tts_chat, tts_kind != TtsKind.None), "}"));
     ki(o, "created", unix_time());
     ks(o, "owned_by", "llamacpp");
     k(o, "meta");
@@ -6921,6 +6957,7 @@ fn route_completion(res_type: ResponseKind) {
         if jdoc::contains(body, "best_of") { fail(ErrorKind.InvalidRequest, "Unsupported param: best_of"); }
         if jdoc::contains(body, "suffix") { fail(ErrorKind.InvalidRequest, "Unsupported param: suffix"); }
     }
+    no_chat_check();
     let pv = jdoc::get(body, "prompt");
     guard pv >= 0 else { fail(ErrorKind.InvalidRequest, "[json.exception.out_of_range.403] key 'prompt' not found"); }
     var tokens: i32[>..] = [];
@@ -6965,21 +7002,21 @@ fn route_infill() {
         if f >= 0 && !jdoc::is_str(f) { fail(ErrorKind.InvalidRequest, "extra_context chunk's \"filename\" field must be a string"); }
     }
     var prompt: i32[>..] = [];
-    vocab::tokenize(jdoc::get_str(body, "prompt", ""), false, true, prompt);
+    tokenize(jdoc::get_str(body, "prompt", ""), false, true, prompt);
     // format_prompt_infill's arguments, read last to first as GCC does
     let suffix_v = json_at(body, "input_suffix");
     let prefix_v = json_at(body, "input_prefix");
     // tokenize_mixed without the special tokens: a string, or an array of strings and token ids
     fn tokens_of(v: i64, out: i32[>..]&) {
         if !jdoc::is_arr(v) {
-            vocab::tokenize(json_str(v), false, false, out);
+            tokenize(json_str(v), false, false, out);
             return;
         }
         for i in jdoc::len(v) {
             let e = jdoc::at(v, i);
             if jdoc::is_str(e) {
                 var part: i32[>..] = [];
-                vocab::tokenize(jdoc::str_of(e), false, false, part);
+                tokenize(jdoc::str_of(e), false, false, part);
                 out.append(part);
             } else {
                 if !jdoc::is_num(e) && !jdoc::is_bool(e) { fail(ErrorKind.InvalidRequest, str("[json.exception.type_error.302] type must be number, but is ", kind_name(e))); }
@@ -6998,7 +7035,7 @@ fn route_infill() {
     var extra_tokens: i32[>..] = [];
     fn add_text(t: const u8[:]) {
         var ids: i32[>..] = [];
-        vocab::tokenize(t, false, false, ids);
+        tokenize(t, false, false, ids);
         extra_tokens.append(ids);
     }
     let sep = vocab::special_fim_sep_id;
@@ -7104,7 +7141,7 @@ fn route_embeddings(oai: bool) {
                 text.append(jdoc::get_str(part, "text", ""));
             }
             if media_ends.len == 0 {
-                vocab::tokenize(text, true, true, tokens);
+                tokenize(text, true, true, tokens);
             } else {
                 t_media.clear();
                 mtmd_prompt(text, media_marker, tokens, ErrorKind.Server);
@@ -7275,12 +7312,12 @@ fn route_rerank() {
                 else if k + 10 <= tmpl.len && tmpl[k..k + 10] == "{document}" { prompt.append(doc); k += 10; }
                 else { prompt.push(tmpl[k]); k++; }
             }
-            vocab::tokenize(prompt, false, true, toks);
+            tokenize(prompt, false, true, toks);
         } else {
             var qt: i32[>..] = [];
-            vocab::tokenize(query, false, false, qt);
+            tokenize(query, false, false, qt);
             var dt2: i32[>..] = [];
-            vocab::tokenize(doc, false, false, dt2);
+            tokenize(doc, false, false, dt2);
             let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { vocab::special_eos_id } else { vocab::special_sep_id };
             if vocab::add_bos { toks.push(vocab::special_bos_id); }
             toks.append(qt);
@@ -7589,7 +7626,7 @@ fn tokenize_chat_parts(out: i32[>..]&) {
     var start = 0;
     for p in chat_render::prompt_parts {
         var part: i32[>..] = [];
-        vocab::tokenize(chat_render::prompt[start..p.end], false, !chat_render::is_input(p), part);
+        tokenize(chat_render::prompt[start..p.end], false, !chat_render::is_input(p), part);
         out.append(part);
         start = p.end;
     }
@@ -7672,7 +7709,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
         if budget < -1 || budget > I32_MAX { field_fail("reasoning_budget_tokens", str("Value must be between -1 <= value <= ", I32_MAX, ", but got ", budget)); }
         t_rb_tokens = budget;
         t_rb_start.clear();
-        if chat_render::thinking_start.len > 0 { vocab::tokenize(chat_render::thinking_start, false, true, t_rb_start); }
+        if chat_render::thinking_start.len > 0 { tokenize(chat_render::thinking_start, false, true, t_rb_start); }
         t_rb_ends.clear();
         t_rb_end_lens.clear();
         for i in list_count(chat_render::thinking_ends) { add_rb_end(nth(chat_render::thinking_ends, i)); }
@@ -7689,7 +7726,7 @@ fn route_chat_body(body: i64, res_type: ResponseKind) {
     apply_chat_session();
     var tokens: i32[>..] = [];
     if mm { mtmd_prompt(prompt, chat_marker, tokens, ErrorKind.InvalidRequest, true); }
-    else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
+    else if chat_input_special { tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     t_n_posted = 1;
     start(tokens);
@@ -8170,7 +8207,7 @@ fn route_count_tokens(body: i64, res_type: ResponseKind) {
     chat_prompt(body, prompt);
     var tokens: i32[>..] = [];
     if mm { mtmd_prompt(prompt, chat_marker, tokens, ErrorKind.InvalidRequest, true); }
-    else if chat_input_special { vocab::tokenize(prompt, true, true, tokens); }
+    else if chat_input_special { tokenize(prompt, true, true, tokens); }
     else { tokenize_chat_parts(tokens); }
     var o: u8[>..] = [];
     o.push('{');
@@ -9019,12 +9056,335 @@ fn authorized() -> bool {
     return false;
 }
 
+//
+// text to speech: /tts, and the OpenAI speech API (/v1/audio/speech,
+// /audio/speech: convert_speech_to_tts), spoken by the mmproj's generator
+// on a slot (handle_tts_impl). llama-server steps a slot's speech between
+// the other slots' batches; here the speech is generated whole once the
+// request has its slot, the other slots waiting meanwhile (ADR 0036). The
+// audio is the same, and a stream its one chunk, as Kokoro's and Soprano's
+// pipelines send it.
+//
+
+// std::stoll's out_of_range (a 500) rather than its invalid_argument (a
+// 400): a number is there, too large
+fn stoll_has_digits(t: const u8[:]) -> bool {
+    var i = 0;
+    while i < t.len && (t[i] == ' ' || (t[i] >= '\t' && t[i] <= '\r')) { i++; }
+    if i < t.len && (t[i] == '+' || t[i] == '-') { i++; }
+    return i < t.len && t[i] >= '0' && t[i] <= '9';
+}
+
+// parse_tts_body: a form's fields arrive as strings, the numbers and stream get their types back
+fn tts_body() -> i64 {
+    let body = body_json();
+    guard jdoc::is_obj(body) else { return body; }
+    // std::stoll, std::stof
+    fn to_int(name: const u8[:]) {
+        let v = jdoc::get(body, name);
+        guard jdoc::is_str(v) else { return; }
+        var used = 0;
+        let x = number::c_stoll(jdoc::str_of(v), 10, used);
+        if used < 0 { fail(if stoll_has_digits(jdoc::str_of(v)) { ErrorKind.Server } else { ErrorKind.InvalidRequest }, "stoll"); }
+        jdoc::set_int(v, x);
+    }
+    fn to_num(name: const u8[:]) {
+        let v = jdoc::get(body, name);
+        guard jdoc::is_str(v) else { return; }
+        var used = 0;
+        let x = arg::c_stof(jdoc::str_of(v), used);
+        if used == 0 { fail(ErrorKind.InvalidRequest, "stof"); }
+        if used < 0 { fail(ErrorKind.Server, "stof"); }
+        jdoc::set_num(v, x);
+    }
+    to_int("top_k");
+    to_int("n_predict");
+    to_int("max_tokens");
+    to_int("seed");
+    to_int("flow_steps");
+    to_num("top_p");
+    to_num("temperature");
+    to_num("repeat_penalty");
+    to_num("repetition_penalty");
+    to_num("speed");
+    to_num("loudness");
+    to_num("cfg_scale");
+    let st = jdoc::get(body, "stream");
+    if jdoc::is_str(st) { jdoc::set_bool(st, jdoc::str_of(st) == "true"); }
+    return body;
+}
+
+// convert_speech_to_tts: the OpenAI request as /tts's; true when it asks for a stream
+fn convert_speech(body: i64) -> bool {
+    // a custom voice is given as {"id": "..."}
+    let voice = jdoc::get(body, "voice");
+    if jdoc::is_obj(voice) {
+        let id = str(jdoc::get_str(voice, "id", ""));
+        jdoc::set_str(voice, id);
+    }
+    // the default of the OpenAI API is mp3, which has no encoder here; "pcm" is /tts's pcm16
+    let rf = jdoc::get(body, "response_format");
+    let format = str(jdoc::get_str(body, "response_format", "wav"));
+    if format == "pcm" { jdoc::set_str(rf, "pcm16"); }
+    else if format == "wav" { if rf >= 0 { jdoc::set_str(rf, "wav"); } }
+    else { fail(ErrorKind.InvalidRequest, "Only 'wav' and 'pcm' response_format are supported for speech"); }
+    let sf = jdoc::get_str(body, "stream_format", "");
+    var stream = false;
+    if sf == "audio" { stream = true; }
+    else if sf.len > 0 { fail(ErrorKind.InvalidRequest, "Only 'audio' stream_format is supported for speech"); }
+    if jdoc::get_str(body, "instructions", "").len > 0 {
+        srv_log("convert_speech_to_tts", "'instructions' is not supported for speech and is ignored");
+    }
+    return stream;
+}
+
+// mtmd_helper_gen_audio_set_input's checks of the delivery: 2 (an invalid input) when the
+// generator cannot take them; Kokoro takes a speed, Soprano none of them
+fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> bool {
+    fn finite(x: f32) -> bool { return x == x && x - x == 0.0; }
+    if !finite(speed) || speed <= 0.0 || !finite(loudness) || loudness > 0.0 {
+        write_stderr("mtmd_helper_gen_audio: speed must be > 0 and loudness < 0 LUFS (0 = model default)\n");
+        return false;
+    }
+    if speed != 1.0 && tts_kind != TtsKind.Kokoro {
+        write_stderr("mtmd_helper_gen_audio: the model does not support speed\n");
+        return false;
+    }
+    if loudness != 0.0 {
+        write_stderr("mtmd_helper_gen_audio: the model does not support loudness\n");
+        return false;
+    }
+    if !finite(cfg_scale) || cfg_scale < 0.0 {
+        write_stderr("mtmd_helper_gen_audio: cfg_scale must be > 0 (0 = model default)\n");
+        return false;
+    }
+    if cfg_scale != 0.0 {
+        write_stderr("mtmd_helper_gen_audio: the model does not support cfg_scale\n");
+        return false;
+    }
+    if flow_steps != 0 {
+        write_stderr("mtmd_helper_gen_audio: the model does not support flow_steps\n");
+        return false;
+    }
+    return true;
+}
+
+// pcm_f32_to_s16: each sample clamped to [-1, 1], times 32767, rounded half away from zero (lround)
+fn pcm_s16(pcm: const f32[:], out: u8[>..]&) {
+    for x0 in pcm {
+        let x: f32 = max(-1.0, min(1.0, x0)) * 32767.0;
+        let d: f64 = x;
+        let r: i64 = if d >= 0.0 { floor(d + 0.5) as! i64 } else { -(floor(-d + 0.5) as! i64) };
+        out.push((r & 0xFF) as! u8);
+        out.push(((r >> 8) & 0xFF) as! u8);
+    }
+}
+
+// Soprano (soprano_gen_audio_pipeline) on slot s's sequence: "[STOP] [TEXT]" the text
+// "[START]" through the backbone, then a token sampled at each step and fed back, the
+// hidden state before it a frame of features, until an end of generation or max_frames;
+// the frames through the mmproj's Vocos. An error's message, empty when it spoke.
+fn tts_soprano(s: i64, prompt: const u8[:], sp: sampler::Params, max_frames: i64, pcm: f32[>..]&) -> const u8[:] {
+    let text = mtmd::find_special_token("[TEXT]");
+    let start = mtmd::find_special_token("[START]");
+    let stop = mtmd::find_special_token("[STOP]");
+    if text == vocab::TOKEN_NULL || start == vocab::TOKEN_NULL || stop == vocab::TOKEN_NULL {
+        write_stderr("mtmd_helper_gen_audio: incompatible soprano vocabulary\n");
+        return "failed to process TTS prompt";
+    }
+    var toks: i32[>..] = [];
+    tokenize(prompt, false, false, toks);
+    if toks.len == 0 || toks.len + 3 >= c.n_ctx_seq {
+        write_stderr("mtmd_helper_gen_audio: soprano prompt does not fit in the context\n");
+        return "failed to process TTS prompt";
+    }
+    var seq: i32[>..] = [];
+    seq.push(stop);
+    seq.push(text);
+    seq.append(toks);
+    seq.push(start);
+    let n_embd = m.hp.n_embd as i64;
+    let bit: u64 = 1 << s;
+    var pos = 0;
+    var logits: f32[>..] = [];
+    // a batch, its last token output (the context outputs every hidden state)
+    fn decode(tk: const i32[:]) {
+        var ps: i64[>..] = [];
+        var seqs: u64[>..] = [];
+        for t in tk.len {
+            ps.push(pos + t);
+            seqs.push(bit);
+        }
+        let outs: i32[1] = [(tk.len - 1) as! i32];
+        context::decode_all_outputs(c, m, tk, ps, seqs, logits, outs, c.n_ubatch);
+        pos += tk.len;
+    }
+    var at = 0;
+    while at < seq.len {
+        let n = min(n_batch, seq.len - at);
+        decode(seq[at..at + n]);
+        at += n;
+    }
+    var tch = sampler::Chain { .. };
+    sampler::init(tch, sp);
+    var cands: sampler::Cand[>..] = [];
+    var sampled: i32 = 0;
+    fn sample() {
+        sampled = sampler::sample(tch, cands, logits);
+        sampler::accept(tch, sampled);
+    }
+    sample();
+    var h_state: f32[>..] = [];
+    h_state.append(context::embd_out[context::embd_out.len - n_embd..]);
+    var features: f32[>..] = [];
+    var n_frames = 0;
+    while n_frames < max_frames {
+        if sampled < 0 || sampled >= vocab::n_tokens() { return "TTS generation failed"; }
+        if vocab::is_eog(sampled) || pos >= c.n_ctx_seq { break; }
+        features.append(h_state);
+        let one: i32[1] = [sampled];
+        decode(one);
+        h_state.clear();
+        h_state.append(context::embd_out[context::embd_out.len - n_embd..]);
+        n_frames++;
+        sample();
+    }
+    if features.len < 2 * n_embd {
+        write_stderr("mtmd_helper_gen_audio: soprano needs at least two generated frames\n");
+        return "failed to finalize TTS output";
+    }
+    if !mtmd::soprano_gen_wav(tts_gen, features, pcm) { return "failed to finalize TTS output"; }
+    return "";
+}
+
+fn route_tts(oai: bool) {
+    let body = tts_body();
+    reset_task(ResponseKind.None);
+    let stream_asked = oai && convert_speech(body);
+    guard tts_kind != TtsKind.None else { fail(ErrorKind.NotSupported, "this server does not support audio generation"); }
+    let input = str(jdoc::get_str(body, "input", jdoc::get_str(body, "prompt", "")));
+    if input.len == 0 { fail(ErrorKind.InvalidRequest, "\"input\" must be a non-empty string"); }
+    let response_format = str(jdoc::get_str(body, "response_format", "wav"));
+    let pcm16 = response_format == "pcm16";
+
+    // eval_tts_schema: the server's sampling, a repetition penalty of 1.05, the request's fields
+    var sp = base_sp;
+    sp.penalty_repeat = 1.05;
+    let top_k = num_i(body, 0, 0, I32_MAX, "top_k");
+    let top_p = num_f(body, 0.0, 0.0, 1.0, "top_p");
+    let temp = num_f(body, -1.0, 0.0, F_INF, "temperature");
+    var seed = base_sp.seed;
+    {
+        let v, name = field(body, "seed");
+        if v >= 0 {
+            want_num(v, name);
+            seed = (int_val(v) & 0xFFFFFFFF) as! u32;
+        }
+    }
+    let speed = num_f(body, 1.0, -F_MAX, F_MAX, "speed");
+    let loudness = num_f(body, 0.0, -F_MAX, F_MAX, "loudness");
+    let cfg_scale = num_f(body, 0.0, -F_MAX, F_MAX, "cfg_scale");
+    let flow_steps = num_i_hard(body, 0, 0, 1024, "flow_steps");
+    let n_predict = num_i_hard(body, -1, -1, I32_MAX, "n_predict", "max_tokens");
+    sp.penalty_repeat = num_f(body, sp.penalty_repeat, -F_MAX, F_MAX, "repeat_penalty", "repetition_penalty");
+    let stream = if stream_asked { true } else { flag(body, false, "stream") };
+
+    // the text through the "tts" template, with the language and the voice (a speaker reference none)
+    let lang = str(jdoc::get_str(body, "lang", arg::params.tts_lang));
+    let ref_file = if net::is_multipart_form_data() { form_file("speaker_ref") } else { -1 };
+    let ref_b64 = str(jdoc::get_str(body, "speaker_ref_b64", ""));
+    let has_speaker_ref = ref_file >= 0 || ref_b64.len > 0;
+    var voice = str(jdoc::get_str(body, "voice", if has_speaker_ref { "" } else { arg::params.tts_voice }));
+    let raw_prompt = jdoc::get_bool(body, "raw_prompt", false);
+    var tts_text: u8[>..] = [];
+    if !raw_prompt && !tts_prompt::render(input, lang, voice, tts_text) { fail(ErrorKind.Server, jinja::err); }
+    // a model with predefined voices only speaks with one of them
+    let n_voices = if tts_kind == TtsKind.Kokoro { mtmd::kokoro_n_voices() } else { 0 };
+    let voice_ref = voice.len > 0 && n_voices > 0;
+    if voice_ref && !mtmd::kokoro_has_voice(voice) {
+        fail(ErrorKind.InvalidRequest, str("unknown voice \"", voice, "\", see \"voices\" in GET /props"));
+    }
+    let prompt: const u8[:] = if tts_text.len > 0 { tts_text[..] } else { input[..] };
+    sp.penalty_last_n = if n_predict > 0 { n_predict } else { 512 };
+    sp.seed = seed;
+    if top_k > 0 { sp.top_k = top_k; }
+    if top_p > 0.0 { sp.top_p = top_p; }
+    if temp >= 0.0 { sp.temp = temp; }
+
+    // a speaker reference: an uploaded form file ("speaker_ref") or a base64 field ("speaker_ref_b64");
+    // neither generator encodes a voice from one
+    var ref_len = 0;
+    if ref_file >= 0 {
+        ref_len = net::form_content(ref_file).len;
+    } else if ref_b64.len > 0 {
+        var data: u8[>..] = [];
+        if !base64::decode(data, ref_b64) { fail(ErrorKind.InvalidRequest, "\"speaker_ref_b64\" is not valid base64"); }
+        ref_len = data.len;
+    }
+    if ref_len > 0 {
+        if voice_ref { fail(ErrorKind.InvalidRequest, "\"voice\" and \"speaker_ref\" cannot be used together"); }
+        fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used");
+    } else if !voice_ref && n_voices > 0 {
+        // without a voice prompt the model produces near silence: the first voice is the default
+        voice.clear();
+        voice.append(mtmd::kokoro_voice_name(tts_gen, 0));
+        srv_log("handle_tts_impl", str("no voice given, speaking with \"", voice, "\""));
+    } else if !voice_ref {
+        srv_log("handle_tts_impl", "no speaker reference provided, the model may behave randomly");
+    }
+
+    // the task on a slot (launch_slot_with_task): its prompt cleared, the generator's input checked
+    t_id = new_id();
+    t_n_posted = 1;
+    let empty: i32[0] = [];
+    let s = pick_slot(empty);
+    if pick_update_cache && cache_on { update_prompt_cache(s, empty); }
+    forget(s);
+    slots[s].task = t_id;
+    log(str("slot launch_slot_: id ", if s < 10 { " " } else { "" }, s, " | task ", t_id, " | processing task, is_child = 0"));
+    slots[s].used_at = clock_ns();
+    if !tts_input_ok(speed, loudness, cfg_scale, flow_steps) {
+        fail(ErrorKind.InvalidRequest, "invalid TTS input: the model may not support \"speed\", \"loudness\", \"cfg_scale\" or \"flow_steps\", see the server log");
+    }
+    // process_tts_slots: the backbone's hidden states out
+    c.embeddings = true;
+    var pcm: f32[>..] = [];
+    var rate = 0;
+    if tts_kind == TtsKind.Kokoro {
+        if !mtmd::kokoro_speak(tts_gen, c, m, prompt, voice, seed, speed, pcm) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+        rate = mtmd::KOK_SAMPLE_RATE;
+    } else {
+        let max_frames = if n_predict != -1 { n_predict } else { base_n_predict };
+        let e = tts_soprano(s, prompt, sp, if max_frames > 0 { max_frames } else { 512 }, pcm);
+        if e.len > 0 { fail(ErrorKind.Server, e); }
+        rate = mtmd::SOP_SAMPLE_RATE;
+    }
+    slots[s].used_at = clock_ns();
+
+    // raw LE samples; audio/L16 would imply 16-bit big-endian (RFC 2586)
+    let pcm_type = str("audio/pcm;rate=", rate);
+    let content_type = if pcm16 { str(pcm_type, ";encoding=signed-int;bits=16") }
+                       else if response_format == "pcm" { str(pcm_type, ";encoding=float;bits=32") }
+                       else { str("audio/wav") };
+    var data: u8[>..] = [];
+    if pcm16 { pcm_s16(pcm, data); }
+    else if response_format == "pcm" { data.append(bytes_of(pcm)); }
+    else if !mtmd::write_wav16(data, pcm, rate) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail(ErrorKind.Server, "failed to finalize TTS output");
+    }
+    // a stream: the audio in one chunk, as these generators give it
+    reply_head(200, content_type, if stream { -1 } else { data.len });
+    reply_part(data, true);
+}
+
 // Serves the request in raw, its head and body, on the main thread: all of
 // it, or, for one that generates, as far as giving it a slot.
 fn handle(raw: const u8[:]) {
     streaming = false;
     client_gone = false;
     marker_parts = false;
+    vocab::byte_missed = false;
     let st = net::take_request(raw);
     if st > 0 { respond_error(ErrorKind.InvalidRequest, net::status_text(st)); return; }
     let method = net::method();
@@ -9057,7 +9417,9 @@ fn handle(raw: const u8[:]) {
         else if post && (path == "/chat/completions" || path == "/v1/chat/completions") { route_chat(); }
         else if post && path == "/v1/chat/completions/control" { route_control(); }
         else if post && path == "/v1/messages" { route_chat_body(anthropic_body(), ResponseKind.Anthropic); }
-        else if post && path == "/v1/audio/transcriptions" { route_chat_body(transcriptions_body(), ResponseKind.OaiAsr); }
+        else if post && (path == "/v1/audio/transcriptions" || path == "/audio/transcriptions") { route_chat_body(transcriptions_body(), ResponseKind.OaiAsr); }
+        else if post && path == "/tts" { route_tts(false); }
+        else if post && (path == "/v1/audio/speech" || path == "/audio/speech") { route_tts(true); }
         else if post && (path == "/responses" || path == "/v1/responses") { route_chat_body(responses_body(), ResponseKind.OaiResp); }
         else if post && path == "/v1/messages/count_tokens" { route_count_tokens(anthropic_body(), ResponseKind.Anthropic); }
         else if post && (path == "/responses/input_tokens" || path == "/v1/responses/input_tokens") { route_count_tokens(responses_body(), ResponseKind.OaiResp); }
@@ -9280,7 +9642,7 @@ fn uses_model(method: const u8[:], path: const u8[:]) -> bool {
               "/v1/chat/completions", "/v1/chat/completions/control", "/v1/messages", "/responses", "/v1/responses",
               "/v1/messages/count_tokens", "/responses/input_tokens", "/v1/responses/input_tokens",
               "/chat/completions/input_tokens", "/v1/chat/completions/input_tokens", "/apply-template", "/tokenize",
-              "/detokenize", "/lora-adapters"] {
+              "/detokenize", "/lora-adapters", "/tts", "/v1/audio/speech", "/audio/speech"] {
         if path == r { return true; }
     }
     return false;
@@ -9345,6 +9707,10 @@ fn unload_target() {
         }
         mtmd::free_clip(clip);
         mm = false;
+    }
+    if tts_kind != TtsKind.None {
+        mtmd::kokoro_free(tts_gen);
+        tts_kind = TtsKind.None;
     }
     context::free(c);
     lora::free_all();
@@ -9529,7 +9895,8 @@ fn route(cx) {
                                     path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/messages" || path == "/infill" ||
                                     path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
                                     path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
-                                    path == "/responses" || path == "/v1/responses");
+                                    path == "/responses" || path == "/v1/responses" ||
+                                    path == "/tts" || path == "/v1/audio/speech" || path == "/audio/speech");
     let sent = plod::try_ask(cx, cx.app.engine, Job.Request { req: b, slot: slot }, WAIT_MS, 0);
     if sent != http::SENT {
         http::shared_release(b);
@@ -9614,6 +9981,8 @@ fn is_enc_dec_file(path: const u8[:]) -> bool {
 
 // The engine's startup: the arguments, the model, its context and templates.
 fn setup() {
+    // a byte the vocabulary has no token for fails the request, not the server
+    vocab::byte_miss_noted = true;
     // the draft model's worker, started before anything is loaded: it copies the globals as they are now
     if wants_draft() { draft_thread = thread_spawn(draft_worker); }
     let p = arg::params;
@@ -9784,7 +10153,8 @@ fn load_target(resume: bool) {
     // a token of each slot, and its draft (server_output_limits)
     c.n_outputs_max = min(n_slots * (1 + speculative::n_max(arg::spec)), n_batch);
     // embeddings: every token of a batch is output; the context's pooling, and its rows for the slots
-    if arg::params.embedding { c.n_outputs_max = n_batch; }
+    // some TTS models decode with the embeddings of the whole batch
+    if arg::params.embedding || (mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path)) { c.n_outputs_max = n_batch; }
     c.n_pool = max(64, n_slots);
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx_cfg);
@@ -9830,7 +10200,25 @@ fn load_target(resume: bool) {
     cache_limit_tokens = c.n_ctx;      // the prompt cache's token limit: the context's cells (server_prompt_cache(cache_ram_mib, n_ctx))
     // the draft model, before the mmproj and the prompt cache, whose files name its context
     start_draft(n_slots);
-    if mmproj_path.len > 0 {
+    tts_kind = TtsKind.None;
+    tts_chat = true;
+    if mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path) && (mtmd::is_kokoro(mmproj_path) || mtmd::is_soprano(mmproj_path)) {
+        // a speech generator and no encoder (mtmd_init_from_file); the model's "tts" template and dictionaries
+        tts_kind = if mtmd::is_kokoro(mmproj_path) { TtsKind.Kokoro } else { TtsKind.Soprano };
+        mtmd::kokoro_load(tts_gen, mmproj_path, c.n_threads, p.mmproj_use_gpu, tts_kind == TtsKind.Kokoro);
+        log(str("loaded multimodal model, '", mmproj_path, "'"));
+        var tmpl: u8[>..] = [];
+        tts_chat = sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl);
+        tts_prompt::load(m.meta);
+        if ctx_shift {
+            ctx_shift = false;
+            write_stderr("warning: ctx_shift is not supported by multimodal, it will be disabled\n");
+        }
+        if base_n_cache_reuse > 0 {
+            base_n_cache_reuse = 0;
+            write_stderr("warning: cache_reuse is not supported by multimodal, it will be disabled\n");
+        }
+    } else if mmproj_path.len > 0 {
         clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
         mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
         mtmd::set_text_rope(m.hp.rope_type);
@@ -11533,7 +11921,8 @@ fn is_proxied(method: const u8[:], path: const u8[:]) -> bool {
     return path == "/props" || path == "/completion" || path == "/completions" || path == "/v1/completions" ||
            path == "/chat/completions" || path == "/v1/chat/completions" || path == "/v1/chat/completions/control" ||
            path == "/responses" || path == "/v1/responses" || path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
-           path == "/v1/audio/transcriptions" || path == "/infill" || path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
+           path == "/v1/audio/transcriptions" || path == "/audio/transcriptions" || path == "/tts" || path == "/v1/audio/speech" ||
+           path == "/audio/speech" || path == "/infill" || path == "/embedding" || path == "/embeddings" || path == "/v1/embeddings" ||
            path == "/rerank" || path == "/reranking" || path == "/v1/rerank" || path == "/v1/reranking" ||
            path == "/tokenize" || path == "/detokenize" || path == "/apply-template" ||
            path == "/chat/completions/input_tokens" || path == "/v1/chat/completions/input_tokens" ||

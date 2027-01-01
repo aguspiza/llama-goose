@@ -152,6 +152,16 @@ fn get_bool(v: i64, name: const u8[:], def: bool) -> bool {
     return if is_bool(c) { bool_of(c) } else { def };
 }
 
+// The value v made another, its key kept: a request edited before it is read
+// (the server's parse_tts_body and convert_speech_to_tts).
+fn set_int(v: i64, x: i64) { vals[v] = V { kind: Kind.Int, i: x, f: x, k: vals[v].k, kn: vals[v].kn, .. }; }
+fn set_num(v: i64, x: f64) { vals[v] = V { kind: Kind.Float, i: to_i64(x), f: x, k: vals[v].k, kn: vals[v].kn, .. }; }
+fn set_bool(v: i64, b: bool) { vals[v] = V { kind: Kind.Bool, i: if b { 1 } else { 0 }, k: vals[v].k, kn: vals[v].kn, .. }; }
+fn set_str(v: i64, s: const u8[:]) {
+    let at = keep(s);
+    vals[v] = V { kind: Kind.String, s: at, sn: s.len, k: vals[v].k, kn: vals[v].kn, .. };
+}
+
 //
 // writing
 //

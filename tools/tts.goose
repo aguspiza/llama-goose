@@ -6,7 +6,6 @@
 // is not ported.
 // No -c (or -c 0): the model's context, fitted to the memory with -fit on|off, -fitt MiB, -fitc n: common/fit.
 // port-of: tools/tts/tts.cpp
-// port-of: common/chat.cpp (common_chat_templates_init's tts dictionaries) src/llama-model.cpp (llama_model_meta_arr_n, llama_model_meta_arr_str)
 import std;
 import os;
 import exception;
@@ -23,7 +22,7 @@ import llama.sampler;
 import common from "../common";
 import common.jinja;
 import common.number;
-import common.chat_render;
+import common.tts_prompt;
 import common.download;
 import common.fit;
 import common.console;
@@ -38,72 +37,13 @@ fn fail(msg: const u8[:]) {
     exit(1);
 }
 
-fn piece(t: i32) -> u8[>..] {
-    var out: u8[>..] = [];
-    vocab::token_to_piece(t, out, 0, true);
-    return out;
-}
-
-// llama_model_meta_arr_n: the length of the string array key of the
-// model's metadata (one named tokenizer.tts_dict*, the only ones llama.cpp
-// keeps), -1 when there is none.
-fn meta_arr_n(meta: gguf::Ctx, key: const u8[:]) -> i64 {
-    let id = gguf::find_key(meta, key);
-    guard id >= 0 && gguf::get_kv_type(meta, id) == gguf::ARRAY && gguf::get_arr_type(meta, id) == gguf::STRING else { return -1; }
-    return gguf::get_arr_n(meta, id);
-}
-
-// llama_model_meta_arr_str: its string i, up to a NUL as a C string ends.
-fn meta_arr_str(meta: gguf::Ctx, key: const u8[:], i: i64) -> u8[>..] {
-    var out: u8[>..] = [];
-    gguf::get_arr_str(meta, gguf::find_key(meta, key), i, out);
-    let nul = find(out, "\x00");
-    if nul >= 0 { out.resize(nul, 0); }
-    return out;
-}
-
-// The dictionaries of tts_dict(), listed by name in tokenizer.tts_dicts
-// (common_chat_templates_init).
-fn load_tts_dicts(meta: gguf::Ctx) {
-    jinja::tts_dicts_clear();
-    for i in max(meta_arr_n(meta, "tokenizer.tts_dicts"), 0) {
-        let name = meta_arr_str(meta, "tokenizer.tts_dicts", i);
-        let key = str("tokenizer.tts_dict.", name, ".keys");
-        let val_key = str("tokenizer.tts_dict.", name, ".values");
-        let n = meta_arr_n(meta, key);
-        if n < 0 || meta_arr_n(meta, val_key) != n {
-            write_stderr(str("common_chat_templates_init: the tts dictionary '", name, "' has no value for each of its keys (ignoring it)\n"));
-            continue;
-        }
-        jinja::tts_dict_begin(name);
-        for j in n { jinja::tts_dict_add(meta_arr_str(meta, key, j), meta_arr_str(meta, val_key, j)); }
-    }
-}
-
 // The text to speak: the prompt through the model's "tts" chat template, if it has one
 // (with the voice and the language), else the prompt as it is.
 fn tts_prompt_of(m: model::Model&, voice: const u8[:]) -> u8[>..] {
-    // a model with a "tts" chat template speaks the prompt rendered from it
-    var tmpl_src: u8[>..] = [];
-    var prompt: u8[>..] = [];
     let p = arg::params;
-    if sampler::meta_str(m.meta, "tokenizer.chat_template.tts", tmpl_src) {
-        load_tts_dicts(m.meta);
-        let bos = if vocab::special_bos_id != vocab::TOKEN_NULL { piece(vocab::special_bos_id) } else { str("") };
-        let eos = if vocab::special_eos_id != vocab::TOKEN_NULL { piece(vocab::special_eos_id) } else { str("") };
-        var t = chat_render::Template { .. };
-        var parsed = false;
-        fn make_tmpl() {
-            t = chat_render::make_template(tmpl_src, bos, eos);
-            parsed = true;
-        }
-        exception::try<jinja::Fail>(make_tmpl) { f =>
-            write_stderr(str("common_chat_templates_init: failed to parse the tts chat template (ignoring it): ", jinja::err, "\n"));
-        };
-        if parsed && !chat_render::tts_prompt(t, p.prompt, p.tts_lang, voice, prompt) {
-            fail(str("failed to prepare the text to speak: ", jinja::err));
-        }
-    }
+    tts_prompt::load(m.meta);
+    var prompt: u8[>..] = [];
+    if !tts_prompt::render(p.prompt, p.tts_lang, voice, prompt) { fail(str("failed to prepare the text to speak: ", jinja::err)); }
     if prompt.len == 0 { prompt.append(p.prompt); }
     return prompt;
 }

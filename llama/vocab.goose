@@ -222,6 +222,25 @@ fn token_to_byte(id: i64) -> u8 {
     return v as! u8;
 }
 
+// A byte with no token: llama.cpp's token_to_id.at throws std::out_of_range,
+// which ends a program and is a 500 for the server. With byte_miss_noted (the
+// server's), the byte is noted in byte_missed and skipped, and the caller fails
+// the request; otherwise the program aborts.
+var byte_miss_noted = false;
+var byte_missed = false;
+
+fn no_byte_token() -> i32 {
+    if !byte_miss_noted { abort("byte_to_token: no token for the byte"); }
+    byte_missed = true;
+    return TOKEN_NULL;
+}
+
+// A byte's token, none when it is noted missing.
+fn push_byte(out: i32[>..]&, ch: u8) {
+    let t = byte_to_token(ch);
+    if !byte_missed || t != TOKEN_NULL { out.push(t); }
+}
+
 fn byte_to_token(ch: u8) -> i32 {
     assert(vtype != Type.None);
     match vtype {
@@ -231,21 +250,21 @@ fn byte_to_token(ch: u8) -> i32 {
             let id = text_to_token(buf);
             if id != TOKEN_NULL { return id; }
             let id2 = text_to_token([ch]);
-            if id2 == TOKEN_NULL { abort("byte_to_token: no token for the byte"); }
+            if id2 == TOKEN_NULL { return no_byte_token(); }
             return id2;
         },
         Wpm, Bpe => {
             var buf: u8[>..] = [];
             unicode::byte_to_utf8(buf, ch);
             let id = text_to_token(buf);
-            if id == TOKEN_NULL { abort("byte_to_token: no token for the byte"); }
+            if id == TOKEN_NULL { return no_byte_token(); }
             return id;
         },
         Plamo2, Plamo3 => {
             var buf: u8[..6] = [];
             byte_token_text(buf, ch);
             let id = text_to_token(buf);
-            if id == TOKEN_NULL { abort("byte_to_token: no token for the byte"); }
+            if id == TOKEN_NULL { return no_byte_token(); }
             return id;
         },
         Test => { return TOKEN_NULL; },
@@ -1079,7 +1098,7 @@ fn spm_tokenize(text: const u8[:], out: i32[>..]&) {
             if token != TOKEN_NULL { out.push(token); continue; }
             let p = rev_merge.get(piece);
             if !p {
-                for c in piece { out.push(byte_to_token(c)); }
+                for c in piece { push_byte(out, c); }
                 continue;
             }
             todo.push(p.right);
@@ -1868,7 +1887,7 @@ fn ugm_tokenize(text: const u8[:], out: i32[>..]&) {
         let is_unknown = best_id[at] == special_unk_id;
         if is_unknown && ugm_has_byte_fallback {
             var i = span_end;
-            while i > best_start[at] { out.push(byte_to_token(normalized[i - 1])); i -= 1; }
+            while i > best_start[at] { push_byte(out, normalized[i - 1]); i -= 1; }
         } else if !(is_prev_unknown && is_unknown) {
             out.push(best_id[at]);
         }
