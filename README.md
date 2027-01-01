@@ -289,6 +289,7 @@ over 4 GB in Q4.
 | phi3 | Phi-3.5-mini-instruct Q4_K_M | long and short rope factors |
 | plamo2 | plamo-2-1b Q4_K_M | PLaMo2 tokenizer |
 | plamo3 | plamo-3-translate-0.8b Q4_K_M | PLaMo3 tokenizer, sliding windows |
+| plm | PLM-1.8B-Instruct Q4_K_M | low rank KV; V by head, where llama.cpp aborts with flash attention (docs/verification.md) |
 | qwen | Qwen-1_8B-Chat Q4_K_M | |
 | qwen2 | Qwen2.5-0.5B-Instruct Q4_K_M | |
 | qwen2vl | Qwen2-VL-2B-Instruct Q4_K_M (text) | M-RoPE |
@@ -420,9 +421,6 @@ weights, every optional tensor) gives llama.cpp's logits, byte for byte
   preview, and its adapter router is not ported. qwen4exp: only a
   random-weight test file, on which llama.cpp asserts. gptj: llama.cpp has
   the name but no graph.
-- plm: llama.cpp itself fails on PLM-1.8B (`GGML_ASSERT(a->ne[0] == b->ne[0])`
-  when it writes the 2D value tensor to the cache), so there is nothing to
-  check against.
 - Embedding and encoder-only models (bert family, t5encoder, the embedding
   gemmas) and audio decoders: they need `llama-embedding` or their own
   programs, not `llama-simple`.

@@ -13,6 +13,7 @@ Where llama.cpp is wrong, the port does it right
 | What | llama.cpp at `UPSTREAM` | The port | Checked |
 |---|---|---|---|
 | Ultravox's audio (`build_stack`) | `GGML_PAD` rounds the stacked frames with a bit mask, wrong for Ultravox's stride of 10240: 187 rows where the chunk counts 188, and `llama-mtmd-cli` aborts on every input (`Invalid number of output tokens`); reported as [ggml-org/llama.cpp#36403](https://github.com/ggml-org/llama.cpp/issues/36403) | rounds up truly | `llama-mtmd-cli` with the same rounding as a test (reverted): the same text for the mp3 (its threads, `-t 4`), the 8 s cut and the 45 s WAV |
+| PLM's attention (`models/plm.cpp`) | V goes to `build_attn` as `{n_embd_head_v * n_head, n_tokens}`, which the KV cache's `cpy_v` reads as `n_tokens` heads of one token: with flash attention (the default, `auto`) `ggml_set_rows` aborts loading the model, on every input; `-fa off` copies it right | V by head, `{n_embd_head_v, n_head, n_tokens}`, as MiniCPM3's | llama.cpp with the same V as a test (reverted), on the CPU: `compare-completion.sh` the same for three prompts, AGENTS.md (7 KB) and a seed, `compare-server.sh` all the same, perplexity (`-c 128 --chunks 4`, with `-fa off` and `-b 128` too) the same; llama.cpp as it is with `-fa off`: the same text on the CPU and on Vulkan (`-ngl 99`, `-ngl 10`), the server all the same. The regressions over 68 models now give PLM's text where llama.cpp aborts: a difference on purpose |
 
 ## What the port adds
 

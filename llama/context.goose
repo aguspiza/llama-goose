@@ -13,7 +13,7 @@
 // port-of: src/models/mistral3.cpp src/models/granite-moe.cpp src/models/smallthinker.cpp
 // port-of: src/models/mamba.cpp src/models/mamba2.cpp src/models/mamba-base.cpp
 // port-of: src/models/falcon-h1.cpp src/models/granite-hybrid.cpp src/models/jamba.cpp src/models/plamo2.cpp
-// port-of: src/models/rwkv6.cpp src/models/rwkv6-base.cpp src/models/rwkv7.cpp src/models/rwkv7-base.cpp src/models/minicpm3.cpp
+// port-of: src/models/rwkv6.cpp src/models/rwkv6-base.cpp src/models/rwkv7.cpp src/models/rwkv7-base.cpp src/models/minicpm3.cpp src/models/plm.cpp
 // port-of: src/models/qwen2vl.cpp src/models/qwen3vl.cpp src/models/nemotron-h.cpp src/models/afmoe.cpp src/models/gemma3n.cpp src/models/gemma4.cpp src/models/t5.cpp src/models/minicpm.cpp src/models/plamo3.cpp src/models/cohere2.cpp src/models/pangu-embed.cpp src/models/limite.cpp src/models/hrm-text.cpp src/models/spark2-5.cpp src/models/k2-horizon.cpp src/models/glm4.cpp src/models/cohere-asr-v2.cpp
 // port-of: src/models/maincoder.cpp src/models/nanbeige.cpp src/models/bitnet.cpp src/models/chatglm.cpp
 // port-of: src/models/gemma.cpp src/models/olmo.cpp src/models/qwen.cpp src/models/refact.cpp src/models/mpt.cpp src/models/jais.cpp src/models/nemotron.cpp
@@ -4422,6 +4422,66 @@ fn build_minicpm3(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     // the head's scale, after the embeddings' hidden state
     let n_embd_f: f32 = hp.n_embd;
     cur = ggml::scale(ctx, cur, n_embd_base / n_embd_f);
+    return mm(b, m.output, cur);
+}
+
+// models/plm.cpp: MiniCPM3's attention with the query in one product, a
+// ReLU² feed-forward, the token embeddings as the output.
+fn build_plm(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_layer = hp.n_layer as i64;
+    let n_tokens = b.n_tokens;
+    let head_k = hp.n_embd_head_k as i64;
+    let head_v = hp.n_embd_head_v as i64;
+    let kq_scale = 1.0 / sqrt(head_k as f32);
+    let n_rope = hp.n_rot as i64;
+    let n_nope = head_k - n_rope;
+    let kv_lora_rank = hp.n_lora_kv as i64;
+
+    var inpL = inp_embd(b, m);
+    for il in n_layer {
+        let ly = m.layers[il];
+        let n_head = hp.n_head[il] as i64;
+        var inpSA = inpL;
+        var cur = build_norm_rms(b, m, inpL, ly.attn_norm, il);
+
+        var q = mm(b, ly.wq, cur);
+        q = ggml::reshape_3d(ctx, q, head_k, n_head, n_tokens);
+
+        let kv_pe = mm(b, ly.wkv_a_mqa, cur);
+        var kv_compressed = ggml::view_2d(ctx, kv_pe, kv_lora_rank, n_tokens, ggml::nb(kv_pe, 1), 0);
+        var k_pe = ggml::view_3d(ctx, kv_pe, n_rope, 1, n_tokens, ggml::nb(kv_pe, 1), ggml::nb(kv_pe, 1),
+                                 ggml::row_size(ggml::tensor_type(kv_pe), kv_lora_rank));
+        kv_compressed = build_norm_rms(b, m, kv_compressed, ly.attn_kv_a_norm, il);
+        let kv = mm(b, ly.wkv_b, kv_compressed);
+        let ty = ggml::tensor_type(kv);
+        let k_nope = ggml::view_3d(ctx, kv, n_nope, n_head, n_tokens, ggml::row_size(ty, n_nope + head_v),
+                                   ggml::row_size(ty, n_head * (n_nope + head_v)), 0);
+        var v_states = ggml::view_3d(ctx, kv, head_v, n_head, n_tokens, ggml::row_size(ty, n_nope + head_v),
+                                     ggml::row_size(ty, (n_nope + head_v) * n_head), ggml::row_size(ty, n_nope));
+        // V by head, as the KV cache's cpy_v takes it: plm.cpp views it as
+        // {n_embd_head_v * n_head, n_tokens}, which cpy_v reads as n_tokens heads
+        // of one token: with flash attention ggml_set_rows aborts (docs/verification.md)
+        v_states = ggml::cont(ctx, v_states);
+
+        // rope the last n_rot dimensions of q, and k_pe
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, ggml::NONE);
+        q = ggml::rope_set_offset(q, n_nope as i32);
+        k_pe = rope(b, m, k_pe, b.cp.freq_base, b.cp.freq_scale, ggml::NONE);
+        let k_states = ggml::concat(ctx, k_nope, ggml::repeat_4d(ctx, k_pe, n_rope, n_head, n_tokens, 1), 0);
+        cur = build_attn(b, m, c, il, ly.wo, ggml::NONE, q, k_states, v_states, kq_scale);
+        if il == n_layer - 1 {
+            cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+            inpSA = ggml::get_rows(ctx, inpSA, b.inp.out_ids);
+        }
+        let ffn_inp = ggml::add(ctx, cur, inpSA);
+        cur = build_norm_rms(b, m, ffn_inp, ly.ffn_norm, il);
+        cur = build_ffn_relu_sqr(b, ly, cur);
+        inpL = l_out(b, ggml::add(ctx, cur, ffn_inp), il);
+    }
+    let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
+    b.t_embd = cur;
     return mm(b, m.output, cur);
 }
 
@@ -12775,6 +12835,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Rwkv6, Rwkv7 => build_rwkv(b, m, c),
         Arwkv7 => build_arwkv7(b, m, c),
         Minicpm3 => build_minicpm3(b, m, c),
+        Plm => build_plm(b, m, c),
         Qwen2vl, Qwen3vl, Qwen3vlmoe, Qwen3tts, Dots1, Bailingmoe2 => build_qwen(b, m, c),
         NemotronH, NemotronHMoe => build_nemotron_h(b, m, c),
         Afmoe => build_afmoe(b, m, c),

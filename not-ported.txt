@@ -60,7 +60,6 @@ src/models/granite-switch.cpp        not ported yet
 src/models/inkling2-loop.cpp         not ported yet
 src/models/lilicorr.cpp              not ported yet
 src/models/llama-embed.cpp           not ported yet
-src/models/plm.cpp                   not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
 src/models/sensenova-u1.cpp          not ported yet
 src/models/step35.cpp                not ported yet
