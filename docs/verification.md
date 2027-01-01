@@ -4079,14 +4079,16 @@ another.
 ### Text to speech (/tts, /v1/audio/speech)
 
 With Kokoro's or Soprano's mmproj the server loads the generator alone, as
-llama-server's mtmd does (no encoder), and the model's `tts` template with
+llama-server's mtmd does (no encoder); with LFM3-Omni's, LFM3-Audio's
+generator beside its encoders. It loads the model's `tts` template with
 its dictionaries (`common/tts_prompt.goose`, shared with `tools/tts`).
 `/tts` and the OpenAI speech API (`/v1/audio/speech`, `/audio/speech`) take
 the request as `handle_tts_impl` does: a form's fields turned back into
 numbers and booleans (`parse_tts_body`), OpenAI's `voice` object,
 `response_format` and `stream_format` (`convert_speech_to_tts`), the TTS
 schema's fields and limits, the voice check, the speaker reference refused
-(neither has a voice encoder), and the delivery checks of
+(Kokoro and Soprano have no voice encoder; LFM3-Audio decodes it and
+ignores it, with llama.cpp's warning), and the delivery checks of
 `mtmd_helper_gen_audio_set_input` (a speed for Kokoro alone). The backbone
 runs on a slot with embeddings on and every token an output
 (`server_output_limits`). Soprano's sampler is the server's, with its TTS
@@ -4094,7 +4096,12 @@ defaults (a repetition penalty of 1.05 over 512 tokens). A model without a
 chat template only speaks: `/completion` and the chats are a 501, and
 `/v1/models` lists `audio` as its only output. The speech is generated whole
 once the request has its slot
-([ADR 0036](../decisions/0036-server-speaks-a-tts-request-whole.md)).
+([ADR 0036](../decisions/0036-server-speaks-a-tts-request-whole.md)). A
+stream of LFM3-Audio's WAV has the header of unknown length
+(`UINT32_MAX`) that its pipeline sends first, in the same one chunk. A
+launch whose input the generator refuses leaves the slot's time of last use
+as it was, as llama-server does not release that slot, and the next
+request's slot is the same.
 
 Compared with llama-server (`-dev none --no-mmproj-offload`, a seed in each
 request): Kokoro-82M, 31 requests: `/tts` and `/v1/audio/speech` in WAV,
@@ -4113,8 +4120,18 @@ error of fewer than two frames) and 20, `max_tokens` as a string, a speed
 and a speaker reference (the errors), a voice, a long text, a completion,
 and a speech after it: the same. On Vulkan (the defaults, against the
 workflow's llama-server) five of Kokoro's and four of Soprano's: the same.
-`/props` the same but for `ui` (the port has no web UI), with Kokoro's 54
-voices; asleep (`--sleep-idle-seconds 2`) and woken by the next `/tts`: the
+LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
+seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
+WAV, in float PCM and through `stream_format`, an unknown voice, a speed,
+a speaker reference that is no audio (the errors), a longer speech, then two
+completions and a chat (the same but for the timings, from the same slot);
+a speaker reference that is a WAV (ignored), and `multipart/form-data`
+forms with their fields as strings (a stream, a file, a seed and a
+temperature that are no number, `top_k` and `top_p`): the same; Kokoro with
+the same forms: the same. LFM3-Omni 2B (Q4_K_M, mmproj Q8_0) on the CPU and
+on Vulkan, a sentence and a stream with the male voice: the same.
+`/props` the same but for `ui` (the port has no web UI) and LFM3-Omni's
+`video` (not ported), with Kokoro's 54 voices and LFM3's two; asleep (`--sleep-idle-seconds 2`) and woken by the next `/tts`: the
 same speech before and after.
 
 Two bugs of the port showed there. Kokoro's graph gave no logits:

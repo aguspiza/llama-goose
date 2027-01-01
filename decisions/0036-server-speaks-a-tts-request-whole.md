@@ -12,7 +12,7 @@ is a piece of the prompt through the backbone or a generated frame. The
 generator keeps its state per slot (`mtmd_helper_gen_audio`). Several TTS
 requests can run at once, interleaved with text generation.
 
-The port's speech generators (Kokoro's and Soprano's in `mtmd/`, as
+The port's speech generators (Kokoro's, Soprano's and LFM3-Audio's in `mtmd/`, as
 `tools/tts` uses them) run a whole utterance in one call. Their state is in
 globals, one utterance at a time. Stepping them per slot would need that
 state per slot. Goose has no arrays of growable arrays, so it would go in
@@ -36,10 +36,11 @@ only after the last frame (`get_output` after `flush`).
   about a second for a sentence, Soprano a few. llama-server would
   interleave them.
 - Two TTS requests run one after the other, not together.
-- A generator that streams its frames as it goes (LFM3-Audio's, whose
-  `get_output` returns the audio since the last call) would send one chunk
-  here, with the same bytes in total. Stepping per slot is the way to stream
-  it as llama-server does, if that is ever needed.
+- LFM3-Audio's generator streams its frames as it goes in llama-server
+  (`get_output` returns the audio since the last call, after a WAV header of
+  unknown length). Here it sends one chunk with the same bytes in total.
+  Stepping per slot is the way to stream it as llama-server does, if that is
+  ever needed.
 
 ## Discarded
 

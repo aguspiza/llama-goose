@@ -252,13 +252,18 @@ fn uniform_int(rng: sampler::Mt19937&, n: i64) -> i64 {
     return (product >> 32) as i64;
 }
 
-// get_output, not streamed: the ISTFT's tail flushed, the samples as a
-// 16-bit mono WAV file into out.
-fn gen_output_wav(g: GenAudio&, out: u8[>..]&) -> bool {
+// flush: the ISTFT's tail, held back by the last frame's overlap, into gen_pcm.
+fn gen_flush(g: GenAudio&) {
     if gen_pending_tail {
         gen_wav(g, [], gen_pcm);
         gen_pending_tail = false;
     }
+}
+
+// get_output, not streamed: the ISTFT's tail flushed, the samples as a
+// 16-bit mono WAV file into out.
+fn gen_output_wav(g: GenAudio&, out: u8[>..]&) -> bool {
+    gen_flush(g);
     out.clear();
     return write_wav16(out, gen_pcm, GEN_SAMPLE_RATE);
 }

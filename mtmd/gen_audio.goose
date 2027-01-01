@@ -139,6 +139,21 @@ fn has_gen_audio(path: const u8[:]) -> bool {
     return id >= 0 && gguf::get_val_bool(meta, id);
 }
 
+// Frees what load_gen_audio made (mtmd_free).
+fn free_gen_audio(g: GenAudio&) {
+    if g.st_buf.p != 0 { ggml::backend_buffer_free(g.st_buf); }
+    if g.st_ctx.p != 0 { ggml::free(g.st_ctx); }
+    if g.sched.p != 0 { ggml::sched_free(g.sched); }
+    if g.galloc.p != 0 { ggml::gallocr_free(g.galloc); }
+    if g.buf.p != 0 { ggml::backend_buffer_free(g.buf); }
+    if g.gpu_backend.p != 0 { ggml::backend_free(g.gpu_backend); }
+    if g.backend.p != 0 { ggml::backend_free(g.backend); }
+    if g.ctx.p != 0 { ggml::free(g.ctx); }
+    if g.ctx_meta.p != 0 { ggml::free(g.ctx_meta); }
+    if g.meta.p != 0 { gguf::free(g.meta); }
+    g = GenAudio { .. };
+}
+
 // Loads the gen-audio part of an mmproj (mtmd_model_load of the GEN_AUDIO
 // modality): its hyperparameters, and its weights on the GPU with use_gpu
 // (as clip's), else on the CPU.

@@ -137,12 +137,13 @@ var mm = false;
 // the mmproj's vision encoder (chat_params.allow_image); its audio one is mtmd::has_audio
 fn mm_vision() -> bool { mm && clip.proj != mtmd::Projector.Unknown }
 var clip = mtmd::Clip { .. };
-// the mmproj's speech generator alone (mtmd_cap.audio_gen, without an encoder): Kokoro's or
-// Soprano's, for /tts and /v1/audio/speech; tts_chat: the model chats too (mtmd_cap.chat),
-// which a TTS model without a chat template does not
-enum TtsKind { None, Kokoro, Soprano }
+// the mmproj's speech generator (mtmd_cap.audio_gen), for /tts and /v1/audio/speech: Kokoro's or
+// Soprano's alone (no encoder), or LFM3-Audio's beside its encoders; tts_chat: the model chats too
+// (mtmd_cap.chat), which a TTS model without a chat template does not
+enum TtsKind { None, Kokoro, Soprano, Lfm3 }
 var tts_kind = TtsKind.None;
 var tts_gen = mtmd::NamedGen { .. };
+var tts_lfm3 = mtmd::GenAudio { .. };
 var tts_chat = true;
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
 var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
@@ -6783,10 +6784,10 @@ fn props_json(o: u8[>..]&, asleep: bool) {
     kb(o, "is_sleeping", asleep);
     kb(o, "cors_proxy_enabled", false);
     // the generator's predefined voices, the default first
-    if tts_kind == TtsKind.Kokoro && mtmd::kokoro_n_voices() > 0 {
+    if tts_n_voices() > 0 {
         k(o, "voices");
         o.push('[');
-        for i in mtmd::kokoro_n_voices() { es(o, mtmd::kokoro_voice_name(tts_gen, i)); }
+        for i in tts_n_voices() { es(o, tts_voice_name(i)); }
         o.push(']');
     }
     if use_jinja && tmpl_tool_src.len > 0 { ks(o, "chat_template_tool_use", tmpl_tool_src); }
@@ -9169,6 +9170,36 @@ fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> b
     return true;
 }
 
+// The generator's predefined voices (mtmd_gen_audio_get_info's n_voices, mtmd_gen_audio_voice_name,
+// mtmd_gen_audio_get_voice): Kokoro's tensors, LFM3-Audio's two named in its prompt; Soprano has none
+fn tts_n_voices() -> i64 {
+    return match tts_kind { Kokoro => mtmd::kokoro_n_voices(), Lfm3 => 2, _ => 0 };
+}
+fn tts_voice_name(i: i64) -> const u8[:] {
+    return if tts_kind == TtsKind.Lfm3 { mtmd::gen_voice_name(tts_lfm3, i) } else { mtmd::kokoro_voice_name(tts_gen, i) };
+}
+fn tts_has_voice(v: const u8[:]) -> bool {
+    return if tts_kind == TtsKind.Lfm3 { mtmd::gen_find_voice(tts_lfm3, v).len > 0 } else { mtmd::kokoro_has_voice(v) };
+}
+
+// write_wav16_header with the "unknown length" sentinel: a stream's WAV (LFM3-Audio's)
+fn wav16_stream_header(out: u8[>..]&, rate: i64) {
+    fn u16le(v: i64) { out.push((v & 0xFF) as! u8); out.push(((v >> 8) & 0xFF) as! u8); }
+    fn u32le(v: i64) { u16le(v & 0xFFFF); u16le((v >> 16) & 0xFFFF); }
+    out.append("RIFF");
+    u32le(0xFFFFFFFF);
+    out.append("WAVEfmt ");
+    u32le(16);
+    u16le(1);
+    u16le(1);
+    u32le(rate);
+    u32le(rate * 2);
+    u16le(2);
+    u16le(16);
+    out.append("data");
+    u32le(0xFFFFFFFF);
+}
+
 // pcm_f32_to_s16: each sample clamped to [-1, 1], times 32767, rounded half away from zero (lround)
 fn pcm_s16(pcm: const f32[:], out: u8[>..]&) {
     for x0 in pcm {
@@ -9299,9 +9330,9 @@ fn route_tts(oai: bool) {
     var tts_text: u8[>..] = [];
     if !raw_prompt && !tts_prompt::render(input, lang, voice, tts_text) { fail(ErrorKind.Server, jinja::err); }
     // a model with predefined voices only speaks with one of them
-    let n_voices = if tts_kind == TtsKind.Kokoro { mtmd::kokoro_n_voices() } else { 0 };
+    let n_voices = tts_n_voices();
     let voice_ref = voice.len > 0 && n_voices > 0;
-    if voice_ref && !mtmd::kokoro_has_voice(voice) {
+    if voice_ref && !tts_has_voice(voice) {
         fail(ErrorKind.InvalidRequest, str("unknown voice \"", voice, "\", see \"voices\" in GET /props"));
     }
     let prompt: const u8[:] = if tts_text.len > 0 { tts_text[..] } else { input[..] };
@@ -9312,22 +9343,22 @@ fn route_tts(oai: bool) {
     if temp >= 0.0 { sp.temp = temp; }
 
     // a speaker reference: an uploaded form file ("speaker_ref") or a base64 field ("speaker_ref_b64");
-    // neither generator encodes a voice from one
-    var ref_len = 0;
+    // Kokoro and Soprano have no voice encoder, LFM3-Audio decodes it and ignores it (no voice conditioning)
+    var ref_data: u8[>..] = [];
     if ref_file >= 0 {
-        ref_len = net::form_content(ref_file).len;
+        ref_data.append(net::form_content(ref_file));
     } else if ref_b64.len > 0 {
-        var data: u8[>..] = [];
-        if !base64::decode(data, ref_b64) { fail(ErrorKind.InvalidRequest, "\"speaker_ref_b64\" is not valid base64"); }
-        ref_len = data.len;
+        if !base64::decode(ref_data, ref_b64) { fail(ErrorKind.InvalidRequest, "\"speaker_ref_b64\" is not valid base64"); }
     }
-    if ref_len > 0 {
+    if ref_data.len > 0 {
         if voice_ref { fail(ErrorKind.InvalidRequest, "\"voice\" and \"speaker_ref\" cannot be used together"); }
-        fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used");
+        if tts_kind != TtsKind.Lfm3 || !mtmd::has_audio { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
+        var samples: f32[>..] = [];
+        if !mtmd::decode_audio(ref_data, 16000, samples) { fail(ErrorKind.InvalidRequest, "failed to decode \"speaker_ref\""); }
     } else if !voice_ref && n_voices > 0 {
         // without a voice prompt the model produces near silence: the first voice is the default
         voice.clear();
-        voice.append(mtmd::kokoro_voice_name(tts_gen, 0));
+        voice.append(tts_voice_name(0));
         srv_log("handle_tts_impl", str("no voice given, speaking with \"", voice, "\""));
     } else if !voice_ref {
         srv_log("handle_tts_impl", "no speaker reference provided, the model may behave randomly");
@@ -9342,7 +9373,8 @@ fn route_tts(oai: bool) {
     forget(s);
     slots[s].task = t_id;
     log(str("slot launch_slot_: id ", if s < 10 { " " } else { "" }, s, " | task ", t_id, " | processing task, is_child = 0"));
-    slots[s].used_at = clock_ns();
+    // a launch the generator's input refuses leaves the slot unreleased (its t_last as it was);
+    // a failure past it releases the slot
     if !tts_input_ok(speed, loudness, cfg_scale, flow_steps) {
         fail(ErrorKind.InvalidRequest, "invalid TTS input: the model may not support \"speed\", \"loudness\", \"cfg_scale\" or \"flow_steps\", see the server log");
     }
@@ -9350,14 +9382,35 @@ fn route_tts(oai: bool) {
     c.embeddings = true;
     var pcm: f32[>..] = [];
     var rate = 0;
-    if tts_kind == TtsKind.Kokoro {
-        if !mtmd::kokoro_speak(tts_gen, c, m, prompt, voice, seed, speed, pcm) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
-        rate = mtmd::KOK_SAMPLE_RATE;
-    } else {
-        let max_frames = if n_predict != -1 { n_predict } else { base_n_predict };
-        let e = tts_soprano(s, prompt, sp, if max_frames > 0 { max_frames } else { 512 }, pcm);
-        if e.len > 0 { fail(ErrorKind.Server, e); }
-        rate = mtmd::SOP_SAMPLE_RATE;
+    let n_max = if n_predict != -1 { n_predict } else { base_n_predict };
+    let max_frames = if n_max > 0 { n_max } else { 512 };
+    match tts_kind {
+        Kokoro => {
+            if !mtmd::kokoro_speak(tts_gen, c, m, prompt, voice, seed, speed, pcm) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            rate = mtmd::KOK_SAMPLE_RATE;
+        },
+        Soprano => {
+            let e = tts_soprano(s, prompt, sp, max_frames, pcm);
+            if e.len > 0 && e != "failed to process TTS prompt" { slots[s].used_at = clock_ns(); }
+            if e.len > 0 { fail(ErrorKind.Server, e); }
+            rate = mtmd::SOP_SAMPLE_RATE;
+        },
+        Lfm3 => {
+            // the backbone's token is not used: speech reads its hidden state
+            if ref_data.len > 0 { write_stderr("mtmd_helper_gen_audio: the model has no voice conditioning, the speaker file is ignored\n"); }
+            if !mtmd::gen_set_input(tts_lfm3, prompt, seed, temp, s) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            var logits: f32[>..] = [];
+            while mtmd::gen_step_prompt(c, m, n_batch, logits) > 0 {}
+            var n_frames = 0;
+            while n_frames < max_frames {
+                guard mtmd::gen_step_frame(tts_lfm3, c, m, logits) else { break; }
+                n_frames++;
+            }
+            mtmd::gen_flush(tts_lfm3);
+            pcm.append(mtmd::gen_pcm);
+            rate = mtmd::GEN_SAMPLE_RATE;
+        },
+        None => {},
     }
     slots[s].used_at = clock_ns();
 
@@ -9369,6 +9422,11 @@ fn route_tts(oai: bool) {
     var data: u8[>..] = [];
     if pcm16 { pcm_s16(pcm, data); }
     else if response_format == "pcm" { data.append(bytes_of(pcm)); }
+    else if stream && tts_kind == TtsKind.Lfm3 {
+        // LFM3-Audio streams its frames as they come: a header of unknown length first
+        wav16_stream_header(data, rate);
+        pcm_s16(pcm, data);
+    }
     else if !mtmd::write_wav16(data, pcm, rate) {
         write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
         fail(ErrorKind.Server, "failed to finalize TTS output");
@@ -9708,10 +9766,12 @@ fn unload_target() {
         mtmd::free_clip(clip);
         mm = false;
     }
-    if tts_kind != TtsKind.None {
-        mtmd::kokoro_free(tts_gen);
-        tts_kind = TtsKind.None;
+    match tts_kind {
+        Kokoro, Soprano => { mtmd::kokoro_free(tts_gen); },
+        Lfm3 => { mtmd::free_gen_audio(tts_lfm3); },
+        None => {},
     }
+    tts_kind = TtsKind.None;
     context::free(c);
     lora::free_all();
     model::free(m);
@@ -10231,6 +10291,14 @@ fn load_target(resume: bool) {
             write_stderr(str("mismatch between text model (n_embd = ", model::n_embd_inp(m.hp), ") and mmproj (n_embd = ", n_embd_mmproj, ")\n"));
             write_stderr("hint: you may be using wrong mmproj\n");
             die(str("failed to load multimodal model, '", mmproj_path, "'"));
+        }
+        // LFM3-Audio's speech generator beside the encoders
+        if mtmd::has_gen_audio(mmproj_path) {
+            tts_kind = TtsKind.Lfm3;
+            mtmd::load_gen_audio(tts_lfm3, mmproj_path, c.n_threads, p.mmproj_use_gpu);
+            var tmpl: u8[>..] = [];
+            tts_chat = sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl);
+            tts_prompt::load(m.meta);
         }
         log(str("loaded multimodal model, '", mmproj_path, "'"));
         mm = true;
