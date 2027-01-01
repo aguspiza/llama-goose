@@ -9,6 +9,7 @@
 // port-of: tools/mtmd/mtmd-model.cpp tools/mtmd/mtmd-model.h tools/mtmd/mtmd-graph.cpp tools/mtmd/models/siglip.cpp (gemma3, idefics3, lfm2, janus_pro)
 // port-of: tools/mtmd/models/qwen2vl.cpp tools/mtmd/models/qwen3vl.cpp tools/mtmd/models/internvl.cpp
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
+// port-of: tools/mtmd/models/paddleocr.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
@@ -27,7 +28,7 @@ import .image;
 namespace mtmd;
 
 // enum projector_type, the ones ported
-enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
+enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
                  Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
@@ -252,6 +253,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "lfm2" { return Projector.Lfm2; }
     if name == "lightonocr" { return Projector.Lightonocr; }
     if name == "dots_ocr" { return Projector.DotsOcr; }
+    if name == "paddleocr" { return Projector.Paddleocr; }
     if name == "hunyuanvl" { return Projector.HunyuanVl; }
     if name == "qwen2vl_merger" { return Projector.Qwen2vl; }
     if name == "qwen2.5vl_merger" || name == "qwen2.5o" { return Projector.Qwen25vl; }
@@ -477,6 +479,19 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             if c.image_max_pixels <= 0 || c.image_max_pixels > 46 * 46 * area { c.image_max_pixels = 46 * 46 * area; }
             c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
         },
+        Paddleocr => {
+            // resized bicubic into smart_resize's size (std::round), padded
+            // (PAD_CEIL), within the file's bounds and at most 46 x 46 x 4
+            // patches (set_default_max_patches)
+            c.n_merge = 2;
+            c.resize_algo = Resize.Bicubic;
+            c.image_min_pixels = key_u32(c, "clip.vision.image_min_pixels");
+            c.image_max_pixels = key_u32(c, "clip.vision.image_max_pixels");
+            let area = c.patch_size * c.patch_size * c.n_merge * c.n_merge;
+            let n_max = 46 * 46 * 4 / (c.n_merge * c.n_merge);
+            if c.image_max_pixels <= 0 || c.image_max_pixels > n_max * area { c.image_max_pixels = n_max * area; }
+            c.image_min_pixels = min(c.image_min_pixels, c.image_max_pixels);
+        },
         Lightonocr => {
             // resized bicubic, padded, to its longest edge (image_size unless the file says)
             // and to at most 46 x 46 x 4 patches (set_default_max_patches)
@@ -672,6 +687,14 @@ fn load_clip_reporting<Progress: fn(f32)>(c: Clip&, path: const u8[:], n_threads
             c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias", true);
             // post_trunk_norm: after all the ViT's blocks, before the merger
             c.post_ln_w = get_tensor(c, "mm.post_norm.weight", true);
+        },
+        Paddleocr => {
+            c.mm_input_norm_w = get_tensor(c, "mm.input_norm.weight", true);
+            c.mm_input_norm_b = get_tensor(c, "mm.input_norm.bias", true);
+            c.mm_1_w = get_tensor(c, "mm.1.weight", true);
+            c.mm_1_b = get_tensor(c, "mm.1.bias", true);
+            c.mm_2_w = get_tensor(c, "mm.2.weight", true);
+            c.mm_2_b = get_tensor(c, "mm.2.bias", true);
         },
         Lightonocr => {
             c.mm_1_w = get_tensor(c, "mm.1.weight", true);
@@ -1233,7 +1256,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Gemma3 => ggml::ne(c.mm_input_proj_w, 0),
         Gemma4v => ggml::ne(c.mm_input_proj_w, 1),
         Internvl => ggml::ne(c.mm_3_w, 1),
-        Lfm2, Lightonocr, DotsOcr, Mlp => ggml::ne(c.mm_2_w, 1),
+        Lfm2, Lightonocr, DotsOcr, Paddleocr, Mlp => ggml::ne(c.mm_2_w, 1),
         HunyuanVl, Minicpmv => ggml::ne(c.mm_model_proj, 1),
         Ldp => ggml::ne(ldp_blocks[1].ln2_b, 0),
         Ldpv2 => ggml::ne(c.mm_peg_b, 0),
@@ -1936,6 +1959,8 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         q = build_pixtral(g, c);
     } else if c.proj == Projector.DotsOcr {
         q = build_dots_ocr(g, c);
+    } else if c.proj == Projector.Paddleocr {
+        q = build_paddleocr(g, c);
     } else if c.proj == Projector.HunyuanVl {
         q = build_hunyuanvl(g, c);
     } else if c.proj == Projector.Gemma4v {
@@ -2010,7 +2035,7 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
         minicpmv_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
     } else if q.positions.p != 0 && c.proj == Projector.Minicpmv46 {
         minicpmv46_inputs(c, img.nx / c.patch_size, img.ny / c.patch_size, q);
-    } else if q.positions.p != 0 && (c.proj == Projector.DotsOcr || c.proj == Projector.Lfm3vl) {
+    } else if q.positions.p != 0 && (c.proj == Projector.DotsOcr || c.proj == Projector.Paddleocr || c.proj == Projector.Lfm3vl) {
         // [row, column, row, column], the patches in raster order
         let pw = img.nx / c.patch_size;
         let ph = img.ny / c.patch_size;
@@ -3215,6 +3240,14 @@ fn preprocess(c: Clip&, img: ImageU8&, out: Preproc&) {
         add_slice(c, r, out);
         return;
     }
+    if c.proj == Projector.Paddleocr {
+        // mtmd_image_preprocessor_dyn_size: padded (PAD_CEIL) to the smart_resize size (std::round)
+        let w, h = size_preserved_ratio(img.nx, img.ny, c.patch_size * c.n_merge, c.image_min_pixels, c.image_max_pixels, false);
+        var r = ImageU8 { nx: 0, ny: 0, buf: [] };
+        resize_image_padded(img, w, h, c.resize_algo, r);
+        add_slice(c, r, out);
+        return;
+    }
     if c.proj == Projector.Lfm3vl {
         preprocess_lfm3vl(c, img, out);
         return;
@@ -3579,6 +3612,37 @@ fn build_dots_ocr(g: G&, c: Clip&) -> GraphInputs {
     cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_0_w, cur), c.mm_0_b);
     cur = ggml::gelu_erf(ctx, cur);
     cur = ggml::add(ctx, ggml::mul_mat(ctx, c.mm_2_w, cur), c.mm_2_b);
+    ggml::build_forward_expand(g.gf, cur);
+    return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
+                         inv_window_idx: ggml::NONE, window_idx: ggml::NONE };
+}
+
+// The graph of PaddleOCR-VL's encoder (mtmd_graph_paddleocr::build): the ViT
+// with its learned positions resized and M-RoPE of vision, then the mlp_AR
+// projector: a norm (eps 1e-5), the 2x2 patches side by side, an MLP.
+fn build_paddleocr(g: G&, c: Clip&) -> GraphInputs {
+    let ctx = g.ctx;
+    guard g.nx % (c.patch_size * c.n_merge) == 0 && g.ny % (c.patch_size * c.n_merge) == 0 else {
+        abort("paddleocr: the image is not a multiple of the merged patch");
+    }
+    let n_patches = (g.nx / c.patch_size) * (g.ny / c.patch_size);
+    let positions = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_patches * 4);
+    ggml::set_name(positions, "positions");
+    ggml::set_input(positions);
+    let pos_embd = resize_pos_embd(g, c);
+    let inp_raw = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, g.nx, g.ny, 3, 1);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    var inp = ggml::conv_2d(ctx, c.patch_embd, inp_raw, c.patch_size as i32, c.patch_size as i32, 0, 0, 1, 1);
+    inp = ggml::reshape_3d(ctx, inp, n_patches, c.n_embd, 1);
+    inp = ggml::cont(ctx, ggml::transpose(ctx, inp));
+    if c.patch_bias.p != 0 { inp = ggml::add(ctx, inp, c.patch_bias); }
+    var cur = build_vit(g, c, inp, n_patches, pos_embd, false, ggml::NONE, ggml::NONE, positions);
+    cur = ggml::add(ctx, ggml::mul(ctx, ggml::norm(ctx, cur, 1e-5), c.mm_input_norm_w), c.mm_input_norm_b);
+    cur = build_patch_merge_permute(g, c, cur, c.n_merge);
+    cur = ggml::add(ctx, mm(c, ctx, c.mm_1_w, cur), c.mm_1_b);
+    cur = ggml::gelu(ctx, cur);
+    cur = ggml::add(ctx, mm(c, ctx, c.mm_2_w, cur), c.mm_2_b);
     ggml::build_forward_expand(g.gf, cur);
     return GraphInputs { inp_raw: inp_raw, positions: positions, emb: cur, window_mask: ggml::NONE,
                          inv_window_idx: ggml::NONE, window_idx: ggml::NONE };

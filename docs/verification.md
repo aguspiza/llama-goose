@@ -1018,8 +1018,13 @@ restore media tokens without an mmproj`. After a chat with the jpeg of
 llama.cpp's tests, the slot files are llama-server's byte for byte with
 SmolVLM 256M, Qwen2-VL 2B, Qwen2.5-VL 3B, Qwen3-VL 2B, InternVL3 1B,
 LFM2-VL 450M, LightOnOCR 1B, dots.ocr, HunyuanOCR, gemma-3 4B, gemma-4 E2B,
-granite-vision 3.2 2B, MiniCPM-V 2.6 and granite-docling 258M; with
-SmolVLM, Qwen2-VL, HunyuanOCR and LFM2-VL, a restore of the file and the
+granite-vision 3.2 2B, MiniCPM-V 2.6 and 4.6, granite-docling 258M,
+PaddleOCR-VL 1.8 and LFM3-Omni 2B. PaddleOCR-VL and LFM3-Omni found the
+chunk's fields taken from the projector where llama.cpp takes them from
+elsewhere: the position type (M-RoPE, its grid of tokens) is the text
+model's RoPE's (`mtmd_context`'s `pos_type`), not Qwen-VL's alone, and the
+temporal merge is `mtmd_model::n_temporal_merge`'s, 2 for LFM3-VL too; with
+SmolVLM, Qwen2-VL, HunyuanOCR, LFM2-VL and PaddleOCR-VL, a restore of the file and the
 chat and its follow-up after it give the same replies and cached tokens,
 and so does the error without the mmproj. The same files found the KV
 cells of an image's tokens keeping the PLE token where llama.cpp keeps
@@ -2465,6 +2470,25 @@ from the cache and `multimodal_data` give llama-server's bytes,
 `scripts/compare-reuse.py` all. The 128x128 png found that `mtmd_cli`
 wrote the pieces without the special tokens: llama-mtmd-cli writes them
 (`common_token_to_piece`'s default), here `<|endofassistant|>`.
+
+PaddleOCR-VL: a ViT with its learned positions resized (bilinear with
+antialiasing) and M-RoPE of vision over each patch's row and column, then
+the mlp_AR projector (a norm, the 2x2 patches side by side, a GELU MLP); the
+image resized bicubic to smart_resize's size (`std::round`) and padded on
+black keeping its ratio (`PAD_CEIL`), within the file's bounds of the
+pixels, between `<|IMAGE_START|>` and `<|IMAGE_END|>`. Its text model
+(paddleocr) reads it under M-RoPE. With PaddleOCR-VL 1.8 (BF16, the mmproj
+BF16), `--jinja` (its template is its own: without it llama-mtmd-cli stops
+on the custom template) and the prompt `OCR:`, 48 tokens greedy: the same
+text as llama-mtmd-cli on the jpeg of llama.cpp's tests at `-t 4` and
+`-t 8`, on pngs of 3000x200, 300x1200, 40x30 and 517x389 (scaled up and
+padded), on a 2875x1500 one (96 tokens) and with the prompts `Table
+Recognition:` and `Describe this image.`; on the iGPU (Vulkan) against
+llama.cpp's Vulkan build, the jpeg, two of the pngs, `-ngl 0` and
+`--no-mmproj-offload`, the same. In the server, the chat, its follow-up
+from the cache and `multimodal_data` give llama-server's bytes,
+`scripts/compare-server.py` 40 of 42 the same (the two `/models`: the
+port has no video input) and `scripts/compare-reuse.py` all.
 
 HunyuanOCR: a ViT with its learned positions resampled on the host
 (bilinear, the scale (target + 0.1) / grid), then the perceiver: an RMS

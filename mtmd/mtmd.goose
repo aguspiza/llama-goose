@@ -222,6 +222,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text(if dots { "<|endofimg|>" } else { "<|im_end|>" }, true);
         return;
     }
+    if c.proj == Projector.Paddleocr {
+        // <|IMAGE_START|> the image <|IMAGE_END|>
+        add_text("<|IMAGE_START|>", true);
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        add_text("<|IMAGE_END|>", true);
+        return;
+    }
     if c.proj == Projector.Lfm2 {
         // <|image_start|> the image <|image_end|>, or each tile after its
         // row and column, then <|img_thumbnail|> and the thumbnail
