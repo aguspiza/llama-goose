@@ -231,6 +231,15 @@ fn add_media(c: Clip&, img: ImageU8&) {
         add_text("<|IMAGE_END|>", true);
         return;
     }
+    if c.proj == Projector.Glm4v {
+        // <|begin_of_image|> the image <|end_of_image|>
+        add_text("<|begin_of_image|>", true);
+        var f = ImageF32 { nx: pp.slice_nx, ny: pp.slice_ny, buf: [] };
+        f.buf.append(pp.slices[..n]);
+        add_image(c, f);
+        add_text("<|end_of_image|>", true);
+        return;
+    }
     if c.proj == Projector.Lfm2 {
         // <|image_start|> the image <|image_end|>, or each tile after its
         // row and column, then <|img_thumbnail|> and the thumbnail

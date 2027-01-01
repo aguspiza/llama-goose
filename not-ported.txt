@@ -85,7 +85,6 @@ tools/mtmd/models/fish-s2-gen.cpp    not ported yet
 tools/mtmd/models/fish-s2-spkenc.cpp not ported yet
 tools/mtmd/models/gemma4ua.cpp       not ported yet
 tools/mtmd/models/gemma4uv.cpp       not ported yet
-tools/mtmd/models/glm4v.cpp          not ported yet
 tools/mtmd/models/granite-speech.cpp not ported yet
 tools/mtmd/models/granite4-vision.cpp not ported yet
 tools/mtmd/models/inkling2v.cpp      not ported yet
