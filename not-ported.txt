@@ -61,7 +61,6 @@ src/models/lilicorr.cpp              not ported yet
 src/models/rwkv6qwen2.cpp            not ported yet
 src/models/sensenova-u1.cpp          not ported yet
 src/models/step35.cpp                not ported yet
-src/models/t5encoder.cpp             not ported yet
 src/models/tiny-voca.cpp             not ported yet
 src/models/vllm-decision2.cpp        not ported yet
 src/models/wavtokenizer-dec.cpp      not ported yet

@@ -2378,7 +2378,27 @@ Vulkan (llama.cpp's Vulkan build has no llama-embedding: its llama-server's
 same at the 7 digits the port's array prints (the largest gap 5e-8); there
 the rows of the same token at two positions differ, in both, as the GPU's
 flash attention gives them. Its tiny models are not in tests/arch_logits:
-llama.cpp gives them no logits.
+llama.cpp gives them no logits. With `-b 64` llama-embedding aborts
+(`GGML_ASSERT(n_outputs_max <= cparams.n_outputs_max)`, as with aion above)
+where the port embeds them; and once in a few runs llama-embedding's
+output comes out without its last line's end (its log thread at exit).
+The `--fit` and flash attention probes build these graphs with the batch's
+shape too: with the cache's rows, t5encoder's failed `ggml_can_repeat` on
+Vulkan.
+
+t5encoder: t5's encoder alone (relative position buckets between the
+batch's positions, bidirectional; no rope; the GELU-gated or ReLU
+feed-forward), run through llama_decode as llama-embed is: its create_memory
+makes a KV cache its graph does not read, and its mask is causal unless
+the model or `--attention` says otherwise. Its tiny model (written as
+llama-embed's, test-llama-archs skipping it too) and t5-v1_1-xxl-encoder
+Q3_K_S (city96's, UGM tokenizer) against llama-embedding on the CPU:
+scripts/compare-embedding.sh with the defaults, `-fa off`, `--attention
+causal` and `non-causal`, 0 different in each (the real model: with the
+defaults); a text of 443 tokens without pooling, JSON, `-fa on`, `off` and
+`--attention non-causal`: the same 19 MB. On Vulkan against llama-server's
+`/embedding` (two sentences, no pooling): every value the same at the 7
+digits printed, on both models.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images

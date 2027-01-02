@@ -5,7 +5,7 @@
 // them, or split into a stream of cells for each (llama.cpp's default with
 // several sequences, without -kvu). The graph of each architecture follows llama.cpp's
 // src/models/<arch>.cpp operation by operation.
-// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp src/models/llama-embed.cpp
+// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp src/models/llama-embed.cpp src/models/t5encoder.cpp
 // port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
 // port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; the LoRA adapters' products)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
@@ -733,11 +733,13 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
     let n_seqs = c.n_seq_max;
     let rows = op == Probe.FaRows;
     // the probe of an op other than flash attention: with flash attention over rows as resolved
-    let use_rows = (if op == Probe.ConvDw { c.fused_kv_rows } else { rows }) && reads_rows(m);
+    // llama-embed, t5encoder: their graph without the cache, the batch's keys padded to 256
+    let no_cache = model::cache_unread(m);
+    let use_rows = (if op == Probe.ConvDw { c.fused_kv_rows } else { rows }) && reads_rows(m) && !no_cache;
     let sh = Shape {
         n_tokens: n_seqs,
         n_outputs: n_seqs,
-        n_kv: c.n_ctx_seq,
+        n_kv: if no_cache { pad_to(n_seqs, 256) } else { c.n_ctx_seq },
         n_kv_swa: c.n_swa_cells,
         // a unified cache without its rows: one stream, one dense mask
         n_slices: if use_rows || !c.unified { n_seqs } else { 1 },
@@ -755,6 +757,7 @@ fn resolve_probe(c: Context&, m: model::Model&, quiet: bool, op: Probe) -> bool 
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(c.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
         kp_n_group: kp_sel_group(c, m, n_seqs, n_seqs),
+        no_cache: no_cache,
     };
     kept_slice_outputs = sh.n_slice_outputs;
     build_graph(c, m, sh, false, false, true);
@@ -948,8 +951,8 @@ fn memory_rows(c: Context&, m: model::Model&, rows: MemRow[>..]&) {
 // outputs n_outputs_max's; with tg, one token per sequence, each an output.
 fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
     let n_seqs = t.n_seq_max;
-    // llama-embed: its graph without the cache, the batch's keys padded to 256
-    let no_cache = m.hp.arch == model::Arch.LlamaEmbed;
+    // llama-embed, t5encoder: their graph without the cache, the batch's keys padded to 256
+    let no_cache = model::cache_unread(m);
     let use_rows = t.unified && t.fused_kv_rows && t.flash_attn && reads_rows(m) && !no_cache;
     let n_tokens = if tg { n_seqs } else { pad_to(min(t.n_ctx, t.n_ubatch), n_seqs) };
     // the outputs of the tokens before they are rounded to a multiple of the sequences (n_outputs_pp)
@@ -12806,6 +12809,11 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         ggml::set_input(b.inp.cross_embd);
         ggml::set_input(b.inp.cross_mask);
     }
+    // t5encoder: the relative positions of the batch's tokens (build_inp_pos_bucket_enc)
+    if m.hp.arch == model::Arch.T5encoder {
+        b.inp.pos_bucket = ggml::new_tensor_2d(gctx, ggml::TYPE_I32, n_tokens, n_tokens);
+        ggml::set_input(b.inp.pos_bucket);
+    }
     // llama4 builds it only with a layer that does not rope: without, the scale is 1
     var nope = m.hp.arch != model::Arch.Llama4;
     for il in m.hp.n_layer as i64 { if !nope && !has_rope(m.hp, il) { nope = true; } }
@@ -12899,6 +12907,11 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         Gemma3n => build_gemma3n(b, m, c),
         Gemma4 => build_gemma4(b, m, c),
         T5 => build_t5_dec(b, m, c),
+        T5encoder => {
+            let out = build_t5_enc(b, m);
+            b.t_embd = out;
+            out
+        },
         CohereAsrV2 => build_cohere_asr_v2(b, m, c),
         Kokoro => build_kokoro(b, m, c),
         Plamo3 => build_plamo3(b, m, c),
@@ -13088,10 +13101,10 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             }
         }
     }
-    // llama-embed: its create_memory makes a KV cache, the cells taken as any model's, that
-    // its graph does not read (llm_graph_input_attn_no_cache)
-    if m.hp.arch == model::Arch.LlamaEmbed {
-        guard embd.len == 0 && !is_2d else { abort("decode: llama-embed with embeddings or M-RoPE input: not ported yet"); }
+    // llama-embed, t5encoder: their create_memory makes a KV cache, the cells taken as any
+    // model's, that their graph does not read (llm_graph_input_attn_no_cache)
+    if model::cache_unread(m) {
+        guard embd.len == 0 && !is_2d else { abort("decode: embeddings or M-RoPE input into this model: not ported yet"); }
         decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits, causal);
         return;
     }
@@ -13465,6 +13478,12 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
         }
     }
     set_mask(b.inp.mask, mask);
+    // t5encoder: token j's bucket of token i, by their positions (llm_graph_input_pos_bucket)
+    if b.inp.pos_bucket.p != 0 {
+        var buckets: i32[>..] = [];
+        for j in n_tokens { for i in n_tokens { buckets.push(relative_position_bucket(pos[i], pos[j], m.hp.n_rel_attn_bkts, true)); } }
+        ggml::backend_set_i32(b.inp.pos_bucket, buckets);
+    }
     if sym {
         // the window's layers: a token sees those within n_swa/2 of it (LLAMA_SWA_TYPE_SYMMETRIC)
         let half = (m.hp.n_swa / 2) as i64;
