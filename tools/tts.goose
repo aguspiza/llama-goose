@@ -308,7 +308,7 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
         fail("set_input failed");
     }
     // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
-    if !mtmd::cbx_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.sampling.seed) { fail("set_input failed"); }
+    if !mtmd::cbx_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.sampling.seed, 0, p.tts_lang) { fail("set_input failed"); }
 
     let t_prompt_start_us = ggml::time_us();
     var logits: f32[>..] = [];
@@ -643,6 +643,11 @@ fn main() {
     arg::context_params(c);
     let n_ctx_fit = fit::apply(c, p.model_path, p.n_ctx);
     model::load(m, p.model_path);
+    // a guided model: each sequence has its unconditioned pair, in one unified cache (common_init_from_params)
+    if m.hp.classifier_free_guidance {
+        c.unified = true;
+        c.n_seq_max *= 2;
+    }
     // embeddings need the whole batch in one ubatch (common_init_from_params)
     var n_batch = p.n_batch;
     if n_batch > p.n_ubatch {

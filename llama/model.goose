@@ -61,6 +61,7 @@ struct HParams {
     arch: Arch,
     pooling_type: i64 = -1,      // the model's pooling (llama_pooling_type), -1 unspecified
     causal_attn: bool = true,    // attention.causal: false for an encoder (bert)
+    classifier_free_guidance: bool = false,  // a guided model (Chatterbox multilingual): its sequences paired
     cls_pool_mean: bool = false, // rank pooling over the mean of the tokens (classifier.pooling_type mean)
     cls_act: i32 = 0,            // act_cls, after the classifier's dense layer: 0 tanh, 1 GELU (erf), 2 SiLU
     n_cls_out: i64 = 1,          // a classifier's outputs: its labels', else one
@@ -1260,6 +1261,7 @@ fn load_hparams(m: Model&) {
         var pt: u32 = 0;
         if get_u32(m, "pooling_type", pt, false) { hp.pooling_type = pt; }
         vocab::get_bool(m.meta, akey(m, "attention.causal"), hp.causal_attn);
+        vocab::get_bool(m.meta, akey(m, "classifier_free_guidance"), hp.classifier_free_guidance);
         var cpt: u32 = 0;
         if get_u32(m, "classifier.pooling_type", cpt, false) { hp.cls_pool_mean = cpt == 1; }
         var act: u8[>..] = [];

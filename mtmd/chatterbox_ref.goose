@@ -551,7 +551,13 @@ fn cbx_s3tok(k: NamedGen&, fa: bool, mel: const f32[:], t: i64, codes: i32[>..]&
         let tab = kt(k, "a.gen.code.out_embd.weight");
         let n_e = ggml::ne(tab, 0);
         var all = kokoro_read_any(k, "a.gen.code.out_embd.weight");
-        for c in codes { rows.append(all[c * n_e..(c + 1) * n_e]); }
+        // the multilingual variant adds its learned positions, as its perceiver expects
+        let pos = kokoro_read_any(k, "a.gen.t3.speech_pos_emb");
+        for c, t in codes {
+            let r0 = rows.len;
+            rows.append(all[c * n_e..(c + 1) * n_e]);
+            if pos.len > 0 { for j in n_e { rows[r0 + j] += pos[t * n_e + j]; } }
+        }
     }
 }
 
@@ -654,19 +660,107 @@ fn cbx_ve_row(k: NamedGen&, mel: const f32[:], n_frames: i64, row: f32[>..]&) ->
     return true;
 }
 
+// The multilingual conditioning's perceiver (cbx_ref_cond): its shared attention block as cross
+// attention of the query over the reference speech rows, then as self attention; 32 rows of n_e.
+fn cbx_perceiver(k: NamedGen&, pse: const f32[:], n_e: i64, out: f32[>..]&) {
+    let n_head = 4;
+    let n_ee = n_e * n_e;
+    let query = kokoro_read_any(k, "a.cenc.perceiver.pre_attention_query");
+    let ln_w = kokoro_read(k, "a.cenc.perceiver.attn.norm.weight", n_e);
+    let ln_b = kokoro_read(k, "a.cenc.perceiver.attn.norm.bias", n_e);
+    let wq = kokoro_read(k, "a.cenc.perceiver.attn.to_q.weight", n_ee);
+    let bq = kokoro_read(k, "a.cenc.perceiver.attn.to_q.bias", n_e);
+    let wk = kokoro_read(k, "a.cenc.perceiver.attn.to_k.weight", n_ee);
+    let bk = kokoro_read(k, "a.cenc.perceiver.attn.to_k.bias", n_e);
+    let wv = kokoro_read(k, "a.cenc.perceiver.attn.to_v.weight", n_ee);
+    let bv = kokoro_read(k, "a.cenc.perceiver.attn.to_v.bias", n_e);
+    let wo = kokoro_read(k, "a.cenc.perceiver.attn.proj_out.weight", n_ee);
+    let bo = kokoro_read(k, "a.cenc.perceiver.attn.proj_out.bias", n_e);
+    let d_head = n_e / n_head;
+    fn layer_norm(x: const f32[:], o: f32[:]) {
+        var mean: f64 = 0.0;
+        var v: f64 = 0.0;
+        for i in n_e { mean += x[i] as f64; }
+        mean /= n_e as f64;
+        for i in n_e { v += (x[i] as f64 - mean) * (x[i] as f64 - mean); }
+        let sd = sqrt(v / n_e as f64 + 1e-5);
+        for i in n_e { o[i] = ((x[i] as f64 - mean) / sd * ln_w[i] as f64 + ln_b[i] as f64) as f32; }
+    }
+    fn linear(w: const f32[:], b: const f32[:], x: const f32[:], n_rows: i64, o: f32[>..]&) {
+        o.clear();
+        o.resize(n_rows * n_e, 0.0);
+        for r in n_rows {
+            for oo in n_e {
+                var acc: f64 = b[oo] as f64;
+                for i in n_e { acc += w[oo * n_e + i] as f64 * x[r * n_e + i] as f64; }
+                o[r * n_e + oo] = acc as f32;
+            }
+        }
+    }
+    fn attn_block(x1: const f32[:], n1: i64, x2: const f32[:], n2: i64, o: f32[>..]&) {
+        var nx1: f32[>..] = [];
+        nx1.resize(n1 * n_e, 0.0);
+        var nx2: f32[>..] = [];
+        nx2.resize(n2 * n_e, 0.0);
+        for r in n1 { layer_norm(x1[r * n_e..(r + 1) * n_e], nx1[r * n_e..(r + 1) * n_e]); }
+        for r in n2 { layer_norm(x2[r * n_e..(r + 1) * n_e], nx2[r * n_e..(r + 1) * n_e]); }
+        var q: f32[>..] = [];
+        var kk: f32[>..] = [];
+        var v: f32[>..] = [];
+        linear(wq, bq, nx1, n1, q);
+        linear(wk, bk, nx2, n2, kk);
+        linear(wv, bv, nx2, n2, v);
+        var ctxt: f32[>..] = [];
+        ctxt.resize(n1 * n_e, 0.0);
+        var sc: f64[>..] = [];
+        sc.resize(n2, 0.0);
+        for hd in n_head {
+            let off = hd * d_head;
+            for t in n1 {
+                var mx: f64 = -1e30;
+                for s2 in n2 {
+                    var acc: f64 = 0.0;
+                    for i in d_head { acc += q[t * n_e + off + i] as f64 * kk[s2 * n_e + off + i] as f64; }
+                    sc[s2] = acc / sqrt(d_head as f64);
+                    mx = max(mx, sc[s2]);
+                }
+                var sum: f64 = 0.0;
+                for s2 in n2 {
+                    sc[s2] = exp(sc[s2] - mx);
+                    sum += sc[s2];
+                }
+                for i in d_head {
+                    var acc: f64 = 0.0;
+                    for s2 in n2 { acc += sc[s2] * v[s2 * n_e + off + i] as f64; }
+                    ctxt[t * n_e + off + i] = (acc / sum) as f32;
+                }
+            }
+        }
+        linear(wo, bo, ctxt, n1, o);
+        for i in o.len { o[i] += x1[i]; }
+    }
+    let n_q = query.len / n_e;
+    var pre: f32[>..] = [];
+    attn_block(query, n_q, pse, pse.len / n_e, pre);
+    attn_block(pre, n_q, pre, n_q, out);
+}
+
 // A speaker clip (its bytes, any format decode_audio takes) into the voice: the talker's
-// conditioning rows (the speaker row, then the reference speech rows) and the flow's reference.
+// conditioning rows (the speaker row, then the reference speech rows; multilingual: the
+// speaker row, the perceiver's rows over the reference speech, the emotion row) and the
+// flow's reference.
 fn cbx_encode_speaker(k: NamedGen&, fa: bool, bytes: const u8[:]) -> bool {
     var pcm: f32[>..] = [];
     guard decode_audio(bytes, CBX_REF_SR, pcm) else { return false; }
+    let mtl = kt_has(k, "a.cenc.perceiver.pre_attention_query");
     // Turbo normalizes the whole clip's loudness first
-    let lufs = cbx_lufs(pcm, CBX_REF_SR);
+    let lufs = if mtl { -1.0 / 0.0 } else { cbx_lufs(pcm, CBX_REF_SR) };
     if lufs != -1.0 / 0.0 {
         let gain = pow(10.0 as f32, (-27.0 - lufs) / 20.0);
         if gain == gain && gain - gain == 0.0 && gain > 0.0 { for i in pcm.len { pcm[i] *= gain; } }
     }
     let gen_cap = 10 * CBX_REF_SR;
-    let t3_cap = 15 * CBX_REF_SR;
+    let t3_cap = (if mtl { 6 } else { 15 }) * CBX_REF_SR;
     // [0] the fbank of the flow-capped clip -> the x-vector
     var fb: f32[>..] = [];
     let n_fb = cbx_kaldi_fbank(pcm[..min(pcm.len, gen_cap)], 80, fb);
@@ -731,6 +825,16 @@ fn cbx_encode_speaker(k: NamedGen&, fa: bool, bytes: const u8[:]) -> bool {
     guard cbx_ve_row(k, ve_mel, n4, spk_row) else { return false; }
     cbx_spk_rows.clear();
     cbx_spk_rows.append(spk_row);
-    cbx_spk_rows.append(t3_rows);
+    if mtl {
+        let n_e = spk_row.len;
+        var p32: f32[>..] = [];
+        cbx_perceiver(k, t3_rows, n_e, p32);
+        cbx_spk_rows.append(p32);
+        // the emotion row, at the reference's exaggeration of 0.5
+        let emo = kokoro_read(k, "a.cenc.emotion_adv_fc.weight", n_e);
+        for i in n_e { cbx_spk_rows.push(emo[i] * 0.5); }
+    } else {
+        cbx_spk_rows.append(t3_rows);
+    }
     return true;
 }

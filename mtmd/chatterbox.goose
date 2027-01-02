@@ -638,7 +638,8 @@ fn cbx_gen_wav(k: NamedGen&, fa: bool, codes: const i32[:], ref_tokens: const i3
 }
 
 //
-// the pipeline (chatterbox_gen_audio_pipeline), Turbo's
+// the pipeline (chatterbox_gen_audio_pipeline): Turbo's, and the multilingual
+// one's learned positions and classifier-free guidance
 //
 
 var cbx_prompt: f32[>..] = [];       // the prompt's rows: the voice's conditioning, the text, the speech bos
@@ -659,6 +660,28 @@ var cbx_spk_rows: f32[>..] = [];
 var cbx_spk_tokens: i32[>..] = [];
 var cbx_spk_feat: f32[>..] = [];
 var cbx_spk_xvec: f32[>..] = [];
+// multilingual: its learned position tables, the unconditioned prompt and sequence, the
+// speech positions used, the conditioned logits of the step
+var cbx_mtl = false;
+var cbx_text_pos: f32[>..] = [];
+var cbx_speech_pos: f32[>..] = [];
+var cbx_uncond: f32[>..] = [];
+var cbx_seq_uncond = 0;
+var cbx_ar_idx = 0;
+var cbx_cond_logits: f32[>..] = [];
+let CBX_TEXT_START: i32 = 255;       // start_text_token and stop_text_token of the reference
+let CBX_TEXT_STOP: i32 = 0;
+
+// the guidance of the reference: cond + 0.5 * (cond - uncond), into logits (the uncond ones)
+fn cbx_cfg_apply(logits: f32[>..]&) {
+    for i in cbx_cond_logits.len { logits[i] = cbx_cond_logits[i] + 0.5 * (cbx_cond_logits[i] - logits[i]); }
+}
+
+// a row of a position table, added to r
+fn cbx_add_pos(r: f32[:], tab: const f32[:], idx: i64) {
+    let n = r.len;
+    for j in n { r[j] += tab[idx * n + j]; }
+}
 
 // a row of the talker's token embeddings (llama_model_get_tok_embd's)
 fn cbx_tok_row(m: model::Model&, t: i32, out: f32[>..]&) {
@@ -680,7 +703,8 @@ fn cbx_tok_row(m: model::Model&, t: i32, out: f32[>..]&) {
 
 // set_input: the voice's conditioning rows and reference, the text's token rows (tokenized
 // as they are: the converter baked its preprocessing in), the speech bos. false with llama.cpp's error.
-fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: const u8[:], voice: const u8[:], seed: u32, seq: i64 = 0) -> bool {
+fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: const u8[:], voice: const u8[:], seed: u32, seq: i64 = 0,
+                 lang: const u8[:] = "") -> bool {
     cbx_prompt.clear();
     cbx_codes.clear();
     cbx_pcm.clear();
@@ -691,8 +715,25 @@ fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: con
         write_stderr("mtmd_helper_gen_audio: fused speech tokens not found in vocab\n");
         return false;
     }
+    // multilingual: the learned position tables
+    cbx_mtl = cbx_has(k, "a.gen.t3.text_pos_emb");
+    if cbx_mtl {
+        cbx_text_pos = kokoro_read_any(k, "a.gen.t3.text_pos_emb");
+        cbx_speech_pos = kokoro_read_any(k, "a.gen.t3.speech_pos_emb");
+    }
     sampler::mt_seed(cbx_rng, sampler::rng_seed(seed));
+    if cbx_mtl {
+        // the unconditioned sequence lives half a sequence space away from the conditioned one
+        let n_seq_max = c.n_seq_max;
+        cbx_seq_uncond = n_seq_max / 2 + seq;
+        if !m.hp.classifier_free_guidance || seq >= n_seq_max / 2 {
+            write_stderr(str("mtmd_helper_gen_audio: multilingual chatterbox needs a backbone with classifier_free_guidance and a paired cfg sequence ",
+                             "(n_seq_max = ", n_seq_max, ", seq_id = ", seq, ")\n"));
+            return false;
+        }
+    }
     context::seq_rm(c, seq, 0, -1);
+    if cbx_mtl { context::seq_rm(c, cbx_seq_uncond, 0, -1); }
     // a voice's tensors, or the speaker clip's encoding
     let from_clip = voice.len == 0 && cbx_spk_rows.len > 0;
     guard voice.len > 0 || from_clip else {
@@ -714,15 +755,53 @@ fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: con
         cbx_ref_spk.append(kokoro_read_any(k, str("voice.", voice, ".ref_spk")));
         cbx_prompt.append(kokoro_read_any(k, str("voice.", voice)));
     }
+    // the text as it is (the converter baked its preprocessing in); the multilingual one after its language tag
+    var txt: u8[>..] = [];
+    if cbx_mtl && lang.len > 0 {
+        txt.push('[');
+        for ch in lang { txt.push(to_lower(ch)); }
+        txt.push(']');
+    }
+    txt.append(text);
     var toks: i32[>..] = [];
-    vocab::tokenize(text, false, true, toks);
+    vocab::tokenize(txt, false, true, toks);
     if toks.len < 1 {
         write_stderr("mtmd_helper_gen_audio: tokenization failed\n");
         return false;
     }
-    for t in toks { cbx_tok_row(m, t, cbx_prompt); }
+    let n_e = m.hp.n_embd as i64;
+    if cbx_mtl {
+        // only the multilingual prompt wraps the text in start and stop tokens
+        var wrapped: i32[>..] = [CBX_TEXT_START];
+        wrapped.append(toks);
+        wrapped.push(CBX_TEXT_STOP);
+        toks.clear();
+        toks.append(wrapped);
+        if toks.len > cbx_text_pos.len / n_e {
+            write_stderr(str("mtmd_helper_gen_audio: prompt too long (", toks.len, " tokens, max ", cbx_text_pos.len / n_e, ")\n"));
+            return false;
+        }
+    }
+    let text0 = cbx_prompt.len / n_e;
+    for t, i in toks {
+        cbx_tok_row(m, t, cbx_prompt);
+        if cbx_mtl { cbx_add_pos(cbx_prompt[(text0 + i) * n_e..(text0 + i + 1) * n_e], cbx_text_pos, i); }
+    }
+    // the speech bos opens the stream
     cbx_tok_row(m, vocab::special_bos_id, cbx_prompt);
-    cbx_n_prompt = cbx_prompt.len / (m.hp.n_embd as i64);
+    if cbx_mtl { cbx_add_pos(cbx_prompt[cbx_prompt.len - n_e..], cbx_speech_pos, 0); }
+    cbx_ar_idx = 1;
+    cbx_n_prompt = cbx_prompt.len / n_e;
+    cbx_uncond.clear();
+    if cbx_mtl {
+        // the unconditioned prompt: the text rows zero, with their learned positions
+        cbx_uncond.append(cbx_prompt);
+        for i in toks.len {
+            let r = cbx_uncond[(text0 + i) * n_e..(text0 + i + 1) * n_e];
+            for j in n_e { r[j] = 0.0; }
+            cbx_add_pos(r, cbx_text_pos, i);
+        }
+    }
     cbx_prompt_pos = 0;
     cbx_pos = 0;
     return true;
@@ -731,31 +810,59 @@ fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: con
 // step_prompt: the prompt's rows through the talker, n_batch at a time, positions from 0;
 // the last one's logits. The rows left.
 fn cbx_step_prompt(c: context::Context&, m: model::Model&, n_batch: i64, logits: f32[>..]&) -> i64 {
-    guard cbx_prompt_pos < cbx_n_prompt else { return 0; }
-    let n = min(n_batch, cbx_n_prompt - cbx_prompt_pos);
+    // the multilingual unconditioned prompt follows the conditioned one
+    let n_total = if cbx_mtl { 2 * cbx_n_prompt } else { cbx_n_prompt };
+    guard cbx_prompt_pos < n_total else { return 0; }
+    let uncond = cbx_prompt_pos >= cbx_n_prompt;
+    let p0 = if uncond { cbx_prompt_pos - cbx_n_prompt } else { cbx_prompt_pos };
+    let n = min(n_batch, cbx_n_prompt - p0);
+    let last = p0 + n == cbx_n_prompt;
     let n_e = m.hp.n_embd as i64;
     var pos: i64[>..] = [];
-    for i in n { pos.push(cbx_prompt_pos + i); }
-    context::decode_embd(c, m, cbx_prompt[cbx_prompt_pos * n_e..(cbx_prompt_pos + n) * n_e], pos, cbx_seq, logits, c.n_ubatch, true,
-                         [], cbx_prompt_pos + n == cbx_n_prompt);
+    for i in n { pos.push(p0 + i); }
+    let rows = if uncond { cbx_uncond[p0 * n_e..(p0 + n) * n_e] } else { cbx_prompt[p0 * n_e..(p0 + n) * n_e] };
+    context::decode_embd(c, m, rows, pos, if uncond { cbx_seq_uncond } else { cbx_seq }, logits, c.n_ubatch, true, [], last);
     cbx_prompt_pos += n;
-    if cbx_prompt_pos >= cbx_n_prompt {
+    if last && cbx_mtl {
+        if !uncond {
+            cbx_cond_logits.clear();
+            cbx_cond_logits.append(logits);
+        } else {
+            cbx_cfg_apply(logits);
+        }
+    }
+    if cbx_prompt_pos >= n_total {
         cbx_pos = cbx_n_prompt;
         cbx_prompt.clear();
+        cbx_uncond.clear();
         return 0;
     }
-    return cbx_n_prompt - cbx_prompt_pos;
+    return n_total - cbx_prompt_pos;
 }
 
 // step_gen: the token sampled; false at the end of speech (an end of generation, or 1000 codes).
 // A speech token's code kept, its row decoded for the next logits.
 fn cbx_step_gen(c: context::Context&, m: model::Model&, sampled: i32, logits: f32[>..]&) -> bool {
-    if vocab::is_eog(sampled) || cbx_codes.len >= CBX_MAX_NEW_TOKENS { return false; }
+    let n_e = m.hp.n_embd as i64;
+    // the multilingual speech positions end the stream too
+    if vocab::is_eog(sampled) || cbx_codes.len >= CBX_MAX_NEW_TOKENS || (cbx_mtl && cbx_ar_idx >= cbx_speech_pos.len / n_e) { return false; }
     if sampled >= cbx_speech_base && sampled - cbx_speech_base < 6561 { cbx_codes.push(sampled - cbx_speech_base); }
     var e: f32[>..] = [];
     cbx_tok_row(m, sampled, e);
+    if cbx_mtl {
+        // the token's row and its learned speech position
+        cbx_add_pos(e, cbx_speech_pos, cbx_ar_idx);
+        cbx_ar_idx++;
+    }
     var pos: i64[>..] = [cbx_pos];
     context::decode_embd(c, m, e, pos, cbx_seq, logits, c.n_ubatch, true);
+    if cbx_mtl {
+        // the guidance: the token feeds both sequences
+        cbx_cond_logits.clear();
+        cbx_cond_logits.append(logits);
+        context::decode_embd(c, m, e, pos, cbx_seq_uncond, logits, c.n_ubatch, true);
+        cbx_cfg_apply(logits);
+    }
     cbx_pos++;
     return true;
 }
@@ -763,7 +870,7 @@ fn cbx_step_gen(c: context::Context&, m: model::Model&, sampled: i32, logits: f3
 // flush_gen_wav: Turbo's silence tail of 3 tokens, then one GEN_WAV over the utterance.
 fn cbx_flush(k: NamedGen&, fa: bool) -> bool {
     guard cbx_codes.len > 0 else { return true; }
-    for _ in 3 { cbx_codes.push(4299); }
+    if !cbx_mtl { for _ in 3 { cbx_codes.push(4299); } }
     if !cbx_gen_wav(k, fa, cbx_codes, cbx_ref_tokens, cbx_ref_feat, cbx_ref_spk, cbx_rng, cbx_pcm) {
         write_stderr("mtmd_helper_gen_audio: gen_wav decode failed\n");
         return false;

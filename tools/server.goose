@@ -9440,7 +9440,7 @@ fn route_tts(oai: bool) {
                 write_stderr("mtmd_helper_gen_audio: speaker reference encoding failed\n");
                 fail(ErrorKind.Server, "failed to process TTS prompt");
             }
-            if !mtmd::cbx_set_input(tts_gen, c, m, prompt, if ref_data.len > 0 { "" } else { voice }, seed, s) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            if !mtmd::cbx_set_input(tts_gen, c, m, prompt, if ref_data.len > 0 { "" } else { voice }, seed, s, lang) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
             var logits: f32[>..] = [];
             while mtmd::cbx_step_prompt(c, m, n_batch, logits) > 0 {}
             var tch = sampler::Chain { .. };
@@ -10361,6 +10361,12 @@ fn load_target(resume: bool) {
     lora_global.append(arg::params.lora_scales);
     lora_disk.append(lora_global);
     c.pooling = context::resolve_pooling(arg::params.pooling_type, m.hp);
+    // a guided model: each slot's sequence has its unconditioned pair, in one unified cache (common_init_from_params)
+    if m.hp.classifier_free_guidance {
+        unified_kv = true;
+        c.unified = true;
+        c.n_seq_max = n_slots * 2;
+    }
     context::init(c, m, n_ctx_fit);
     {
         // the capping itself is n_ctx_slot's; here it is reported

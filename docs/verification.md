@@ -50,7 +50,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca, Chatterbox Turbo (a speaker file too), Pocket TTS and Phonon, Reverb-TTS (their voices); not the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca, Chatterbox Turbo and Multilingual V3 (a speaker file too), Pocket TTS and Phonon, Reverb-TTS (their voices); not the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -3280,7 +3280,28 @@ rows, matcha's log-mel at 24 kHz (the flow's reference mel) and the voice
 encoder's LSTM over the clip with its silences trimmed (the speaker
 embedding); spk.wav (4 s), a clip of 13 s and `test-2.mp3`, on the CPU,
 and spk.wav and the mp3 on Vulkan: the same WAV, and a voice with a file
-fails as llama-tts fails. Not yet: the multilingual variant.
+fails as llama-tts fails.
+
+Chatterbox Multilingual V3 (ggml-org's chatterbox-GGUF; its talker a
+llama with `classifier_free_guidance`): the context's sequences doubled in
+a unified cache, as `common_init_from_params` does for a guided model; the
+text after its language tag (`[es]`, lowered) between the start and stop
+tokens, each row with its learned text position, the speech bos with the
+first speech one; the unconditioned prompt (the text rows zero, their
+positions kept) on the paired sequence, and at each step the token's row
+with its speech position fed to both, the logits mixed as `cond + 0.5 *
+(cond - uncond)`; the stream ends at an end of generation or past the
+speech positions, no silence tail; S3Gen's classic solver (10 Euler
+steps on the cosine schedule with a guidance of 0.7). A speaker file: no
+loudness normalization, the talker's clip capped at 6 s, its speech rows
+with their learned positions through the perceiver (cross then self
+attention of its query), then the emotion row at 0.5. With `cmp.sh` on
+the CPU: two seeds, Spanish, `--tts-lang FR`, no language, `--temp 0`,
+`-t 4`, `-n 20`, `--tts-voice DEFAULT`, a text of 188 frames, spk.wav,
+the mp3 with French, the clip of 13 s and a file with a voice (the
+error): the same WAV bytes, stdout and exit status; on Vulkan the
+default voice, Spanish, spk.wav and `--no-mmproj-offload`: the same; and
+Turbo's cases again: the same.
 
 Pocket TTS and Phonon, built on it (`mtmd/pockettts.goose`; the backbone
 a pockettts text model): a voice's rows (`voice.<name>`, the bos before
@@ -4571,6 +4592,19 @@ as llama-server's). A speaker reference with its transcript (spk.wav and
 the mp3 in base64, spk.wav as a form's file), one without it and one
 with a voice (the errors) and a request after them, on the CPU and on
 Vulkan: the same.
+Chatterbox Multilingual V3, 17 requests on the CPU (the context's
+sequences doubled for its guidance, the unconditioned one of slot s at
+`n_seq_max / 2 + s`): seeds, Spanish, `FR`, no language, `temperature` 0,
+the voice `default` and an unknown one, `n_predict` 20, PCM, a stream,
+`/v1/audio/speech`, an empty `input`, `/completion`, a speaker reference
+in base64 and as a form's file, and a request after them: the same status,
+headers and bytes; `/props` but `ui`, `media_marker` and `build_info`. On
+Vulkan the same 17 with `-c 104448`: the same. Without `-c`, llama-server
+fits the context to the device with the mmproj's worst-case memory
+(`mtmd_get_memory_usage`, 1700 MiB here) added to the target, which the
+port does not yet: it fits 117760 cells where llama-server fits 104448,
+and on this machine's iGPU the longest request then runs out of device
+memory (`ErrorOutOfDeviceMemory`). On the CPU the target does not apply.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,
