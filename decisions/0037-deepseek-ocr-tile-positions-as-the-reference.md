@@ -54,3 +54,7 @@ alone, unchanged). The text improves: on the 2875x1500 diagram it reads
 "Column-major" and "Row-major", where llama.cpp as it is gives only the
 `ne..` labels. On 300x1200 it reads the subtitle and "Eagle Has Landed"
 whole.
+
+## Reported
+
+Reported upstream on 2027-01-02 with the fix above: ggml-org/llama.cpp#36613.
