@@ -140,7 +140,7 @@ var clip = mtmd::Clip { .. };
 // the mmproj's speech generator (mtmd_cap.audio_gen), for /tts and /v1/audio/speech: Kokoro's or
 // Soprano's alone (no encoder), or LFM3-Audio's beside its encoders; tts_chat: the model chats too
 // (mtmd_cap.chat), which a TTS model without a chat template does not
-enum TtsKind { None, Kokoro, Soprano, Lfm3, Qwen3, TinyVoca, Chatterbox, Pocket }
+enum TtsKind { None, Kokoro, Soprano, Lfm3, Qwen3, TinyVoca, Chatterbox, Pocket, Reverb }
 var tts_audio_in = false;    // Chatterbox: its speaker encoder, an audio input llama-server reports (not ported: refused)
 var tts_kind = TtsKind.None;
 var tts_gen = mtmd::NamedGen { .. };
@@ -9153,7 +9153,7 @@ fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> b
         write_stderr("mtmd_helper_gen_audio: speed must be > 0 and loudness < 0 LUFS (0 = model default)\n");
         return false;
     }
-    if speed != 1.0 && tts_kind != TtsKind.Kokoro && tts_kind != TtsKind.TinyVoca {
+    if speed != 1.0 && tts_kind != TtsKind.Kokoro && tts_kind != TtsKind.TinyVoca && tts_kind != TtsKind.Reverb {
         write_stderr("mtmd_helper_gen_audio: the model does not support speed\n");
         return false;
     }
@@ -9169,7 +9169,7 @@ fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> b
         write_stderr("mtmd_helper_gen_audio: the model does not support cfg_scale\n");
         return false;
     }
-    if flow_steps != 0 {
+    if flow_steps != 0 && tts_kind != TtsKind.Reverb {
         write_stderr("mtmd_helper_gen_audio: the model does not support flow_steps\n");
         return false;
     }
@@ -9179,7 +9179,7 @@ fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> b
 // The generator's predefined voices (mtmd_gen_audio_get_info's n_voices, mtmd_gen_audio_voice_name,
 // mtmd_gen_audio_get_voice): Kokoro's tensors, LFM3-Audio's two named in its prompt; Soprano has none
 fn tts_n_voices() -> i64 {
-    return match tts_kind { Kokoro, TinyVoca, Chatterbox, Pocket => mtmd::kokoro_n_voices(), Lfm3 => 2, _ => 0 };
+    return match tts_kind { Kokoro, TinyVoca, Chatterbox, Pocket, Reverb => mtmd::kokoro_n_voices(), Lfm3 => 2, _ => 0 };
 }
 fn tts_voice_name(i: i64) -> const u8[:] {
     return if tts_kind == TtsKind.Lfm3 { mtmd::gen_voice_name(tts_lfm3, i) } else { mtmd::kokoro_voice_name(tts_gen, i) };
@@ -9363,7 +9363,7 @@ fn route_tts(oai: bool) {
     }
     if ref_data.len > 0 {
         if voice_ref { fail(ErrorKind.InvalidRequest, "\"voice\" and \"speaker_ref\" cannot be used together"); }
-        if tts_kind != TtsKind.Chatterbox && ((tts_kind != TtsKind.Lfm3 && tts_kind != TtsKind.Qwen3) || !mtmd::has_audio) { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
+        if tts_kind != TtsKind.Chatterbox && tts_kind != TtsKind.Reverb && ((tts_kind != TtsKind.Lfm3 && tts_kind != TtsKind.Qwen3) || !mtmd::has_audio) { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
         var samples: f32[>..] = [];
         if !mtmd::decode_audio(ref_data, 16000, samples) { fail(ErrorKind.InvalidRequest, "failed to decode \"speaker_ref\""); }
     } else if !voice_ref && n_voices > 0 {
@@ -9484,6 +9484,28 @@ fn route_tts(oai: bool) {
             mtmd::pkt_flush(tts_gen, fa);
             pcm.append(mtmd::pkt_pcm);
             rate = mtmd::PKT_SAMPLE_RATE;
+        },
+        Reverb => {
+            // the passes over each piece's frames on slot s's sequence, then the codec;
+            // the backbone's token is sampled once and not used
+            if ref_data.len > 0 {
+                // a clip needs its transcript; its encoder (the codec's and HuBERT) is not ported
+                if str(jdoc::get_str(body, "speaker_ref_text", "")).len == 0 {
+                    write_stderr("mtmd_helper_gen_audio: reverb needs the transcript of the speaker clip (--tts-speaker-text)\n");
+                    fail(ErrorKind.Server, "failed to process TTS prompt");
+                }
+                fail(ErrorKind.NotSupported, "\"speaker_ref\" with this model: not ported yet");
+            }
+            if !mtmd::rvb_set_input(tts_gen, c, m, prompt, voice, lang, seed, speed, s, flow_steps) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            var logits: f32[>..] = [];
+            while mtmd::rvb_step_prompt(tts_gen, c, m, logits) > 0 {}
+            var tch = sampler::Chain { .. };
+            sampler::init(tch, sp);
+            var cands: sampler::Cand[>..] = [];
+            let tok = sampler::sample(tch, cands, logits);
+            mtmd::rvb_decode_audio(tts_gen);
+            pcm.append(mtmd::rvb_pcm);
+            rate = mtmd::RVB_SAMPLE_RATE;
         },
         Qwen3 => {
             // the talker's token is the frame's first code, on slot s's sequence
@@ -9869,7 +9891,7 @@ fn unload_target() {
         mm = false;
     }
     match tts_kind {
-        Kokoro, Soprano, Chatterbox, Pocket => { mtmd::kokoro_free(tts_gen); },
+        Kokoro, Soprano, Chatterbox, Pocket, Reverb => { mtmd::kokoro_free(tts_gen); },
         TinyVoca => {
             mtmd::kokoro_free(tts_gen);
             model::free(tts_tv_pro);
@@ -10374,12 +10396,12 @@ fn load_target(resume: bool) {
     tts_chat = true;
     if mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path) &&
        (mtmd::is_kokoro(mmproj_path) || mtmd::is_soprano(mmproj_path) || mtmd::is_tiny_voca(mmproj_path) || mtmd::is_chatterbox(mmproj_path) ||
-        mtmd::is_pockettts(mmproj_path)) {
+        mtmd::is_pockettts(mmproj_path) || mtmd::is_reverb(mmproj_path)) {
         // a speech generator and no encoder (mtmd_init_from_file); the model's "tts" template and dictionaries
         tts_kind = if mtmd::is_kokoro(mmproj_path) { TtsKind.Kokoro } else if mtmd::is_soprano(mmproj_path) { TtsKind.Soprano }
                    else if mtmd::is_chatterbox(mmproj_path) { TtsKind.Chatterbox } else if mtmd::is_pockettts(mmproj_path) { TtsKind.Pocket }
-                   else { TtsKind.TinyVoca };
-        if tts_kind == TtsKind.Chatterbox {
+                   else if mtmd::is_reverb(mmproj_path) { TtsKind.Reverb } else { TtsKind.TinyVoca };
+        if tts_kind == TtsKind.Chatterbox || tts_kind == TtsKind.Reverb {
             // its speaker encoder is the mmproj's audio input (llama-server's warning; not ported)
             write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
             tts_audio_in = true;

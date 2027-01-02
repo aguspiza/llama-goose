@@ -17,6 +17,7 @@ import .tinyvoca;
 import .chatterbox;
 import .chatterbox_ref;
 import .pockettts;
+import .reverb;
 namespace mtmd;
 
 // mtmd_default_marker

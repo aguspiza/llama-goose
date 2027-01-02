@@ -1068,6 +1068,9 @@ struct Inputs {
     ple_token0: ggml::Tensor = ggml::NONE,   // gemma4 with embeddings: the padding token (id 0), whose
                                              // per-layer row every row reads ([TAG_GEMMA4_IMG_PADDING])
     embd: ggml::Tensor,          // embeddings in place of tokens: [n_embd, n_tokens] (an image's)
+    mixed_tokens: ggml::Tensor = ggml::NONE,  // a mixed ubatch: its token rows' ids, their rows, all the rows given
+    mixed_slots: ggml::Tensor = ggml::NONE,
+    mixed_embd: ggml::Tensor = ggml::NONE,
     pos: ggml::Tensor,
     out_ids: ggml::Tensor,
     kv_idxs: ggml::Tensor,
@@ -1187,6 +1190,7 @@ struct Build {
     kp_n_group: i64 = 0,         // qwen4exp: tokens per list of QSA's cells, 0 for the mask
     s0: i64 = 0,
     embd_in: bool = false,       // embeddings in place of tokens: inp_embd's branch
+    n_mix: i64 = -1,             // a mixed ubatch (tokens among embeddings): its token rows; -1 not mixed
     no_cache: bool = false,      // no memory: the attention reads the batch's own keys and values
     tok_scale: f32 = 1.0,        // the token rows' scale (inp_embd)
     t_inp_embd: ggml::Tensor = ggml::NONE,   // the input's rows before any scale (res->t_inp_embd)
@@ -2274,7 +2278,7 @@ fn encode_embd(c: Context&, m: model::Model&, embd: const f32[:], n_tokens: i64)
 // of a ubatch and computes one (ggml_build_forward_select), so that it and
 // its buffer are llama.cpp's whatever the batch holds: the token rows, the
 // embeddings given (b.embd_in), and the mixed one, token rows set among
-// given embeddings, which nothing sends yet. A model whose input is wider
+// given embeddings (b.n_mix of them). A model whose input is wider
 // than n_embd (qwen3vl's deepstack features) has its token rows padded, and
 // gets the first n_embd of each row. tok_scale scales the token rows only.
 fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
@@ -2286,10 +2290,13 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     let has_mixed = hp.arch != model::Arch.Limite && hp.arch != model::Arch.Cogvlm && hp.arch != model::Arch.Inkling2;      // llm_arch_supports_mixed_batch
     b.inp.embd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd_inp, n_tokens);
     ggml::set_input(b.inp.embd);
+    // llm_graph_n_tok_rows: all of them unless the ubatch is mixed
+    let n_tok_rows = if b.n_mix >= 0 { b.n_mix } else { n_tokens };
     var mixed_tokens = ggml::NONE;
     if has_mixed {
-        mixed_tokens = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_tokens);
+        mixed_tokens = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, n_tok_rows);
         ggml::set_input(mixed_tokens);
+        b.inp.mixed_tokens = mixed_tokens;
     }
     // the GET_ROWS first in the graph
     let embd0 = ggml::get_rows(ctx, m.tok_embd, b.inp.tokens);
@@ -2317,15 +2324,18 @@ fn inp_embd(b: Build&, m: model::Model&, tok_scale: f32 = 1.0) -> ggml::Tensor {
     inps.push(build_tok(embd0, b.inp.tokens));
     inps.push(b.inp.embd);
     if has_mixed {
-        let slots = ggml::new_tensor_1d(ctx, ggml::TYPE_I64, n_tokens);
+        let slots = ggml::new_tensor_1d(ctx, ggml::TYPE_I64, n_tok_rows);
         ggml::set_input(slots);
         let membd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd_inp, n_tokens);
         ggml::set_input(membd);
+        b.inp.mixed_slots = slots;
+        b.inp.mixed_embd = membd;
         // set_rows writes into its destination: a copy of the input
         let tok = build_tok(embd2, mixed_tokens);
         inps.push(ggml::set_rows(ctx, ggml::dup(ctx, membd), tok, slots));
     }
-    var cur = ggml::build_forward_select(b.gf, inps, if b.embd_in { 1 } else { 0 });
+    guard b.n_mix < 0 || has_mixed else { abort("mixed token/embd ubatch is not supported here"); }
+    var cur = ggml::build_forward_select(b.gf, inps, if b.n_mix >= 0 { 2 } else if b.embd_in { 1 } else { 0 });
     if n_embd_inp != n_embd { cur = ggml::view_2d(ctx, cur, n_embd, n_tokens, ggml::nb(cur, 1), 0); }
     b.t_inp_embd = cur;
     // granite's scale (f_embedding_scale); a deepstack model's scales the token rows only
@@ -12668,11 +12678,50 @@ fn decode_embd(c: Context&, m: model::Model&, embd: const f32[:], pos: const i64
     c.n_past = seq_pos_max(0) + 1;
 }
 
+// Runs tokens and embeddings in one batch (llama_decode of a llama_batch_ext
+// holding both): row i is tokens[i], or embd's i-th row of n_embd when
+// is_embd[i] (embd has a row for every token, the token rows' unread), at
+// positions pos, in sequence s, in one ubatch. A ubatch of both kinds is
+// mixed (inp_embd's third way in), one of a kind goes the usual way. With
+// c.embeddings every row is output: marked says the caller marked them,
+// else llama.cpp's warning that it overrides the marks. Writes the last
+// row's logits to logits.
+fn decode_mixed(c: Context&, m: model::Model&, tokens: const i32[:], embd: const f32[:], is_embd: const bool[:], pos: const i64[:],
+                s: i64, logits: f32[>..]&, causal: bool = true, marked: bool = false) {
+    let n = pos.len;
+    let n_embd = model::n_embd_inp(m.hp);
+    guard n > 0 && n <= c.n_ubatch && tokens.len == n && is_embd.len == n && embd.len == n * n_embd else {
+        abort("decode: a batch of tokens and embeddings must fit in one ubatch, a token and a row for each");
+    }
+    var seqs: u64[>..] = [];
+    for _ in n { seqs.push(1 << s); }
+    if c.embeddings && !marked {
+        write_stderr("init: embeddings required but some input tokens were not marked as outputs -> overriding\n");
+    }
+    var outs: i32[>..] = [];
+    if c.embeddings { for j in n { outs.push(j as i32); } } else { outs.push((n - 1) as i32); }
+    var n_rows = 0;
+    for e in is_embd { if e { n_rows++; } }
+    var row: f32[>..] = [];
+    if n_rows == n {
+        decode_ubatch(c, m, [], pos, seqs, outs, row, embd, causal);
+    } else if n_rows == 0 {
+        decode_ubatch(c, m, tokens, pos, seqs, outs, row, [], causal);
+    } else {
+        decode_ubatch(c, m, tokens, pos, seqs, outs, row, embd, causal, [], is_embd);
+    }
+    let n_vocab = row.len / outs.len;
+    logits.clear();
+    logits.append(row[(outs.len - 1) * n_vocab..]);
+    c.n_past = seq_pos_max(0) + 1;
+}
+
 // What the graph of a ubatch depends on.
 struct Shape { n_tokens: i64, n_outputs: i64, n_kv: i64, n_kv_swa: i64, n_slices: i64, n_rows: i64, n_rows_swa: i64, n_enc: i64,
                n_stream: i64, s0: i64,  // the ubatch's streams, a slice each, and the first
                n_slice_outputs: i64,    // gemma4 prunes: the most outputs of a slice
                embd: bool,              // embeddings in place of tokens
+               n_mix: i64 = -1,         // a mixed ubatch: its token rows (llm_graph_n_tok_rows); -1 not mixed
                pooled: bool = false,    // a row per sequence (pools)
                n_rank: i64 = 0,         // rank pooling: the ubatch's sequences, a row each
                rs_z: i64 = -1,          // the recurrent state slot set to zero, -1 none (build_rs)
@@ -12836,6 +12885,10 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
     if sh.embd {
         guard m.per_layer_tok_embd.p == 0 || m.hp.arch == model::Arch.Gemma4 else { abort("decode: embeddings input of a model with per-layer embeddings is not ported yet"); }
         b.embd_in = true;
+    }
+    if sh.n_mix >= 0 {
+        guard m.per_layer_tok_embd.p == 0 else { abort("decode: a mixed ubatch into a model with per-layer embeddings is not ported yet"); }
+        b.n_mix = sh.n_mix;
     }
     ggml::set_input(b.inp.tokens);
     ggml::set_input(b.inp.pos);
@@ -13096,11 +13149,11 @@ fn set_mask(t: ggml::Tensor, vals: const f32[:]) {
 // (t, its row, its column, 0); without, a token at p is at [p, p, p, 0].
 fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
                  outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal_in: bool = true,
-                 planes: const i64[:] = []) {
+                 planes: const i64[:] = [], mixed: const bool[:] = []) {
     // cparams.causal_attn: the model's, unless the context's attention type says otherwise
     let causal = causal_in && (if c.attention_type < 0 { m.hp.causal_attn } else { c.attention_type == 0 });
     if model::no_memory(m) {
-        guard embd.len == 0 || m.hp.arch == model::Arch.TinyVoca else { abort("decode: embeddings into a model without memory: not ported yet"); }
+        guard (embd.len == 0 || m.hp.arch == model::Arch.TinyVoca) && mixed.len == 0 else { abort("decode: embeddings into a model without memory: not ported yet"); }
         decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits, causal && m.hp.arch == model::Arch.TinyVoca, embd);
         return;
     }
@@ -13147,7 +13200,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             // each cell's token (ext.tok), the PLE token standing in for an embedding
             // (LLAMA_TOKEN_NULL without PLE)
             for idx, i in cells {
-                cell_tok[caches[k].lo + idx] = if tokens.len > 0 { tokens[a + i] } else if m.hp.ple_n_heads > 0 { ple_embd_token(m) } else { -1 };
+                cell_tok[caches[k].lo + idx] = if tokens.len > 0 && !(mixed.len > 0 && mixed[a + i]) { tokens[a + i] } else if m.hp.ple_n_heads > 0 { ple_embd_token(m) } else { -1 };
                 cell_x[caches[k].lo + idx] = if is_2d { qx[a + i] } else { 0 };
                 cell_y[caches[k].lo + idx] = if is_2d { qy[a + i] } else { 0 };
             }
@@ -13216,6 +13269,12 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         rs_head = rec::head;
         rs_in_place = rec::in_place(n_seqs);
     }
+    // a mixed ubatch: its token rows
+    var n_mix = -1;
+    if mixed.len > 0 {
+        n_mix = 0;
+        for is_embd in mixed { if !is_embd { n_mix++; } }
+    }
     var sh = Shape {
         n_tokens: n_tokens,
         n_outputs: n_outputs,
@@ -13228,7 +13287,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         n_stream: n_ub_streams,
         s0: s0,
         n_slice_outputs: 0,
-        embd: embd.len > 0,
+        embd: embd.len > 0 && mixed.len == 0,
+        n_mix: n_mix,
         pooled: pools(c),
         n_rank: if pools(c) && c.pooling == Pooling.Rank { popcount(seqs_all(seqs)) } else { 0 },
         rs_z: rs_z,
@@ -13270,7 +13330,21 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
             for t in n_tokens { pos32.push(if j < 3 { pos[t] as i32 } else { 0 }); }
         }
     }
-    if sh.embd {
+    if sh.n_mix >= 0 {
+        // llm_graph_input_embd::set_input of a mixed ubatch: the token rows' ids and places, every row given
+        var ids: i32[>..] = [];
+        var places: i64[>..] = [];
+        for is_embd, i in mixed {
+            if !is_embd {
+                ids.push(tokens[i]);
+                places.push(i);
+            }
+        }
+        if ggml::allocated(b.inp.tokens) { ggml::backend_set_i32(b.inp.tokens, tokens); }
+        ggml::backend_set_i32(b.inp.mixed_tokens, ids);
+        ggml::backend_set_i64(b.inp.mixed_slots, places);
+        ggml::backend_set_f32(b.inp.mixed_embd, embd);
+    } else if sh.embd {
         ggml::backend_set_f32(b.inp.embd, embd);
         if b.inp.ple_token0.p != 0 {
             let padding: i32[..1] = [0];
@@ -13286,6 +13360,7 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
         // the token rows scaled, the embeddings given not
         var scales: f32[>..] = [];
         scales.resize(n_tokens, if sh.embd { 1.0 } else { b.tok_scale });
+        for is_embd, i in mixed { if is_embd { scales[i] = 1.0; } }
         ggml::backend_set_f32(b.inp.scale_rows, scales);
     }
     if ggml::allocated(b.inp.pos) { ggml::backend_set_i32(b.inp.pos, pos32); }   // bloom reads no positions

@@ -459,6 +459,76 @@ fn speak_pockettts(c: context::Context&, m: model::Model&, n_threads: i32, n_bat
     write_stderr(str("wrote ", p.out_file, "\n"));
 }
 
+// Reverb-TTS (reverb_gen_audio_pipeline): the text's pieces, each filled by the
+// backbone in passes over its frames after the prompt and the voice's frames;
+// the codes through the codec. Nothing is generated frame by frame.
+fn speak_reverb(c: context::Context&, m: model::Model&, n_threads: i32, ch: sampler::Chain&, sp: sampler::Params&) {
+    let p = arg::params;
+    var k = mtmd::NamedGen { .. };
+    mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu, false);
+    // stage 0: a speaker clip needs its transcript, and its codec encoder and HuBERT, not ported
+    if p.tts_speaker_file.len > 0 {
+        var bytes: u8[>..] = [];
+        if !read_file(p.tts_speaker_file, bytes) || !mtmd::is_audio_file(bytes) { fail(str("failed to load speaker file ", p.tts_speaker_file)); }
+        if p.tts_voice.len > 0 { fail("--tts-voice and --tts-speaker-file cannot be used together"); }
+        if p.tts_speaker_text.len == 0 {
+            write_stderr("mtmd_helper_gen_audio: reverb needs the transcript of the speaker clip (--tts-speaker-text)\n");
+            fail("set_input failed");
+        }
+        fail("--tts-speaker-file: not ported yet");
+    }
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    // a model with predefined voices needs one, the first by default
+    if voice.len == 0 {
+        voice.append(mtmd::kokoro_voice_name(k, 0));
+        write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+    }
+    if !mtmd::kokoro_has_voice(voice) {
+        write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+        var i = 0;
+        while mtmd::kokoro_voice_name(k, i).len > 0 {
+            write_stdout(str(" ", mtmd::kokoro_voice_name(k, i)));
+            i++;
+        }
+        write_stdout("\n");
+        exit(1);
+    }
+    let prompt = tts_prompt_of(m, voice);
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
+    if !mtmd::rvb_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.tts_lang, sp.seed, 1.0) { fail("set_input failed"); }
+
+    // stage 1: every pass, as the prompt's steps
+    let t_prompt_start_us = ggml::time_us();
+    var logits: f32[>..] = [];
+    while mtmd::rvb_step_prompt(k, c, m, logits) > 0 {}
+    var cands: sampler::Cand[>..] = [];
+    // the token sampled is not used; step_gen stops at once
+    let tok = sampler::sample(ch, cands, logits);
+    let t_gen_start_us = ggml::time_us();
+    let t_gen_s = (ggml::time_us() - t_gen_start_us) as f64 / 1e6;
+
+    let t_wav_start_us = ggml::time_us();
+    mtmd::rvb_decode_audio(k);
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, mtmd::rvb_pcm, mtmd::RVB_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::RVB_SAMPLE_RATE;
+    write_stderr(str("generated 0 frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
+    let audio_s = mtmd::rvb_pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
 // %.2f
 fn f2(x: f64) -> u8[>..] {
     var out: u8[>..] = [];
@@ -557,7 +627,8 @@ fn main() {
     let p = arg::params;
     if p.prompt.len == 0 { fail("no prompt provided, use -p \"text\""); }
     if p.mmproj_path.len == 0 { fail("no mmproj provided, use --mmproj"); }
-    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) && !mtmd::is_chatterbox(p.mmproj_path) && !mtmd::is_pockettts(p.mmproj_path) {
+    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) && !mtmd::is_chatterbox(p.mmproj_path) && !mtmd::is_pockettts(p.mmproj_path) &&
+       !mtmd::is_reverb(p.mmproj_path) {
         fail("--tts-speaker-file: not ported yet");
     }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
@@ -621,6 +692,10 @@ fn main() {
     }
     if mtmd::is_pockettts(p.mmproj_path) {
         speak_pockettts(c, m, n_threads, n_batch, ch, sp);
+        return;
+    }
+    if mtmd::is_reverb(p.mmproj_path) {
+        speak_reverb(c, m, n_threads, ch, sp);
         return;
     }
     var g = mtmd::GenAudio { .. };

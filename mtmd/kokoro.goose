@@ -101,8 +101,8 @@ fn kokoro_load(k: NamedGen&, path: const u8[:], n_threads: i32, use_gpu: bool, v
         ggml::tensor_name(t, name);
         let d = ggml::dup_tensor(k.ctx, t);
         ggml::set_name(d, name);
-        // (chatterbox's voice.<name>.ref_* tensors are a voice's reference, not voices)
-        if starts_with(name, "voice.") && find(name, ".ref_") < 0 {
+        // (chatterbox's voice.<name>.ref_* and reverb's voice.<name>.text tensors are a voice's parts, not voices)
+        if starts_with(name, "voice.") && find(name[6..], ".") < 0 {
             names.append(name[6..]);
             ends.push(names.len);
         }

@@ -67,7 +67,6 @@ src/models/wavtokenizer-dec.cpp      not ported yet
 # vision and audio encoders not ported yet
 tools/mtmd/models/fish-rt-a.cpp         not ported yet
 tools/mtmd/models/hy-v4.cpp             not ported yet
-tools/mtmd/models/reverb.cpp            not ported yet
 tools/mtmd/models/cogvlm.cpp         not ported yet
 tools/mtmd/models/deepseek4v.cpp     not ported yet
 tools/mtmd/models/deepseekocr2.cpp   not ported yet
@@ -99,7 +98,6 @@ tools/mtmd/models/nemotron-v2-vl.cpp not ported yet
 tools/mtmd/models/parakeet.cpp       not ported yet
 tools/mtmd/models/pockettts-spkenc.cpp not ported yet
 tools/mtmd/models/sensenova-u1.cpp   not ported yet
-tools/mtmd/models/snake-vae.cpp      not ported yet
 tools/mtmd/models/step3vl.cpp        not ported yet
 tools/mtmd/models/vibevoice-asr.cpp  not ported yet
 tools/mtmd/models/voxcpm2-gen.cpp    not ported yet

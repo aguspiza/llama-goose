@@ -50,7 +50,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca, Chatterbox Turbo (a speaker file too), Pocket TTS and Phonon (their voices); not the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca, Chatterbox Turbo (a speaker file too), Pocket TTS and Phonon, Reverb-TTS (their voices); not the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -3316,6 +3316,41 @@ backbone of 1024): the first voice by default, `vera`, `giovanni`,
 the CPU, five of them on Vulkan too. Not yet: a speaker file through its
 voice encoder (kyutai/pocket-tts's, gated).
 
+Reverb-TTS (`mtmd/reverb.goose`; the backbone a non-causal qwen3, its
+mmproj reverb_gen): a voice's frames (`voice.<name>`, 165 rows for the
+default), its transcript (`.text`) and speaking time (`.speech`); the text
+cleaned (no brackets, single spaces) and cut at sentence ends into pieces
+of about 375 frames when it needs more than 750, each piece's frames
+estimated from its weight by unicode category at the voice's pace; a piece
+is its prompt (the language and the text between the special tokens, then
+the voice's frames) decoded as one mixed batch, then 8 passes over its
+frames (their codes through the code tables into rows after the prompt,
+the hidden states through the heads, a log-softmax over 1025): the most
+confident codes of codebooks 0-1 committed with gumbel noise from the
+piece's `std::mt19937` (`seed + piece`), a quarter of the new ones'
+count of the doubted ones masked again; two more passes for codebooks 2-3
+and 4-7 (the second with a guidance of 0.5 against the first); the codes
+through the RVQ and the snake VAE (`snake-vae.cpp`, the odd strides
+cropped one less) in tiles of 64 frames with 16 of context, 0.2 s cut at
+the end and the silences trimmed. Reverb-TTS fp16 (software-mansion's,
+converted with llama.cpp's `convert_hf_to_gguf.py`) with `cmp.sh` on the
+CPU: two seeds, `en_female_narrator`, `EN_MALE_ANGRY`, a Spanish voice
+with `--tts-lang es`, `--tts-lang spanish`, an unknown language (the
+warning), a short text (under 50 frames), one with brackets and newlines,
+`-t 4`, an unknown voice, an empty text, `-ub 128` (the prompt does not
+fit: the error) and a text of 41 s (more than 750 frames: cut in pieces): the same WAV bytes,
+stdout and exit status; on Vulkan two voices, the short text,
+`--no-mmproj-offload` and `-ngl 0`: the same. The time is about llama-tts's
+(three alternated runs each, within the machine's noise).
+Not yet: a speaker clip (its codec encoder and HuBERT, with
+`--tts-speaker-text`).
+
+The backbone takes a batch of tokens and embeddings together
+(`context::decode_mixed`, a `llama_batch_ext` with both): a ubatch of the
+two kinds goes in through `build_inp_embd`'s third way, the token rows'
+ids and places set among the rows given (`llm_graph_input_embd::set_input`
+of a mixed ubatch), one of a kind the usual way.
+
 A voice is matched without case for Kokoro, tiny-voca and Chatterbox too
 (`--tts-voice AF_HEART`, `f2`, `DEFAULT`: llama-tts's WAV; the port
 refused them before), the template given the name as typed and the
@@ -4513,6 +4548,17 @@ llama-server), a form with a voice: the same status, headers and bytes;
 `/props` (its four voices) but `ui`, `media_marker` and `build_info`.
 Phonon, 7 of them on the CPU: the same. Kokoro's `AF_HEART` and
 `af_heart`, Chatterbox's `DEFAULT`: the same.
+Reverb-TTS, 17 requests on the CPU (15 of them on Vulkan too): seeds, two voices (`EN_MALE_ANGRY`
+matched without case), a Spanish voice with `lang`, an unknown voice,
+`speed` 1.5 and 0.7 and `flow_steps` 4 (both its pipeline takes), PCM,
+16-bit PCM, a stream (the whole WAV in one chunk, as its pipeline gives
+it), `/v1/audio/speech`, a `cfg_scale` (refused), an empty `input`,
+`/completion` with a seed and a speaker reference without its transcript
+(llama-server's 500) and a request after it: the same status, headers and bytes
+(the completion's but for its timings); `/props` but
+`ui`, `media_marker` and `build_info` (its clip encoder an audio input,
+as llama-server's). A speaker reference with its transcript is refused
+as not ported yet (a 501), where llama-server speaks with it.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,
