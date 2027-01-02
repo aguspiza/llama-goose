@@ -5,7 +5,7 @@
 // them, or split into a stream of cells for each (llama.cpp's default with
 // several sequences, without -kvu). The graph of each architecture follows llama.cpp's
 // src/models/<arch>.cpp operation by operation.
-// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp
+// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp src/models/llama-embed.cpp
 // port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
 // port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; the LoRA adapters' products)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
@@ -101,6 +101,7 @@ struct Context {
                                  // an eval callback (sched_set_eval_callback) the program sets on it
     flash_attn: bool = true,     // cparams.flash_attn; with auto (flash_attn_auto), resolved by init
     flash_attn_auto: bool = true,
+    attention_type: i64 = -1,    // llama_attention_type (--attention): -1 the model's, 0 causal, 1 non-causal
     v_trans: bool = false,       // the V cache transposed (llama_kv_cache's v_trans): flash attention
                                  // off from the start (not by -fa auto's probe)
     embeddings: bool = false,    // cparams.embeddings, pooling none: every token is output, and its
@@ -947,7 +948,9 @@ fn memory_rows(c: Context&, m: model::Model&, rows: MemRow[>..]&) {
 // outputs n_outputs_max's; with tg, one token per sequence, each an output.
 fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
     let n_seqs = t.n_seq_max;
-    let use_rows = t.unified && t.fused_kv_rows && t.flash_attn && reads_rows(m);
+    // llama-embed: its graph without the cache, the batch's keys padded to 256
+    let no_cache = m.hp.arch == model::Arch.LlamaEmbed;
+    let use_rows = t.unified && t.fused_kv_rows && t.flash_attn && reads_rows(m) && !no_cache;
     let n_tokens = if tg { n_seqs } else { pad_to(min(t.n_ctx, t.n_ubatch), n_seqs) };
     // the outputs of the tokens before they are rounded to a multiple of the sequences (n_outputs_pp)
     let n_outputs_pp = min(t.n_ctx, t.n_ubatch);
@@ -957,7 +960,7 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
     return Shape {
         n_tokens: n_tokens,
         n_outputs: n_outputs,
-        n_kv: t.n_ctx_seq,
+        n_kv: if no_cache { pad_to(n_tokens, 256) } else { t.n_ctx_seq },
         n_kv_swa: t.n_swa_cells,
         n_slices: n_slices,
         n_rows: if use_rows { t.n_ctx } else { 0 },
@@ -976,6 +979,7 @@ fn worst_shape(t: Context&, m: model::Model&, tg: bool) -> Shape {
         kp_n_pool: if m.hp.indexer_kpool > 0 { kp_pad(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs) } else { 0 },
         kp_n_new: if m.hp.indexer_kpool > 0 { max(t.n_ctx_seq / m.hp.indexer_kpool * n_seqs, 1) } else { 0 },
         kp_n_group: kp_sel_group(t, m, n_tokens, n_seqs),
+        no_cache: no_cache,
     };
 }
 
@@ -4083,6 +4087,11 @@ fn build_llama(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
         }
     }
     let cur = norm(inpL, m.output_norm, m.output_norm_b, -1);
+    // llama-embed (graph<true>): no head, the hidden states the output
+    if hp.arch == model::Arch.LlamaEmbed {
+        b.t_embd = cur;
+        return cur;
+    }
     return lm_head(b, m, cur);
 }
 
@@ -12807,7 +12816,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
 
     let out = match m.hp.arch {
         Gemma3 => build_gemma3(b, m, c),
-        Llama => build_llama(b, m, c),
+        Llama, LlamaEmbed => build_llama(b, m, c),
         Lfm2, Lfm2moe => build_lfm2(b, m, c),
         Ernie4_5Moe => build_ernie4_5_moe(b, m, c),
         Lfm3 => build_lfm3(b, m, c),
@@ -13018,8 +13027,10 @@ fn set_mask(t: ggml::Tensor, vals: const f32[:]) {
 // planes: an image's M-RoPE positions, 4 per token, section after section
 // (t, its row, its column, 0); without, a token at p is at [p, p, p, 0].
 fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                 outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal: bool = true,
+                 outputs: const i32[:], logits: f32[>..]&, embd: const f32[:] = [], causal_in: bool = true,
                  planes: const i64[:] = []) {
+    // cparams.causal_attn: the model's, unless the context's attention type says otherwise
+    let causal = causal_in && (if c.attention_type < 0 { m.hp.causal_attn } else { c.attention_type == 0 });
     if model::no_memory(m) {
         guard embd.len == 0 else { abort("decode: embeddings into a model without memory: not ported yet"); }
         decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits);
@@ -13076,6 +13087,13 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
                 if kind == 0 { idxs.push(caches[k].row0 + i); } else { idxs_swa.push(caches[k].row0 + i); }
             }
         }
+    }
+    // llama-embed: its create_memory makes a KV cache, the cells taken as any model's, that
+    // its graph does not read (llm_graph_input_attn_no_cache)
+    if m.hp.arch == model::Arch.LlamaEmbed {
+        guard embd.len == 0 && !is_2d else { abort("decode: llama-embed with embeddings or M-RoPE input: not ported yet"); }
+        decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits, causal);
+        return;
     }
     let kp_n_pool, kp_n_new = kp_prepare(c, m, pos, seqs, idxs);
     ds_plans(c, m, pos, seqs, n_tps);
@@ -13410,9 +13428,10 @@ fn decode_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], logits: 
 
 // A ubatch of a model without memory (llm_graph_input_attn_no_cache): each
 // token sees those of its sequence in the ubatch, and nothing else; the
-// future too, as these models' attention is not causal.
+// future too, unless the attention is causal (cparams.causal_attn: llama-embed's
+// may be; the models without memory have none).
 fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                          outputs: const i32[:], logits: f32[>..]&) {
+                          outputs: const i32[:], logits: f32[>..]&, causal: bool = false) {
     let n_tokens = tokens.len;
     let sym = m.hp.swa_type == model::Swa.Symmetric;
     guard m.hp.swa_type == model::Swa.None || sym else { abort("decode: a sliding window without memory is not ported yet"); }
@@ -13441,7 +13460,7 @@ fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], p
     for i1 in n_tokens {
         let s1 = ctz(seqs[i1]);
         for i0 in n_kv {
-            let seen = i0 < n_tokens && ctz(seqs[i0]) == s1;
+            let seen = i0 < n_tokens && ctz(seqs[i0]) == s1 && (!causal || pos[i0] <= pos[i1]);
             mask.push(if !seen { NEG_INF } else if alibi { -abs(pos[i0] - pos[i1]) as f32 } else { 0.0 });
         }
     }

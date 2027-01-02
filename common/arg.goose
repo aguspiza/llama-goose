@@ -46,6 +46,7 @@ fn context_params(c: context::Context&) {
     c.type_k = params.cache_type_k;
     c.type_v = params.cache_type_v;
     c.swa_full = params.swa_full;
+    c.attention_type = params.attention_type;
     c.op_offload = !params.no_op_offload;
     c.rope_in = params.rope;
     if params.n_threads_batch > 0 { c.n_threads_batch = params.n_threads_batch as! i32; }
@@ -1340,7 +1341,7 @@ fn apply(o: Opt, v: const u8[:], v2: const u8[:], n: i64, b: bool) {
         },
         Attention => {
             if v == "causal" { params.attention_type = 0; }
-            else if v == "non-causal" { invalid("not ported"); }
+            else if v == "non-causal" { params.attention_type = 1; }
             else { invalid("invalid value"); }
         },
         EmbdNormalize => { params.embd_normalize = n; },

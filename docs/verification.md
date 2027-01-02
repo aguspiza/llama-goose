@@ -2136,8 +2136,15 @@ not take yet (it exits with an error where llama-embedding gives them).
 llama-embedding's JSON can come out cut at its exit (its log thread), so
 these runs take the longest of up to three of llama.cpp's.
 
+`--attention non-causal` (and `causal`): the context's attention type
+(cparams.causal_attn) reaches the mask of every ubatch, the model's own
+setting when it is not given. scripts/compare-embedding.sh with
+`--attention non-causal` and with `--attention causal`, on Qwen3 0.6B
+Q4_K_M, bge-small-en-v1.5 Q8_0 (whose output llama.cpp does not change
+either) and llama-embed's tiny models: 0 different in each.
+
 Not ported: rank pooling (rerankers, with their classifier head), a stream
-per sequence (`-np` without `-kvu`), non-causal attention, and more than 64
+per sequence (`-np` without `-kvu`), and more than 64
 lines in one batch (the port's sequences are bits of a 64-bit word). A
 batch pooled by its mean in several ubatches (`--attention causal` with a
 small `-ub`) fails an assertion in llama.cpp; the port refuses it.
@@ -2354,6 +2361,24 @@ of about 6000 characters (past the window of 1024), mean, cls, none,
 `--embd-normalize -1`, json, `-b 256`, `-fa on` and `off`: 24 the same; the
 server's 13 requests, the same. Not yet: its mmproj (images), eurobert,
 for which no GGUF was found to compare with.
+
+llama-embed: llama's layers without the head, the hidden states the
+output; its attention reads the batch alone (llm_graph_input_attn_no_cache),
+causal unless the model or `--attention` says otherwise, while its
+create_memory makes a KV cache as llama's, whose cells the batch takes and
+the graph does not read. Its only GGUFs are 8B, and test-llama-archs skips
+it ("Embedding (?) models produce inconsistent results"): its dense and MoE
+tiny models were written with that skip lifted as a test (`arch_supported`
+returning true, reverted after) by `test-llama-archs -o <dir> -a
+llama-embed`. scripts/compare-embedding.sh on both, on the CPU
+(`GGML_VK_VISIBLE_DEVICES=-1`, llama.cpp's CPU build), with the defaults,
+`-fa off`, `--attention causal` and `non-causal`: 0 different in each. On
+Vulkan (llama.cpp's Vulkan build has no llama-embedding: its llama-server's
+`/embedding` without pooling, on two sentences, 10 tokens): every value the
+same at the 7 digits the port's array prints (the largest gap 5e-8); there
+the rows of the same token at two positions differ, in both, as the GPU's
+flash attention gives them. Its tiny models are not in tests/arch_logits:
+llama.cpp gives them no logits.
 ## tools/mtmd_cli
 
 `tools/mtmd_cli` is llama-mtmd-cli's single turn: the prompt and its images
