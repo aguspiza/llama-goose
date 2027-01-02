@@ -285,9 +285,10 @@ fn decode_audio(b: const u8[:], sample_rate: i64, out: f32[>..]&) -> bool {
 // mtmd_audio_cache::fill_mel_filterbank_matrix from 0 Hz to half the rate:
 // Slaney's scale with its area norm (librosa's default), or HTK's without:
 // n_mel triangles over the n_fft / 2 + 1 bins, mel after mel.
-fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: i64, htk: bool = false) {
-    let fmin: f64 = 0.0;
-    let fmax: f64 = (0.5 as f32 * sample_rate) as f64;
+fn fill_mel_filterbank(filters: f32[>..]&, n_mel: i64, n_fft: i64, sample_rate: i64, htk: bool = false, fmin_in: f32 = 0.0,
+                       fmax_in: f32 = 0.0) {
+    let fmin: f64 = fmin_in;
+    let fmax: f64 = if fmax_in <= 0.0 { (0.5 as f32 * sample_rate) as f64 } else { fmax_in };
     let min_log_hz: f64 = 1000.0;
     let lin_slope: f64 = 3.0 / 200.0;
     let min_log_mel = min_log_hz * lin_slope;

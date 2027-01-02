@@ -88,13 +88,82 @@ fn view(c: Cand[>..]&, a: Cands) -> Cand[:] { c[a.start..a.start + a.size] }
 // Sorts by logit, highest first (the partial sorts of llama.cpp, in full).
 fn sort_desc(xs: Cand[:]) { stable_sort(xs) { a, b => a.logit > b.logit }; }
 
-// The k highest logits in xs[..k], sorted, without sorting the rest: of a
-// vocab of 150,000 tokens the samplers keep 40. Up to 128 it is llama.cpp's
-// std::partial_sort, libstdc++'s heap select and heap sort, so that equal
-// logits (all the tokens a grammar refuses) come out in its order; beyond,
-// where llama.cpp sorts by buckets, a stable sort of them all.
+// llama_token_data_array_partial_sort_inplace: the k highest logits in
+// xs[..k], sorted, the rest left: of a vocab of 150,000 tokens the samplers
+// keep 40. Up to 128 llama.cpp's std::partial_sort (libstdc++'s heap select
+// and heap sort), beyond its sort by buckets, so that equal logits (all the
+// tokens a grammar refuses, or Chatterbox's suppressed ones) come out in its
+// order: top-p's cut can depend on it.
 fn top_k_desc(xs: Cand[:], k: i64) {
-    if k > 128 { sort_desc(xs); return; }
+    if k > 128 {
+        var res: Cand[>..] = [];
+        bucket_partial_sort(xs, k, res);
+        for i in k { xs[i] = res[i]; }
+        return;
+    }
+    partial_sort_desc(xs, k);
+}
+
+// llama_token_data_array_partial_sort: the candidates by buckets of their
+// logit (128 over -10..10), those of the buckets holding the npartial
+// highest into res, each bucket above the last sorted (std::sort), the last
+// one partially (std::partial_sort) up to npartial.
+fn bucket_partial_sort(xs: const Cand[:], npartial: i64, res: Cand[>..]&) {
+    let nbuckets = 128;
+    let bucket_low: f32 = -10.0;
+    let bucket_high: f32 = 10.0;
+    let bucket_scale: f32 = nbuckets as f32 / (bucket_high - bucket_low);
+    let bucket_inter: f32 = -bucket_low * bucket_scale;
+    var bucket_idx: i64[>..] = [];
+    var histo: i64[>..] = [];
+    histo.resize(nbuckets, 0);
+    for x in xs {
+        // int(bucket_scale * val + bucket_inter), clamped (-inf to the lowest bucket)
+        let f = bucket_scale * x.logit + bucket_inter;
+        let ib = if !(f > 0.0) { 0 } else if f >= (nbuckets - 1) as f32 { nbuckets - 1 } else { f as i64 };
+        bucket_idx.push(ib);
+        histo[ib] += 1;
+    }
+    var nhave = 0;
+    var ib = nbuckets - 1;
+    while ib >= 0 {
+        nhave += histo[ib];
+        if nhave >= npartial { break; }
+        ib -= 1;
+    }
+    ib = max(ib, 0);
+    res.clear();
+    res.resize(nhave, Cand { .. });
+    var ptrs: i64[>..] = [];
+    var at = 0;
+    var j = nbuckets - 1;
+    while j >= ib {
+        ptrs.push(at);
+        at += histo[j];
+        j -= 1;
+    }
+    for x, i in xs {
+        let b = bucket_idx[i];
+        if b >= ib {
+            res[ptrs[nbuckets - 1 - b]] = x;
+            ptrs[nbuckets - 1 - b] += 1;
+        }
+    }
+    var p = 0;
+    var ndone = 0;
+    j = nbuckets - 1;
+    while j > ib {
+        std_sort_desc(res[p..p + histo[j]]);
+        p += histo[j];
+        ndone += histo[j];
+        j -= 1;
+    }
+    partial_sort_desc(res[p..p + histo[ib]], npartial - ndone);
+}
+
+// std::partial_sort(xs, xs + k, xs + len), comp a.logit > b.logit
+fn partial_sort_desc(xs: Cand[:], k: i64) {
+    guard k > 0 else { return; }
     // __heap_select: a heap of the first k by comp (a.logit > b.logit), the
     // lowest logit on top, which each higher token replaces
     make_heap(xs, k);
@@ -107,6 +176,92 @@ fn top_k_desc(xs: Cand[:], k: i64) {
         last -= 1;
         pop_heap(xs, last, last);
     }
+}
+
+// libstdc++'s std::sort (introsort: the median of three as the pivot, a heap
+// sort once 2 log2(n) levels are used up, runs of at most 16 left, then an
+// insertion sort), comp a.logit > b.logit
+fn std_sort_desc(xs: Cand[:]) {
+    let n = xs.len;
+    guard n > 1 else { return; }
+    var lg = 0;
+    var x = n;
+    while x > 1 { x >>= 1; lg++; }
+    std_introsort(xs, 0, n, 2 * lg);
+    if n > 16 {
+        std_insertion(xs, 0, 16);
+        for i in 16..n { std_linear_insert(xs, i); }
+    } else {
+        std_insertion(xs, 0, n);
+    }
+}
+
+recursive fn std_introsort(xs: Cand[:], first: i64, last0: i64, depth0: i64) {
+    var last = last0;
+    var depth = depth0;
+    while last - first > 16 {
+        if depth == 0 {
+            // __partial_sort(first, last, last)
+            partial_sort_desc(xs[first..last], last - first);
+            return;
+        }
+        depth--;
+        let mid = first + (last - first) / 2;
+        std_median_to_first(xs, first, first + 1, mid, last - 1);
+        // __unguarded_partition(first + 1, last, first)
+        var lo = first + 1;
+        var hi = last;
+        var cut = 0;
+        while true {
+            while xs[lo].logit > xs[first].logit { lo++; }
+            hi--;
+            while xs[first].logit > xs[hi].logit { hi--; }
+            if !(lo < hi) { cut = lo; break; }
+            let t = xs[lo];
+            xs[lo] = xs[hi];
+            xs[hi] = t;
+            lo++;
+        }
+        std_introsort(xs, cut, last, depth);
+        last = cut;
+    }
+}
+
+fn std_median_to_first(xs: Cand[:], result: i64, a: i64, b: i64, c: i64) {
+    fn comp(i: i64, j: i64) -> bool { xs[i].logit > xs[j].logit }
+    fn swap(i: i64, j: i64) { let t = xs[i]; xs[i] = xs[j]; xs[j] = t; }
+    if comp(a, b) {
+        if comp(b, c) { swap(result, b); } else if comp(a, c) { swap(result, c); } else { swap(result, a); }
+    } else if comp(a, c) { swap(result, a); }
+    else if comp(b, c) { swap(result, c); }
+    else { swap(result, b); }
+}
+
+fn std_insertion(xs: Cand[:], first: i64, last: i64) {
+    guard first != last else { return; }
+    for i in first + 1..last {
+        if xs[i].logit > xs[first].logit {
+            let v = xs[i];
+            var j = i;
+            while j > first { xs[j] = xs[j - 1]; j--; }
+            xs[first] = v;
+        } else {
+            std_linear_insert(xs, i);
+        }
+    }
+}
+
+// __unguarded_linear_insert
+fn std_linear_insert(xs: Cand[:], at: i64) {
+    let v = xs[at];
+    var last = at;
+    var next = at - 1;
+    while v.logit > xs[next].logit {
+        xs[last] = xs[next];
+        last = next;
+        next--;
+    }
+    xs[last] = v;
 }
 
 // libstdc++'s heap of stl_heap.h over h[..len], with comp(a, b) = a.logit > b.logit.
@@ -176,7 +331,7 @@ fn temp_impl(xs: Cand[:], temp: f32) {
 fn softmax_impl(c: Cand[>..]&, a: Cands&, do_sort: bool) {
     assert(a.size > 0);
     if do_sort && !a.sorted {
-        sort_desc(view(c, a));
+        top_k_desc(view(c, a), a.size);
         a.sorted = true;
     }
     let xs = view(c, a);
@@ -867,13 +1022,33 @@ fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
         TopP => {
             guard s.a < 1.0 else { return; }
             softmax_impl(c, a, false);
-            if !a.sorted { sort_desc(view(c, a)); a.sorted = true; }
+            // unsorted, over 1024: the 256 highest by buckets first, all of them if the
+            // cut is past them (llama.cpp's adaptive top-k sorting)
             let xs = view(c, a);
+            var buf: Cand[>..] = [];
+            var use_buf = false;
+            var k = a.size;
+            if !a.sorted && a.size > 1024 {
+                k = min(256, a.size);
+                bucket_partial_sort(xs, k, buf);
+                use_buf = true;
+            } else if !a.sorted {
+                top_k_desc(xs, a.size);
+                a.sorted = true;
+            }
             var cum_sum: f32 = 0.0;
             var last_idx = a.size;
-            for x, i in xs {
-                cum_sum += x.p;
+            for i in a.size {
+                cum_sum += if use_buf { buf[i].p } else { xs[i].p };
                 if cum_sum >= s.a && i + 1 >= s.min_keep { last_idx = i + 1; break; }
+                if use_buf && i == k - 1 {
+                    k = a.size;
+                    bucket_partial_sort(xs, k, buf);
+                }
+            }
+            if use_buf {
+                for i in last_idx { xs[i] = buf[i]; }
+                a.sorted = true;
             }
             a.size = last_idx;
         },
@@ -895,7 +1070,7 @@ fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
                 }
             }
             if !applied {
-                if !a.sorted { sort_desc(view(c, a)); a.sorted = true; }
+                if !a.sorted { top_k_desc(view(c, a), a.size); a.sorted = true; }
                 let xs = view(c, a);
                 let min_logit = xs[0].logit + logf(s.a);
                 var i = 1;

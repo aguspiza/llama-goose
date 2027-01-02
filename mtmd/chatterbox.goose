@@ -653,6 +653,12 @@ var cbx_ref_feat: f32[>..] = [];
 var cbx_ref_spk: f32[>..] = [];
 var cbx_rng = sampler::Mt19937 { mt: [0; 624], index: 0 };
 var cbx_pcm: f32[>..] = [];
+// a speaker clip's conditioning rows and reference (mtmd/chatterbox_ref.goose's cbx_encode_speaker);
+// empty: a voice's
+var cbx_spk_rows: f32[>..] = [];
+var cbx_spk_tokens: i32[>..] = [];
+var cbx_spk_feat: f32[>..] = [];
+var cbx_spk_xvec: f32[>..] = [];
 
 // a row of the talker's token embeddings (llama_model_get_tok_embd's)
 fn cbx_tok_row(m: model::Model&, t: i32, out: f32[>..]&) {
@@ -687,19 +693,27 @@ fn cbx_set_input(k: NamedGen&, c: context::Context&, m: model::Model&, text: con
     }
     sampler::mt_seed(cbx_rng, sampler::rng_seed(seed));
     context::seq_rm(c, seq, 0, -1);
-    guard voice.len > 0 else {
+    // a voice's tensors, or the speaker clip's encoding
+    let from_clip = voice.len == 0 && cbx_spk_rows.len > 0;
+    guard voice.len > 0 || from_clip else {
         write_stderr("mtmd_helper_gen_audio: chatterbox requires a speaker reference or a voice\n");
         return false;
     }
-    let rows = kokoro_read_any(k, str("voice.", voice));
-    let ids = kokoro_read_any(k, str("voice.", voice, ".ref_tokens"));
     cbx_ref_tokens.clear();
-    for v in ids { cbx_ref_tokens.push(v as i32); }
     cbx_ref_feat.clear();
-    cbx_ref_feat.append(kokoro_read_any(k, str("voice.", voice, ".ref_feat")));
     cbx_ref_spk.clear();
-    cbx_ref_spk.append(kokoro_read_any(k, str("voice.", voice, ".ref_spk")));
-    cbx_prompt.append(rows);
+    if from_clip {
+        cbx_prompt.append(cbx_spk_rows);
+        cbx_ref_tokens.append(cbx_spk_tokens);
+        cbx_ref_feat.append(cbx_spk_feat);
+        cbx_ref_spk.append(cbx_spk_xvec);
+    } else {
+        let ids = kokoro_read_any(k, str("voice.", voice, ".ref_tokens"));
+        for v in ids { cbx_ref_tokens.push(v as i32); }
+        cbx_ref_feat.append(kokoro_read_any(k, str("voice.", voice, ".ref_feat")));
+        cbx_ref_spk.append(kokoro_read_any(k, str("voice.", voice, ".ref_spk")));
+        cbx_prompt.append(kokoro_read_any(k, str("voice.", voice)));
+    }
     var toks: i32[>..] = [];
     vocab::tokenize(text, false, true, toks);
     if toks.len < 1 {

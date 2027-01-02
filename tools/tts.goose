@@ -103,7 +103,6 @@ fn speak_soprano(c: context::Context&, m: model::Model&, n_threads: i32, n_batch
     var sampled: i32 = 0;
     fn sample_semantic_code() {
         sampled = sampler::sample(ch, cands, logits);
-        sampler::accept(ch, sampled);
     }
     let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
     var n_frames = 0;
@@ -276,9 +275,15 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
     let p = arg::params;
     var k = mtmd::NamedGen { .. };
     mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu, false);
+    // stage 0: the speaker reference file, if any
+    var bytes: u8[>..] = [];
+    let clip = p.tts_speaker_file.len > 0;
+    if clip && (!read_file(p.tts_speaker_file, bytes) || !mtmd::is_audio_file(bytes)) { fail(str("failed to load speaker file ", p.tts_speaker_file)); }
     var voice: u8[>..] = [];
     voice.append(p.tts_voice);
-    if mtmd::kokoro_n_voices() > 0 {
+    // a model with predefined voices needs one, the first by default, unless a speaker file speaks
+    if mtmd::kokoro_n_voices() > 0 && (voice.len > 0 || !clip) {
+        if clip { fail("--tts-voice and --tts-speaker-file cannot be used together"); }
         if voice.len == 0 {
             voice.append(mtmd::kokoro_voice_name(k, 0));
             write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
@@ -295,6 +300,11 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
         }
     }
     let prompt = tts_prompt_of(m, voice);
+    // (llama-tts gives mtmd no flash attention type: its auto, which the CPU and Vulkan resolve on)
+    if clip && !mtmd::cbx_encode_speaker(k, true, bytes) {
+        write_stderr("mtmd_helper_gen_audio: speaker reference encoding failed\n");
+        fail("set_input failed");
+    }
     if !mtmd::cbx_set_input(k, c, m, prompt, voice, p.sampling.seed) { fail("set_input failed"); }
 
     let t_prompt_start_us = ggml::time_us();
@@ -305,7 +315,6 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
     var sampled: i32 = 0;
     fn sample_semantic_code() {
         sampled = sampler::sample(ch, cands, logits);
-        sampler::accept(ch, sampled);
     }
     let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
     var n_frames = 0;
@@ -390,7 +399,6 @@ fn speak_qwen3tts(c: context::Context&, m: model::Model&, n_threads: i32, n_batc
     var sampled: i32 = 0;
     fn sample_semantic_code() {
         sampled = sampler::sample(ch, cands, logits);
-        sampler::accept(ch, sampled);
     }
     let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
     var n_frames = 0;
@@ -451,7 +459,7 @@ fn main() {
     let p = arg::params;
     if p.prompt.len == 0 { fail("no prompt provided, use -p \"text\""); }
     if p.mmproj_path.len == 0 { fail("no mmproj provided, use --mmproj"); }
-    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) { fail("--tts-speaker-file: not ported yet"); }
+    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) && !mtmd::is_chatterbox(p.mmproj_path) { fail("--tts-speaker-file: not ported yet"); }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var sp = p.sampling;
 
@@ -544,7 +552,6 @@ fn main() {
     // the token sampled is not used here: speech reads the hidden state
     fn sample_semantic_code() {
         let tok = sampler::sample(ch, cands, logits);
-        sampler::accept(ch, tok);
     }
     let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
     var n_frames = 0;

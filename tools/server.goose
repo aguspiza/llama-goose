@@ -9268,7 +9268,6 @@ fn tts_soprano(s: i64, prompt: const u8[:], sp: sampler::Params, max_frames: i64
     var sampled: i32 = 0;
     fn sample() {
         sampled = sampler::sample(tch, cands, logits);
-        sampler::accept(tch, sampled);
     }
     sample();
     var h_state: f32[>..] = [];
@@ -9358,8 +9357,7 @@ fn route_tts(oai: bool) {
     }
     if ref_data.len > 0 {
         if voice_ref { fail(ErrorKind.InvalidRequest, "\"voice\" and \"speaker_ref\" cannot be used together"); }
-        if tts_kind == TtsKind.Chatterbox { fail(ErrorKind.NotSupported, "\"speaker_ref\" with Chatterbox: not ported yet"); }
-        if (tts_kind != TtsKind.Lfm3 && tts_kind != TtsKind.Qwen3) || !mtmd::has_audio { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
+        if tts_kind != TtsKind.Chatterbox && ((tts_kind != TtsKind.Lfm3 && tts_kind != TtsKind.Qwen3) || !mtmd::has_audio) { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
         var samples: f32[>..] = [];
         if !mtmd::decode_audio(ref_data, 16000, samples) { fail(ErrorKind.InvalidRequest, "failed to decode \"speaker_ref\""); }
     } else if !voice_ref && n_voices > 0 {
@@ -9428,8 +9426,15 @@ fn route_tts(oai: bool) {
             rate = mtmd::GEN_SAMPLE_RATE;
         },
         Chatterbox => {
-            // the talker's tokens sampled and fed back on slot s's sequence, then S3Gen and HiFT
-            if !mtmd::cbx_set_input(tts_gen, c, m, prompt, voice, seed, s) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            // the talker's tokens sampled and fed back on slot s's sequence, then S3Gen and HiFT;
+            // a speaker clip's voice in place of a named one
+            let fa = arg::params.flash_attn != arg::FaType.Disabled;
+            mtmd::cbx_spk_rows.clear();
+            if ref_data.len > 0 && !mtmd::cbx_encode_speaker(tts_gen, fa, ref_data) {
+                write_stderr("mtmd_helper_gen_audio: speaker reference encoding failed\n");
+                fail(ErrorKind.Server, "failed to process TTS prompt");
+            }
+            if !mtmd::cbx_set_input(tts_gen, c, m, prompt, if ref_data.len > 0 { "" } else { voice }, seed, s) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
             var logits: f32[>..] = [];
             while mtmd::cbx_step_prompt(c, m, n_batch, logits) > 0 {}
             var tch = sampler::Chain { .. };
@@ -9438,7 +9443,6 @@ fn route_tts(oai: bool) {
             var sampled: i32 = 0;
             fn sample() {
                 sampled = sampler::sample(tch, cands, logits);
-                sampler::accept(tch, sampled);
             }
             sample();
             var n_frames = 0;
@@ -9447,7 +9451,7 @@ fn route_tts(oai: bool) {
                 n_frames++;
                 sample();
             }
-            if !mtmd::cbx_flush(tts_gen, arg::params.flash_attn != arg::FaType.Disabled) { fail(ErrorKind.Server, "failed to finalize TTS output"); }
+            if !mtmd::cbx_flush(tts_gen, fa) { fail(ErrorKind.Server, "failed to finalize TTS output"); }
             pcm.append(mtmd::cbx_pcm);
             rate = mtmd::CBX_SAMPLE_RATE;
         },
@@ -9465,7 +9469,6 @@ fn route_tts(oai: bool) {
             var sampled: i32 = 0;
             fn sample() {
                 sampled = sampler::sample(tch, cands, logits);
-                sampler::accept(tch, sampled);
             }
             sample();
             var n_frames = 0;

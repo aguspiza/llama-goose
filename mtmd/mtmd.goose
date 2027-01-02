@@ -15,6 +15,7 @@ import .soprano;
 import .qwen3tts;
 import .tinyvoca;
 import .chatterbox;
+import .chatterbox_ref;
 namespace mtmd;
 
 // mtmd_default_marker

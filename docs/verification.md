@@ -353,7 +353,17 @@ fewer is libstdc++'s `std::partial_sort` (heap select, heap sort), which
 leaves equal logits in an order of its own: flan-t5's, every one `-inf`
 under a JSON grammar its vocab cannot write, gave another token with the
 stable sort the port used before (`tests/sampler` checks it against
-`scripts/extract_partial_sort.cpp`'s orders). In conversation mode
+`scripts/extract_partial_sort.cpp`'s orders). Beyond 128 (a top-k of 0 or
+more than 128, softmax's sort, top-p's sort of all of them) it is
+llama.cpp's sort by buckets: 128 buckets of the logit over -10..10,
+libstdc++'s `std::sort` (introsort) in each full bucket and
+`std::partial_sort` in the last one, with top-p's first try on the best
+256 when the candidates are not sorted yet; the port sorted them all
+stably before, and the two orders of equal logits put top-p's cut one
+candidate apart (Chatterbox's speech, whose top-k is 1000;
+`tests/data/partial_sort_buckets.txt`, from the same script's `buckets`,
+holds llama.cpp's orders for 14 cases, the logits in one bucket and over
+many). In conversation mode
 it reads the user's turns from stdin; with the built-in templates (the
 default, as in `llama-completion`) and with `--jinja`, three-turn chats on
 the three models, in English and Spanish, with and without colors, give
@@ -3261,9 +3271,26 @@ inverse STFT and the reference's trim_fade. With `cmp.sh` on the CPU
 seed, `--temp 0` (512 frames, as the limit stops it), `-t 4`, `-n 10`,
 three sentences (284 frames) and an unknown voice: the same WAV bytes,
 stdout and exit status; on Vulkan "Hello world", the other seed,
-`--no-mmproj-offload`, `-ngl 0` and the three sentences: the same. Not
-yet: a speaker file (its voice encoder, x-vector and S3 tokenizer), the
-multilingual variant. The server speaks it too
+`--no-mmproj-offload`, `-ngl 0` and the three sentences: the same. A
+speaker file (`--tts-speaker-file`, `mtmd/chatterbox_ref.goose`): the clip
+normalized to -27 LUFS, then Kaldi's fbank through CAMPPlus (the
+x-vector), the first 10 s through the S3 tokenizer (its FSQ codes, the
+flow's reference tokens), the first 15 s into the talker's reference
+rows, matcha's log-mel at 24 kHz (the flow's reference mel) and the voice
+encoder's LSTM over the clip with its silences trimmed (the speaker
+embedding); spk.wav (4 s), a clip of 13 s and `test-2.mp3`, on the CPU,
+and spk.wav and the mp3 on Vulkan: the same WAV, and a voice with a file
+fails as llama-tts fails. Not yet: the multilingual variant.
+
+Every speech loop accepted each token twice (the sampler accepts what it
+samples, as `common_sampler_sample` and `common_sampler_accept` together,
+and the loop accepted it again), so a penalty window of 512 reached back
+256 tokens: Chatterbox's server speech with a speaker file (a repetition
+penalty of 1.05, 513 codes) gave other codes from the 274th. Fixed in
+`tools/tts`, the server's speech and `tools/mtmd_cli`, which accepted
+twice too (LFM2-VL with `--repeat-penalty 1.3 --repeat-last-n 16`: the
+same text as llama-mtmd-cli); Kokoro, Soprano, LFM3-Omni, Qwen3-TTS (with
+a speaker file too), tiny-voca and Chatterbox still give llama-tts's WAV. The server speaks it too
 ([below](#text-to-speech-tts-v1audiospeech)).
 
 ## tools/diffusion_cli
@@ -4431,7 +4458,10 @@ voice `default` and an unknown one, a speed (refused), PCM, 16-bit PCM, a
 stream (the header of unknown length, as its pipeline sends), `n_predict`
 10, `/v1/audio/speech`, an empty `input` and `/completion`: the same;
 `/props` reports its speaker encoder as an audio input, as llama-server's
-does, but a `speaker_ref` is refused as not ported yet.
+does. With a speaker reference: spk.wav as `speaker_ref_b64` (seed 42,
+513 codes) and as a `multipart/form-data` file, the mp3 in base64, a voice
+with a reference (the error) and a request after them (the default voice
+again): the same.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,

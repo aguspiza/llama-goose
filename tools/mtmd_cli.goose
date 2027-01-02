@@ -172,7 +172,6 @@ fn main() {
         for _ in n_max {
             let tok = sampler::sample(ch, cands, logits);
             generated.push(tok);
-            sampler::accept(ch, tok);
             let stop = antiprompt.len > 0 && generated.len >= antiprompt.len && generated[generated.len - antiprompt.len..] == antiprompt[..];
             if vocab::is_eog(tok) || stop { write_stdout("\n"); break; }
             write_stdout(piece(tok, true));    // common_token_to_piece: special tokens written
