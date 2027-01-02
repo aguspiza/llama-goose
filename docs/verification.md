@@ -3263,7 +3263,8 @@ three sentences (284 frames) and an unknown voice: the same WAV bytes,
 stdout and exit status; on Vulkan "Hello world", the other seed,
 `--no-mmproj-offload`, `-ngl 0` and the three sentences: the same. Not
 yet: a speaker file (its voice encoder, x-vector and S3 tokenizer), the
-multilingual variant, the server.
+multilingual variant. The server speaks it too
+([below](#text-to-speech-tts-v1audiospeech)).
 
 ## tools/diffusion_cli
 
@@ -4424,7 +4425,13 @@ an unknown one, speeds 1.5, 0.5 and 0.1 (past its range: llama-server's
 speaks), PCM, 16-bit PCM, a stream, `/v1/audio/speech` with unknown
 words and with a speed, an empty `input` and `/completion`: the same
 status, headers and bytes; `/props` but `ui`, `media_marker` and
-`build_info`.
+`build_info`. Chatterbox Turbo, 14 requests on the CPU and on Vulkan:
+seeds, `temperature` 0 with `n_predict` 40, `top_k` and `top_p`, the
+voice `default` and an unknown one, a speed (refused), PCM, 16-bit PCM, a
+stream (the header of unknown length, as its pipeline sends), `n_predict`
+10, `/v1/audio/speech`, an empty `input` and `/completion`: the same;
+`/props` reports its speaker encoder as an audio input, as llama-server's
+does, but a `speaker_ref` is refused as not ported yet.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,
