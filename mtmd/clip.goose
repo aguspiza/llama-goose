@@ -340,8 +340,18 @@ fn key_f32x3(c: Clip&, key: const u8[:], out: f32[..3]&) {
 fn get_tensor(c: Clip&, name: const u8[:], required: bool = false) -> ggml::Tensor {
     let t = ggml::get_tensor(c.ctx, name);
     if t.p == 0 && required { abort(str("mmproj: missing tensor '", name, "'")); }
+    // measuring: the weights an encoder takes, each once (mtmd_model's mem_weights)
+    // (the host tables llama.cpp reads with get_vector are not weights)
+    if clip_track && t.p != 0 && !contains(clip_tracked, t.p) && name != "a.mel_filters" && name != "a.window" && name != "a.spk.head.sil_emb" {
+        clip_tracked.push(t.p);
+        clip_tracked_bytes += ggml::nbytes(t);
+    }
     return t;
 }
+
+var clip_track = false;
+var clip_tracked: i64[>..] = [];
+var clip_tracked_bytes: i64 = 0;
 
 fn layer_tensor(c: Clip&, il: i64, name: const u8[:], suffix: const u8[:], required: bool = false) -> ggml::Tensor {
     return get_tensor(c, str(if c.audio { "a" } else { "v" }, ".blk.", il, ".", name, ".", suffix), required);
@@ -901,6 +911,8 @@ fn load_weights<Progress: fn(f32)>(c: Clip&, path: const u8[:], use_gpu: bool) {
     }
     // the weights' buffer, as mtmd marks it: the scheduler runs an op where its weight is
     ggml::backend_buffer_set_usage(c.buf, 1);
+    // measuring (mtmd's no_alloc): the weights allocated, not read
+    if clip_track { return; }
     guard gguf::load_tensor_data_reporting(c.meta, c.ctx, path, Progress) else { abort(str("failed to read the tensors of ", path)); }
 }
 
@@ -2274,6 +2286,113 @@ fn qwen_vl_positions(c: Clip&, nx: i64, ny: i64, idx: const i32[:], out: i32[>..
 // normalized, [n_mmproj_embd, n_output_tokens] into out.
 // Its graph has memory of its own: init_graph's is the text model's, whose
 // graph a context keeps between decodes.
+// The measure mode of the graphs (mtmd_get_memory_usage's warmup): a graph
+// reserved on the scheduler, not computed; the largest buffers each backend
+// needed.
+var clip_measure = false;
+var clip_measure_gpu: i64 = 0;
+var clip_measure_cpu: i64 = 0;
+
+fn clip_reserve(c: Clip&, gf: ggml::Graph) {
+    if c.sched.p == 0 {
+        guard ggml::gallocr_reserve(c.galloc, gf) else { abort("mtmd: failed to reserve the graph"); }
+        clip_measure_cpu = max(clip_measure_cpu, ggml::gallocr_get_buffer_size(c.galloc, 0));
+        return;
+    }
+    ggml::sched_reset(c.sched);
+    guard ggml::sched_reserve(c.sched, gf) else { abort("mtmd: failed to reserve the graph"); }
+    clip_measure_gpu = max(clip_measure_gpu, ggml::sched_get_buffer_size(c.sched, c.gpu_backend));
+    clip_measure_cpu = max(clip_measure_cpu, ggml::sched_get_buffer_size(c.sched, c.backend));
+}
+
+// get_dummy_batch's image side (hparams.warmup_image_size): the largest image
+// the preprocessor makes, as each projector sets it (set_limit_image_tokens,
+// set_default_max_tokens, set_warmup_uhd), else the encoder's image size.
+fn warmup_image_size(c: Clip&) -> i64 {
+    let m = max(1, c.n_merge);
+    let area = c.patch_size * c.patch_size * m * m;
+    fn by_tokens(n_max_tokens: i64) -> i64 { ceil(sqrt(n_max_tokens as f64)) as i64 * c.patch_size * m }
+    // llava-uhd: a slice of slice_size^2 before its edges are rounded to align
+    fn uhd(align: i64) -> i64 {
+        let side = sqrt((c.image_size * c.image_size / 3 * 4 + align * align) as f64);
+        return ceil(side / align as f64) as i64 * align;
+    }
+    return match c.proj {
+        Gemma3, JanusPro, Idefics3, Internvl, Mlp, Ldp, Ldpv2, GlmEdge => c.image_size,
+        Lfm2 => sqrt(c.image_max_pixels as f64) as i64,
+        Minicpmv => uhd(c.patch_size * m),
+        Minicpmv46 => uhd(c.patch_size * 4),
+        DeepseekOcr => 1024,
+        _ => by_tokens(c.image_max_pixels / area),
+    };
+}
+
+// The mmproj's worst-case memory that --fit keeps free on the device it fits
+// (mtmd_get_memory_usage's share of it): its weights and the compute buffer
+// of its warmup graphs, on the GPU; without a GPU, the compute alone, on the
+// host (the one target then); 0 for an mmproj kept on the host beside a GPU.
+fn mmproj_fit_usage(path: const u8[:], n_threads: i32, flash_attn: bool, use_gpu: bool) -> i64 {
+    let gpu = gpu_device() >= 0;
+    guard !gpu || use_gpu else { return 0; }
+    var v = Clip { .. };
+    v.flash_attn = flash_attn;
+    clip_track = true;
+    clip_tracked.clear();
+    clip_tracked_bytes = 0;
+    load_clip(v, path, n_threads, gpu);
+    clip_measure_gpu = 0;
+    clip_measure_cpu = 0;
+    if v.proj != Projector.Unknown {
+        let side = warmup_image_size(v);
+        var img = ImageF32 { nx: side, ny: side, buf: [] };
+        img.buf.resize(3 * side * side, 0.0);
+        var out: f32[>..] = [];
+        clip_measure = true;
+        encode_image(v, img, out);
+        if v.proj == Projector.DeepseekOcr {
+            // warmup_steps: the widest row of tiles too
+            var row = ImageF32 { nx: v.tile_size, ny: v.tile_size * v.max_tiles, buf: [] };
+            row.buf.resize(3 * row.nx * row.ny, 0.0);
+            encode_image(v, row, out);
+        }
+        clip_measure = false;
+    }
+    // the audio encoder's warmup (get_dummy_batch: warmup_audio_size frames of its mels)
+    var a = Clip { .. };
+    if load_audio(a, v) {
+        // mem_weights is per model: the audio one takes the vision's fixed-name tensors of
+        // load_tensors' common part too (v.class_embd, v.patch_embd.*, v.norm_embd.*)
+        let fixed = ["v.class_embd", "v.patch_embd.bias", "v.patch_embd.weight", "v.patch_embd.weight.1", "v.norm_embd.weight", "v.norm_embd.bias"];
+        for name in fixed {
+            let t = ggml::get_tensor(v.ctx, name);
+            if t.p != 0 { clip_tracked_bytes += ggml::nbytes(t); }
+        }
+        let frames = warmup_audio_frames(a);
+        var mel: f32[>..] = [];
+        mel.resize(frames * a.n_mel_bins, 0.0);
+        var out: f32[>..] = [];
+        clip_measure = true;
+        encode_audio_once(a, mel, frames, out);
+        clip_measure = false;
+        free_clip(a);
+    }
+    clip_track = false;
+    free_clip(v);
+    // on the host only the compute: the weights' buffer type names no device of the list
+    return if gpu { clip_tracked_bytes + clip_measure_gpu } else { clip_measure_cpu };
+}
+
+// hparams.warmup_audio_size of each audio encoder: 3000 frames unless it sets its own
+fn warmup_audio_frames(a: Clip&) -> i64 {
+    return match a.proj {
+        HiggsAudio => 400,
+        Lfm2a => LFM2A_CHUNK_SECONDS * 16000 / 160 + 1,
+        CohereAsrV2 => COHERE_CHUNK_SECONDS * 16000 / 160,
+        Lfm3a => LFM3A_MAX_FRAMES,
+        _ => 3000,
+    };
+}
+
 fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     let gctx = ggml::init(CLIP_MAX_NODES * ggml::tensor_overhead() + ggml::graph_overhead_custom(CLIP_MAX_NODES, false), true);
     var g = G { ctx: gctx, gf: ggml::new_graph_custom(gctx, CLIP_MAX_NODES, false), nx: img.nx, ny: img.ny };
@@ -2312,6 +2431,11 @@ fn encode_image(c: Clip&, img: ImageF32&, out: f32[>..]&) {
     }
     let inp_raw = q.inp_raw;
     let emb = q.emb;
+    if clip_measure {
+        clip_reserve(c, g.gf);
+        ggml::free(gctx);
+        return;
+    }
     if c.sched.p != 0 {
         ggml::sched_reset(c.sched);
         guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }
@@ -2744,6 +2868,11 @@ fn encode_audio_once(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&)
         },
     }
     let emb = q.emb;
+    if clip_measure {
+        clip_reserve(c, g.gf);
+        ggml::free(gctx);
+        return;
+    }
     if c.sched.p != 0 {
         ggml::sched_reset(c.sched);
         guard ggml::sched_alloc_graph(c.sched, g.gf) else { abort("mtmd: failed to allocate the graph"); }

@@ -10347,6 +10347,11 @@ fn load_target(resume: bool) {
     // some TTS models decode with the embeddings of the whole batch
     if arg::params.embedding || (mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path)) { c.n_outputs_max = n_batch; }
     c.n_pool = max(64, n_slots);
+    // the mmproj's worst-case memory on the GPU kept free too (mtmd_get_memory_usage), once:
+    // on a resume the target still holds it
+    if !resume && fit::enabled && mmproj_path.len > 0 && !mtmd::has_gen_audio(mmproj_path) {
+        fit::extra_target = mtmd::mmproj_fit_usage(mmproj_path, 1, arg::params.flash_attn != arg::FaType.Disabled, p.mmproj_use_gpu);
+    }
     // no -c: the context the model was trained with, for each stream, fitted to the memory (common_fit_params)
     let n_ctx_fit = fit::apply(c, model_path, n_ctx_cfg);
     n_ctx_cfg = n_ctx_fit;

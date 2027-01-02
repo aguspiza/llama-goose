@@ -27,6 +27,7 @@ import .number;
 namespace fit;
 
 var enabled = true;             // -fit on|off
+var extra_target: i64 = 0;      // bytes more to leave free on the GPU: the server's mmproj (mtmd_get_memory_usage)
 var print = false;              // -fitp: fit-params prints the memory instead
 var target_mib = 1024;          // -fitt: the memory to leave free
 var min_ctx = 4096;             // -fitc: the smallest context per stream; -c 0 asks for the full one
@@ -356,7 +357,7 @@ fn step_size(delta: i64, target: i64, mem: i64, mem_hi: i64) -> i64 {
 fn fit_impl(c: context::Context&, path: const u8[:]) -> bool {
     let n_streams = if c.unified { 1 } else { max(1, c.n_seq_max) };
     let n_ctx_auto = cur_ctx == 0;
-    let margin = target_mib * MiB;
+    let margin = target_mib * MiB + extra_target;
 
     // step 1: the memory with the parameters as they are
     trc("common_params_fit_impl: getting device memory data for initial parameters:\n");

@@ -4602,9 +4602,38 @@ headers and bytes; `/props` but `ui`, `media_marker` and `build_info`. On
 Vulkan the same 17 with `-c 104448`: the same. Without `-c`, llama-server
 fits the context to the device with the mmproj's worst-case memory
 (`mtmd_get_memory_usage`, 1700 MiB here) added to the target, which the
-port does not yet: it fits 117760 cells where llama-server fits 104448,
-and on this machine's iGPU the longest request then runs out of device
-memory (`ErrorOutOfDeviceMemory`). On the CPU the target does not apply.
+port does for an encoder's mmproj ([below](#the-fit-with-an-mmproj)) but
+not yet for a speech generator's: it fits 117760 cells where llama-server
+fits 104448, and on this machine's iGPU the longest request then runs out
+of device memory (`ErrorOutOfDeviceMemory`).
+
+### The fit with an mmproj
+
+Before it fits the context (`--fit`, not on a resume), the server keeps
+the mmproj's worst-case memory free too, as llama-server adds
+`mtmd_get_memory_usage` to `fit_params_target`
+(`mtmd::mmproj_fit_usage`): the mmproj loaded without its data, its
+warmup graphs reserved on its scheduler and not computed (the image of
+`warmup_image_size`, as each projector sets it, DeepSeek-OCR's widest row
+of tiles too, and the audio encoder's `warmup_audio_size` frames), the
+largest buffer of each backend kept; with a GPU its share is the weights
+each model takes (those `load_tensors`' common part names without a
+prefix, `v.patch_embd.*` and the like, once for each model; not the host
+tables read with `get_vector`) and the GPU's compute, without one only
+the compute, as the weights' buffer type names no device of the list; an
+mmproj kept on the host beside a GPU adds nothing. Compared with the
+`[mtmd] adding X MiB to fit_params_target` lines of llama-server at `-lv
+5`: 26 mmproj on Vulkan (LFM2-VL, Qwen2-VL, Qwen2.5-VL, Qwen3-VL,
+InternVL 2.5 and 3, SmolVLM, granite-docling, gemma-3, MobileVLM,
+Youtu-VL, DeepSeek-OCR, GLM-OCR, HunyuanOCR, LightOnOCR, Mage-VL,
+MiniCPM-V 4.6, PaddleOCR-VL, dots.ocr, gemma-4 E2B with its audio,
+Qwen2.5-Omni, Ultravox, Voxtral, Qwen3-ASR, Cohere Transcribe,
+LFM2-Audio) and 9 on the CPU: the same to the hundredth of a MiB; the
+context fitted with `-fitt 13000` (Qwen2-VL, 18688 cells) and on the CPU
+the same. With LFM2-VL and `-fitt 14200` on Vulkan the port fits one step
+of 256 cells more, as it does without an mmproj: a difference of the
+text model's fit, not of the mmproj's share. Not yet: a speech
+generator's mmproj (its generator's reserves, `warmup_steps`).
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,
