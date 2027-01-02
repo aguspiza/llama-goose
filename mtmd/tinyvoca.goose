@@ -526,9 +526,10 @@ fn tv_is_any(id: i32, chars: const u8[:]) -> bool {
 fn tv_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == 11 || c == 12 || c == '\r' }
 
 // The phonemes of prompt into sentences, each encoded by the text model, then spoken;
-// the samples of the whole text, scaled to a peak of 0.99 at most.
+// the samples of the whole text, scaled to a peak of 0.99 at most. 0, or the stage that
+// failed: 1 the input (set_input), 2 the encoder (step_prompt), 3 the audio (get_output).
 fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Context&, m: model::Model&, prompt: const u8[:], voice: const u8[:], seed: u32, speed: f32,
-            pcm: f32[>..]&, t_vocoder_us: i64&) -> bool {
+            pcm: f32[>..]&, t_vocoder_us: i64&) -> i32 {
     let n_embd = k.n_embd;
     let tok_bos = tv_find("<bos>");
     let tok_eos = tv_find("<eos>");
@@ -537,12 +538,12 @@ fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Co
     let tok_dot = tv_find(".");
     if tok_bos < 0 || tok_eos < 0 || tok_sp < 0 || tok_unk < 0 || tok_dot < 0 {
         write_stderr("mtmd_helper_gen_audio: the backbone and the mmproj are not a tiny-voca pair\n");
-        return false;
+        return 1;
     }
     let voice_row = kokoro_read_any(k, str("voice.", voice));
     if voice_row.len != 2 * n_embd {
         write_stderr(str("mtmd_helper_gen_audio: unknown voice \"", voice, "\"\n"));
-        return false;
+        return 1;
     }
     // symbols -> (token, stress); the begin and end tokens added a sentence
     var phones: TvPhone[>..] = [];
@@ -582,7 +583,7 @@ fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Co
     let n_max = min(min(c.n_ctx_seq, c.n_ubatch), m.hp.n_ctx_train as i64);
     if n_max < 8 {
         write_stderr("mtmd_helper_gen_audio: the context is too small\n");
-        return false;
+        return 1;
     }
     // the phones of the sentence that starts at pos, cut after a weaker break past n_cut
     fn split_len(pos: i64, n_cut: i64) -> i64 {
@@ -652,7 +653,7 @@ fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Co
     }
     if seg_tok_end.len == 0 {
         write_stderr("mtmd_helper_gen_audio: the prompt has no phoneme\n");
-        return false;
+        return 1;
     }
     var rng = sampler::Mt19937 { mt: [0; 624], index: 0 };
     sampler::mt_seed(rng, sampler::rng_seed(seed));
@@ -675,7 +676,7 @@ fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Co
     for e, sgi in seg_tok_end {
         let t0 = if sgi == 0 { 0 } else { seg_tok_end[sgi - 1] };
         let f0 = if sgi == 0 { 0 } else { seg_feat_end[sgi - 1] };
-        if !tv_gen_wav(k, pro, aco, seg_toks[t0..e], seg_feats[f0..seg_feat_end[sgi]], speed, c.n_threads, rng, pcm) { return false; }
+        if !tv_gen_wav(k, pro, aco, seg_toks[t0..e], seg_feats[f0..seg_feat_end[sgi]], speed, c.n_threads, rng, pcm) { return 3; }
     }
     // the model can peak past 1.0: the reference scales the whole text down to a peak of 0.99
     var peak: f32 = 0.0;
@@ -683,5 +684,5 @@ fn tv_speak(k: NamedGen&, pro: model::Model&, aco: model::Model&, c: context::Co
     if peak > 0.99 {
         for q in pcm.len { pcm[q] *= 0.99 / peak; }
     }
-    return true;
+    return 0;
 }

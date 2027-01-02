@@ -140,10 +140,12 @@ var clip = mtmd::Clip { .. };
 // the mmproj's speech generator (mtmd_cap.audio_gen), for /tts and /v1/audio/speech: Kokoro's or
 // Soprano's alone (no encoder), or LFM3-Audio's beside its encoders; tts_chat: the model chats too
 // (mtmd_cap.chat), which a TTS model without a chat template does not
-enum TtsKind { None, Kokoro, Soprano, Lfm3, Qwen3 }
+enum TtsKind { None, Kokoro, Soprano, Lfm3, Qwen3, TinyVoca }
 var tts_kind = TtsKind.None;
 var tts_gen = mtmd::NamedGen { .. };
 var tts_lfm3 = mtmd::GenAudio { .. };
+var tts_tv_pro = model::Model { .. };   // tiny-voca's prosody and acoustic stacks
+var tts_tv_aco = model::Model { .. };
 var tts_chat = true;
 var media_marker: u8[>..] = [];         // what stands for an image in a prompt's text (get_media_marker)
 var chat_marker: u8[>..] = [];          // a chat's own, new for each request (get_media_marker(false))
@@ -9143,14 +9145,14 @@ fn convert_speech(body: i64) -> bool {
 }
 
 // mtmd_helper_gen_audio_set_input's checks of the delivery: 2 (an invalid input) when the
-// generator cannot take them; Kokoro takes a speed, Soprano none of them
+// generator cannot take them; Kokoro and tiny-voca take a speed, Soprano none of them
 fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> bool {
     fn finite(x: f32) -> bool { return x == x && x - x == 0.0; }
     if !finite(speed) || speed <= 0.0 || !finite(loudness) || loudness > 0.0 {
         write_stderr("mtmd_helper_gen_audio: speed must be > 0 and loudness < 0 LUFS (0 = model default)\n");
         return false;
     }
-    if speed != 1.0 && tts_kind != TtsKind.Kokoro {
+    if speed != 1.0 && tts_kind != TtsKind.Kokoro && tts_kind != TtsKind.TinyVoca {
         write_stderr("mtmd_helper_gen_audio: the model does not support speed\n");
         return false;
     }
@@ -9176,7 +9178,7 @@ fn tts_input_ok(speed: f32, loudness: f32, cfg_scale: f32, flow_steps: i64) -> b
 // The generator's predefined voices (mtmd_gen_audio_get_info's n_voices, mtmd_gen_audio_voice_name,
 // mtmd_gen_audio_get_voice): Kokoro's tensors, LFM3-Audio's two named in its prompt; Soprano has none
 fn tts_n_voices() -> i64 {
-    return match tts_kind { Kokoro => mtmd::kokoro_n_voices(), Lfm3 => 2, _ => 0 };
+    return match tts_kind { Kokoro, TinyVoca => mtmd::kokoro_n_voices(), Lfm3 => 2, _ => 0 };
 }
 fn tts_voice_name(i: i64) -> const u8[:] {
     return if tts_kind == TtsKind.Lfm3 { mtmd::gen_voice_name(tts_lfm3, i) } else { mtmd::kokoro_voice_name(tts_gen, i) };
@@ -9390,6 +9392,16 @@ fn route_tts(oai: bool) {
     match tts_kind {
         Kokoro => {
             if !mtmd::kokoro_speak(tts_gen, c, m, prompt, voice, seed, speed, pcm) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            rate = mtmd::KOK_SAMPLE_RATE;
+        },
+        TinyVoca => {
+            var t_vocoder_us: i64 = 0;
+            match mtmd::tv_speak(tts_gen, tts_tv_pro, tts_tv_aco, c, m, prompt, voice, seed, speed, pcm, t_vocoder_us) {
+                1 => fail(ErrorKind.Server, "failed to process TTS prompt"),
+                2 => fail(ErrorKind.Server, "TTS prompt processing failed"),
+                3 => fail(ErrorKind.Server, "failed to finalize TTS output"),
+                _ => {},
+            }
             rate = mtmd::KOK_SAMPLE_RATE;
         },
         Soprano => {
@@ -9799,6 +9811,11 @@ fn unload_target() {
     }
     match tts_kind {
         Kokoro, Soprano => { mtmd::kokoro_free(tts_gen); },
+        TinyVoca => {
+            mtmd::kokoro_free(tts_gen);
+            model::free(tts_tv_pro);
+            model::free(tts_tv_aco);
+        },
         Lfm3 => { mtmd::free_gen_audio(tts_lfm3); },
         Qwen3 => { mtmd::q3_free(); },
         None => {},
@@ -10295,10 +10312,16 @@ fn load_target(resume: bool) {
     start_draft(n_slots);
     tts_kind = TtsKind.None;
     tts_chat = true;
-    if mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path) && (mtmd::is_kokoro(mmproj_path) || mtmd::is_soprano(mmproj_path)) {
+    if mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path) &&
+       (mtmd::is_kokoro(mmproj_path) || mtmd::is_soprano(mmproj_path) || mtmd::is_tiny_voca(mmproj_path)) {
         // a speech generator and no encoder (mtmd_init_from_file); the model's "tts" template and dictionaries
-        tts_kind = if mtmd::is_kokoro(mmproj_path) { TtsKind.Kokoro } else { TtsKind.Soprano };
-        mtmd::kokoro_load(tts_gen, mmproj_path, c.n_threads, p.mmproj_use_gpu, tts_kind == TtsKind.Kokoro);
+        tts_kind = if mtmd::is_kokoro(mmproj_path) { TtsKind.Kokoro } else if mtmd::is_soprano(mmproj_path) { TtsKind.Soprano } else { TtsKind.TinyVoca };
+        if tts_kind == TtsKind.TinyVoca {
+            // its letter-to-sound model, and its frame stacks as text models of their own
+            mtmd::tv_load(tts_gen, tts_tv_pro, tts_tv_aco, mmproj_path, c.n_threads, p.mmproj_use_gpu);
+        } else {
+            mtmd::kokoro_load(tts_gen, mmproj_path, c.n_threads, p.mmproj_use_gpu, tts_kind == TtsKind.Kokoro);
+        }
         log(str("loaded multimodal model, '", mmproj_path, "'"));
         var tmpl: u8[>..] = [];
         tts_chat = sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl);

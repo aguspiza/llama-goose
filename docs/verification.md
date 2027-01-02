@@ -3238,8 +3238,8 @@ numbers and abbreviations, the voice F2, an unknown voice (the error and
 the names on stdout), `-t 4`, `-fa off` and a text of 3000 characters
 (178 s, cut into sentences): the same WAV bytes, stdout and exit status;
 on Vulkan "Hello world", the three sentences, the unknown words,
-`--no-mmproj-offload`, `-ngl 0` and the long text: the same. Not in the
-server yet.
+`--no-mmproj-offload`, `-ngl 0` and the long text: the same. The server
+([below](#text-to-speech-tts-v1audiospeech)) speaks it too.
 
 ## tools/diffusion_cli
 
@@ -4351,8 +4351,9 @@ another.
 
 ### Text to speech (/tts, /v1/audio/speech)
 
-With Kokoro's or Soprano's mmproj the server loads the generator alone, as
-llama-server's mtmd does (no encoder); with LFM3-Omni's, LFM3-Audio's
+With Kokoro's, Soprano's or tiny-voca's mmproj the server loads the generator
+alone, as llama-server's mtmd does (no encoder; tiny-voca's with its
+letter-to-sound model and its two frame stacks); with LFM3-Omni's, LFM3-Audio's
 generator beside its encoders. It loads the model's `tts` template with
 its dictionaries (`common/tts_prompt.goose`, shared with `tools/tts`).
 `/tts` and the OpenAI speech API (`/v1/audio/speech`, `/audio/speech`) take
@@ -4362,7 +4363,7 @@ numbers and booleans (`parse_tts_body`), OpenAI's `voice` object,
 schema's fields and limits, the voice check, the speaker reference refused
 (Kokoro and Soprano have no voice encoder; LFM3-Audio decodes it and
 ignores it, with llama.cpp's warning), and the delivery checks of
-`mtmd_helper_gen_audio_set_input` (a speed for Kokoro alone). The backbone
+`mtmd_helper_gen_audio_set_input` (a speed for Kokoro and tiny-voca alone). The backbone
 runs on a slot with embeddings on and every token an output
 (`server_output_limits`). Soprano's sampler is the server's, with its TTS
 defaults (a repetition penalty of 1.05 over 512 tokens). A model without a
@@ -4393,6 +4394,13 @@ error of fewer than two frames) and 20, `max_tokens` as a string, a speed
 and a speaker reference (the errors), a voice, a long text, a completion,
 and a speech after it: the same. On Vulkan (the defaults, against the
 workflow's llama-server) five of Kokoro's and four of Soprano's: the same.
+tiny-voca, 14 requests on the CPU and on Vulkan: seeds, the voice F2 and
+an unknown one, speeds 1.5, 0.5 and 0.1 (past its range: llama-server's
+"failed to finalize TTS output", as the pipeline checks it when it
+speaks), PCM, 16-bit PCM, a stream, `/v1/audio/speech` with unknown
+words and with a speed, an empty `input` and `/completion`: the same
+status, headers and bytes; `/props` but `ui`, `media_marker` and
+`build_info`.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,

@@ -244,7 +244,12 @@ fn speak_tiny_voca(c: context::Context&, m: model::Model&, n_threads: i32) {
     let t_prompt_start_us = ggml::time_us();
     var pcm: f32[>..] = [];
     var t_wav_start_us: i64 = 0;
-    if !mtmd::tv_speak(k, pro, aco, c, m, prompt, voice, p.sampling.seed, 1.0, pcm, t_wav_start_us) { fail("prompt processing failed"); }
+    match mtmd::tv_speak(k, pro, aco, c, m, prompt, voice, p.sampling.seed, 1.0, pcm, t_wav_start_us) {
+        1 => fail("set_input failed"),
+        2 => fail("prompt processing failed"),
+        3 => fail("get_output failed"),
+        _ => {},
+    }
     var wav: u8[>..] = [];
     if !mtmd::write_wav16(wav, pcm, mtmd::KOK_SAMPLE_RATE) {
         write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
