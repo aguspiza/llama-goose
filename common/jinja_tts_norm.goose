@@ -2,8 +2,8 @@
 // own (docs/tts-norm-patterns.md in llama.cpp, not a regex engine), and the
 // functions a task template ("tts") gets: tts_norm_scan(text, rules),
 // tts_norm_sub(text, pattern, repl), tts_dict(name, key) over the model's
-// dictionaries, and tts_g2p(word), which is none here (only tiny-voca's
-// mmproj has a letter-to-sound model, and it is not ported). They are not
+// dictionaries, and tts_g2p(word): the phonemes of tiny-voca's letter-to-sound
+// model when its mmproj is loaded (tts_g2p), else none. They are not
 // global builtins: chat templates do not see them (add_tts_builtins).
 // A pattern is parsed into the arenas below on each call, its nodes,
 // sequences and alternatives kept by index; the matcher is PEG-style, the
@@ -15,6 +15,7 @@ import .jinja;
 import .jinja_runtime;
 import .jinja_builtins;
 import .jdoc;
+import .tts_g2p;
 
 namespace jinja;
 
@@ -915,8 +916,12 @@ fn call_tts(id: i64, a: Args) -> i64 {
     if id == B_TTS_NORM_SCAN { return tts_norm_scan_builtin(a); }
     if id == B_TTS_NORM_SUB { return tts_norm_sub_builtin(a); }
     if id == B_TTS_DICT { return tts_dict_builtin(a); }
-    // tts_g2p: no letter-to-sound model here
+    // tts_g2p: the mmproj's letter-to-sound model, through tools/tts' buffer of 512 bytes
+    // (mtmd_gen_audio_g2p gives nothing past it); none for no phoneme
     ensure_count(a, 1, 1);
     ensure_vals(a, "S", 1);
-    return mk_none();
+    var out: u8[>..] = [];
+    tts_g2p::g2p(sbytes(arg(a, 0)), out);
+    if out.len == 0 || out.len + 1 > 512 { return mk_none(); }
+    return mk_str(out, 0);
 }

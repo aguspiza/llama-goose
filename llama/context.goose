@@ -5,7 +5,7 @@
 // them, or split into a stream of cells for each (llama.cpp's default with
 // several sequences, without -kvu). The graph of each architecture follows llama.cpp's
 // src/models/<arch>.cpp operation by operation.
-// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp src/models/llama-embed.cpp src/models/t5encoder.cpp
+// port-of: src/llama-context.cpp src/llama-io.cpp src/llama-graph.cpp src/llama-kv-cache.cpp src/models/gemma3.cpp src/models/llama.cpp src/models/llama-embed.cpp src/models/t5encoder.cpp src/models/tiny-voca.cpp
 // port-of: src/llama-arch.cpp (llm_arch's values, for llama_state_seq_compat_id)
 // port-of: src/llama-adapter.cpp (llama_adapter_cvec: the control vector; the LoRA adapters' products)
 // port-of: src/models/lfm2.cpp src/models/lfm-base.cpp src/llama-memory-recurrent.cpp src/models/lfm3.cpp
@@ -1097,6 +1097,7 @@ struct Inputs {
     out_mask: ggml::Tensor,
     out_mask_swa: ggml::Tensor,
     scale_rows: ggml::Tensor = ggml::NONE,   // gemma: each row's scale, the token rows' only (inp_scale_rows)
+    conv_idx: ggml::Tensor = ggml::NONE,     // tiny-voca: [d_conv * n_tokens], the row of each tap of its convolution
     // minimax-01's lightning attention (llm_graph_input_la): the heads' slopes, and
     // the decays of Q, K and of each pair of tokens, as exponents
     la_slopes: ggml::Tensor = ggml::NONE,
@@ -3452,6 +3453,59 @@ fn build_bert(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     b.t_embd = inpL;
     return inpL;
+}
+
+// models/tiny-voca.cpp: one bidirectional stack (the phoneme encoder, and the
+// frame stacks of the mmproj); each layer a LayerNorm, the roped attention
+// (biased), then a LayerNorm, a depthwise convolution over each sequence's
+// positions (7 taps, gathered by conv_idx, a zero row past the edges) and a
+// GELU feed-forward; the output normed, its logits through the token
+// embeddings, unused.
+fn build_tiny_voca(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
+    let hp .= m.hp;
+    let ctx = b.ctx;
+    let n_embd = hp.n_embd as i64;
+    let n_embd_head = hp.n_embd_head_v as i64;
+    assert(n_embd_head == hp.n_embd_head_k);
+    let n_tokens = b.n_tokens;
+    // mtmd's frame stacks: embeddings alone, no token table
+    var inpL = if m.tok_embd.p != 0 { inp_embd(b, m) } else { ggml::NONE };
+    if m.tok_embd.p == 0 {
+        b.inp.embd = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, n_embd, n_tokens);
+        ggml::set_input(b.inp.embd);
+        inpL = b.inp.embd;
+    }
+    let d_conv = ggml::ne(m.layers[0].ssm_conv1d, 0);
+    b.inp.conv_idx = ggml::new_tensor_1d(ctx, ggml::TYPE_I32, d_conv * n_tokens);
+    ggml::set_input(b.inp.conv_idx);
+    for il in hp.n_layer as i64 {
+        let ly = m.layers[il];
+        var cur = build_norm_ln(b, m, inpL, ly.attn_norm, ly.attn_norm_b, il);
+        var q, k, v = build_qkv(b, m, ly, cur, il);
+        q = rope(b, m, q, b.cp.freq_base, b.cp.freq_scale, ggml::NONE);
+        k = rope(b, m, k, b.cp.freq_base, b.cp.freq_scale, ggml::NONE);
+        cur = build_attn(b, m, c, il, ly.wo, ly.bo, q, k, v, 1.0 / sqrt(n_embd_head as f32));
+        let ffn_inp = ggml::add(ctx, cur, inpL);
+        cur = build_norm_ln(b, m, ffn_inp, ly.ffn_norm, ly.ffn_norm_b, il);
+        {
+            var x = ggml::zero_pad(ctx, cur, 0, 1, 0, 0);
+            x = ggml::get_rows(ctx, x, b.inp.conv_idx);
+            x = ggml::reshape_3d(ctx, x, n_embd, d_conv, n_tokens);
+            let w = ggml::cont(ctx, ggml::transpose(ctx, ly.ssm_conv1d));
+            x = ggml::mul(ctx, x, ggml::reshape_3d(ctx, w, n_embd, d_conv, 1));
+            x = ggml::sum_rows(ctx, ggml::cont(ctx, ggml::permute(ctx, x, 1, 0, 2, 3)));
+            cur = ggml::add(ctx, ggml::reshape_2d(ctx, x, n_embd, n_tokens), ly.ssm_conv1d_b);
+        }
+        cur = add_bias(b, mm(b, ly.ffn_up, cur), ly.ffn_up_b);
+        cur = ggml::gelu_erf(ctx, cur);
+        cur = add_bias(b, mm(b, ly.ffn_down, cur), ly.ffn_down_b);
+        inpL = ggml::add(ctx, cur, ffn_inp);
+    }
+    var cur = build_norm_ln(b, m, inpL, m.output_norm, m.output_norm_b, -1);
+    cur = ggml::get_rows(ctx, cur, b.inp.out_ids);
+    b.t_embd = cur;
+    // (the frame stacks' logits are not read: none)
+    return if m.output.p != 0 { mm(b, m.output, cur) } else { cur };
 }
 
 // models/kokoro.cpp: the positions' rows first (ggml_build_forward_order), the token
@@ -12914,6 +12968,7 @@ fn build_graph(c: Context&, m: model::Model&, sh: Shape, tracing: bool, measure:
         },
         CohereAsrV2 => build_cohere_asr_v2(b, m, c),
         Kokoro => build_kokoro(b, m, c),
+        TinyVoca => build_tiny_voca(b, m, c),
         Plamo3 => build_plamo3(b, m, c),
         Cohere2 => build_cohere2(b, m, c),
         Cohere2moe => build_cohere2moe(b, m, c),
@@ -13045,8 +13100,8 @@ fn decode_ubatch(c: Context&, m: model::Model&, tokens: const i32[:], pos: const
     // cparams.causal_attn: the model's, unless the context's attention type says otherwise
     let causal = causal_in && (if c.attention_type < 0 { m.hp.causal_attn } else { c.attention_type == 0 });
     if model::no_memory(m) {
-        guard embd.len == 0 else { abort("decode: embeddings into a model without memory: not ported yet"); }
-        decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits);
+        guard embd.len == 0 || m.hp.arch == model::Arch.TinyVoca else { abort("decode: embeddings into a model without memory: not ported yet"); }
+        decode_ubatch_no_cache(c, m, tokens, pos, seqs, outputs, logits, causal && m.hp.arch == model::Arch.TinyVoca, embd);
         return;
     }
     let n_tokens = pos.len;
@@ -13444,20 +13499,37 @@ fn decode_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], logits: 
 // future too, unless the attention is causal (cparams.causal_attn: llama-embed's
 // may be; the models without memory have none).
 fn decode_ubatch_no_cache(c: Context&, m: model::Model&, tokens: const i32[:], pos: const i64[:], seqs: const u64[:],
-                          outputs: const i32[:], logits: f32[>..]&, causal: bool = false) {
-    let n_tokens = tokens.len;
+                          outputs: const i32[:], logits: f32[>..]&, causal: bool = false, embd: const f32[:] = []) {
+    let n_tokens = pos.len;
     let sym = m.hp.swa_type == model::Swa.Symmetric;
     guard m.hp.swa_type == model::Swa.None || sym else { abort("decode: a sliding window without memory is not ported yet"); }
     let n_kv = pad_to(n_tokens, 256);
     let sh = Shape { n_tokens: n_tokens, n_outputs: outputs.len, n_kv: n_kv, n_kv_swa: n_kv, n_slices: 1, n_rows: 0,
-                     n_rows_swa: 0, n_enc: 0, n_stream: 1, s0: 0, n_slice_outputs: 0, embd: false, pooled: pools(c),
+                     n_rows_swa: 0, n_enc: 0, n_stream: 1, s0: 0, n_slice_outputs: 0, embd: embd.len > 0, pooled: pools(c),
                      n_rank: if pools(c) && c.pooling == Pooling.Rank { popcount(seqs_all(seqs)) } else { 0 }, no_cache: true };
     if !kept.live || kept.shape != sh { build_graph(c, m, sh, false); }
     let b = kept.b;
     let out = kept.out;
     var pos32: i32[>..] = [];
     for p in pos { pos32.push(p as! i32); }
-    ggml::backend_set_i32(b.inp.tokens, tokens);
+    if sh.embd { ggml::backend_set_f32(b.inp.embd, embd); } else { ggml::backend_set_i32(b.inp.tokens, tokens); }
+    // tiny-voca: each tap's row, the token of the same sequence at pos + k - half, or the
+    // zero row n_tokens past the edges (llm_graph_input_tiny_voca_conv)
+    if b.inp.conv_idx.p != 0 {
+        let d_conv = ggml::ne(b.inp.conv_idx, 0) / n_tokens;
+        let half = (d_conv - 1) / 2;
+        var rows: i32[>..] = [];
+        for i in n_tokens {
+            for k in d_conv {
+                var row = n_tokens;
+                for j in n_tokens {
+                    if ctz(seqs[j]) == ctz(seqs[i]) && pos[j] == pos[i] + k - half { row = j; }
+                }
+                rows.push(row as! i32);
+            }
+        }
+        ggml::backend_set_i32(b.inp.conv_idx, rows);
+    }
     // the token rows scaled (gemma's by the square root of n_embd)
     if b.inp.scale_rows.p != 0 {
         var scales: f32[>..] = [];

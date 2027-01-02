@@ -37,9 +37,21 @@ fn fill_hann_window(hann_window: f32[>..]&, length: i64, periodic: bool) {
 // two; a batched DFT of the odd size into bit-reversed blocks, then radix-2
 // stages. out holds 2 * N values and the scratch after them.
 fn ifft(sin_vals: const f32[:], cos_vals: const f32[:], inp: const f32[:], n: i64, out: f32[:]) {
+    fft_impl(sin_vals, cos_vals, inp, n, out, true, false);
+}
+
+// fft_impl<false, true> (mtmd_audio_fft): the FFT of N real values.
+fn fft_real(sin_vals: const f32[:], cos_vals: const f32[:], inp: const f32[:], n: i64, out: f32[:]) {
+    fft_impl(sin_vals, cos_vals, inp, n, out, false, true);
+}
+
+// fft_impl: inverse (scaled by 1/N) or forward, of complex input (interleaved)
+// or of real input.
+fn fft_impl(sin_vals: const f32[:], cos_vals: const f32[:], inp: const f32[:], n: i64, out: f32[:], inverse: bool, real: bool) {
     let n_sin_cos_vals = sin_vals.len;
-    let sign: f32 = 1.0;
-    let scale: f32 = 0.5;
+    let sign: f32 = if inverse { 1.0 } else { -1.0 };
+    let scale: f32 = if inverse { 0.5 } else { 1.0 };
+    let n_in = if real { 1 } else { 2 };      // floats per input value
     var n_odd = n;
     while n_odd % 2 == 0 { n_odd /= 2; }
     let n_sub = n / n_odd;
@@ -47,19 +59,24 @@ fn ifft(sin_vals: const f32[:], cos_vals: const f32[:], inp: const f32[:], n: i6
     var len = 2 * n_odd;
     if n_odd > 1 {
         let sin_cos_step = n_sin_cos_vals / n_odd;
-        let dft_scale: f32 = 1.0 / n_odd;
+        let dft_scale: f32 = if inverse { 1.0 / n_odd } else { 1.0 };
         for k in n_odd {
             for i in 2 * n_sub { out[scratch + i] = 0.0; }
             var idx = 0;
             for nn in n_odd {
                 let cos_val = cos_vals[idx];
                 let sin_val = sin_vals[idx];
-                let x = nn * n_sub * 2;
+                let x = nn * n_sub * n_in;
                 for r in n_sub {
-                    let re = inp[x + 2 * r];
-                    let im = inp[x + 2 * r + 1];
-                    out[scratch + 2 * r] += re * cos_val - sign * im * sin_val;
-                    out[scratch + 2 * r + 1] += sign * re * sin_val + im * cos_val;
+                    if real {
+                        out[scratch + 2 * r] += inp[x + r] * cos_val;
+                        out[scratch + 2 * r + 1] += sign * inp[x + r] * sin_val;
+                    } else {
+                        let re = inp[x + 2 * r];
+                        let im = inp[x + 2 * r + 1];
+                        out[scratch + 2 * r] += re * cos_val - sign * im * sin_val;
+                        out[scratch + 2 * r + 1] += sign * re * sin_val + im * cos_val;
+                    }
                 }
                 idx += k * sin_cos_step;
                 if idx >= n_sin_cos_vals { idx -= n_sin_cos_vals; }
@@ -73,18 +90,25 @@ fn ifft(sin_vals: const f32[:], cos_vals: const f32[:], inp: const f32[:], n: i6
         }
     } else if n == 1 {
         out[0] = inp[0];
-        out[1] = inp[1];
+        out[1] = if real { 0.0 } else { inp[1] };
         return;
     } else {
         let half_n = n / 2;
         var r = 0;
         for j in half_n {
-            let a = r * 2;
-            let b = (r + half_n) * 2;
-            out[4 * j] = scale * (inp[a] + inp[b]);
-            out[4 * j + 1] = scale * (inp[a + 1] + inp[b + 1]);
-            out[4 * j + 2] = scale * (inp[a] - inp[b]);
-            out[4 * j + 3] = scale * (inp[a + 1] - inp[b + 1]);
+            let a = r * n_in;
+            let b = (r + half_n) * n_in;
+            if real {
+                out[4 * j] = scale * (inp[a] + inp[b]);
+                out[4 * j + 1] = 0.0;
+                out[4 * j + 2] = scale * (inp[a] - inp[b]);
+                out[4 * j + 3] = 0.0;
+            } else {
+                out[4 * j] = scale * (inp[a] + inp[b]);
+                out[4 * j + 1] = scale * (inp[a + 1] + inp[b + 1]);
+                out[4 * j + 2] = scale * (inp[a] - inp[b]);
+                out[4 * j + 3] = scale * (inp[a + 1] - inp[b + 1]);
+            }
             r = bitrev_next(r, half_n / 2);
         }
         len = 4;

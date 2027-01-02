@@ -13,6 +13,7 @@ import .helper_gen;
 import .kokoro;
 import .soprano;
 import .qwen3tts;
+import .tinyvoca;
 namespace mtmd;
 
 // mtmd_default_marker

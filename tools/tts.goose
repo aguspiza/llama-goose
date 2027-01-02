@@ -214,6 +214,56 @@ fn speak_kokoro(c: context::Context&, m: model::Model&, n_threads: i32) {
     write_stderr(str("wrote ", p.out_file, "\n"));
 }
 
+// tiny-voca: its mmproj with its letter-to-sound model, the voice, the template's
+// phonemes, then the sentences spoken one after another
+fn speak_tiny_voca(c: context::Context&, m: model::Model&, n_threads: i32) {
+    let p = arg::params;
+    var k = mtmd::NamedGen { .. };
+    var pro = model::Model { .. };
+    var aco = model::Model { .. };
+    mtmd::tv_load(k, pro, aco, p.mmproj_path, n_threads, p.mmproj_use_gpu);
+    // a model with predefined voices needs one, the first by default
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    if voice.len == 0 {
+        voice.append(mtmd::kokoro_voice_name(k, 0));
+        write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+    }
+    if !mtmd::kokoro_has_voice(voice) {
+        // LOG_ERR, then the names with LOG (stdout)
+        write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+        var i = 0;
+        while mtmd::kokoro_voice_name(k, i).len > 0 {
+            write_stdout(str(" ", mtmd::kokoro_voice_name(k, i)));
+            i++;
+        }
+        write_stdout("\n");
+        exit(1);
+    }
+    let prompt = tts_prompt_of(m, voice);
+    let t_prompt_start_us = ggml::time_us();
+    var pcm: f32[>..] = [];
+    var t_wav_start_us: i64 = 0;
+    if !mtmd::tv_speak(k, pro, aco, c, m, prompt, voice, p.sampling.seed, 1.0, pcm, t_wav_start_us) { fail("prompt processing failed"); }
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, pcm, mtmd::KOK_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::KOK_SAMPLE_RATE;
+    write_stderr(str("generated 0 frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_wav_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_wav_s;
+    let audio_s = pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(0.0), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
 // %.2f
 fn f2(x: f64) -> u8[>..] {
     var out: u8[>..] = [];
@@ -355,6 +405,10 @@ fn main() {
     if !mtmd::has_gen_audio(p.mmproj_path) { fail("mmproj does not support audio generation"); }
     if mtmd::is_kokoro(p.mmproj_path) {
         speak_kokoro(c, m, n_threads);
+        return;
+    }
+    if mtmd::is_tiny_voca(p.mmproj_path) {
+        speak_tiny_voca(c, m, n_threads);
         return;
     }
     if mtmd::is_soprano(p.mmproj_path) {

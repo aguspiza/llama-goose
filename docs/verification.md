@@ -50,7 +50,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro and Soprano; not a speaker file, the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too) and tiny-voca; not the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -3213,6 +3213,34 @@ short WAV and the mp3, the same. The server: `speaker_ref_b64` with the
 WAV, with a transcript and with the mp3 (on `/v1/audio/speech`), and a
 multipart `speaker_ref`: llama-server's bytes.
 
+tiny-voca (`mtmd/tinyvoca.goose`, `common/tts_g2p.goose`; its text model
+the phoneme encoder, tiny-voca): the template's phonemes (a word not in
+its lexicon through the mmproj's letter-to-sound model, `tts_g2p`: a
+bidirectional GRU over two positions a letter, read greedily as CTC, its
+products summed in double as llama.cpp's) into sentences, each encoded at
+once from rows of phoneme, stress and voice; a duration a token (two
+convolutions of 3 taps through `im2col`), the states repeated into
+frames through the prosody stack (pitch, voicing, energy) and the
+acoustic stack, whose heads give each frame's cepstra and gains; a
+band-limited pulse train at the pitch and a noise (`std::normal_distribution`
+over the gen state's `std::mt19937`, libstdc++'s polar method) filtered by
+them (a real FFT, `fft_impl` with a real input, and the inverse) and
+summed, the whole text scaled to a peak of 0.99. The stacks are text
+models of the tiny-voca architecture over the mmproj's layers, as
+`mtmd_owned_llama_load` makes them (`model::load_owned`: keys of their own,
+the tensors read from the mmproj), each run in a context of its own, not
+causal, flash attention auto as mtmd's default; the weights' buffer types
+are chosen by their names past the prefix, as llama.cpp renames them
+(with the prefix an F32 norm weight went to the CPU's repack buffer and
+its copy crashed). With `cmp.sh` on the CPU (F32): "Hello world" with
+`-s 42`, three sentences, unknown words (the letter-to-sound model),
+numbers and abbreviations, the voice F2, an unknown voice (the error and
+the names on stdout), `-t 4`, `-fa off` and a text of 3000 characters
+(178 s, cut into sentences): the same WAV bytes, stdout and exit status;
+on Vulkan "Hello world", the three sentences, the unknown words,
+`--no-mmproj-offload`, `-ngl 0` and the long text: the same. Not in the
+server yet.
+
 ## tools/diffusion_cli
 
 `tools/diffusion_cli` is llama-diffusion-cli: the prompt (through the
@@ -4117,8 +4145,8 @@ normalization of `common/chat-tts-norm.cpp` (`common/jinja_tts_norm`):
 their codepoint ranges), `tts_dict` over the model's dictionaries
 (`tokenizer.tts_dicts`, read by `tools/tts`; std::lower_bound's search,
 which keys in any order do not break; nlohmann's message for a value that
-is not JSON) and `tts_g2p`, none (only tiny-voca, not ported, has a
-letter-to-sound model). `sort` and `dictsort` order as libstdc++'s
+is not JSON) and `tts_g2p`, tiny-voca's letter-to-sound model when its
+mmproj is loaded (none without). `sort` and `dictsort` order as libstdc++'s
 `std::sort` does (introsort, a heap sort past its depth, the final
 insertion sort), which llama.cpp's engine calls: equal keys keep its
 order. The port had the insertion sort alone, the same up to 16 items;

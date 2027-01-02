@@ -294,6 +294,10 @@ fn place(t: ggml::Tensor, data: u64) {
 // the GPU that its layers read too (the rope factors of a layer 0 left on
 // the CPU): a copy of each in the GPU's buffer, read from the same data,
 // into gpu_copies (llama.cpp's TENSOR_DUPLICATED, one per buffer type).
+// the prefix of an owned model's tensors in their file (mtmd's layers of an mmproj, which
+// llama.cpp renames without it), "" for a model's own
+var name_prefix: u8[>..] = [];
+
 fn load_weights<Progress: fn(f32)>(meta: gguf::Ctx, ctx: ggml::Ctx, path: const u8[:], wo: WeightOps, mode: i32, repack: bool, warn_overrides: bool, tied: ggml::Tensor, lazy: ggml::Tensor,
                 unused: const ggml::Tensor[:], gpu_index: i64, gpu: const ggml::Tensor[:], output_gpu: bool,
                 no_alloc: bool, bufs: ggml::Buffer[:], sizes: i64[:], host_bytes: i64&, output: ggml::Tensor&,
@@ -385,11 +389,15 @@ fn load_weights<Progress: fn(f32)>(meta: gguf::Ctx, ctx: ggml::Ctx, path: const 
             pick[i] = GROUP_UNUSED;
             continue;
         }
-        var op = tensor_op(tname, wo.ssm_scan, wo.kpool_ape);
-        let base = scale_base(tname);
+        // an owned model's tensor (mtmd's): its op by its name past the prefix, the
+        // name llama.cpp gives it (mtmd_owned_llama_load)
+        var oname: u8[>..] = [];
+        oname.append(if name_prefix.len > 0 && starts_with(tname, name_prefix) { tname[name_prefix.len..] } else { tname[..] });
+        var op = tensor_op(oname, wo.ssm_scan, wo.kpool_ape);
+        let base = scale_base(oname);
         var sc = ggml::NONE;
         if (op == WeightOp.MulMat || op == WeightOp.MulMatId) && base.len > 0 {
-            let w = ggml::get_tensor(ctx, str(base, ".weight"));
+            let w = ggml::get_tensor(ctx, str(name_prefix, base, ".weight"));
             let wi = if w.p != 0 && !has_tensor(unused, w) && takes_scale(base, wo.router_no_scale) { index_of(ts, w) } else { -1 };
             if wi >= 0 {
                 scales.push(i);
@@ -397,9 +405,9 @@ fn load_weights<Progress: fn(f32)>(meta: gguf::Ctx, ctx: ggml::Ctx, path: const 
                 continue;
             }
             op = WeightOp.Mul;      // a scale without its weight
-        } else if (op == WeightOp.MulMat || op == WeightOp.MulMatId) && tname.len > 7 && tname[tname.len - 7..] == ".weight" &&
-                  takes_scale(tname[..tname.len - 7], wo.router_no_scale) {
-            sc = ggml::get_tensor(ctx, str(tname[..tname.len - 7], ".scale"));
+        } else if (op == WeightOp.MulMat || op == WeightOp.MulMatId) && oname.len > 7 && oname[oname.len - 7..] == ".weight" &&
+                  takes_scale(oname[..oname.len - 7], wo.router_no_scale) {
+            sc = ggml::get_tensor(ctx, str(name_prefix, oname[..oname.len - 7], ".scale"));
         }
         // the lazy one in the CPU's (llama.cpp's lazy_read::buft)
         if t.p != lazy.p {
