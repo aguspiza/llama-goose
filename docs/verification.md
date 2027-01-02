@@ -3138,9 +3138,24 @@ windows), two other seeds, `-t 4`, `--top-p 0.8` (the predictor's top-p),
 Spanish (`--tts-lang es`) and `-fa off` (the talker's only: llama-tts
 gives mtmd no flash attention type, its generator keeps auto's): the same
 WAV bytes; on Vulkan against the workflow's llama-tts, a short text, the
-long one (146 frames), `-ngl 0` and `--no-mmproj-offload`: the same. A
-speaker reference (`--tts-speaker-file`, the speaker encoder) and the
-server's `/tts` with Qwen3-TTS are not ported yet.
+long one (146 frames), `-ngl 0` and `--no-mmproj-offload`: the same. In
+the server (`/tts`, `/v1/audio/speech`; the mmproj's speaker encoder is
+its audio input, which `/props` reports as llama-server's does, but audio
+in a request fails as not ported): 15 requests against llama-server's
+(seeds, `temperature` 0, `top_k` and `top_p`, a repetition penalty, `pcm`
+and `pcm16`, a stream, `n_predict` 1 and 20, Spanish, a long text, the
+refused `speed`, an invalid `speaker_ref_b64`, the refused `/completion`):
+the same status, headers and bytes; the one without a seed differs as
+llama-server's own runs do. They found that the server turned on the
+context's embeddings without reserving its compute buffers again, as
+llama.cpp's `llama_set_embeddings` does (`sched_need_reserve`): a graph
+that fit the last reservation reused its layout, where the hidden states
+were scratch, and the talker's came out `-inf` (with 4 sequences; `-np 4`
+in `tools/tts` showed it too). `context::set_embeddings` reserves them
+again on a toggle; the server's embedding batches take it too
+(`compare-server.py` 31 of 31 and `compare-embeddings.py` all the same on
+Qwen3 0.6B). A speaker reference (`--tts-speaker-file`, the speaker
+encoder) is not ported yet.
 
 ## tools/diffusion_cli
 

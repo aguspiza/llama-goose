@@ -238,6 +238,31 @@ fn q3_load(path: const u8[:], n_threads: i32, use_gpu: bool, flash_attn: bool) {
     q3_state_slots();
 }
 
+// Frees what q3_load made (mtmd_free).
+fn q3_free() {
+    if q3.sched.p != 0 { ggml::sched_free(q3.sched); }
+    if q3.galloc.p != 0 { ggml::gallocr_free(q3.galloc); }
+    if q3.buf.p != 0 { ggml::backend_buffer_free(q3.buf); }
+    if q3.gpu_backend.p != 0 { ggml::backend_free(q3.gpu_backend); }
+    if q3.backend.p != 0 { ggml::backend_free(q3.backend); }
+    if q3.ctx.p != 0 { ggml::free(q3.ctx); }
+    if q3.ctx_meta.p != 0 { ggml::free(q3.ctx_meta); }
+    if q3.meta.p != 0 { gguf::free(q3.meta); }
+    q3.sched = ggml::Sched { p: 0 };
+    q3.galloc = ggml::Gallocr { p: 0 };
+    q3.buf = ggml::Buffer { p: 0 };
+    q3.gpu_backend = ggml::Backend { p: 0 };
+    q3.backend = ggml::Backend { p: 0 };
+    q3.ctx = ggml::Ctx { p: 0 };
+    q3.ctx_meta = ggml::Ctx { p: 0 };
+    q3.meta = gguf::Ctx { p: 0 };
+    q3.layers.clear();
+    q3.wav_layers.clear();
+    q3.up.clear();
+    q3.dac.clear();
+    q3.res.clear();
+}
+
 // code2wav's state slots (list_c2w_state_slots), in their order: the RoPE
 // position, each layer's keys and values of the last W - 1 frames, each
 // stateful convolution's left context or overlap tail.
@@ -841,6 +866,7 @@ fn q3_lang_name(lang: const u8[:]) -> const u8[:] {
 
 // The generation's state.
 var q3_pos: i64 = 0;
+var q3_seq: i64 = 0;                     // the sequence spoken on
 var q3_prompt: f32[>..] = [];            // the prompt's rows, n_embd each
 var q3_n_prompt: i64 = 0;
 var q3_prompt_pos: i64 = 0;
@@ -876,7 +902,7 @@ fn q3_tok_row(m: model::Model&, t: i32, out: f32[>..]&) {
 // language rows over tts_pad, the text over codec_pad, its end and the
 // codec's start), the draws seeded. False (with llama.cpp's message) if it
 // cannot be spoken.
-fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed: u32, top_k: i64, top_p: f32) -> bool {
+fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed: u32, top_k: i64, top_p: f32, seq: i64 = 0) -> bool {
     q3_codec_0 = find_special_token("<|codec_0|>");
     let codec_bos = find_special_token("<|codec_bos|>");
     q3_codec_eos = find_special_token("<|codec_eos_token|>");
@@ -931,6 +957,7 @@ fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed:
     q3_n_prompt = q3_prompt.len / n_e;
     q3_prompt_pos = 0;
     q3_pos = 0;
+    q3_seq = seq;
     q3_top_k = if top_k > 0 { top_k } else { 50 };
     q3_top_p = if top_p > 0.0 { top_p } else { 1.0 };
     q3_state_init(seed);
@@ -957,7 +984,7 @@ fn q3_step_prompt(c: context::Context&, m: model::Model&, n_batch: i64, logits: 
     var pos: i64[>..] = [];
     var planes: i64[>..] = [];
     q3_positions(q3_pos, n, pos, planes);
-    context::decode_embd(c, m, q3_prompt[q3_prompt_pos * n_e..(q3_prompt_pos + n) * n_e], pos, 0, logits, c.n_ubatch, true, planes);
+    context::decode_embd(c, m, q3_prompt[q3_prompt_pos * n_e..(q3_prompt_pos + n) * n_e], pos, q3_seq, logits, c.n_ubatch, true, planes);
     q3_pos += n;
     q3_prompt_pos += n;
     q3_h_state.clear();
@@ -988,7 +1015,7 @@ fn q3_step_gen(c: context::Context&, m: model::Model&, sampled: i32, logits: f32
     var pos: i64[>..] = [];
     var planes: i64[>..] = [];
     q3_positions(q3_pos, 1, pos, planes);
-    context::decode_embd(c, m, fb[..n_e], pos, 0, logits, c.n_ubatch, true, planes);
+    context::decode_embd(c, m, fb[..n_e], pos, q3_seq, logits, c.n_ubatch, true, planes);
     q3_pos += 1;
     q3_h_state.clear();
     q3_h_state.append(context::embd_out[context::embd_out.len - n_e..]);

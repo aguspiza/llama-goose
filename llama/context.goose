@@ -1010,6 +1010,16 @@ fn reserve(c: Context&, m: model::Model&) {
     drop_graph();
 }
 
+// llama_set_embeddings: turning the embeddings on or off changes the
+// graph's outputs (the hidden states kept or not), so the compute buffers
+// are reserved again (sched_need_reserve); else a graph that fits the last
+// reservation reuses its layout, where the hidden states were scratch.
+fn set_embeddings(c: Context&, m: model::Model&, value: bool) {
+    guard c.embeddings != value else { return; }
+    c.embeddings = value;
+    reserve(c, m);
+}
+
 // The cache's cells (llama_kv_cells), for the one context of a program: the
 // position each holds, -1 when empty, and its sequences, a bit each; those of
 // the base cache, then those of the sliding-window layers' own.
