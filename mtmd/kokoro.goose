@@ -180,9 +180,18 @@ fn kokoro_voice_name(k: NamedGen&, idx: i64) -> const u8[:] {
 
 fn kokoro_n_voices() -> i64 { kok_voice_ends.len }
 
-fn kokoro_has_voice(name: const u8[:]) -> bool {
-    for i in kok_voice_ends.len { if kok_voice(i) == name { return true; } }
-    return false;
+fn kokoro_has_voice(name: const u8[:]) -> bool { kokoro_find_voice(name).len > 0 }
+
+// The voice of that name, matched without case (mtmd_gen_audio_get_voice); "" if none.
+fn kokoro_find_voice(name: const u8[:]) -> const u8[:] {
+    for i in kok_voice_ends.len {
+        let v = kok_voice(i);
+        guard v.len == name.len else { continue; }
+        var same = true;
+        for c, j in v { if to_lower(c) != to_lower(name[j]) { same = false; } }
+        if same { return v; }
+    }
+    return "";
 }
 
 fn kt(k: NamedGen&, name: const u8[:]) -> ggml::Tensor {

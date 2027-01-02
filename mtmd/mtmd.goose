@@ -16,6 +16,7 @@ import .qwen3tts;
 import .tinyvoca;
 import .chatterbox;
 import .chatterbox_ref;
+import .pockettts;
 namespace mtmd;
 
 // mtmd_default_marker

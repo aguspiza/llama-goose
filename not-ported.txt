@@ -97,8 +97,6 @@ tools/mtmd/models/nemotron-omni.cpp  not ported yet
 tools/mtmd/models/nemotron-transcribe.cpp not ported yet
 tools/mtmd/models/nemotron-v2-vl.cpp not ported yet
 tools/mtmd/models/parakeet.cpp       not ported yet
-tools/mtmd/models/pockettts-gen.cpp  not ported yet
-tools/mtmd/models/pockettts-seanet.cpp not ported yet
 tools/mtmd/models/pockettts-spkenc.cpp not ported yet
 tools/mtmd/models/sensenova-u1.cpp   not ported yet
 tools/mtmd/models/snake-vae.cpp      not ported yet

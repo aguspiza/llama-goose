@@ -50,7 +50,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca and Chatterbox Turbo (its voice); not the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca, Chatterbox Turbo (a speaker file too), Pocket TTS and Phonon (their voices); not the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -3282,6 +3282,45 @@ embedding); spk.wav (4 s), a clip of 13 s and `test-2.mp3`, on the CPU,
 and spk.wav and the mp3 on Vulkan: the same WAV, and a voice with a file
 fails as llama-tts fails. Not yet: the multilingual variant.
 
+Pocket TTS and Phonon, built on it (`mtmd/pockettts.goose`; the backbone
+a pockettts text model): a voice's rows (`voice.<name>`, the bos before
+them when the vocab has one), the text as the reference prepares it
+(newlines to spaces, `;` to `,`, the first letter upper, a final `.`, the
+pack's padding of short texts) in chunks of at most 50 tokens cut after
+runs of punctuation, and the audio bos through the backbone; then each
+hidden state through the flow net (the two time embeddings, the AdaLN
+blocks, one lsd_decode step from `normal_distribution<float>` noise of
+variance `temp`, 0.3 by default) into a 32-d latent fed back through
+`input_linear`, and an end-of-speech score over the mmproj's threshold,
+after which the pack's frames (Phonon: 2, or 4 for a chunk of four
+words or fewer) end the chunk, or its budget of (tokens / 3 + 2) * 12.5
+frames; a next chunk drops its text from the cache and starts again
+after the voice, the decoder restarted. The latents, 8 at a time,
+through mimi's decoder with its 14 state slots: the depthwise
+upsample's overlap, the transformer's keys and values of 249 frames and
+its position, SEANet's causal convolutions' left contexts and the
+transposed ones' tails. Phonon 31M (gradium/phonon-31m-en, converted with
+llama.cpp's `convert_hf_to_gguf.py`) on the CPU, with `cmp.sh`: two seeds,
+`--temp 0` and `0.8`, `-t 4`, `-n 10`, a text of 83 tokens (two chunks,
+200 frames), a sentence of 63 tokens without a full stop (cut at its commas), a short one
+(its own tail), a text to normalize, `--tts-voice default`, an unknown
+voice, a speaker file (refused: no audio input), `-ub 32` and an empty
+text: the same WAV bytes, stdout and exit status; on Vulkan two seeds,
+`--temp 0`, the two chunks, `--no-mmproj-offload`, `-ngl 0` and the
+short text: the same. Pocket TTS English without voice cloning
+(kyutai/pocket-tts-without-voice-cloning, four of its voices; its time
+embeddings' "RMSNorm" over the unbiased variance, no default voice, a
+backbone of 1024): the first voice by default, `vera`, `giovanni`,
+`--temp 0`, a short text, the two chunks, an unknown voice and `VERA`
+(matched without case, as `mtmd_gen_audio_get_voice` does): the same on
+the CPU, five of them on Vulkan too. Not yet: a speaker file through its
+voice encoder (kyutai/pocket-tts's, gated).
+
+A voice is matched without case for Kokoro, tiny-voca and Chatterbox too
+(`--tts-voice AF_HEART`, `f2`, `DEFAULT`: llama-tts's WAV; the port
+refused them before), the template given the name as typed and the
+generator the voice's own, as llama-tts does.
+
 Every speech loop accepted each token twice (the sampler accepts what it
 samples, as `common_sampler_sample` and `common_sampler_accept` together,
 and the loop accepted it again), so a penalty window of 512 reached back
@@ -3864,7 +3903,7 @@ attending to the same window through the one cache (`llama_kv_cache`
 with `n_swa`, not the iSWA pair), the logits of the input-only tokens
 past the head's -inf. pockettts: LayerNorms with biases, rope, a GELU
 FFN without gate, the logits through the embeddings' table (it has no
-head; its audio comes from the mmproj's flow net, not ported).
+head; its audio comes from the mmproj's flow net, [below](#toolstts)).
 nemotron_h_moe: nemotron_h's loader and graph, as llama.cpp reuses them;
 its tiny model has no experts, and the experts of both (and the MTP
 head) still abort as not ported. laguna: qwen3's attention with a
@@ -4462,6 +4501,18 @@ does. With a speaker reference: spk.wav as `speaker_ref_b64` (seed 42,
 513 codes) and as a `multipart/form-data` file, the mp3 in base64, a voice
 with a reference (the error) and a request after them (the default voice
 again): the same.
+Pocket TTS English without voice cloning, 16 requests on the CPU and on
+Vulkan: seeds, `temperature` 0 and 0.8 (the flow's noise; the backbone's
+sampler runs and its token is not used), the voices `vera` and
+`GIOVANNI` (matched without case, the template given the name as sent)
+and an unknown one, a speed (refused), PCM, 16-bit PCM, a stream (the
+header of unknown length), `n_predict` 10, a text of two chunks,
+`/v1/audio/speech`, an empty `input` and `/completion`; a speaker
+reference in base64 and as a form's file (no voice encoder: the 400 of
+llama-server), a form with a voice: the same status, headers and bytes;
+`/props` (its four voices) but `ui`, `media_marker` and `build_info`.
+Phonon, 7 of them on the CPU: the same. Kokoro's `AF_HEART` and
+`af_heart`, Chatterbox's `DEFAULT`: the same.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,

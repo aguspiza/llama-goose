@@ -193,7 +193,8 @@ fn speak_kokoro(c: context::Context&, m: model::Model&, n_threads: i32) {
     let t_gen_start_us = ggml::time_us();
     let t_wav_start_us = ggml::time_us();
     var pcm: f32[>..] = [];
-    if !mtmd::kokoro_speak(k, c, m, prompt, voice, p.sampling.seed, 1.0, pcm) { fail("get_output failed"); }
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
+    if !mtmd::kokoro_speak(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.sampling.seed, 1.0, pcm) { fail("get_output failed"); }
     var wav: u8[>..] = [];
     if !mtmd::write_wav16(wav, pcm, mtmd::KOK_SAMPLE_RATE) {
         write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
@@ -243,7 +244,8 @@ fn speak_tiny_voca(c: context::Context&, m: model::Model&, n_threads: i32) {
     let t_prompt_start_us = ggml::time_us();
     var pcm: f32[>..] = [];
     var t_wav_start_us: i64 = 0;
-    match mtmd::tv_speak(k, pro, aco, c, m, prompt, voice, p.sampling.seed, 1.0, pcm, t_wav_start_us) {
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
+    match mtmd::tv_speak(k, pro, aco, c, m, prompt, mtmd::kokoro_find_voice(voice), p.sampling.seed, 1.0, pcm, t_wav_start_us) {
         1 => fail("set_input failed"),
         2 => fail("prompt processing failed"),
         3 => fail("get_output failed"),
@@ -305,7 +307,8 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
         write_stderr("mtmd_helper_gen_audio: speaker reference encoding failed\n");
         fail("set_input failed");
     }
-    if !mtmd::cbx_set_input(k, c, m, prompt, voice, p.sampling.seed) { fail("set_input failed"); }
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
+    if !mtmd::cbx_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.sampling.seed) { fail("set_input failed"); }
 
     let t_prompt_start_us = ggml::time_us();
     var logits: f32[>..] = [];
@@ -353,6 +356,101 @@ fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_ba
     let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
     let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
     let audio_s = mtmd::cbx_pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
+// Pocket TTS (pockettts_gen_audio_pipeline): a voice's rows, the text and the
+// audio bos through the backbone, then each hidden state through the flow net
+// into a latent fed back, until the end of speech (a chunk of the text after
+// another); the latents through mimi's decoder 8 at a time.
+fn speak_pockettts(c: context::Context&, m: model::Model&, n_threads: i32, n_batch: i64, ch: sampler::Chain&, sp: sampler::Params&) {
+    let p = arg::params;
+    var k = mtmd::NamedGen { .. };
+    mtmd::pkt_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu);
+    // stage 0: the speaker reference file (its voice encoder is not ported: an mmproj without one refuses it)
+    if p.tts_speaker_file.len > 0 {
+        if !mtmd::kt_has(k, "a.speaker_proj.weight") {
+            write_stderr("This model does not support audio input\n");
+            fail(str("failed to load speaker file ", p.tts_speaker_file));
+        }
+        fail("--tts-speaker-file: not ported yet");
+    }
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    // a model with predefined voices needs one, the first by default
+    if mtmd::kokoro_n_voices() > 0 {
+        if voice.len == 0 {
+            voice.append(mtmd::kokoro_voice_name(k, 0));
+            write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+        }
+        if !mtmd::kokoro_has_voice(voice) {
+            write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+            var i = 0;
+            while mtmd::kokoro_voice_name(k, i).len > 0 {
+                write_stdout(str(" ", mtmd::kokoro_voice_name(k, i)));
+                i++;
+            }
+            write_stdout("\n");
+            exit(1);
+        }
+    }
+    let prompt = tts_prompt_of(m, voice);
+    // without --temp the audio frames keep the model default
+    let temp: f32 = if sp.user_set & sampler::USER_TEMP != 0 { sp.temp } else { -1.0 };
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
+    if !mtmd::pkt_set_input(k, m, prompt, mtmd::kokoro_find_voice(voice), sp.seed, temp) { fail("set_input failed"); }
+
+    let t_prompt_start_us = ggml::time_us();
+    var logits: f32[>..] = [];
+    while mtmd::pkt_step_prompt(c, m, n_batch, logits) > 0 {}
+
+    var cands: sampler::Cand[>..] = [];
+    // the token sampled is not used: the flow net reads the hidden state
+    fn sample_semantic_code() {
+        let tok = sampler::sample(ch, cands, logits);
+    }
+    let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
+    var n_frames = 0;
+    sample_semantic_code();
+
+    let t_start_us = ggml::time_us();
+    var t_last_us = t_start_us;
+    let t_gen_start_us = ggml::time_us();
+    // (llama-tts gives mtmd no flash attention type: its auto, which the CPU and Vulkan resolve on)
+    while n_frames < max_new {
+        guard mtmd::pkt_step_gen(k, true, c, m, logits) else { break; }
+        n_frames++;
+        sample_semantic_code();
+        // tts_timings::report
+        let t_now_us = ggml::time_us();
+        if t_now_us - t_last_us >= 2000000 {
+            t_last_us = t_now_us;
+            let t_elapsed_s = (t_now_us - t_start_us) as f64 / 1e6;
+            let nf: f64 = n_frames;
+            let fps = if t_elapsed_s > 0.0 { nf / t_elapsed_s } else { 0.0 };
+            write_stderr(str("frames generated: ", n_frames, ", speed: ", f2(fps), " frames/s\n"));
+        }
+    }
+    let t_gen_s = (ggml::time_us() - t_gen_start_us) as f64 / 1e6;
+
+    let t_wav_start_us = ggml::time_us();
+    mtmd::pkt_flush(k, true);
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, mtmd::pkt_pcm, mtmd::PKT_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::PKT_SAMPLE_RATE;
+    write_stderr(str("generated ", n_frames, " frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
+    let audio_s = mtmd::pkt_pcm.len as f64 / sample_rate;
     write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
                      "s = total ", f2(t_total_s), "s\n"));
     write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
@@ -459,7 +557,9 @@ fn main() {
     let p = arg::params;
     if p.prompt.len == 0 { fail("no prompt provided, use -p \"text\""); }
     if p.mmproj_path.len == 0 { fail("no mmproj provided, use --mmproj"); }
-    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) && !mtmd::is_chatterbox(p.mmproj_path) { fail("--tts-speaker-file: not ported yet"); }
+    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) && !mtmd::is_chatterbox(p.mmproj_path) && !mtmd::is_pockettts(p.mmproj_path) {
+        fail("--tts-speaker-file: not ported yet");
+    }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var sp = p.sampling;
 
@@ -517,6 +617,10 @@ fn main() {
     }
     if mtmd::is_qwen3tts(p.mmproj_path) {
         speak_qwen3tts(c, m, n_threads, n_batch, ch, sp);
+        return;
+    }
+    if mtmd::is_pockettts(p.mmproj_path) {
+        speak_pockettts(c, m, n_threads, n_batch, ch, sp);
         return;
     }
     var g = mtmd::GenAudio { .. };
