@@ -145,6 +145,7 @@ fn add_audio(samples: const f32[:]) -> bool {
         Qwen3a => qwen3a_mels(aclip, samples, mels, lens),
         Lfm2a => lfm2a_mels(aclip, samples, mels, lens),
         Lfm3a => lfm3a_mels(aclip, samples, mels, lens),
+        Qwen3ttsSpkenc => qwen3tts_spk_mels(aclip, samples, mels, lens),
         CohereAsrV2 => cohere_mels(aclip, samples, mels, lens),
         HiggsAudio => higgs_audio_mels(aclip, samples, mels, lens),
         _ => whisper_mels(aclip, samples, mels, lens),
@@ -153,9 +154,9 @@ fn add_audio(samples: const f32[:]) -> bool {
         write_stderr("Unable to preprocess audio\n");
         return false;
     }
-    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Glma, Lfm2a, CohereAsrV2 => "",
+    let beg = match aclip.proj { Gemma4a => "<|audio>", Qwen3a => "<|audio_start|>", Voxtral => "[BEGIN_AUDIO]", Ultravox, Glma, Lfm2a, CohereAsrV2, Qwen3ttsSpkenc => "",
                                  Lfm3a => if audio_in_image_span { "<|vision_start|>" } else { "" }, _ => "<|audio_bos|>" };
-    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Glma, Lfm2a, CohereAsrV2 => "",
+    let end = match aclip.proj { Gemma4a => "<audio|>", Qwen3a => "<|audio_end|>", Voxtral, Ultravox, Glma, Lfm2a, CohereAsrV2, Qwen3ttsSpkenc => "",
                                  Lfm3a => if audio_in_image_span { "<|vision_end|>" } else { "" }, _ => "<|audio_eos|>" };
     if beg.len > 0 { add_text(beg, true); }
     var at = 0;

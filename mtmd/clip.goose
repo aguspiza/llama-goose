@@ -11,6 +11,7 @@
 // port-of: tools/mtmd/models/pixtral.cpp (LightOnOCR's: no [IMG_BREAK]) tools/mtmd/models/dotsocr.cpp (dots_ocr)
 // port-of: tools/mtmd/models/paddleocr.cpp tools/mtmd/models/glm4v.cpp (GLM-OCR's: no learned positions)
 // port-of: tools/mtmd/models/magevl.cpp tools/mtmd/models/youtuvl.cpp tools/mtmd/models/deepseekocr.cpp
+// port-of: tools/mtmd/models/qwen3tts-spkenc.cpp
 // port-of: tools/mtmd/models/hunyuanvl.cpp tools/mtmd/models/gemma4v.cpp tools/mtmd/models/gemma4a.cpp (without a stream)
 // port-of: tools/mtmd/models/llava.cpp (the MLP, LDP, LDPv2 and glm-edge projectors) tools/mtmd/models/minicpmv.cpp (the resampler and 4.6's merger)
 // port-of: tools/mtmd/mtmd-subcontext.cpp tools/mtmd/mtmd-impl.h tools/mtmd/models/whisper-enc.cpp (qwen2a, ultravox, voxtral, glma, higgs_audio)
@@ -30,7 +31,7 @@ namespace mtmd;
 
 // enum projector_type, the ones ported
 enum Projector { Unknown, Gemma3, Gemma4v, Idefics3, Internvl, Lfm2, Lightonocr, DotsOcr, Paddleocr, Glm4v, Magevl, Youtuvl, DeepseekOcr, HunyuanVl, Mlp, Ldp, Ldpv2, GlmEdge, JanusPro, Minicpmv, Minicpmv46, Qwen2vl, Qwen25vl, Qwen3vl,
-                 Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a }
+                 Lfm3vl, Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a, Qwen3ttsSpkenc }
 
 enum Ffn { Gelu, Silu, GeluQuick, GeluErf }
 
@@ -287,6 +288,7 @@ fn projector_of(name: const u8[:]) -> Projector {
     if name == "cohere_asr_v2" { return Projector.CohereAsrV2; }
     if name == "lfm3vl" { return Projector.Lfm3vl; }
     if name == "lfm3a" { return Projector.Lfm3a; }
+    if name == "qwen3tts_spkenc" { return Projector.Qwen3ttsSpkenc; }
     return Projector.Unknown;
 }
 
@@ -920,7 +922,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
     if id >= 0 { gguf::get_val_str(a.meta, id, proj_name); }
     // qwen2.5o: Qwen2.5-Omni's audio side (the legacy name)
     a.proj = if proj_name == "qwen2.5o" { Projector.Qwen2a } else { projector_of(proj_name) };
-    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a => true, _ => false };
+    let ported = match a.proj { Qwen2a, Gemma4a, Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio, Lfm2a, CohereAsrV2, Lfm3a, Qwen3ttsSpkenc => true, _ => false };
     guard ported else {
         abort(str("mmproj: audio projector type '", proj_name, "' is not ported yet"));
     }
@@ -939,6 +941,7 @@ fn load_audio(a: Clip&, v: Clip&) -> bool {
         Lfm2a => load_lfm2a(a),
         CohereAsrV2 => load_cohere_asr_v2(a),
         Lfm3a => load_lfm3a(a),
+        Qwen3ttsSpkenc => load_qwen3tts_spkenc(a),
         _ => load_whisper(a),
     }
     // the graphs where v's run: its GPU with the CPU, or the CPU
@@ -1107,6 +1110,158 @@ fn load_lfm2a(a: Clip&) {
 // each a short convolution or an attention (GQA, q and k normed, RoPE) over a
 // sliding window, the final norm and the projector (a LayerNorm, two
 // products with GELU between them).
+// Qwen3-TTS's speaker encoder (ECAPA-TDNN): a TDNN, three SE-Res2Net blocks
+// (a.blk.1..3), their outputs joined through a TDNN, attentive statistics
+// pooling, the projection; its mel: 24 kHz, a 1024-point FFT, a hop of 256,
+// the magnitude, the natural log over a floor of 1e-5.
+struct SpkLayer {
+    pw1_w: ggml::Tensor, pw1_b: ggml::Tensor, pw2_w: ggml::Tensor, pw2_b: ggml::Tensor,
+    se1_w: ggml::Tensor, se1_b: ggml::Tensor, se2_w: ggml::Tensor, se2_b: ggml::Tensor,
+    res2_w: ggml::Tensor[..8], res2_b: ggml::Tensor[..8],
+}
+var spk_layers: SpkLayer[>..] = [];
+var spk_conv0_w = ggml::NONE;
+var spk_conv0_b = ggml::NONE;
+var spk_out_w = ggml::NONE;
+var spk_out_b = ggml::NONE;
+var spk_tdnn_w = ggml::NONE;
+var spk_tdnn_b = ggml::NONE;
+var spk_attn_w = ggml::NONE;
+var spk_attn_b = ggml::NONE;
+let SPK_RES2NET_SCALE = 8;
+let SPK_DILATIONS: i64[3] = [2, 3, 4];
+
+fn load_qwen3tts_spkenc(a: Clip&) {
+    a.audio_sample_rate = 24000;
+    a.audio_n_fft = 1024;
+    a.audio_window_len = 1024;
+    a.audio_hop_len = 256;
+    a.mel_magnitude = true;
+    a.mel_natural_log = true;
+    a.mel_floor = 1e-5;
+    spk_conv0_w = get_tensor(a, "a.conv1d.0.weight", true);
+    spk_conv0_b = get_tensor(a, "a.conv1d.0.bias", true);
+    spk_layers.clear();
+    for il in a.n_layer {
+        let bid = il + 1;
+        fn t(name: const u8[:]) -> ggml::Tensor { get_tensor(a, str("a.blk.", bid, ".", name), true) }
+        var ly = SpkLayer { pw1_w: t("conv_pw1.weight"), pw1_b: t("conv_pw1.bias"), pw2_w: t("conv_pw2.weight"), pw2_b: t("conv_pw2.bias"),
+                            se1_w: t("se_conv1.weight"), se1_b: t("se_conv1.bias"), se2_w: t("se_conv2.weight"), se2_b: t("se_conv2.bias"),
+                            res2_w: [], res2_b: [] };
+        for i in SPK_RES2NET_SCALE - 1 {
+            ly.res2_w.push(t(str("res2.", i, ".weight")));
+            ly.res2_b.push(t(str("res2.", i, ".bias")));
+        }
+        spk_layers.push(ly);
+    }
+    spk_out_w = get_tensor(a, "a.conv_out.weight", true);
+    spk_out_b = get_tensor(a, "a.conv_out.bias", true);
+    spk_tdnn_w = get_tensor(a, "a.asp_tdnn.weight", true);
+    spk_tdnn_b = get_tensor(a, "a.asp_tdnn.bias", true);
+    spk_attn_w = get_tensor(a, "a.asp_attn.weight", true);
+    spk_attn_b = get_tensor(a, "a.asp_attn.bias", true);
+    a.mm_fc_w = get_tensor(a, "mm.a.fc.weight", true);
+    a.mm_fc_b = get_tensor(a, "mm.a.fc.bias", true);
+}
+
+// A convolution of kernel K, reflect-padded to keep the length, dilated
+// (conv1d_same): x [C, T] into [OC, T], the product accumulated in BF16.
+fn spk_conv(ctx: ggml::Ctx, x: ggml::Tensor, w: ggml::Tensor, b: ggml::Tensor, dilation: i64) -> ggml::Tensor {
+    let k = ggml::ne(w, 0);
+    let ic = ggml::ne(w, 1);
+    let oc = ggml::ne(w, 2);
+    let npad = ((k - 1) * dilation) / 2;
+    var x_t = ggml::cont(ctx, ggml::transpose(ctx, x));
+    if npad > 0 { x_t = ggml::pad_reflect_1d(ctx, x_t, npad as i32, npad as i32); }
+    let x4d = ggml::reshape_4d(ctx, x_t, ggml::ne(x_t, 0), ic, 1, 1);
+    // im2col reads the kernel's shape alone
+    let dummy = ggml::new_tensor_4d(ctx, ggml::TYPE_F32, k, ic, 1, 1);
+    var col = ggml::im2col(ctx, dummy, x4d, 1, 1, 0, 0, dilation as i32, 1, false, ggml::TYPE_F32);
+    let t_out = ggml::ne(col, 1);
+    col = ggml::reshape_2d(ctx, col, k * ic, t_out);
+    var y = ggml::mul_mat(ctx, ggml::reshape_2d(ctx, w, k * ic, oc), col);
+    ggml::prec_set_acc(y, ggml::PREC_BF16);
+    return ggml::add(ctx, y, ggml::reshape_2d(ctx, b, oc, 1));
+}
+
+// x [C, T]'s mean over T, [C, 1].
+fn spk_mean_t(ctx: ggml::Ctx, x: ggml::Tensor) -> ggml::Tensor {
+    return ggml::cont(ctx, ggml::transpose(ctx, ggml::mean(ctx, ggml::cont(ctx, ggml::transpose(ctx, x)))));
+}
+
+// An SE-Res2Net block (se_res2net_block): a TDNN, the Res2Net of dilated
+// branches over 8 chunks of the channels, a TDNN, the squeeze-and-excitation
+// gate, the residual.
+fn spk_block(ctx: ggml::Ctx, x: ggml::Tensor, ly: SpkLayer, dilation: i64) -> ggml::Tensor {
+    var h = ggml::relu(ctx, spk_conv(ctx, x, ly.pw1_w, ly.pw1_b, 1));
+    let cn = ggml::ne(h, 0);
+    let tn = ggml::ne(h, 1);
+    let cs = cn / SPK_RES2NET_SCALE;
+    var acc = ggml::NONE;
+    var prev = ggml::NONE;
+    for i in SPK_RES2NET_SCALE {
+        let c = ggml::cont(ctx, ggml::view_2d(ctx, h, cs, tn, ggml::nb(h, 1), i * cs * ggml::nb(h, 0)));
+        var y = c;
+        if i > 0 {
+            let inp = if i >= 2 { ggml::add(ctx, c, prev) } else { c };
+            y = ggml::relu(ctx, spk_conv(ctx, inp, ly.res2_w[i - 1], ly.res2_b[i - 1], dilation));
+            prev = y;
+        }
+        acc = if i == 0 { y } else { ggml::concat(ctx, acc, y, 0) };
+    }
+    h = ggml::relu(ctx, spk_conv(ctx, acc, ly.pw2_w, ly.pw2_b, 1));
+    // the gate
+    var g = ggml::relu(ctx, spk_conv(ctx, spk_mean_t(ctx, h), ly.se1_w, ly.se1_b, 1));
+    g = ggml::sigmoid(ctx, spk_conv(ctx, g, ly.se2_w, ly.se2_b, 1));
+    return ggml::add(ctx, ggml::mul(ctx, h, g), x);
+}
+
+// Attentive statistics pooling (attentive_stats_pool): x [C, T] into its
+// attention-weighted mean and standard deviation, [2C, 1].
+fn spk_asp(ctx: ggml::Ctx, x: ggml::Tensor) -> ggml::Tensor {
+    let tn = ggml::ne(x, 1);
+    let mean = spk_mean_t(ctx, x);
+    let mean_rep = ggml::repeat(ctx, mean, x);
+    var var0 = spk_mean_t(ctx, ggml::sqr(ctx, ggml::sub(ctx, x, mean_rep)));
+    var0 = ggml::scale_bias(ctx, var0, 1.0, 1e-12);
+    let std_rep = ggml::repeat(ctx, ggml::sqrt(ctx, var0), x);
+    let cat = ggml::concat(ctx, ggml::concat(ctx, x, mean_rep, 0), std_rep, 0);
+    var a = ggml::tanh(ctx, ggml::relu(ctx, spk_conv(ctx, cat, spk_tdnn_w, spk_tdnn_b, 1)));
+    a = spk_conv(ctx, a, spk_attn_w, spk_attn_b, 1);
+    let w = ggml::cont(ctx, ggml::transpose(ctx, ggml::soft_max(ctx, ggml::cont(ctx, ggml::transpose(ctx, a)))));
+    // sums over T: the means times T
+    var w_mean = ggml::mean(ctx, ggml::cont(ctx, ggml::transpose(ctx, ggml::mul(ctx, w, x))));
+    w_mean = ggml::cont(ctx, ggml::transpose(ctx, ggml::scale(ctx, w_mean, tn as f32)));
+    let dev = ggml::sub(ctx, x, ggml::repeat(ctx, w_mean, x));
+    var w_var = ggml::mean(ctx, ggml::cont(ctx, ggml::transpose(ctx, ggml::mul(ctx, w, ggml::sqr(ctx, dev)))));
+    w_var = ggml::cont(ctx, ggml::transpose(ctx, ggml::scale(ctx, w_var, tn as f32)));
+    w_var = ggml::scale_bias(ctx, w_var, 1.0, 1e-12);
+    return ggml::concat(ctx, w_mean, ggml::sqrt(ctx, w_var), 0);
+}
+
+// The graph of Qwen3-TTS's speaker encoder (mtmd_graph_qwen3tts_spkenc::build):
+// the mel [T, n_mel] into one speaker embedding.
+fn build_qwen3tts_spkenc(g: G&, c: Clip&) -> ggml::Tensor, ggml::Tensor {
+    let ctx = g.ctx;
+    let inp_raw = ggml::new_tensor_2d(ctx, ggml::TYPE_F32, g.nx, g.ny);
+    ggml::set_name(inp_raw, "inp_raw");
+    ggml::set_input(inp_raw);
+    let mel = ggml::cont(ctx, ggml::transpose(ctx, inp_raw));
+    var cur = ggml::relu(ctx, spk_conv(ctx, mel, spk_conv0_w, spk_conv0_b, 1));
+    guard spk_layers.len == 3 else { abort("qwen3tts_spkenc: three SE-Res2Net blocks expected"); }
+    var outs: ggml::Tensor[..3] = [];
+    for ly, il in spk_layers {
+        cur = spk_block(ctx, cur, ly, SPK_DILATIONS[il]);
+        outs.push(cur);
+    }
+    let cat = ggml::concat(ctx, ggml::concat(ctx, outs[0], outs[1], 0), outs[2], 0);
+    let mfa = ggml::relu(ctx, spk_conv(ctx, cat, spk_out_w, spk_out_b, 1));
+    var emb = spk_conv(ctx, spk_asp(ctx, mfa), c.mm_fc_w, c.mm_fc_b, 1);
+    emb = ggml::cont(ctx, ggml::reshape_1d(ctx, emb, ggml::ne(emb, 0)));
+    ggml::build_forward_expand(g.gf, emb);
+    return inp_raw, emb;
+}
+
 fn load_lfm3a(a: Clip&) {
     lfm3a_window = key_u32(a, "clip.audio.window_size");
     guard lfm3a_window > 0 else { abort(str("load_hparams: invalid audio attention window ", lfm3a_window)); }
@@ -1416,6 +1571,7 @@ fn n_mmproj_embd(c: Clip&) -> i64 {
         Qwen3a, Ultravox, Voxtral, Glma, HiggsAudio => ggml::ne(c.mm_2_w, 1),
         Lfm2a => ggml::ne(c.pos_embd, 0),
         Lfm3a => ggml::ne(c.mm_3_w, 1),
+        Qwen3ttsSpkenc => ggml::ne(c.mm_fc_w, 2),
         _ => ggml::ne(c.mm_1_b, 0) * (1 + c.n_deepstack),   // the deepstack features beside
     };
 }
@@ -2374,6 +2530,8 @@ fn n_audio_tokens(c: Clip&, n_frames: i64) -> i64 {
     if c.proj == Projector.Gemma4a { return gemma4a_n_pos(n_frames); }
     if c.proj == Projector.Qwen3a { return qwen3a_tokens_for_frames(n_frames); }
     if c.proj == Projector.Lfm2a || c.proj == Projector.Lfm3a { return (((n_frames + 1) / 2 + 1) / 2 + 1) / 2; }
+    // pooled into one speaker embedding
+    if c.proj == Projector.Qwen3ttsSpkenc { return 1; }
     if c.proj == Projector.CohereAsrV2 { return (n_frames + 7) / 8; }
     // glma: the frames halved, then stacked (rounded down), with its begin and end
     if c.proj == Projector.Glma { return n_frames / 2 / c.proj_stack_factor + 2; }
@@ -2574,6 +2732,11 @@ fn encode_audio_once(c: Clip&, mel: const f32[:], n_frames: i64, out: f32[>..]&)
         Lfm2a => { q = build_lfm2a(g, c); },
         CohereAsrV2 => { q = build_cohere_asr_v2(g, c); },
         Lfm3a => { q = build_lfm3a(g, c); },
+        Qwen3ttsSpkenc => {
+            let inp_raw, emb = build_qwen3tts_spkenc(g, c);
+            q.inp_raw = inp_raw;
+            q.emb = emb;
+        },
         _ => {
             let inp_raw, emb = build_whisper(g, c);
             q.inp_raw = inp_raw;

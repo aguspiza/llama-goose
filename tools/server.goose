@@ -429,7 +429,6 @@ fn load_media_part(part: i64, ty: const u8[:], decode_kind: ErrorKind) -> bool {
     }
     if ty == "input_audio" {
         if !mtmd::has_audio { fail(ErrorKind.Server, "audio input is not supported - hint: if this is unexpected, you may need to provide the mmproj"); }
-        if tts_kind == TtsKind.Qwen3 { fail(ErrorKind.Server, "audio input through Qwen3-TTS's speaker encoder: not ported yet"); }
         // its data or url, as an image's url ("format" not needed)
         let ia = jdoc::get(part, "input_audio");
         let url = if jdoc::is_obj(ia) { jdoc::get_str(ia, "data", jdoc::get_str(ia, "url", "")) } else { "" };
@@ -9359,7 +9358,6 @@ fn route_tts(oai: bool) {
         if (tts_kind != TtsKind.Lfm3 && tts_kind != TtsKind.Qwen3) || !mtmd::has_audio { fail(ErrorKind.InvalidRequest, "this model has no voice encoder, \"speaker_ref\" cannot be used"); }
         var samples: f32[>..] = [];
         if !mtmd::decode_audio(ref_data, 16000, samples) { fail(ErrorKind.InvalidRequest, "failed to decode \"speaker_ref\""); }
-        if tts_kind == TtsKind.Qwen3 { fail(ErrorKind.Server, "a speaker reference through Qwen3-TTS's speaker encoder: not ported yet"); }
     } else if !voice_ref && n_voices > 0 {
         // without a voice prompt the model produces near silence: the first voice is the default
         voice.clear();
@@ -9417,7 +9415,10 @@ fn route_tts(oai: bool) {
         },
         Qwen3 => {
             // the talker's token is the frame's first code, on slot s's sequence
-            if !mtmd::q3_set_input(m, prompt, lang, seed, top_k, top_p, s) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            var spk: f32[>..] = [];
+            if ref_data.len > 0 && !mtmd::q3_encode_speaker(ref_data, spk) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
+            let ref_text = str(jdoc::get_str(body, "speaker_ref_text", ""));
+            if !mtmd::q3_set_input(m, prompt, lang, seed, top_k, top_p, s, spk, ref_text) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
             var logits: f32[>..] = [];
             while mtmd::q3_step_prompt(c, m, n_batch, logits) > 0 {}
             var tch = sampler::Chain { .. };
@@ -10311,12 +10312,14 @@ fn load_target(resume: bool) {
             write_stderr("warning: cache_reuse is not supported by multimodal, it will be disabled\n");
         }
     } else if mmproj_path.len > 0 && mtmd::has_gen_audio(mmproj_path) && mtmd::is_qwen3tts(mmproj_path) {
-        // Qwen3-TTS: its speech generator; its speaker encoder is the mmproj's audio input, which
-        // the server reports (its encoder is not ported yet: audio in a request fails)
-        write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
+        // Qwen3-TTS: its speech generator, and its speaker encoder as the mmproj's audio input
+        clip.flash_attn = arg::params.flash_attn != arg::FaType.Disabled;
+        mtmd::load_clip_reporting(clip, mmproj_path, c.n_threads, p.mmproj_use_gpu, mmproj_progress);
+        if mtmd::load_audio_encoder(clip) {
+            write_stderr("init_audio: audio input is in experimental stage and may have reduced quality:\n    https://github.com/ggml-org/llama.cpp/discussions/13759\n");
+        }
         tts_kind = TtsKind.Qwen3;
         mtmd::q3_load(mmproj_path, c.n_threads, p.mmproj_use_gpu, arg::params.flash_attn != arg::FaType.Disabled);
-        mtmd::has_audio = true;
         var tmpl: u8[>..] = [];
         tts_chat = sampler::meta_str(m.meta, "tokenizer.chat_template", tmpl);
         tts_prompt::load(m.meta);

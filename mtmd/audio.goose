@@ -579,6 +579,43 @@ var cohere_hann: f32[>..] = [];
 
 let COHERE_CHUNK_SECONDS = 35;  // mtmd_graph_cohere_asr_v2::max_chunk_seconds
 
+var spk_sin: f32[>..] = [];
+var spk_cos: f32[>..] = [];
+var spk_hann: f32[>..] = [];
+var spk_filters: f32[>..] = [];
+
+// mtmd_audio_preprocessor_qwen3tts_spk (mel_spectrogram of modeling_qwen3_tts):
+// the samples reflect-padded by (n_fft - hop) / 2 at each end, the log-mel
+// spectrogram of them without its own padding, the whole clip one mel; false
+// if the clip is too short (at least 5 frames for the encoder's convolutions).
+fn qwen3tts_spk_mels(c: Clip&, samples: const f32[:], out: f32[>..]&, lens: i64[>..]&) -> bool {
+    guard samples.len > 0 else { return false; }
+    if spk_filters.len == 0 {
+        fill_sin_cos_table(spk_sin, spk_cos, c.audio_n_fft);
+        fill_hann_window(spk_hann, c.audio_window_len, true);
+        fill_mel_filterbank(spk_filters, c.n_mel_bins, c.audio_n_fft, c.audio_sample_rate);
+    }
+    let npad = (c.audio_n_fft - c.audio_hop_len) / 2;
+    guard samples.len >= npad + 1 else { return false; }
+    let n = samples.len;
+    var padded: f32[>..] = [];
+    for i in npad { padded.push(samples[npad - i]); }
+    padded.append(samples);
+    for i in npad { padded.push(samples[n - 2 - i]); }
+    let frame_size = (c.audio_n_fft / 2) * 2;
+    let n_len = (padded.len - frame_size) / c.audio_hop_len + 1;
+    if n_len <= 4 {
+        write_stderr(str("process: audio too short (", n_len, " frames, need at least 5)\n"));
+        return false;
+    }
+    out.clear();
+    lens.clear();
+    out.resize(c.n_mel_bins * n_len, 0.0);
+    log_mel(c, padded, spk_hann, n_len, spk_sin, spk_cos, spk_filters, out);
+    lens.push(n_len);
+    return true;
+}
+
 var lfm3a_sin: f32[>..] = [];
 var lfm3a_cos: f32[>..] = [];
 var lfm3a_hann: f32[>..] = [];

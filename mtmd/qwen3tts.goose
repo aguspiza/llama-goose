@@ -4,7 +4,7 @@
 // its state carried across windows.
 //
 // port-of: tools/mtmd/models/qwen3tts-gen.cpp (the code predictor and code2wav: not the reference encoder)
-// port-of: tools/mtmd/mtmd-helper-gen.cpp (qwen3tts_gen_audio_pipeline, without a speaker reference)
+// port-of: tools/mtmd/mtmd-helper-gen.cpp (qwen3tts_gen_audio_pipeline, a speaker reference's embedding: not its reference codes)
 
 import std;
 import math;
@@ -902,7 +902,8 @@ fn q3_tok_row(m: model::Model&, t: i32, out: f32[>..]&) {
 // language rows over tts_pad, the text over codec_pad, its end and the
 // codec's start), the draws seeded. False (with llama.cpp's message) if it
 // cannot be spoken.
-fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed: u32, top_k: i64, top_p: f32, seq: i64 = 0) -> bool {
+fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed: u32, top_k: i64, top_p: f32, seq: i64 = 0,
+                spk: const f32[:] = [], ref_text: const u8[:] = "") -> bool {
     q3_codec_0 = find_special_token("<|codec_0|>");
     let codec_bos = find_special_token("<|codec_bos|>");
     q3_codec_eos = find_special_token("<|codec_eos_token|>");
@@ -934,6 +935,10 @@ fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed:
         return false;
     }
     let n_e = m.hp.n_embd as i64;
+    // cloning with the reference transcript needs the reference encoder's codes, which this mmproj lacks
+    if ref_text.len > 0 {
+        write_stderr("mtmd_helper_gen_audio: no reference codes (mmproj without reference encoder, or clip too long), cloning from the speaker embedding only\n");
+    }
     q3_prompt.clear();
     var a: f32[>..] = [];
     var b: f32[>..] = [];
@@ -950,6 +955,13 @@ fn q3_set_input(m: model::Model&, text: const u8[:], lang_in: const u8[:], seed:
     push_sum(tts_pad, c_think_b);
     push_sum(tts_pad, c_lang);
     push_sum(tts_pad, c_think_e);
+    if spk.len > 0 {
+        // the speaker's embedding over tts_pad
+        a.clear();
+        q3_tok_row(m, tts_pad, a);
+        for i in n_e { a[i] += spk[i]; }
+        q3_prompt.append(a);
+    }
     push_sum(tts_bos, codec_pad);
     for i in 3..ids.len - 5 { push_sum(ids[i], codec_pad); }
     push_sum(tts_eos, codec_pad);
@@ -1019,5 +1031,25 @@ fn q3_step_gen(c: context::Context&, m: model::Model&, sampled: i32, logits: f32
     q3_pos += 1;
     q3_h_state.clear();
     q3_h_state.append(context::embd_out[context::embd_out.len - n_e..]);
+    return true;
+}
+
+// encode_speaker: a speaker clip's bytes decoded at the encoder's rate,
+// its mel through the speaker encoder into one embedding; false (with
+// llama.cpp's message) if it cannot be.
+fn q3_encode_speaker(bytes: const u8[:], out: f32[>..]&) -> bool {
+    if !has_audio {
+        write_stderr("mtmd_helper_gen_audio: mmproj has no speaker/audio encoder\n");
+        return false;
+    }
+    var samples: f32[>..] = [];
+    guard decode_audio(bytes, aclip.audio_sample_rate, samples) else { return false; }
+    var mels: f32[>..] = [];
+    var lens: i64[>..] = [];
+    if !qwen3tts_spk_mels(aclip, samples, mels, lens) {
+        write_stderr("Unable to preprocess audio\n");
+        return false;
+    }
+    encode_audio(aclip, mels, lens[0], out);
     return true;
 }

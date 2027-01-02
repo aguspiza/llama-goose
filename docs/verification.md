@@ -3154,8 +3154,19 @@ were scratch, and the talker's came out `-inf` (with 4 sequences; `-np 4`
 in `tools/tts` showed it too). `context::set_embeddings` reserves them
 again on a toggle; the server's embedding batches take it too
 (`compare-server.py` 31 of 31 and `compare-embeddings.py` all the same on
-Qwen3 0.6B). A speaker reference (`--tts-speaker-file`, the speaker
-encoder) is not ported yet.
+Qwen3 0.6B). A speaker reference: the clip decoded at 24 kHz, its log-mel
+spectrogram (reflect-padded by 384 samples, a 1024-point FFT, a hop of
+256, the magnitude, the natural log over 1e-5) through the speaker encoder
+(ECAPA-TDNN: a TDNN, three SE-Res2Net blocks, attentive statistics
+pooling, the projection) into one embedding, a row over `<tts_pad>` after
+the think rows; a transcript (`--tts-speaker-text`, `speaker_ref_text`)
+gives llama.cpp's warning, as this mmproj has no reference encoder for its
+codes. `tools/tts` with `--tts-speaker-file`: a 1.6 s WAV of llama-tts's
+own speech, with and without a transcript, a 13 s one and the mp3 of
+llama.cpp's tests (16 kHz, resampled), the same WAV bytes; on Vulkan the
+short WAV and the mp3, the same. The server: `speaker_ref_b64` with the
+WAV, with a transcript and with the mp3 (on `/v1/audio/speech`), and a
+multipart `speaker_ref`: llama-server's bytes.
 
 ## tools/diffusion_cli
 

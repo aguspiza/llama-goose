@@ -229,8 +229,19 @@ fn speak_qwen3tts(c: context::Context&, m: model::Model&, n_threads: i32, n_batc
     let p = arg::params;
     // llama-tts gives mtmd no flash_attn_type: the generator's stays auto, on where supported
     mtmd::q3_load(p.mmproj_path, n_threads, p.mmproj_use_gpu, true);
+    // stage 0: the speaker reference file, if any, through the speaker encoder (the mmproj's audio input)
+    var spk: f32[>..] = [];
+    if p.tts_speaker_file.len > 0 {
+        var v = mtmd::Clip { .. };
+        v.flash_attn = true;
+        mtmd::load_clip(v, p.mmproj_path, n_threads, p.mmproj_use_gpu);
+        mtmd::load_audio_encoder(v);
+        var bytes: u8[>..] = [];
+        if !read_file(p.tts_speaker_file, bytes) || !mtmd::is_audio_file(bytes) { fail(str("failed to load speaker file ", p.tts_speaker_file)); }
+        if !mtmd::q3_encode_speaker(bytes, spk) { fail("set_input failed"); }
+    }
     let prompt = tts_prompt_of(m, p.tts_voice);
-    if !mtmd::q3_set_input(m, prompt, p.tts_lang, sp.seed, sp.top_k, sp.top_p) { fail("set_input failed"); }
+    if !mtmd::q3_set_input(m, prompt, p.tts_lang, sp.seed, sp.top_k, sp.top_p, 0, spk, p.tts_speaker_text) { fail("set_input failed"); }
 
     // stage 1: the prompt through the backbone
     let t_prompt_start_us = ggml::time_us();
@@ -302,7 +313,7 @@ fn main() {
     let p = arg::params;
     if p.prompt.len == 0 { fail("no prompt provided, use -p \"text\""); }
     if p.mmproj_path.len == 0 { fail("no mmproj provided, use --mmproj"); }
-    if p.tts_speaker_file.len > 0 { fail("--tts-speaker-file: not ported yet"); }
+    if p.tts_speaker_file.len > 0 && !mtmd::is_qwen3tts(p.mmproj_path) { fail("--tts-speaker-file: not ported yet"); }
     let n_threads = if p.n_threads > 0 { p.n_threads as! i32 } else { llama::default_threads() };   // postprocess_cpu_params
     var sp = p.sampling;
 
