@@ -466,25 +466,24 @@ fn speak_reverb(c: context::Context&, m: model::Model&, n_threads: i32, ch: samp
     let p = arg::params;
     var k = mtmd::NamedGen { .. };
     mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu, false);
-    // stage 0: a speaker clip needs its transcript, and its codec encoder and HuBERT, not ported
+    // stage 0: the speaker clip, if any, decoded at the codec's rate
+    var clip: f32[>..] = [];
     if p.tts_speaker_file.len > 0 {
         var bytes: u8[>..] = [];
-        if !read_file(p.tts_speaker_file, bytes) || !mtmd::is_audio_file(bytes) { fail(str("failed to load speaker file ", p.tts_speaker_file)); }
-        if p.tts_voice.len > 0 { fail("--tts-voice and --tts-speaker-file cannot be used together"); }
-        if p.tts_speaker_text.len == 0 {
-            write_stderr("mtmd_helper_gen_audio: reverb needs the transcript of the speaker clip (--tts-speaker-text)\n");
-            fail("set_input failed");
+        if !read_file(p.tts_speaker_file, bytes) || !mtmd::is_audio_file(bytes) || !mtmd::decode_audio(bytes, mtmd::RVB_SAMPLE_RATE, clip) {
+            fail(str("failed to load speaker file ", p.tts_speaker_file));
         }
-        fail("--tts-speaker-file: not ported yet");
+        if p.tts_voice.len > 0 { fail("--tts-voice and --tts-speaker-file cannot be used together"); }
     }
     var voice: u8[>..] = [];
     voice.append(p.tts_voice);
-    // a model with predefined voices needs one, the first by default
-    if voice.len == 0 {
+    // a model with predefined voices needs one, the first by default, unless a clip speaks
+    if clip.len > 0 {
+    } else if voice.len == 0 {
         voice.append(mtmd::kokoro_voice_name(k, 0));
         write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
     }
-    if !mtmd::kokoro_has_voice(voice) {
+    if clip.len == 0 && !mtmd::kokoro_has_voice(voice) {
         write_stderr(str("unknown voice \"", voice, "\", the model has:"));
         var i = 0;
         while mtmd::kokoro_voice_name(k, i).len > 0 {
@@ -495,8 +494,11 @@ fn speak_reverb(c: context::Context&, m: model::Model&, n_threads: i32, ch: samp
         exit(1);
     }
     let prompt = tts_prompt_of(m, voice);
-    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice)
-    if !mtmd::rvb_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.tts_lang, sp.seed, 1.0) { fail("set_input failed"); }
+    // the template has the name as given, the generator the voice's own (mtmd_gen_audio_get_voice);
+    // llama-tts gives mtmd no flash attention type: its auto, which the CPU and Vulkan resolve on
+    if !mtmd::rvb_set_input(k, c, m, prompt, mtmd::kokoro_find_voice(voice), p.tts_lang, sp.seed, 1.0, 0, 0, clip, p.tts_speaker_text, true) {
+        fail("set_input failed");
+    }
 
     // stage 1: every pass, as the prompt's steps
     let t_prompt_start_us = ggml::time_us();

@@ -3342,8 +3342,18 @@ fit: the error) and a text of 41 s (more than 750 frames: cut in pieces): the sa
 stdout and exit status; on Vulkan two voices, the short text,
 `--no-mmproj-offload` and `-ngl 0`: the same. The time is about llama-tts's
 (three alternated runs each, within the machine's noise).
-Not yet: a speaker clip (its codec encoder and HuBERT, with
-`--tts-speaker-text`).
+A speaker clip with its transcript (`--tts-speaker-file`,
+`--tts-speaker-text`) in place of a voice: the clip at 24 kHz (raised to
+-20 dBFS when quieter than -40, its speaking time without the silent
+edges), its first 20 s through the codec's encoder (the DAC encoder, the
+resample to 16 kHz, HuBERT's mean of its hidden states, the semantic
+encoder, the RVQ by the nearest entry, every product with F32
+activations as the reference's), its codes' embeddings the voice's rows:
+spk.wav, the clip of 13 s, `test-2.mp3`, a quiet clip and one of 22 s
+(its warning; with `-ub 1024`, and at 512 the error of a prompt that
+does not fit) on the CPU, spk.wav and the mp3 on Vulkan: the same; a
+clip without its transcript and one with a voice fail as llama-tts
+fails.
 
 The backbone takes a batch of tokens and embeddings together
 (`context::decode_mixed`, a `llama_batch_ext` with both): a ubatch of the
@@ -4557,8 +4567,10 @@ it), `/v1/audio/speech`, a `cfg_scale` (refused), an empty `input`,
 (llama-server's 500) and a request after it: the same status, headers and bytes
 (the completion's but for its timings); `/props` but
 `ui`, `media_marker` and `build_info` (its clip encoder an audio input,
-as llama-server's). A speaker reference with its transcript is refused
-as not ported yet (a 501), where llama-server speaks with it.
+as llama-server's). A speaker reference with its transcript (spk.wav and
+the mp3 in base64, spk.wav as a form's file), one without it and one
+with a voice (the errors) and a request after them, on the CPU and on
+Vulkan: the same.
 LFM3-Omni's tiny test model, 16 requests: sampled and greedy (both with a
 seed: MaskGIT's order is random), the male voice, Spanish, PCM, streamed in
 WAV, in float PCM and through `stream_format`, an unknown voice, a speed,

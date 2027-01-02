@@ -9488,15 +9488,14 @@ fn route_tts(oai: bool) {
         Reverb => {
             // the passes over each piece's frames on slot s's sequence, then the codec;
             // the backbone's token is sampled once and not used
-            if ref_data.len > 0 {
-                // a clip needs its transcript; its encoder (the codec's and HuBERT) is not ported
-                if str(jdoc::get_str(body, "speaker_ref_text", "")).len == 0 {
-                    write_stderr("mtmd_helper_gen_audio: reverb needs the transcript of the speaker clip (--tts-speaker-text)\n");
-                    fail(ErrorKind.Server, "failed to process TTS prompt");
-                }
-                fail(ErrorKind.NotSupported, "\"speaker_ref\" with this model: not ported yet");
+            // a speaker clip with its transcript in place of a voice, at the codec's rate
+            var clip: f32[>..] = [];
+            if ref_data.len > 0 && !mtmd::decode_audio(ref_data, mtmd::RVB_SAMPLE_RATE, clip) { fail(ErrorKind.InvalidRequest, "failed to decode \"speaker_ref\""); }
+            let ref_text = str(jdoc::get_str(body, "speaker_ref_text", ""));
+            let fa = arg::params.flash_attn != arg::FaType.Disabled;
+            if !mtmd::rvb_set_input(tts_gen, c, m, prompt, voice, lang, seed, speed, s, flow_steps, clip, ref_text, fa) {
+                fail(ErrorKind.Server, "failed to process TTS prompt");
             }
-            if !mtmd::rvb_set_input(tts_gen, c, m, prompt, voice, lang, seed, speed, s, flow_steps) { fail(ErrorKind.Server, "failed to process TTS prompt"); }
             var logits: f32[>..] = [];
             while mtmd::rvb_step_prompt(tts_gen, c, m, logits) > 0 {}
             var tch = sampler::Chain { .. };
