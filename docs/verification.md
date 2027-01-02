@@ -14,6 +14,7 @@ Where llama.cpp is wrong, the port does it right
 |---|---|---|---|
 | Ultravox's audio (`build_stack`) | `GGML_PAD` rounds the stacked frames with a bit mask, wrong for Ultravox's stride of 10240: 187 rows where the chunk counts 188, and `llama-mtmd-cli` aborts on every input (`Invalid number of output tokens`); reported as [ggml-org/llama.cpp#36403](https://github.com/ggml-org/llama.cpp/issues/36403) | rounds up truly | `llama-mtmd-cli` with the same rounding as a test (reverted): the same text for the mp3 (its threads, `-t 4`), the 8 s cut and the 45 s WAV |
 | PLM's attention (`models/plm.cpp`) | V goes to `build_attn` as `{n_embd_head_v * n_head, n_tokens}`, which the KV cache's `cpy_v` reads as `n_tokens` heads of one token: with flash attention (the default, `auto`) `ggml_set_rows` aborts loading the model, on every input; `-fa off` copies it right; reported as [ggml-org/llama.cpp#36489](https://github.com/ggml-org/llama.cpp/issues/36489) | V by head, `{n_embd_head_v, n_head, n_tokens}`, as MiniCPM3's | llama.cpp with the same V as a test (reverted), on the CPU: `compare-completion.sh` the same for three prompts, AGENTS.md (7 KB) and a seed, `compare-server.sh` all the same, perplexity (`-c 128 --chunks 4`, with `-fa off` and `-b 128` too) the same; llama.cpp as it is with `-fa off`: the same text on the CPU and on Vulkan (`-ngl 99`, `-ngl 10`), the server all the same. The regressions over 68 models now give PLM's text where llama.cpp aborts: a difference on purpose |
+| DeepSeek-OCR's tile positions (`models/deepseekocr.cpp`) | the CLIP's learned positions resized for a 640-pixel tile from rows 0 to 255 (the CLS row in, the last patch row out), over the `[n_embd, 256]` table's axes as they lie, the CLS one from a 256-byte offset and put last: wrong for every image over 640 pixels | the reference's `get_abs_pos`: the CLS row first, rows 1..256 as a 16x16 grid resized bicubic over its sides (ggml's bicubic, without the reference's antialiasing) ([ADR 0037](../decisions/0037-deepseek-ocr-tile-positions-as-the-reference.md)) | `llama-mtmd-cli` with the same resize as a test (reverted): the same text on 300x1200 (with `-fa off` too), 3000x200, 2875x1500 and the jpeg; the 2875x1500 diagram's text reads its "Column-major" and "Row-major", which llama.cpp as it is misses |
 
 ## What the port adds
 
@@ -2567,11 +2568,11 @@ embeddings the tiles' rows side by side with a newline each, the rows
 first and the overview last, `\n` after. llama-mtmd-cli encodes an
 image's rows in one batch, the port one row at a time: the rows do not
 see each other, the same embeddings. Its text model is deepseek2-ocr.
-llama.cpp resizes the CLIP's learned positions for a tile (10x10 patches
-from the 16x16 table) in a way its reference does not: rows 0 to 255
-(the CLS one among them), over the table's axes as they lie, and the CLS
-one from a byte offset of 256; the port does the same for now (the same
-embeddings). With DeepSeek-OCR (Q8_0, the mmproj Q8_0), `--jinja` (without
+A tile's CLIP positions (10x10 patches from the 16x16 table) are resized
+as the reference does, not as llama.cpp does ("Where the port differs on
+purpose", [ADR 0037](../decisions/0037-deepseek-ocr-tile-positions-as-the-reference.md));
+the comparisons of images with tiles below are against llama.cpp with the
+same resize as a test. With DeepSeek-OCR (Q8_0, the mmproj Q8_0), `--jinja` (without
 it both sides stop on the custom template) and the prompt `Free OCR.`, 48
 tokens greedy: the same text as llama-mtmd-cli on the jpeg of llama.cpp's
 tests (488x640, the overview alone) at `-t 4` and `-t 8`, on pngs of
@@ -2581,11 +2582,13 @@ and with the prompt `<|grounding|>Convert the document to markdown.`; on
 the iGPU (Vulkan) against llama.cpp's Vulkan build, the jpeg, 300x1200,
 40x30, 3000x200, `-ngl 0` and `--no-mmproj-offload`, the same. In the server, the chat, its follow-up
 from the cache and `multimodal_data` give llama-server's bytes with the
-jpeg and with 300x1200 (five chunks), `scripts/compare-server.py` 40 of
+jpeg and, with llama.cpp's resize of the tiles' positions still in
+(1c0c783), with 300x1200 (five chunks), `scripts/compare-server.py` 40 of
 42 the same (the two `/models`: the port has no video input) and
 `scripts/compare-reuse.py` all; the slot files after a chat are
 llama-server's byte for byte with either image (the overview's
-`add_viewsep` set), and a restore of either gives the same replies.
+`add_viewsep` set; 300x1200's before the resize too), and a restore of
+either gives the same replies.
 
 HunyuanOCR: a ViT with its learned positions resampled on the host
 (bilinear, the scale (target + 0.1) / grid), then the perceiver: an RMS

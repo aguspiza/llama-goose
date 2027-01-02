@@ -4204,13 +4204,19 @@ fn build_deepseekocr(g: G&, c: Clip&, overview: bool) -> GraphInputs {
     let tgt_size = sqrt(ggml::ne(inp, 1) as f64) as i64;
     let src_size = sqrt((n_pos - 1) as f64) as i64;
     if tgt_size != src_size {
-        let row = ggml::row_size(ggml::tensor_type(new_pos_embd), ggml::ne(new_pos_embd, 0));
-        let old_pos_embd = ggml::view_2d(ctx, new_pos_embd, ggml::ne(new_pos_embd, 0), src_size * src_size, row, 0);
-        // llama.cpp's offset: src_size * src_size bytes, not rows
-        let cls_tok = ggml::view_2d(ctx, new_pos_embd, ggml::ne(new_pos_embd, 0), 1, row, src_size * src_size);
-        new_pos_embd = ggml::interpolate(ctx, old_pos_embd, tgt_size, tgt_size, ggml::ne(new_pos_embd, 0), 1, ggml::SCALE_MODE_BICUBIC);
-        new_pos_embd = ggml::reshape_3d(ctx, new_pos_embd, c.n_embd, tgt_size * tgt_size, 1);
-        new_pos_embd = ggml::concat(ctx, new_pos_embd, cls_tok, 1);
+        // a tile's positions as the reference's get_abs_pos: the CLS one (row 0) first,
+        // the patches' grid (rows 1..) resized bicubic over its sides. llama.cpp takes
+        // rows 0..255, resizes them over the table's axes as they lie and the CLS one
+        // from a byte offset, last (ADR 0037); ggml's bicubic has no antialiasing
+        let row = ggml::row_size(ggml::tensor_type(new_pos_embd), c.n_embd);
+        let cls_tok = ggml::view_2d(ctx, new_pos_embd, c.n_embd, 1, row, 0);
+        var grid = ggml::view_2d(ctx, new_pos_embd, c.n_embd, src_size * src_size, row, row);
+        grid = ggml::reshape_3d(ctx, grid, c.n_embd, src_size, src_size);
+        grid = ggml::cont(ctx, ggml::permute(ctx, grid, 2, 0, 1, 3));
+        grid = ggml::interpolate(ctx, grid, tgt_size, tgt_size, c.n_embd, 1, ggml::SCALE_MODE_BICUBIC);
+        grid = ggml::cont(ctx, ggml::permute(ctx, grid, 1, 2, 0, 3));
+        grid = ggml::reshape_2d(ctx, grid, c.n_embd, tgt_size * tgt_size);
+        new_pos_embd = ggml::concat(ctx, cls_tok, grid, 1);
         n_pos = tgt_size * tgt_size + 1;
     }
     let cls_embd = ggml::repeat_4d(ctx, c.class_embd, c.n_embd, 1, n_batch, 1);
