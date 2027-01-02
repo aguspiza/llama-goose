@@ -68,7 +68,6 @@ src/models/wavtokenizer-dec.cpp      not ported yet
 tools/mtmd/models/fish-rt-a.cpp         not ported yet
 tools/mtmd/models/hy-v4.cpp             not ported yet
 tools/mtmd/models/reverb.cpp            not ported yet
-tools/mtmd/models/chatterbox-gen.cpp not ported yet
 tools/mtmd/models/chatterbox-spkenc.cpp not ported yet
 tools/mtmd/models/cogvlm.cpp         not ported yet
 tools/mtmd/models/deepseek4v.cpp     not ported yet

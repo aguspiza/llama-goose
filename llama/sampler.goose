@@ -398,7 +398,8 @@ struct Chain {
     prev: i32[..4096],           // the last penalty_last_n accepted tokens, oldest first
     counts: Count[..4096],
     dry_last: i32[..4096],       // the last dry_penalty_last_n accepted tokens, oldest first
-    biases: Bias[..1536],        // the logit-bias sampler's: the parameters', then the model's suppressed tokens (-inf)
+    biases: Bias[..1024],        // the logit-bias sampler's: the parameters' (the model's suppressed tokens follow, -inf,
+                                 // from vocab::suppress_tokens: Chatterbox's are its whole text vocabulary)
     has_grammar: bool = false,   // the tokens are checked against the grammar (llama/grammar.goose)
     grammar_lazy: bool = false,  // the grammar waits for a trigger
     rb: Budget,                  // the reasoning budget, when rb.on
@@ -717,11 +718,7 @@ fn init(ch: Chain&, p: Params) {
     // the logit biases: the user's, then the model's suppressed tokens (-inf)
     ch.biases.clear();
     ch.biases.append(p.logit_bias);
-    for t in vocab::suppress_tokens {
-        guard ch.biases.len < ch.biases.cap else { abort("more than 1536 logit biases: not supported"); }
-        ch.biases.push(Bias { token: t, bias: NEG_INF });
-    }
-    if ch.biases.len > 0 { ch.samplers.push(new_sampler(Kind.LogitBias)); }
+    if ch.biases.len > 0 || vocab::suppress_tokens.len > 0 { ch.samplers.push(new_sampler(Kind.LogitBias)); }
     ch.dry_last.clear();
     guard p.penalty_last_n <= 4096 else { abort("penalty_last_n above 4096: not supported"); }
     if p.mirostat == 1 || p.mirostat == 2 {
@@ -797,13 +794,15 @@ fn apply(ch: Chain&, c: Cand[>..]&, s: Sampler&, a: Cands&) {
             // the candidates still at their token's index first, then a search for the rest,
             // each candidate taking the first of those that names it
             var to_search: Bias[>..] = [];
-            for lb in ch.biases {
+            fn one(lb: Bias) {
                 if lb.token >= 0 && a.size > lb.token && c[a.start + lb.token].id == lb.token {
                     c[a.start + lb.token].logit += lb.bias;
                 } else {
                     to_search.push(lb);
                 }
             }
+            for lb in ch.biases { one(lb); }
+            for t in vocab::suppress_tokens { one(Bias { token: t, bias: NEG_INF }); }
             guard to_search.len > 0 else { return; }
             for &x in view(c, a) {
                 for lb in to_search { if x.id == lb.token { x.logit += lb.bias; break; } }

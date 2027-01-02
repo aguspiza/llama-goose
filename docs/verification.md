@@ -50,7 +50,7 @@ checked against its own reference. None yet.
 | downloads (`common/download`: `-hf`, `-hff`, `-hft`, `--offline`, into the Hugging Face cache) | ported, through libcurl loaded at run time; not `-mu`, Docker, the cache's lock files | [below](#downloads--hf) |
 | `--fit` (`common/fit`) and `llama-fit-params`: the context left to the model (no `-c`, as llama.cpp's default) cut, then the GPU's layers (`-ngl`) and a MoE model's tensors left in host memory (`-ot`) picked, to leave `-fitt` MiB of the GPU's free memory (of the host memory's total without one), measured before the model is loaded | ported for one GPU or none; not several devices, a draft model | [below](#--fit) |
 | loading the weights: `-lm auto\|none\|mmap\|mlock\|mmap+mlock\|dio`, `-lzm on\|auto\|off`, `--repack`/`-nr`, `-dev`, `-ot`, `-cmoe`, `-ncmoe` and their `LLAMA_ARG_*` variables; the tied output's copy (`TENSOR_DUPLICATED`); the unused tensors left out; each weight's buffer type by the op that reads it (`weight_buft_supported`) | ported; the overrides go to the `CPU` buffer type alone, `-dev` takes `none` or the GPU the port offloads to | [below](#loading-the-weights) |
-| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too) and tiny-voca; not the other speech models, audio input | [below](#toolstts) |
+| `llama-tts`: text to speech (`mtmd`'s audio generation: the model's `tts` template, the generator's depthformer and codec decoder, the ISTFT, the WAV file); a context that computes embeddings (every token output, its hidden state kept) | ported for LFM3-Audio, Kokoro, Soprano, Qwen3-TTS (a speaker file too), tiny-voca and Chatterbox Turbo (its voice); not the other speech models, audio input | [below](#toolstts) |
 | flash attention: `-fa auto` turned off as llama.cpp's `resolve_fused_ops` turns it off (some layers on the CPU), the unfused attention, `-fa on` | ported; not `-fa off` | [below](#flash-attention) |
 | Vulkan (`llama/ggml_build`): the backend built in, its devices, the models offloaded to it, the image encoder | all the layers or some on one GPU; not several GPUs | [below](#vulkan) |
 | the argument parser (`common/arg`): llama.cpp's options for each program, their `LLAMA_ARG_*` variables, `-h`, `--completion-bash`, the errors | ported; the options of what is not ported fail; no config files or remote presets | [below](#the-argument-parser) |
@@ -3240,6 +3240,30 @@ the names on stdout), `-t 4`, `-fa off` and a text of 3000 characters
 on Vulkan "Hello world", the three sentences, the unknown words,
 `--no-mmproj-offload`, `-ngl 0` and the long text: the same. The server
 ([below](#text-to-speech-tts-v1audiospeech)) speaks it too.
+
+Chatterbox Turbo (`mtmd/chatterbox.goose`; its talker a GPT-2): the
+voice's conditioning rows (`voice.<name>`, 376 of them for `default`), the
+text's token rows and the speech bos through the talker, then a token
+sampled at each step and its row fed back until an end of generation (the
+model suppresses its whole text vocabulary: the sampler applies the
+model's suppressed tokens from the vocabulary after the user's biases, no
+longer a list of 1536 at most); the speech codes, with 3 silence tokens,
+after the voice's 250 reference tokens through S3Gen: the flow encoder
+(a conformer with espnet's relative positions, upsampled to the mel rate),
+meanflow's two Euler steps through the estimator (causal blocks with
+mish, transformer blocks, the time embeddings mixed), from the gen
+state's `std::mt19937` noise, conditioned on the reference mel and the
+speaker vector; the pitch from the mel, HiFT's harmonic source on the host
+(phases from `uniform_real_distribution<double>`, noise from
+`normal_distribution<float>`), the source's STFT, the vocoder, the
+inverse STFT and the reference's trim_fade. With `cmp.sh` on the CPU
+(Q8_0, the mmproj F16): "Hello world" with `-s 42` (55 frames), another
+seed, `--temp 0` (512 frames, as the limit stops it), `-t 4`, `-n 10`,
+three sentences (284 frames) and an unknown voice: the same WAV bytes,
+stdout and exit status; on Vulkan "Hello world", the other seed,
+`--no-mmproj-offload`, `-ngl 0` and the three sentences: the same. Not
+yet: a speaker file (its voice encoder, x-vector and S3 tokenizer), the
+multilingual variant, the server.
 
 ## tools/diffusion_cli
 

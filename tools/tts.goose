@@ -269,6 +269,89 @@ fn speak_tiny_voca(c: context::Context&, m: model::Model&, n_threads: i32) {
     write_stderr(str("wrote ", p.out_file, "\n"));
 }
 
+// Chatterbox Turbo (chatterbox_gen_audio_pipeline): a voice's conditioning rows, the text and
+// the speech bos through the talker, then a token sampled at each step and fed back until an
+// end of generation; the speech tokens with the voice's reference through S3Gen and HiFT.
+fn speak_chatterbox(c: context::Context&, m: model::Model&, n_threads: i32, n_batch: i64, ch: sampler::Chain&) {
+    let p = arg::params;
+    var k = mtmd::NamedGen { .. };
+    mtmd::kokoro_load(k, p.mmproj_path, n_threads, p.mmproj_use_gpu, false);
+    var voice: u8[>..] = [];
+    voice.append(p.tts_voice);
+    if mtmd::kokoro_n_voices() > 0 {
+        if voice.len == 0 {
+            voice.append(mtmd::kokoro_voice_name(k, 0));
+            write_stderr(str("no --tts-voice given, speaking with \"", voice, "\"\n"));
+        }
+        if !mtmd::kokoro_has_voice(voice) {
+            write_stderr(str("unknown voice \"", voice, "\", the model has:"));
+            var i = 0;
+            while mtmd::kokoro_voice_name(k, i).len > 0 {
+                write_stdout(str(" ", mtmd::kokoro_voice_name(k, i)));
+                i++;
+            }
+            write_stdout("\n");
+            exit(1);
+        }
+    }
+    let prompt = tts_prompt_of(m, voice);
+    if !mtmd::cbx_set_input(k, c, m, prompt, voice, p.sampling.seed) { fail("set_input failed"); }
+
+    let t_prompt_start_us = ggml::time_us();
+    var logits: f32[>..] = [];
+    while mtmd::cbx_step_prompt(c, m, n_batch, logits) > 0 {}
+
+    var cands: sampler::Cand[>..] = [];
+    var sampled: i32 = 0;
+    fn sample_semantic_code() {
+        sampled = sampler::sample(ch, cands, logits);
+        sampler::accept(ch, sampled);
+    }
+    let max_new = if p.n_predict > 0 { p.n_predict } else { 512 };
+    var n_frames = 0;
+    sample_semantic_code();
+
+    let t_start_us = ggml::time_us();
+    var t_last_us = t_start_us;
+    let t_gen_start_us = ggml::time_us();
+    while n_frames < max_new {
+        guard mtmd::cbx_step_gen(c, m, sampled, logits) else { break; }
+        n_frames++;
+        sample_semantic_code();
+        // tts_timings::report
+        let t_now_us = ggml::time_us();
+        if t_now_us - t_last_us >= 2000000 {
+            t_last_us = t_now_us;
+            let t_elapsed_s = (t_now_us - t_start_us) as f64 / 1e6;
+            let nf: f64 = n_frames;
+            let fps = if t_elapsed_s > 0.0 { nf / t_elapsed_s } else { 0.0 };
+            write_stderr(str("frames generated: ", n_frames, ", speed: ", f2(fps), " frames/s\n"));
+        }
+    }
+    let t_gen_s = (ggml::time_us() - t_gen_start_us) as f64 / 1e6;
+
+    let t_wav_start_us = ggml::time_us();
+    // llama-tts gives mtmd no flash attention type: its auto, which the CPU and Vulkan resolve on
+    if !mtmd::cbx_flush(k, true) { fail("get_output failed"); }
+    var wav: u8[>..] = [];
+    if !mtmd::write_wav16(wav, mtmd::cbx_pcm, mtmd::CBX_SAMPLE_RATE) {
+        write_stderr("mtmd_helper_gen_audio: output too large for WAV\n");
+        fail("get_output failed");
+    }
+    let t_wav_s = (ggml::time_us() - t_wav_start_us) as f64 / 1e6;
+    let sample_rate = mtmd::CBX_SAMPLE_RATE;
+    write_stderr(str("generated ", n_frames, " frames, ", wav.len, " bytes of WAV audio (", sample_rate, " Hz)\n"));
+    let t_prompt_s = (t_gen_start_us - t_prompt_start_us) as f64 / 1e6;
+    let t_total_s = t_prompt_s + t_gen_s + t_wav_s;
+    let audio_s = mtmd::cbx_pcm.len as f64 / sample_rate;
+    write_stderr(str("timings: prompt eval ", f2(t_prompt_s), "s + generation ", f2(t_gen_s), "s + vocoder ", f2(t_wav_s),
+                     "s = total ", f2(t_total_s), "s\n"));
+    write_stderr(str("         output audio = ", f2(audio_s), "s (audio time = ", f2(if t_total_s > 0.0 { audio_s / t_total_s } else { 0.0 }),
+                     "x process time)\n"));
+    if !write_file(p.out_file, wav) { fail(str("failed to open ", p.out_file)); }
+    write_stderr(str("wrote ", p.out_file, "\n"));
+}
+
 // %.2f
 fn f2(x: f64) -> u8[>..] {
     var out: u8[>..] = [];
@@ -410,6 +493,10 @@ fn main() {
     if !mtmd::has_gen_audio(p.mmproj_path) { fail("mmproj does not support audio generation"); }
     if mtmd::is_kokoro(p.mmproj_path) {
         speak_kokoro(c, m, n_threads);
+        return;
+    }
+    if mtmd::is_chatterbox(p.mmproj_path) {
+        speak_chatterbox(c, m, n_threads, n_batch, ch);
         return;
     }
     if mtmd::is_tiny_voca(p.mmproj_path) {

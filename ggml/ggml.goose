@@ -109,6 +109,7 @@ extern fn mul_mat_ext(ctx: Ctx, a: Tensor, b: Tensor, scale_a: Tensor, scale_b: 
 extern fn rms_norm(ctx: Ctx, a: Tensor, eps: f32) -> Tensor = "ggml_rms_norm";
 extern fn norm(ctx: Ctx, a: Tensor, eps: f32) -> Tensor = "ggml_norm";
 extern fn tanh(ctx: Ctx, a: Tensor) -> Tensor = "ggml_tanh";
+extern fn elu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_elu";
 extern fn sigmoid(ctx: Ctx, a: Tensor) -> Tensor = "ggml_sigmoid";
 extern fn relu(ctx: Ctx, a: Tensor) -> Tensor = "ggml_relu";
 extern fn hardswish(ctx: Ctx, a: Tensor) -> Tensor = "ggml_hardswish";
