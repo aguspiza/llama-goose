@@ -3116,6 +3116,32 @@ text of four sentences (308 frames, three pieces), `--temp 0`, `-t 4`,
 `-n 10` and `-n 1` (the error of fewer than two frames): the same bytes,
 stdout and stderr; on Vulkan "Hello world" and the long text: the same.
 
+Qwen3-TTS 12Hz 1.7B Base (`mtmd/qwen3tts.goose`; its text model the
+talker, qwen3tts): the prompt's rows (the role's tokens, the codec's think
+and language rows over `<tts_pad>`, the text over `<|codec_pad|>`, its end
+and the codec's start) through the talker with M-RoPE's positions alike;
+then at each step the talker's token is the frame's first code, the
+mmproj's code predictor the other 15 on the device (its caches rebuilt by
+`get_rows`, top-k and top-p, a uniform draw a codebook from the gen state's
+`std::mt19937`), the codes' embeddings with `<tts_pad>`'s fed back, until
+`<|codec_eos_token|>`; code2wav a window of 72 frames at a time (RVQ
+decode, a causal convolution, a transformer over the window and the last
+71 frames' keys and values, two upsampling blocks with ConvNeXt, the DAC
+decoder with SnakeBeta), its state carried between windows, the last
+window padded with code 0 and its samples cut. The talker's head (3072
+codes) is smaller than the vocabulary: its logits are padded in front with
+-inf, as llama.cpp's qwen3vl graph does (the tiny model of
+test-llama-archs has the whole head, which is why the padding was
+missing). With `cmp.sh` on the CPU (Q4_K_M, the mmproj Q8_0): "Hello, this
+is a test." with `-s 42`, a text of two sentences (156 frames, three
+windows), two other seeds, `-t 4`, `--top-p 0.8` (the predictor's top-p),
+Spanish (`--tts-lang es`) and `-fa off` (the talker's only: llama-tts
+gives mtmd no flash attention type, its generator keeps auto's): the same
+WAV bytes; on Vulkan against the workflow's llama-tts, a short text, the
+long one (146 frames), `-ngl 0` and `--no-mmproj-offload`: the same. A
+speaker reference (`--tts-speaker-file`, the speaker encoder) and the
+server's `/tts` with Qwen3-TTS are not ported yet.
+
 ## tools/diffusion_cli
 
 `tools/diffusion_cli` is llama-diffusion-cli: the prompt (through the

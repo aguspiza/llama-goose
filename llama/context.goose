@@ -4148,7 +4148,16 @@ fn build_qwen(b: Build&, m: model::Model&, c: Context&) -> ggml::Tensor {
     }
     let cur = build_norm_rms(b, m, inpL, m.output_norm, -1);
     // qwen2vl loads output.bias but does not add it (models/qwen2vl.cpp)
-    return add_bias(b, lm_head(b, m, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
+    var out = add_bias(b, lm_head(b, m, cur), if hp.arch == model::Arch.Qwen2vl { ggml::NONE } else { m.output_b });
+    // qwen3vl's head smaller than the vocabulary (Qwen3-TTS's codec head): the
+    // logits of the ids before it -inf
+    let n_pad = ggml::ne(m.tok_embd, 1) - ggml::ne(m.output, 1);
+    if (hp.arch == model::Arch.Qwen3vl || hp.arch == model::Arch.Qwen3tts) && n_pad > 0 {
+        var neg_inf = ggml::scale_bias(ctx, ggml::view_1d(ctx, m.output_norm, 1, 0), 0.0, NEG_INF);
+        neg_inf = ggml::repeat_4d(ctx, neg_inf, n_pad, ggml::ne(out, 1), 1, 1);
+        out = ggml::concat(ctx, neg_inf, out, 0);
+    }
+    return out;
 }
 
 // A mamba layer (build_mamba_layer, one sequence in the one state slot).

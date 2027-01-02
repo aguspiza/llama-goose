@@ -105,7 +105,6 @@ tools/mtmd/models/parakeet.cpp       not ported yet
 tools/mtmd/models/pockettts-gen.cpp  not ported yet
 tools/mtmd/models/pockettts-seanet.cpp not ported yet
 tools/mtmd/models/pockettts-spkenc.cpp not ported yet
-tools/mtmd/models/qwen3tts-gen.cpp   not ported yet
 tools/mtmd/models/qwen3tts-spkenc.cpp not ported yet
 tools/mtmd/models/sensenova-u1.cpp   not ported yet
 tools/mtmd/models/snake-vae.cpp      not ported yet
